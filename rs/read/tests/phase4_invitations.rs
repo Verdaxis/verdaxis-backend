@@ -875,7 +875,9 @@ mod postgres {
     async fn p4_t5_c54() {
         // A04 lists APPROVED REAL and UNKNOWN organizations only, ordered by
         // (name,id), with limit+1 truncation.
-        let f = Fixture::new().await;
+        let mut f = Fixture::new().await;
+        // Seed rows through the owner connection: the runtime role may not
+        // INSERT verification_status, as in the deployed policy.
         for (name, verification, provenance) in [
             ("Pending Market Review", "APPROVED", "UNKNOWN"),
             ("Unapproved Organization", "PENDING", "REAL"),
@@ -888,7 +890,7 @@ mod postgres {
                 .bind(format!("{}.example", name.split(' ').next().unwrap().to_lowercase()))
                 .bind(verification)
                 .bind(provenance)
-                .execute(&f.pool)
+                .execute(&mut f.admin)
                 .await
                 .unwrap();
         }
@@ -913,7 +915,7 @@ mod postgres {
             sqlx::query("INSERT INTO organizations(id,name,type,verification_status,provenance,created_at) VALUES($1,$2,'FUEL_SUPPLIER','APPROVED','REAL',now())")
                 .bind(Uuid::new_v4())
                 .bind(format!("Eligible {index:03}"))
-                .execute(&f.pool)
+                .execute(&mut f.admin)
                 .await
                 .unwrap();
         }
