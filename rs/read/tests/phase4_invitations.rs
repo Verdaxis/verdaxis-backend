@@ -542,7 +542,7 @@ mod postgres {
             .await
             .unwrap();
             sqlx::raw_sql(
-                "CREATE TABLE organizations(id uuid PRIMARY KEY,name text NOT NULL,domain text UNIQUE,type text NOT NULL,verification_status text NOT NULL,provenance text NOT NULL,tax_id text,country_code text,created_at timestamptz);\
+                "CREATE TABLE organizations(id uuid PRIMARY KEY,name text NOT NULL,domain text UNIQUE,type text NOT NULL,verification_status text NOT NULL DEFAULT 'PENDING',provenance text NOT NULL,tax_id text,country_code text,created_at timestamptz);\
                  CREATE TABLE users(id uuid PRIMARY KEY,email text NOT NULL UNIQUE,password_hash text NOT NULL,first_name text,last_name text,role text,status text NOT NULL,organization_id uuid REFERENCES organizations(id),email_verified boolean NOT NULL DEFAULT false,must_change_password boolean NOT NULL DEFAULT false,password_changed_at timestamptz,authentication_revoked_at timestamptz,offboarded_at timestamptz,referred_by_id uuid,referral_code text UNIQUE,password_reset_token_hash text,password_reset_expires timestamptz,created_at timestamptz NOT NULL DEFAULT now());\
                  CREATE TABLE referrals(id uuid PRIMARY KEY,referrer_id uuid NOT NULL,referred_user_id uuid NOT NULL UNIQUE,referral_code_used text NOT NULL,status text NOT NULL,created_at timestamptz,verified_at timestamptz,activated_at timestamptz);\
                  CREATE TABLE audit_logs(id uuid PRIMARY KEY,user_id uuid,action text,resource_type text,resource_id text,changes jsonb,ip_address text,request_id text,timestamp timestamptz);\
@@ -566,7 +566,10 @@ mod postgres {
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "GRANT USAGE ON SCHEMA {schema} TO rust_app;\
                  GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA {schema} TO rust_app;\
-                 REVOKE UPDATE ON {schema}.audit_logs,{schema}.user_status_transitions FROM rust_app"
+                 REVOKE UPDATE ON {schema}.audit_logs,{schema}.user_status_transitions FROM rust_app;\
+                 REVOKE INSERT,UPDATE ON {schema}.organizations FROM rust_app;\
+                 GRANT INSERT(id,name,domain,type,tax_id,country_code,created_at,provenance) ON {schema}.organizations TO rust_app;\
+                 GRANT UPDATE(name,domain,type,tax_id,country_code,verification_status) ON {schema}.organizations TO rust_app"
             )))
             .execute(&mut admin)
             .await
@@ -872,7 +875,9 @@ mod postgres {
     async fn p4_t5_c54() {
         // A04 lists APPROVED REAL and UNKNOWN organizations only, ordered by
         // (name,id), with limit+1 truncation.
-        let f = Fixture::new().await;
+        let mut f = Fixture::new().await;
+        // Seed rows through the owner connection: the runtime role may not
+        // INSERT verification_status, as in the deployed policy.
         for (name, verification, provenance) in [
             ("Pending Market Review", "APPROVED", "UNKNOWN"),
             ("Unapproved Organization", "PENDING", "REAL"),
@@ -885,7 +890,7 @@ mod postgres {
                 .bind(format!("{}.example", name.split(' ').next().unwrap().to_lowercase()))
                 .bind(verification)
                 .bind(provenance)
-                .execute(&f.pool)
+                .execute(&mut f.admin)
                 .await
                 .unwrap();
         }
@@ -910,7 +915,7 @@ mod postgres {
             sqlx::query("INSERT INTO organizations(id,name,type,verification_status,provenance,created_at) VALUES($1,$2,'FUEL_SUPPLIER','APPROVED','REAL',now())")
                 .bind(Uuid::new_v4())
                 .bind(format!("Eligible {index:03}"))
-                .execute(&f.pool)
+                .execute(&mut f.admin)
                 .await
                 .unwrap();
         }
