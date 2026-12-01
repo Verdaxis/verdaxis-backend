@@ -450,3 +450,18 @@ async fn agent_open_includes_partly_filled_while_filled_is_exact() {
         assert_eq!(row["remaining_value_usd"], value);
     }
 }
+
+// The model reads this catalog in every turn, so each change to it must be deliberate.
+// This case needs no database; it is here because run_agent_tools.sh runs in every CI run.
+// To update the stored copy after a deliberate change (for example a new tool): run
+// run_agent_tools.sh, copy the JSON after "actual catalog:" from the failure message,
+// and save it in the fixture file with two-space indentation and the key order unchanged.
+const STORED_CATALOG: &str = include_str!("fixtures/agent_tool_catalog.json");
+
+#[test]
+#[ignore = "run by run_agent_tools.sh with the other agent tool cases"]
+fn catalog_matches_the_stored_copy() {
+    let stored: Value = serde_json::from_str(STORED_CATALOG).expect("stored catalog is JSON");
+    let actual = catalog().to_string();
+    assert_eq!(actual, stored.to_string(), "actual catalog: {actual}");
+}

@@ -1,0 +1,217 @@
+[
+  {
+    "name": "list_markets",
+    "description": "List the supported products and delivery points.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "ListMarketsArguments",
+      "type": "object",
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "get_market_slice",
+    "description": "Read anonymous market and benchmark evidence for one slice.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "GetMarketSliceArguments",
+      "type": "object",
+      "properties": {
+        "market_product": {
+          "description": "Product code from list_markets. Use the code of the product the buyer named; bio methanol and e-methanol are different products. Choices: B30 (B30), B100 (B100), BIO_LNG (Bio-LNG), UCOME_B100 (UCOME B100), BIO_METHANOL (Bio Methanol), E_METHANOL (e-Methanol), BIO_ETHANOL (Bio Ethanol), SYNTHETIC_ETHANOL (Synthetic Ethanol)",
+          "type": "string"
+        },
+        "delivery_point": {
+          "description": "Delivery point name from list_markets. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "type": "string"
+        },
+        "availability_window": {
+          "description": "Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "market_product",
+        "delivery_point",
+        "availability_window"
+      ]
+    }
+  },
+  {
+    "name": "plan_voyage_fuel",
+    "description": "Calculate indicative voyage fuel and compliance strategies.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "PlanVoyageFuelArguments",
+      "type": "object",
+      "properties": {
+        "request": true
+      },
+      "additionalProperties": false,
+      "required": [
+        "request"
+      ]
+    }
+  },
+  {
+    "name": "get_my_orders",
+    "description": "Read up to 50 orders owned by the signed-in user. Use remaining_value_usd for each order and total_remaining_value_usd for the total of priced open and partly filled orders; do not calculate these values.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "GetMyOrdersArguments",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "Omit to read all orders. OPEN returns open and partly filled orders. Each order shows its own status and remaining quantity.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OrderStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "$defs": {
+        "OrderStatus": {
+          "type": "string",
+          "enum": [
+            "OPEN",
+            "PARTIALLY_FILLED",
+            "FILLED",
+            "CANCELLED",
+            "EXPIRED"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "get_my_trades",
+    "description": "Read the signed-in user's trades, default 20 and maximum 50. Use value_usd for each trade and total_value_usd for the total over the returned rows (total_trade_count); do not calculate these values.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "GetMyTradesArguments",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 50
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "create_draft",
+    "description": "Save a draft from a user message without creating an order.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "CreateDraftArguments",
+      "type": "object",
+      "properties": {
+        "side": {
+          "$ref": "#/$defs/DraftSide"
+        },
+        "market_product": {
+          "description": "Product code from list_markets. Use the code of the product the buyer named; bio methanol and e-methanol are different products. Choices: B30 (B30), B100 (B100), BIO_LNG (Bio-LNG), UCOME_B100 (UCOME B100), BIO_METHANOL (Bio Methanol), E_METHANOL (e-Methanol), BIO_ETHANOL (Bio Ethanol), SYNTHETIC_ETHANOL (Synthetic Ethanol)",
+          "type": "string"
+        },
+        "delivery_point": {
+          "description": "Delivery point name from list_markets. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "type": "string"
+        },
+        "availability_window": {
+          "description": "Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.",
+          "type": "string"
+        },
+        "quantity_mt": {
+          "description": "Exact decimal text, greater than zero and at most 100000 metric tonnes.",
+          "type": "string"
+        },
+        "limit_price_usd": {
+          "description": "Optional exact decimal text, greater than zero and at most 100000 USD.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "RFC3339 timestamp, in the future and at most 90 days from execution.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_message_seq": {
+          "type": "integer",
+          "format": "int32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "market_product",
+        "delivery_point",
+        "availability_window",
+        "quantity_mt",
+        "source_message_seq"
+      ],
+      "$defs": {
+        "DraftSide": {
+          "type": "string",
+          "enum": [
+            "BID",
+            "ASK"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "ask_user",
+    "description": "Ask one short question with up to six short answer options.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "AskUserArguments",
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "options": {
+          "anyOf": [
+            {
+              "type": "array",
+              "maxItems": 6,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "question",
+        "options"
+      ]
+    }
+  }
+]
