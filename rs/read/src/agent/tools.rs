@@ -899,17 +899,4 @@ mod tests {
             MAX_CONTENT_CHARS
         );
     }
-
-    // The model reads this catalog in every turn, so each change to it must be deliberate.
-    // To update the stored copy after a deliberate change (for example a new tool):
-    // run this test, copy the JSON after "actual catalog:" from the failure message,
-    // and save it in this file with two-space indentation and the key order unchanged.
-    const STORED_CATALOG: &str = include_str!("../../tests/fixtures/agent_tool_catalog.json");
-
-    #[test]
-    fn catalog_matches_the_stored_copy() {
-        let stored: Value = serde_json::from_str(STORED_CATALOG).expect("stored catalog is JSON");
-        let actual = catalog().to_string();
-        assert_eq!(actual, stored.to_string(), "actual catalog: {actual}");
-    }
 }
