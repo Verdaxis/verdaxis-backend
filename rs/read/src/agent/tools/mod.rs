@@ -1,0 +1,529 @@
+//! Typed, bounded agent operations. Drafts never enter the order write path.
+//!
+//! Each tool has one entry in each of these places in this file: the `AgentTool`
+//! enum, `AgentTool::name`, `AgentTool::provenance`, `AgentTool::validate`, the
+//! match in `execute_inner` and `catalog`. A new tool adds its entry at the end of
+//! each list. The argument types and the operations are in the submodules:
+//! `market`, `account` and `drafts`.
+use super::audit::{self, AuditActor, IntentKind};
+use crate::{ApiError, AppState, MarketPolicy};
+use chrono::{DateTime, Utc};
+use rmcp::schemars::{self, JsonSchema};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use std::future::Future;
+use std::pin::Pin;
+use uuid::Uuid;
+
+mod account;
+mod drafts;
+mod market;
+
+pub use account::{GetMyOrdersArguments, GetMyTradesArguments, OrderStatus};
+pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
+pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
+
+pub const MAX_CONTENT_CHARS: usize = 12_000;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(
+    tag = "tool",
+    content = "arguments",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum AgentTool {
+    ListMarkets(ListMarketsArguments),
+    GetMarketSlice(GetMarketSliceArguments),
+    PlanVoyageFuel(PlanVoyageFuelArguments),
+    GetMyOrders(GetMyOrdersArguments),
+    GetMyTrades(GetMyTradesArguments),
+    CreateDraft(CreateDraftArguments),
+    AskUser(AskUserArguments),
+}
+
+impl AgentTool {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ListMarkets(_) => "list_markets",
+            Self::GetMarketSlice(_) => "get_market_slice",
+            Self::PlanVoyageFuel(_) => "plan_voyage_fuel",
+            Self::GetMyOrders(_) => "get_my_orders",
+            Self::GetMyTrades(_) => "get_my_trades",
+            Self::CreateDraft(_) => "create_draft",
+            Self::AskUser(_) => "ask_user",
+        }
+    }
+    /// The provenance of a refusal. A successful result can give a more exact one.
+    fn provenance(&self) -> ToolProvenance {
+        match self {
+            Self::ListMarkets(_) => ToolProvenance::Calculated,
+            Self::GetMarketSlice(_) => ToolProvenance::Benchmark,
+            Self::PlanVoyageFuel(_) => ToolProvenance::Calculated,
+            Self::GetMyOrders(_) => ToolProvenance::UserData,
+            Self::GetMyTrades(_) => ToolProvenance::UserData,
+            Self::CreateDraft(_) => ToolProvenance::UserData,
+            Self::AskUser(_) => ToolProvenance::Calculated,
+        }
+    }
+    pub fn validate(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Result<(), ToolError> {
+        match self {
+            Self::ListMarkets(_) => Ok(()),
+            Self::GetMarketSlice(args) => args.validate(policy, now),
+            Self::PlanVoyageFuel(args) => args.validate(),
+            Self::GetMyOrders(_) => Ok(()),
+            Self::GetMyTrades(args) => args.validate(),
+            Self::CreateDraft(args) => args.validate(policy, now),
+            Self::AskUser(args) => args.validate(),
+        }
+    }
+}
+
+/// Constructed by the signed-in request boundary, never from model arguments.
+/// Execution rechecks the user, organization and conversation in PostgreSQL.
+pub struct ToolContext {
+    pub state: AppState,
+    pub user_id: Uuid,
+    pub organization_id: Option<Uuid>,
+    pub conversation_id: Uuid,
+}
+impl ToolContext {
+    fn actor(&self) -> AuditActor {
+        AuditActor {
+            user_id: Some(self.user_id),
+            organization_id: self.organization_id,
+            conversation_id: Some(self.conversation_id),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ToolProvenance {
+    Live,
+    Benchmark,
+    Demo,
+    Calculated,
+    UserData,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct ToolResult {
+    pub ok: bool,
+    pub provenance: ToolProvenance,
+    pub content: Value,
+    pub truncated: bool,
+}
+impl ToolResult {
+    fn success(provenance: ToolProvenance, content: Value) -> Self {
+        let mut result = Self {
+            ok: true,
+            provenance,
+            content,
+            truncated: false,
+        };
+        let original_chars = result.content.to_string().chars().count();
+        if original_chars > MAX_CONTENT_CHARS {
+            result.content = summarize_content(&result.content, original_chars);
+            result.truncated = true;
+        }
+        result
+    }
+    fn failure(error: ToolError, provenance: ToolProvenance) -> Self {
+        Self {
+            ok: false,
+            provenance,
+            content: json!({"error_code": error.code, "message": error.message}),
+            truncated: false,
+        }
+    }
+}
+fn summarize_content(content: &Value, original_chars: usize) -> Value {
+    let mut summary = json!({"summary": "Result exceeded the display limit; compact items are shown where available.", "original_chars": original_chars});
+    let items = content
+        .as_array()
+        .or_else(|| content.get("items").and_then(Value::as_array));
+    if let Some(items) = items {
+        summary["item_count"] = json!(items.len());
+        for key in [
+            "total",
+            "total_remaining_value_usd",
+            "total_order_count",
+            "total_value_usd",
+            "total_trade_count",
+        ] {
+            if let Some(value) = content.get(key) {
+                summary[key] = value.clone();
+            }
+        }
+        let mut compact = Vec::new();
+        for item in items {
+            let mut fields = serde_json::Map::new();
+            for name in [
+                "id",
+                "side",
+                "status",
+                "market_product",
+                "delivery_point_name",
+                "availability_window",
+                "quantity_mt",
+                "remaining_quantity_mt",
+                "remaining_value_usd",
+                "value_usd",
+                "price_per_mt_usd",
+                "created_at",
+            ] {
+                if let Some(value) = item.get(name) {
+                    fields.insert(name.to_owned(), value.clone());
+                }
+            }
+            compact.push(Value::Object(fields));
+            summary["items"] = json!(compact);
+            if summary.to_string().chars().count() > MAX_CONTENT_CHARS {
+                compact.pop();
+                summary["items"] = json!(compact);
+                break;
+            }
+        }
+        summary["shown_count"] = json!(compact.len());
+        // Reserve a small envelope margin for the count added above.
+        while summary.to_string().chars().count() > MAX_CONTENT_CHARS && !compact.is_empty() {
+            compact.pop();
+            summary["items"] = json!(compact);
+            summary["shown_count"] = json!(compact.len());
+        }
+    }
+    summary
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ToolError {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+impl ToolError {
+    const WINDOW: Self =
+        Self::invalid("Use SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL for availability_window.");
+    const PRODUCT: Self = Self::invalid("Use a market_product code from list_markets.");
+    const POINT: Self = Self::invalid("Use a delivery_point name from list_markets.");
+    const QUANTITY: Self = Self::invalid(
+        "Use exact decimal text greater than zero and at most 100000 for quantity_mt.",
+    );
+    const PRICE: Self = Self::invalid(
+        "Use exact decimal text greater than zero and at most 100000 for limit_price_usd.",
+    );
+    const EXPIRY: Self =
+        Self::invalid("Use a future RFC3339 timestamp within 90 days for expires_at.");
+    const SOURCE: Self =
+        Self::invalid("Use the source_message_seq of a user message in this conversation.");
+    const fn invalid(message: &'static str) -> Self {
+        Self {
+            code: "INVALID_ARGUMENTS",
+            message,
+        }
+    }
+    fn validation() -> Self {
+        Self {
+            code: "INVALID_ARGUMENTS",
+            message: "Tool arguments are outside the permitted range.",
+        }
+    }
+    fn unavailable() -> Self {
+        Self {
+            code: "UNAVAILABLE",
+            message: "The requested data is temporarily unavailable.",
+        }
+    }
+    fn context() -> Self {
+        Self {
+            code: "CONTEXT_UNAVAILABLE",
+            message: "The signed-in conversation is not available.",
+        }
+    }
+    fn audit() -> Self {
+        Self {
+            code: "AUDIT_UNAVAILABLE",
+            message: "Tool evidence could not be recorded. Do not assume the operation failed or retry a draft without checking it.",
+        }
+    }
+}
+impl From<ApiError> for ToolError {
+    fn from(error: ApiError) -> Self {
+        if error.status.as_u16() == 422 {
+            if error.detail.as_str() == Some(Self::SOURCE.message) {
+                Self::SOURCE
+            } else {
+                Self::validation()
+            }
+        } else {
+            Self::unavailable()
+        }
+    }
+}
+impl From<sqlx::Error> for ToolError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::unavailable()
+    }
+}
+
+/// Every operation first commits its intent. Even validation and access refusals
+/// get a receipt. A failed receipt never returns a successful operation result.
+pub async fn execute(context: &ToolContext, tool: AgentTool) -> ToolResult {
+    let provenance = tool.provenance();
+    let envelope = match serde_json::to_value(&tool) {
+        Ok(value) => value,
+        Err(_) => return ToolResult::failure(ToolError::validation(), provenance),
+    };
+    let handle = match audit::record_intent(
+        &context.state.pools.read,
+        IntentKind::ToolCall,
+        context.actor(),
+        envelope,
+    )
+    .await
+    {
+        Ok(handle) => handle,
+        Err(_) => return ToolResult::failure(ToolError::audit(), provenance),
+    };
+    let result = match execute_inner(context, tool).await {
+        Ok((provenance, content)) => ToolResult::success(provenance, content),
+        Err(error) => ToolResult::failure(error, provenance),
+    };
+    let serialized = result.content.to_string();
+    let receipt = json!({"ok": result.ok, "error_code": result.content.get("error_code"), "result_digest": hex_digest(serialized.as_bytes()),
+        "provenance": result.provenance, "chars": serialized.chars().count()});
+    if audit::record_receipt(&handle, receipt).await.is_err() {
+        return ToolResult::failure(ToolError::audit(), result.provenance);
+    }
+    result
+}
+fn hex_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+async fn authorize(conn: &mut PgConnection, context: &ToolContext) -> Result<(), ToolError> {
+    let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.agent_conversations c JOIN public.users u ON u.id=c.user_id WHERE c.id=$1 AND c.user_id=$2 AND c.organization_id IS NOT DISTINCT FROM $3 AND u.organization_id IS NOT DISTINCT FROM $3 AND c.status='open')")
+        .bind(context.conversation_id).bind(context.user_id).bind(context.organization_id).fetch_one(conn).await?;
+    if !allowed {
+        return Err(ToolError::context());
+    }
+    Ok(())
+}
+async fn execute_inner(
+    context: &ToolContext,
+    tool: AgentTool,
+) -> Result<(ToolProvenance, Value), ToolError> {
+    let now = crate::routes::prices::captured_now(&context.state)?;
+    tool.validate(&context.state.policy, now)?;
+    let owned = ToolContext {
+        state: context.state.clone(),
+        user_id: context.user_id,
+        organization_id: context.organization_id,
+        conversation_id: context.conversation_id,
+    };
+    crate::run_admitted(&context.state, move |conn| {
+        Box::pin(async move { authorize(conn, &owned).await.map_err(as_api) })
+    })
+    .await?;
+    match tool {
+        AgentTool::ListMarkets(_) => market::list_markets(),
+        AgentTool::GetMarketSlice(args) => market::get_market_slice(context, args, now).await,
+        AgentTool::PlanVoyageFuel(args) => market::plan_voyage_fuel(context, args, now).await,
+        AgentTool::GetMyOrders(args) => {
+            run_private(context, move |conn, scope| {
+                Box::pin(account::get_my_orders(conn, scope, args, now))
+            })
+            .await
+        }
+        AgentTool::GetMyTrades(args) => {
+            run_private(context, move |conn, scope| {
+                Box::pin(account::get_my_trades(conn, scope, args, now))
+            })
+            .await
+        }
+        AgentTool::CreateDraft(args) => {
+            run_private(context, move |conn, scope| {
+                Box::pin(drafts::create_draft(conn, scope, args, now))
+            })
+            .await
+        }
+        AgentTool::AskUser(args) => drafts::ask_user(args),
+    }
+}
+
+/// The future of one private operation. It borrows the connection and the scope.
+type PrivateFuture<'c> = Pin<Box<dyn Future<Output = Result<Value, ToolError>> + Send + 'c>>;
+
+/// Run one operation on the signed-in user's own data. The scope is checked again
+/// on the same admitted connection that the operation then uses.
+async fn run_private(
+    context: &ToolContext,
+    operation: impl for<'c> FnOnce(&'c mut PgConnection, &'c ToolContext) -> PrivateFuture<'c>
+    + Send
+    + 'static,
+) -> Result<(ToolProvenance, Value), ToolError> {
+    let state = context.state.clone();
+    let actor = context.actor();
+    let value = crate::run_admitted(&context.state, move |conn| {
+        Box::pin(async move {
+            let scope = ToolContext {
+                state,
+                user_id: actor.user_id.ok_or_else(ApiError::internal)?,
+                organization_id: actor.organization_id,
+                conversation_id: actor.conversation_id.ok_or_else(ApiError::internal)?,
+            };
+            // Check scope on the same connection used for the private read.
+            authorize(conn, &scope).await.map_err(as_api)?;
+            operation(conn, &scope).await.map_err(as_api)
+        })
+    })
+    .await?;
+    Ok((ToolProvenance::UserData, value))
+}
+
+// Decimal arithmetic can reduce the scale to fit the result. Construct from
+// checked mantissas instead: an unrepresentable USD amount must not be rounded.
+pub(crate) fn exact_product(left: Decimal, right: Decimal) -> Option<Decimal> {
+    let (left, right) = (left.normalize(), right.normalize());
+    let mantissa = left.mantissa().checked_mul(right.mantissa())?;
+    Decimal::try_from_i128_with_scale(mantissa, left.scale() + right.scale()).ok()
+}
+
+pub(crate) fn exact_sum(left: Decimal, right: Decimal) -> Option<Decimal> {
+    let scale = left.scale().max(right.scale());
+    let align = |value: Decimal| {
+        value
+            .mantissa()
+            .checked_mul(10_i128.pow(scale - value.scale()))
+    };
+    let mantissa = align(left)?.checked_add(align(right)?)?;
+    Decimal::try_from_i128_with_scale(mantissa, scale).ok()
+}
+
+fn as_api(error: ToolError) -> ApiError {
+    ApiError {
+        status: if error.code == "INVALID_ARGUMENTS" {
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        },
+        detail: json!(error.message),
+        retry_after: None,
+        kind: crate::ApiErrorKind::Expected,
+    }
+}
+
+/// Schemas are generated from the same argument types used by deserialization.
+pub fn catalog() -> Value {
+    fn entry<T: JsonSchema>(name: &str, description: &str) -> Value {
+        json!({"name": name, "description": description, "input_schema": schemars::schema_for!(T)})
+    }
+    json!([
+        entry::<ListMarketsArguments>(
+            "list_markets",
+            "List the supported products and delivery points."
+        ),
+        entry::<GetMarketSliceArguments>(
+            "get_market_slice",
+            "Read anonymous market and benchmark evidence for one slice."
+        ),
+        entry::<PlanVoyageFuelArguments>(
+            "plan_voyage_fuel",
+            "Calculate indicative voyage fuel and compliance strategies."
+        ),
+        entry::<GetMyOrdersArguments>(
+            "get_my_orders",
+            "Read up to 50 orders owned by the signed-in user. Use remaining_value_usd for each order and total_remaining_value_usd for the total of priced open and partly filled orders; do not calculate these values."
+        ),
+        entry::<GetMyTradesArguments>(
+            "get_my_trades",
+            "Read the signed-in user's trades, default 20 and maximum 50. Use value_usd for each trade and total_value_usd for the total over the returned rows (total_trade_count); do not calculate these values."
+        ),
+        entry::<CreateDraftArguments>(
+            "create_draft",
+            "Save a draft from a user message without creating an order."
+        ),
+        entry::<AskUserArguments>(
+            "ask_user",
+            "Ask one short question with up to six short answer options."
+        )
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::account::{order_values, trade_values};
+    use super::*;
+    #[test]
+    fn trade_values_cover_only_returned_rows_and_survive_compaction() {
+        let page = json!({"items":[
+            {"quantity_mt":"200","price_per_mt_usd":"905"},
+            {"quantity_mt":"0.03","price_per_mt_usd":"0.07"}
+        ],"total":3,"limit":2,"skip":0});
+        let page = trade_values(page).unwrap();
+        for result in [&page, &summarize_content(&page, MAX_CONTENT_CHARS + 1)] {
+            assert_eq!(result["items"][0]["value_usd"], "181000");
+            assert_eq!(result["items"][1]["value_usd"], "0.0021");
+            assert_eq!(result["total_value_usd"], "181000.0021");
+            assert_eq!(result["total_trade_count"], 2);
+            assert_eq!(result["total"], 3);
+        }
+    }
+    #[test]
+    fn remaining_values_use_exact_decimal_text_and_skip_unpriced_rows() {
+        let row = |quantity, price: Value| json!({"status":"OPEN","remaining_quantity_mt":quantity,"price_per_mt_usd":price});
+        let orders =
+            order_values(json!([row("0.03", json!("0.07")), row("1", Value::Null)])).unwrap();
+        assert_eq!(orders["items"][0]["remaining_value_usd"], "0.0021");
+        assert!(orders["items"][1]["remaining_value_usd"].is_null());
+        assert_eq!(orders["total_remaining_value_usd"], "0.0021");
+        assert_eq!(orders["total_order_count"], 1);
+        assert!(
+            order_values(json!([row(
+                "0.00000000000000000001",
+                json!("0.00000000000000000001")
+            )]))
+            .is_err()
+        );
+    }
+    #[test]
+    fn content_cap_retains_complete_json_and_counts_serialized_characters() {
+        for content in [
+            json!({"text": "é".repeat(12_000)}),
+            json!({"text": "\\".repeat(6_000)}),
+        ] {
+            let original_chars = content.to_string().chars().count();
+            let result = ToolResult::success(ToolProvenance::UserData, content);
+            assert!(result.truncated);
+            assert!(result.content.to_string().chars().count() <= MAX_CONTENT_CHARS);
+            assert_eq!(result.content["original_chars"], original_chars);
+            assert!(result.content["summary"].is_string());
+        }
+        let result = ToolResult::success(
+            ToolProvenance::Calculated,
+            json!("x".repeat(MAX_CONTENT_CHARS - 2)),
+        );
+        assert!(!result.truncated);
+        let items: Vec<_> = (0..50).map(|index| json!({"id":index,"quantity_mt":"10.123456789","private_terms":"x".repeat(1000)})).collect();
+        let summarized = ToolResult::success(ToolProvenance::UserData, json!(items));
+        assert!(summarized.truncated);
+        assert_eq!(summarized.content["shown_count"], 50);
+        assert_eq!(
+            summarized.content["items"][0]["quantity_mt"],
+            "10.123456789"
+        );
+        assert!(
+            summarized.content["items"][0]
+                .get("private_terms")
+                .is_none()
+        );
+        assert!(summarized.content.to_string().chars().count() <= MAX_CONTENT_CHARS);
+        assert_eq!(
+            result.content.to_string().chars().count(),
+            MAX_CONTENT_CHARS
+        );
+    }
+}
