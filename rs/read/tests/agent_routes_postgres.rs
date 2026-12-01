@@ -344,7 +344,8 @@ impl Fixture {
     /// The order request body that the confirm route builds from the draft's
     /// stored terms, including the stored expiry when the draft has one.
     async fn draft_order_body(&self, draft: Uuid) -> Value {
-        let expires_at: Value =
+        // `to_jsonb(NULL)` is SQL NULL, so a draft without expiry gives `None`.
+        let expires_at: Option<Value> =
             sqlx::query_scalar("SELECT to_jsonb(expires_at) FROM public.order_drafts WHERE id=$1")
                 .bind(draft)
                 .fetch_one(&self.admin)
@@ -355,7 +356,7 @@ impl Fixture {
             "quantity_mt":DRAFT_QUANTITY,"price_per_mt_usd":DRAFT_PRICE,
             "availability_window":"SPOT","is_anonymous":true
         });
-        if !expires_at.is_null() {
+        if let Some(expires_at) = expires_at {
             order_body["expires_at"] = expires_at;
         }
         order_body
