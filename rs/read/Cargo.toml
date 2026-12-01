@@ -237,7 +237,7 @@ feed-rs = "=3.0.0"
 flate2 = "=1.1.10"
 futures-util = "0.3"
 getrandom = "=0.4.3"
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 # Phase 10 Task 3: O_NOFOLLOW/O_CLOEXEC for private state and lock paths.
 libc = "0.2.190"
 num-bigint = "0.4"
