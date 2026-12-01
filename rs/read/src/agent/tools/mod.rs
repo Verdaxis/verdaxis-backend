@@ -21,10 +21,12 @@ use uuid::Uuid;
 mod account;
 mod drafts;
 mod market;
+mod tape;
 
 pub use account::{GetMyOrdersArguments, GetMyTradesArguments, OrderStatus};
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
+pub use tape::{GetMarketTradesArguments, TradePeriod};
 
 pub const MAX_CONTENT_CHARS: usize = 12_000;
 
@@ -43,6 +45,7 @@ pub enum AgentTool {
     GetMyTrades(GetMyTradesArguments),
     CreateDraft(CreateDraftArguments),
     AskUser(AskUserArguments),
+    GetMarketTrades(GetMarketTradesArguments),
 }
 
 impl AgentTool {
@@ -55,6 +58,7 @@ impl AgentTool {
             Self::GetMyTrades(_) => "get_my_trades",
             Self::CreateDraft(_) => "create_draft",
             Self::AskUser(_) => "ask_user",
+            Self::GetMarketTrades(_) => "get_market_trades",
         }
     }
     /// The provenance of a refusal. A successful result can give a more exact one.
@@ -67,6 +71,7 @@ impl AgentTool {
             Self::GetMyTrades(_) => ToolProvenance::UserData,
             Self::CreateDraft(_) => ToolProvenance::UserData,
             Self::AskUser(_) => ToolProvenance::Calculated,
+            Self::GetMarketTrades(_) => ToolProvenance::Live,
         }
     }
     pub fn validate(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Result<(), ToolError> {
@@ -78,6 +83,7 @@ impl AgentTool {
             Self::GetMyTrades(args) => args.validate(),
             Self::CreateDraft(args) => args.validate(policy, now),
             Self::AskUser(args) => args.validate(),
+            Self::GetMarketTrades(args) => args.validate(policy),
         }
     }
 }
@@ -351,6 +357,7 @@ async fn execute_inner(
             .await
         }
         AgentTool::AskUser(args) => drafts::ask_user(args),
+        AgentTool::GetMarketTrades(args) => tape::get_market_trades(context, args, now).await,
     }
 }
 
@@ -449,6 +456,15 @@ pub fn catalog() -> Value {
         entry::<AskUserArguments>(
             "ask_user",
             "Ask one short question with up to six short answer options."
+        ),
+        entry::<GetMarketTradesArguments>(
+            "get_market_trades",
+            concat!(
+                "Read matched trades of the whole market for this_week or last_7_days, newest first, ",
+                "at most 50, without party names. yours is true for a trade of the user's organization. ",
+                "Use value_usd for each trade and by_product for totals over the returned trades; ",
+                "do not calculate these values. truncated is true when more trades exist."
+            )
         )
     ])
 }

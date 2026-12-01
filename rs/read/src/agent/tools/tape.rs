@@ -1,0 +1,252 @@
+//! Market trade tool: matched trades of the whole market for one period, without party names.
+use super::market::{delivery_point_schema, market_product_schema};
+use super::{ToolContext, ToolError, ToolProvenance, exact_product, exact_sum};
+use crate::market::visibility::{TradeEvidenceFilters, bind_trade_query, trade_query_sql};
+use crate::{ApiError, MarketPolicy};
+use chrono::{DateTime, Datelike, Duration, NaiveTime, SecondsFormat, Utc};
+use rmcp::schemars::{self, JsonSchema};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::Row;
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+/// The most trades in one result. One more row is read to know if the list is cut.
+const MAX_TRADES: usize = 50;
+
+/// The trade tape query, unchanged, with one added column: `yours` is true when the
+/// caller's organization ($13) is the buyer or the seller. The party IDs stay in SQL.
+const MARKET_TRADES_SQL: &str = concat!(
+    "SELECT tape.*, EXISTS (SELECT 1 FROM trades AS party WHERE party.id = tape.id ",
+    "AND $13::uuid IN (party.buyer_id, party.seller_id)) AS yours FROM (",
+    include_str!("../../../sql/prices/tape.sql"),
+    ") AS tape ORDER BY tape.confirmed_at DESC, tape.id DESC"
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub enum TradePeriod {
+    /// From Monday 00:00 UTC of the current week until now.
+    #[serde(rename = "this_week")]
+    ThisWeek,
+    /// The 7 days (168 hours) before now.
+    #[serde(rename = "last_7_days")]
+    Last7Days,
+}
+
+impl TradePeriod {
+    /// The first instant of the period that ends at `now`.
+    pub fn start(self, now: DateTime<Utc>) -> DateTime<Utc> {
+        match self {
+            Self::ThisWeek => {
+                let days_since_monday = i64::from(now.weekday().num_days_from_monday());
+                let monday = now.date_naive() - Duration::days(days_since_monday);
+                monday.and_time(NaiveTime::MIN).and_utc()
+            }
+            Self::Last7Days => now - Duration::days(7),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetMarketTradesArguments {
+    pub period: TradePeriod,
+    /// Omit to read all products.
+    #[serde(default)]
+    #[schemars(schema_with = "market_product_schema")]
+    pub market_product: Option<String>,
+    /// Omit to read all delivery points.
+    #[serde(default)]
+    #[schemars(schema_with = "delivery_point_schema")]
+    pub delivery_point: Option<String>,
+}
+
+impl GetMarketTradesArguments {
+    pub(super) fn validate(&self, policy: &MarketPolicy) -> Result<(), ToolError> {
+        if let Some(product) = &self.market_product
+            && !policy.products.iter().any(|item| item.code == *product)
+        {
+            return Err(ToolError::PRODUCT);
+        }
+        if let Some(point) = &self.delivery_point {
+            point_id(policy, point)?;
+        }
+        Ok(())
+    }
+}
+
+fn point_id(policy: &MarketPolicy, name: &str) -> Result<Uuid, ToolError> {
+    policy
+        .points
+        .iter()
+        .find(|item| item.name == name)
+        .map(|item| item.id)
+        .ok_or(ToolError::POINT)
+}
+
+/// One row of the trade tape, as the query gives it.
+struct TapeRow {
+    market_product: String,
+    delivery_point: String,
+    availability_window: String,
+    quantity: Decimal,
+    price: Decimal,
+    confirmed_at: DateTime<Utc>,
+    demo: bool,
+    yours: bool,
+}
+
+pub(super) async fn get_market_trades(
+    context: &ToolContext,
+    args: GetMarketTradesArguments,
+    now: DateTime<Utc>,
+) -> Result<(ToolProvenance, Value), ToolError> {
+    let period_start = args.period.start(now);
+    let point = match &args.delivery_point {
+        Some(name) => Some(point_id(&context.state.policy, name)?),
+        None => None,
+    };
+    let rows = read_tape(context, period_start, point, args.market_product).await?;
+    trades_content(rows, period_start, now)
+}
+
+async fn read_tape(
+    context: &ToolContext,
+    period_start: DateTime<Utc>,
+    point: Option<Uuid>,
+    market_product: Option<String>,
+) -> Result<Vec<TapeRow>, ToolError> {
+    let policy = context.state.policy.clone();
+    let organization_id = context.organization_id;
+    let read_limit = i64::try_from(MAX_TRADES + 1).map_err(|_| ToolError::unavailable())?;
+    let rows = crate::run_admitted(&context.state, move |conn| {
+        Box::pin(async move {
+            let filters = TradeEvidenceFilters {
+                confirmed_since: Some(period_start),
+                delivery_point_id: point,
+                ..Default::default()
+            };
+            let sql = trade_query_sql(MARKET_TRADES_SQL);
+            let no_fuel_type: Option<String> = None;
+            let no_region: Option<String> = None;
+            let demo_only = false;
+            let first_row = 0_i64;
+            bind_trade_query(&sql, &policy, &filters)
+                .map_err(|_| ApiError::internal())?
+                .bind(no_fuel_type)
+                .bind(market_product)
+                .bind(no_region)
+                .bind(demo_only)
+                .bind(read_limit)
+                .bind(first_row)
+                .bind(organization_id)
+                .fetch_all(conn)
+                .await
+                .map_err(|_| ApiError::internal())
+        })
+    })
+    .await?;
+    rows.iter().map(tape_row).collect()
+}
+
+fn tape_row(row: &sqlx::postgres::PgRow) -> Result<TapeRow, ToolError> {
+    let text = |key: &str| row.try_get::<String, _>(key).map_err(ToolError::from);
+    Ok(TapeRow {
+        market_product: text("market_product")?,
+        delivery_point: text("delivery_point_name")?,
+        availability_window: text("availability_window")?,
+        quantity: exact_decimal(&text("quantity")?)?,
+        price: exact_decimal(&text("price")?)?,
+        confirmed_at: row.try_get("confirmed_at")?,
+        demo: text("buyer_provenance")? == "DEMO",
+        yours: row.try_get("yours")?,
+    })
+}
+
+fn exact_decimal(text: &str) -> Result<Decimal, ToolError> {
+    Decimal::from_str_exact(text)
+        .map(|value| value.normalize())
+        .map_err(|_| ToolError::unavailable())
+}
+
+/// The totals of one product over the returned trades.
+#[derive(Default)]
+struct ProductTotals {
+    trade_count: usize,
+    quantity: Decimal,
+    value: Decimal,
+}
+
+fn trades_content(
+    mut rows: Vec<TapeRow>,
+    period_start: DateTime<Utc>,
+    period_end: DateTime<Utc>,
+) -> Result<(ToolProvenance, Value), ToolError> {
+    let truncated = rows.len() > MAX_TRADES;
+    rows.truncate(MAX_TRADES);
+    let mut trades = Vec::with_capacity(rows.len());
+    let mut product_totals: BTreeMap<String, ProductTotals> = BTreeMap::new();
+    for row in &rows {
+        let value = exact_product(row.quantity, row.price)
+            .map(|value| value.normalize())
+            .ok_or_else(ToolError::unavailable)?;
+        let totals = product_totals
+            .entry(row.market_product.clone())
+            .or_default();
+        totals.trade_count += 1;
+        totals.quantity = checked_total(totals.quantity, row.quantity)?;
+        totals.value = checked_total(totals.value, value)?;
+        trades.push(json!({
+            "market_product": row.market_product,
+            "delivery_point": row.delivery_point,
+            "availability_window": row.availability_window,
+            "price_usd_per_mt": row.price.to_string(),
+            "quantity_mt": row.quantity.to_string(),
+            "value_usd": value.to_string(),
+            "confirmed_at": timestamp(row.confirmed_at),
+            "yours": row.yours,
+        }));
+    }
+    let by_product: Vec<Value> = product_totals
+        .into_iter()
+        .map(|(market_product, totals)| {
+            json!({
+                "market_product": market_product,
+                "trade_count": totals.trade_count,
+                "total_quantity_mt": totals.quantity.to_string(),
+                "total_value_usd": totals.value.to_string(),
+            })
+        })
+        .collect();
+    let content = json!({
+        "period_start": timestamp(period_start),
+        "period_end": timestamp(period_end),
+        "trades": trades,
+        "by_product": by_product,
+        "trade_count": rows.len(),
+        "truncated": truncated,
+    });
+    Ok((provenance(&rows), content))
+}
+
+fn checked_total(total: Decimal, addition: Decimal) -> Result<Decimal, ToolError> {
+    exact_sum(total, addition)
+        .map(|sum| sum.normalize())
+        .ok_or_else(ToolError::unavailable)
+}
+
+fn timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Demo when any trade is demo data, live when all are real, calculated with no trade.
+fn provenance(rows: &[TapeRow]) -> ToolProvenance {
+    if rows.is_empty() {
+        ToolProvenance::Calculated
+    } else if rows.iter().any(|row| row.demo) {
+        ToolProvenance::Demo
+    } else {
+        ToolProvenance::Live
+    }
+}
