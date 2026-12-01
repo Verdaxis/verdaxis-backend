@@ -29,7 +29,8 @@ use verdaxis_read::{
         voice::{self, IssueError, IssueFuture, TokenGrant, VoiceTokenIssuer},
     },
     market::terms::digest_terms,
-    routes::market_write::order_create::{CreateSettings, contract_router},
+    order_write::market_slice_lock_key,
+    routes::market_write::order_create::{CreateSettings, contract_hold_key, contract_router},
 };
 
 const SECRET: &str = "agent-routes-test-secret-at-least-32-characters";
@@ -470,6 +471,23 @@ impl Fixture {
             .execute(&self.admin)
             .await
             .unwrap();
+    }
+
+    /// Wait up to 5 s until a request waits for an advisory lock.
+    async fn wait_for_advisory_lock_waiter(&self) {
+        let query = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+            WHERE wait_event='advisory' AND datname=current_database())";
+        for _ in 0..2_500 {
+            let waits: bool = sqlx::query_scalar(query)
+                .fetch_one(&self.app)
+                .await
+                .unwrap();
+            if waits {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("no request waits for an advisory lock");
     }
 
     async fn draft_status(&self, draft: Uuid) -> String {
@@ -1421,6 +1439,11 @@ async fn confirm_refuses_an_order_of_another_buyer_under_the_draft_key() {
     let same_terms = f.draft_order_body(draft).await;
     f.order_with_draft_key(draft, f.other_buyer, same_terms)
         .await;
+    // The order of another member is not the draft's order.
+    let draft_path = format!("/api/agent/drafts/{draft}");
+    let (status, _, body) = f.send(Method::GET, &draft_path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["order_id"].is_null(), "{body}");
     assert_order_mismatch(&f, draft).await;
 }
 
@@ -1443,6 +1466,46 @@ async fn confirm_marks_a_discarded_draft_whose_order_exists() {
     let (status, _, body) = f.confirm(draft, f.buyer).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_marked_with_order(&f, draft, &order, &body).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn discard_waits_for_a_confirm_that_is_placing_the_order() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    // The confirm has checked the draft and waits in the order command.
+    let slice_key = market_slice_lock_key(product_id(), Some(point_id()), "SPOT");
+    let mut blocker = f.admin.begin().await.unwrap();
+    contract_hold_key(&mut blocker, slice_key).await;
+    let discard_path = format!("/api/agent/drafts/{draft}/discard");
+    let discard_during_confirm = async {
+        f.wait_for_advisory_lock_waiter().await;
+        let discard = f.send(Method::POST, &discard_path, Some(f.buyer), None);
+        let release = async {
+            // Less than the order command's lock timeout of 500 ms.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            blocker.commit().await.unwrap();
+        };
+        tokio::join!(discard, release).0
+    };
+    let (confirmed, discarded) = tokio::join!(f.confirm(draft, f.buyer), discard_during_confirm);
+    assert_eq!(confirmed.0, StatusCode::OK, "{}", confirmed.2);
+    assert_eq!(discarded.0, StatusCode::CONFLICT, "{}", discarded.2);
+    assert_eq!(discarded.2["detail"]["code"], "DRAFT_NOT_OPEN");
+    assert_eq!(f.draft_status(draft).await, "confirmed");
+    assert_eq!(f.buyer_order_count().await, 1);
+    assert_eq!(f.confirm_events().await.len(), 1);
+    let discard_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.agent_audit_events WHERE kind='draft_discarded'",
+    )
+    .fetch_one(&f.app)
+    .await
+    .unwrap();
+    assert_eq!(discard_events, 0);
 }
 
 #[tokio::test]
