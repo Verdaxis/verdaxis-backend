@@ -1,0 +1,499 @@
+//! Short-life Gemini Live tokens for dictation.
+//!
+//! The backend makes the token with the Gemini key; the browser opens the Live
+//! session at [`LIVE_ENDPOINT`] with `?access_token=<token>`. The key never
+//! leaves the backend. Facts from the token probe (plan task D4a.0) that this
+//! module enforces:
+//!
+//! - A token is locked only when its request carries `bidiGenerateContentSetup`.
+//!   A token without that setup is a general Live API key for its life, so every
+//!   request built here carries the locked setup.
+//! - Google accepts a life of up to 20 hours. The design limit is 30 minutes, so
+//!   this module sets the life itself.
+//! - Google returns only the token name, so `expires_at` is the `expireTime`
+//!   that this module sent.
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Timelike, Utc};
+use reqwest::{Client, header::HeaderValue};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection};
+use uuid::Uuid;
+
+use super::{
+    audit::{self, AuditActor, AuditEvent, AuditKind},
+    routes::{RouteState, authenticated_as, ensure_available, refusal},
+};
+use crate::{
+    ApiError,
+    auth::{CurrentActor, VerifiedAccess},
+};
+
+pub const TRANSCRIPTION_TOKENS: &str = "/api/agent/voice/transcription-tokens";
+/// The only model that a dictation token opens.
+pub const TRANSCRIPTION_MODEL: &str = "gemini-3.5-transcribe-live";
+/// The Live method that accepts a token. The open method refuses a token.
+pub const LIVE_ENDPOINT: &str = concat!(
+    "wss://generativelanguage.googleapis.com/ws/",
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained"
+);
+/// The environment variable of the Gemini API key.
+pub const KEY_VARIABLE: &str = "GEMINI_API_KEY";
+/// At most this many tokens for each user in one rate-limit window.
+pub const RATE_LIMIT_TOKENS: i64 = 20;
+pub const RATE_LIMIT_WINDOW_SECONDS: u32 = 600;
+
+const TOKEN_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/auth_tokens";
+/// A token opens one Live session; a second connection is refused.
+const TOKEN_USES: u32 = 1;
+/// The browser must open its session within this time after the token is made.
+const START_WINDOW: TimeDelta = TimeDelta::seconds(60);
+/// Dictation is short; the design limit for every token is 30 minutes.
+const DICTATION_LIFE: TimeDelta = TimeDelta::minutes(10);
+const TOKEN_PREFIX: &str = "auth_tokens/";
+const MAX_TOKEN_BYTES: usize = 512;
+const MAX_KEY_BYTES: usize = 512;
+/// The token response is `{"name": ...}`; anything much larger is not one.
+const RESPONSE_LIMIT: usize = 16 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The token call runs while the user's voice lock is held, so keep it short.
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a token was not made. The codes carry no provider body and no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueError {
+    NoCredentials,
+    CredentialRejected,
+    ClientConfiguration,
+    InvalidRequest,
+    Transport,
+    Timeout,
+    HttpStatus,
+    ResponseLimit,
+    InvalidResponse,
+    CredentialEcho,
+}
+
+/// What a token is for. Each purpose writes its name into the audit event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Dictate,
+}
+
+impl Purpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dictate => "dictate",
+        }
+    }
+}
+
+/// What one token allows. The fields are private and the only constructor sets
+/// the locked setup, so no caller can request an unlocked or long-life token.
+pub struct TokenGrant {
+    purpose: Purpose,
+    model: &'static str,
+    start_by: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+impl TokenGrant {
+    /// A one-use dictation token that starts within 60 seconds and lasts 10 minutes.
+    pub fn dictation(now: DateTime<Utc>) -> Self {
+        // Whole seconds, so the expiry that the route returns is the one sent.
+        let now = now.with_nanosecond(0).unwrap_or(now);
+        Self {
+            purpose: Purpose::Dictate,
+            model: TRANSCRIPTION_MODEL,
+            start_by: now + START_WINDOW,
+            expires_at: now + DICTATION_LIFE,
+        }
+    }
+
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
+    pub fn model(&self) -> &'static str {
+        self.model
+    }
+
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
+    /// The body of `POST /v1beta/auth_tokens`, in the shape that the probe tested.
+    pub fn request_body(&self) -> Value {
+        json!({
+            "uses": TOKEN_USES,
+            "newSessionExpireTime": rfc3339(self.start_by),
+            "expireTime": rfc3339(self.expires_at),
+            "bidiGenerateContentSetup": {
+                "model": format!("models/{}", self.model),
+                "inputAudioTranscription": {},
+            },
+        })
+    }
+}
+
+/// RFC 3339 in UTC with whole seconds, for example `2026-12-01T05:02:59Z`.
+pub fn rfc3339(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub type IssueFuture<'a> = Pin<Box<dyn Future<Output = Result<String, IssueError>> + Send + 'a>>;
+
+/// Makes one short-life token and returns its name (`auth_tokens/...`).
+/// Tests use a fake; only [`GeminiTokenIssuer`] calls Google.
+pub trait VoiceTokenIssuer: Send + Sync {
+    fn issue<'a>(&'a self, grant: &'a TokenGrant) -> IssueFuture<'a>;
+}
+
+/// The Gemini API key. It has no Debug, Display or Serialize implementation.
+struct GeminiKey(String);
+
+fn load_key(lookup: impl Fn(&str) -> Option<String>) -> Result<GeminiKey, IssueError> {
+    let key = lookup(KEY_VARIABLE)
+        .filter(|key| !key.is_empty())
+        .ok_or(IssueError::NoCredentials)?;
+    let acceptable =
+        key.len() <= MAX_KEY_BYTES && key.is_ascii() && !key.chars().any(char::is_control);
+    if !acceptable {
+        return Err(IssueError::CredentialRejected);
+    }
+    Ok(GeminiKey(key))
+}
+
+/// The real issuer over the backend's HTTP client. One instance lives for the
+/// process. It has no Debug implementation, because it holds the key.
+pub struct GeminiTokenIssuer {
+    http: Client,
+    key: GeminiKey,
+    endpoint: &'static str,
+}
+
+impl GeminiTokenIssuer {
+    pub fn from_environment() -> Result<Self, IssueError> {
+        let key = load_key(|name| std::env::var(name).ok())?;
+        let http = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("Verdaxis/1.0 Rust agent")
+            .build()
+            .map_err(|_| IssueError::ClientConfiguration)?;
+        Ok(Self {
+            http,
+            key,
+            endpoint: TOKEN_ENDPOINT,
+        })
+    }
+
+    fn key_header(&self) -> Result<HeaderValue, IssueError> {
+        let mut header =
+            HeaderValue::from_str(&self.key.0).map_err(|_| IssueError::CredentialRejected)?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
+    async fn request_token(&self, grant: &TokenGrant) -> Result<String, IssueError> {
+        let body =
+            serde_json::to_vec(&grant.request_body()).map_err(|_| IssueError::InvalidRequest)?;
+        let response = self
+            .http
+            .post(self.endpoint)
+            .header("x-goog-api-key", self.key_header()?)
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let bytes = bounded_body(response).await?;
+        if contains(&bytes, self.key.0.as_bytes()) {
+            return Err(IssueError::CredentialEcho);
+        }
+        if status != 200 {
+            return Err(IssueError::HttpStatus);
+        }
+        token_name(&bytes)
+    }
+}
+
+impl VoiceTokenIssuer for GeminiTokenIssuer {
+    fn issue<'a>(&'a self, grant: &'a TokenGrant) -> IssueFuture<'a> {
+        Box::pin(self.request_token(grant))
+    }
+}
+
+fn transport_error(error: reqwest::Error) -> IssueError {
+    if error.is_timeout() {
+        IssueError::Timeout
+    } else {
+        IssueError::Transport
+    }
+}
+
+async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, IssueError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+        if bytes.len() + chunk.len() > RESPONSE_LIMIT {
+            return Err(IssueError::ResponseLimit);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|part| part == needle)
+}
+
+/// Read the token name from the response `{"name": "auth_tokens/..."}`.
+fn token_name(bytes: &[u8]) -> Result<String, IssueError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| IssueError::InvalidResponse)?;
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(IssueError::InvalidResponse)?;
+    let well_formed = name.len() > TOKEN_PREFIX.len()
+        && name.len() <= MAX_TOKEN_BYTES
+        && name.starts_with(TOKEN_PREFIX)
+        && name.bytes().all(|byte| byte.is_ascii_graphic());
+    if !well_formed {
+        return Err(IssueError::InvalidResponse);
+    }
+    Ok(name.to_owned())
+}
+
+/// Make one dictation token for the buyer of `access`.
+pub async fn issue_transcription_token(
+    state: &RouteState,
+    access: VerifiedAccess,
+) -> Result<Value, Response> {
+    let Some(issuer) = state.voice_issuer.clone() else {
+        return Err(voice_unavailable_response());
+    };
+    authenticated_as(
+        state,
+        access,
+        "POST",
+        TRANSCRIPTION_TOKENS,
+        false,
+        move |tx| {
+            Box::pin(async move {
+                let actor = tx.actor().clone();
+                ensure_available(tx.connection(), &actor).await?;
+                issue_within_limit(tx.connection(), &actor, issuer).await
+            })
+        },
+    )
+    .await
+}
+
+/// One READ WRITE transaction holds the user's voice lock while it checks the
+/// rate limit, calls Google, and appends the audit event. So two requests at
+/// the same time cannot pass the limit together.
+async fn issue_within_limit(
+    conn: &mut PgConnection,
+    actor: &CurrentActor,
+    issuer: Arc<dyn VoiceTokenIssuer>,
+) -> Result<Value, ApiError> {
+    let mut write = conn.begin().await.map_err(|_| ApiError::database())?;
+    lock_user_tokens(&mut write, actor.id).await?;
+    refuse_over_limit(&mut write, actor.id).await?;
+    let grant = TokenGrant::dictation(Utc::now());
+    let token = issue(issuer, &grant).await?;
+    audit::append_in(&mut write, issued_event(actor, &grant))
+        .await
+        .map_err(|_| audit_unavailable())?;
+    write.commit().await.map_err(|_| ApiError::database())?;
+    Ok(token_response(&grant, token))
+}
+
+async fn issue(issuer: Arc<dyn VoiceTokenIssuer>, grant: &TokenGrant) -> Result<String, ApiError> {
+    issuer.issue(grant).await.map_err(|code| {
+        // The code only: never the token, the key or the provider body.
+        tracing::warn!(error_code = ?code, "voice token was not issued");
+        voice_unavailable()
+    })
+}
+
+fn token_response(grant: &TokenGrant, token: String) -> Value {
+    json!({
+        "token": token,
+        "model": grant.model(),
+        "expires_at": rfc3339(grant.expires_at()),
+        "endpoint": LIVE_ENDPOINT,
+    })
+}
+
+/// The audit event names the purpose and the model. It never holds the token.
+fn issued_event(actor: &CurrentActor, grant: &TokenGrant) -> AuditEvent {
+    AuditEvent {
+        kind: AuditKind::VoiceTokenIssued,
+        actor: AuditActor {
+            user_id: Some(actor.id),
+            organization_id: actor.organization_id,
+            conversation_id: None,
+        },
+        payload: json!({"purpose": grant.purpose().as_str(), "model": grant.model()}),
+    }
+}
+
+/// Serialize the token requests of one user until the transaction ends.
+async fn lock_user_tokens(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(user_lock_key(user))
+        .execute(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    Ok(())
+}
+
+fn user_lock_key(user: Uuid) -> i64 {
+    let input = [b"verdaxis-agent-voice:".as_slice(), user.as_bytes()].concat();
+    let hash = Sha256::digest(input);
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&hash[..8]);
+    i64::from_be_bytes(bytes)
+}
+
+/// The issued tokens are counted from the audit events, so the limit holds
+/// across restarts and instances.
+async fn refuse_over_limit(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
+    const ISSUED_IN_WINDOW: &str = "SELECT count(*) FROM public.agent_audit_events \
+        WHERE kind='voice_token_issued' AND user_id=$1 \
+        AND at >= now() - make_interval(secs => $2::double precision)";
+    let issued: i64 = sqlx::query_scalar(ISSUED_IN_WINDOW)
+        .bind(user)
+        .bind(f64::from(RATE_LIMIT_WINDOW_SECONDS))
+        .fetch_one(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    if issued < RATE_LIMIT_TOKENS {
+        return Ok(());
+    }
+    let mut error = refusal(
+        StatusCode::TOO_MANY_REQUESTS,
+        "AGENT_RATE_LIMITED",
+        "The voice token limit has been reached.",
+    );
+    error.retry_after = Some(RATE_LIMIT_WINDOW_SECONDS);
+    Err(error)
+}
+
+fn voice_unavailable() -> ApiError {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AGENT_VOICE_UNAVAILABLE",
+        "Voice input is unavailable.",
+    )
+}
+
+fn voice_unavailable_response() -> Response {
+    voice_unavailable().into_response()
+}
+
+fn audit_unavailable() -> ApiError {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AGENT_AUDIT_UNAVAILABLE",
+        "The assistant evidence could not be saved.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe_time() -> DateTime<Utc> {
+        "2026-12-01T04:32:59.750Z".parse().unwrap()
+    }
+
+    /// The probe report's dictation body, with this module's 10-minute life.
+    #[test]
+    fn dictation_body_has_the_locked_setup_of_the_probe() {
+        let grant = TokenGrant::dictation(probe_time());
+        let expected = json!({
+            "uses": 1,
+            "newSessionExpireTime": "2026-12-01T04:33:59Z",
+            "expireTime": "2026-12-01T04:42:59Z",
+            "bidiGenerateContentSetup": {
+                "model": "models/gemini-3.5-transcribe-live",
+                "inputAudioTranscription": {}
+            }
+        });
+        assert_eq!(grant.request_body(), expected);
+        assert_eq!(rfc3339(grant.expires_at()), "2026-12-01T04:42:59Z");
+        assert_eq!(grant.purpose().as_str(), "dictate");
+    }
+
+    #[test]
+    fn dictation_expiry_is_at_most_ten_minutes_ahead() {
+        let now = probe_time();
+        let grant = TokenGrant::dictation(now);
+        assert!(grant.expires_at() <= now + TimeDelta::minutes(10));
+        assert!(grant.expires_at() > now + TimeDelta::minutes(9));
+        assert!(grant.start_by <= now + TimeDelta::seconds(60));
+    }
+
+    /// The probe report's response is `{"name": "<TOKEN>"}` and nothing else.
+    #[test]
+    fn token_name_reads_the_probe_response_and_refuses_other_shapes() {
+        let response = br#"{"name": "auth_tokens/probe-shaped-fixture"}"#;
+        assert_eq!(
+            token_name(response).as_deref(),
+            Ok("auth_tokens/probe-shaped-fixture")
+        );
+        let too_long = format!(
+            r#"{{"name":"auth_tokens/{}"}}"#,
+            "x".repeat(MAX_TOKEN_BYTES)
+        );
+        for refused in [
+            "",
+            "not json",
+            "{}",
+            r#"{"name": null}"#,
+            r#"{"name": 7}"#,
+            r#"{"name": "auth_tokens/"}"#,
+            r#"{"name": "sessions/fixture"}"#,
+            r#"{"name": "auth_tokens/with space"}"#,
+            r#"{"name": "auth_tokens/with\nnewline"}"#,
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                token_name(refused.as_bytes()),
+                Err(IssueError::InvalidResponse),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_loading_refuses_absent_empty_and_unsafe_values() {
+        let lookup = |value: Option<&str>| move |_: &str| value.map(str::to_owned);
+        assert!(load_key(lookup(Some("fixture-gemini-key"))).is_ok());
+        assert!(matches!(
+            load_key(lookup(None)),
+            Err(IssueError::NoCredentials)
+        ));
+        assert!(matches!(
+            load_key(lookup(Some(""))),
+            Err(IssueError::NoCredentials)
+        ));
+        let long = "k".repeat(MAX_KEY_BYTES + 1);
+        for unsafe_value in ["not-ascii-\u{e9}", "line\nbreak", long.as_str()] {
+            assert!(matches!(
+                load_key(lookup(Some(unsafe_value))),
+                Err(IssueError::CredentialRejected)
+            ));
+        }
+    }
+}

@@ -20,6 +20,7 @@ use super::{
     confirm,
     tools::ToolContext,
     turn::{self, AdmissionLimits, ModelClient, TurnDeps, TurnError, TurnLimits, UntrustedBlock},
+    voice::{self, VoiceTokenIssuer},
 };
 use crate::{
     ApiError, ApiErrorKind, AppState,
@@ -47,10 +48,13 @@ const BODY_BYTES: usize = 800 * 1024;
 pub struct RouteState {
     pub app: AppState,
     pub model_client: Arc<dyn ModelClient>,
+    /// `None` while voice is off; the voice routes are then not mounted.
+    pub voice_issuer: Option<Arc<dyn VoiceTokenIssuer>>,
 }
 
 pub fn user_routes(state: RouteState) -> Router {
-    Router::new()
+    let voice_mounted = false && state.voice_issuer.is_some();
+    let router = Router::new()
         .route(
             CONVERSATIONS,
             get(list_conversations).post(create_conversation),
@@ -59,8 +63,13 @@ pub fn user_routes(state: RouteState) -> Router {
         .route(DISCARD, post(discard_draft))
         .route(CONFIRM, post(confirm_draft))
         .route(CONVERSATION, get(history))
-        .route(MESSAGES, post(send_message))
-        .with_state(state)
+        .route(MESSAGES, post(send_message));
+    let router = if voice_mounted {
+        router.route(voice::TRANSCRIPTION_TOKENS, post(transcription_token))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 /// The runtime applies its shared administrator quota to this subrouter.
@@ -434,6 +443,15 @@ async fn confirm_draft(
     response(confirm::confirm_draft(&state, access, id, audit, now).await)
 }
 
+/// The logic is in `voice`; the request has no body.
+async fn transcription_token(State(state): State<RouteState>, headers: HeaderMap) -> Response {
+    let access = match verify_access(&state, &headers) {
+        Ok(access) => access,
+        Err(error) => return error,
+    };
+    response(voice::issue_transcription_token(&state, access).await)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
@@ -603,7 +621,7 @@ async fn send_message(
 }
 
 /// The audit kinds that the administrator list can filter on.
-const AUDIT_KINDS: [&str; 8] = [
+const AUDIT_KINDS: [&str; 9] = [
     "model_request_intent",
     "model_request_receipt",
     "tool_call_intent",
@@ -612,6 +630,7 @@ const AUDIT_KINDS: [&str; 8] = [
     "draft_discarded",
     "draft_confirmed",
     "control_changed",
+    "voice_token_issued",
 ];
 
 #[derive(Default, Deserialize)]

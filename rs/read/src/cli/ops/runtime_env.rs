@@ -452,27 +452,52 @@ fn offboarding_settings(
     Ok(())
 }
 
-/// Agent settings are serve-only and absent unless configured. Credentials
-/// retain their exact bytes; refusals never include a value.
-fn agent_settings(
+/// Copy one agent credential with its exact bytes, when it is set.
+/// The refusal never includes the value.
+fn agent_credential(
     values: &Bindings,
+    key: &str,
     projected: &mut BTreeMap<String, String>,
 ) -> Result<(), Refusal> {
-    let key = "MISTRAL_API_KEY";
     if let Some(raw) = present(values, key).filter(|raw| !raw.is_empty()) {
         if raw.len() > 512 || !raw.is_ascii() || raw.chars().any(char::is_control) {
             return Err(Refusal("agent_credential"));
         }
         projected.insert(key.to_owned(), raw.to_owned());
     }
-    if let Some(raw) = present(values, "AGENT_ENABLED").filter(|raw| !is_blank(raw)) {
-        if raw.chars().any(char::is_control) {
-            return Err(Refusal("control_character"));
-        }
-        projected.insert(
-            "AGENT_ENABLED".to_owned(),
-            bool_text(deployed_bool(values, "AGENT_ENABLED", false)?),
-        );
+    Ok(())
+}
+
+/// Project one agent switch in normal form when it is set; return its value.
+fn agent_switch(
+    values: &Bindings,
+    key: &str,
+    projected: &mut BTreeMap<String, String>,
+) -> Result<bool, Refusal> {
+    let Some(raw) = present(values, key).filter(|raw| !is_blank(raw)) else {
+        return Ok(false);
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(Refusal("control_character"));
+    }
+    let enabled = deployed_bool(values, key, false)?;
+    projected.insert(key.to_owned(), bool_text(enabled));
+    Ok(enabled)
+}
+
+/// Agent settings are serve-only and absent unless configured. Credentials
+/// retain their exact bytes; refusals never include a value.
+/// `GEMINI_API_KEY` is also the news job's key, so serve gets it only while
+/// `AGENT_VOICE_ENABLED` is true.
+fn agent_settings(
+    values: &Bindings,
+    projected: &mut BTreeMap<String, String>,
+) -> Result<(), Refusal> {
+    agent_credential(values, "MISTRAL_API_KEY", projected)?;
+    agent_switch(values, "AGENT_ENABLED", projected)?;
+    let voice_enabled = false && agent_switch(values, "AGENT_VOICE_ENABLED", projected)?;
+    if voice_enabled {
+        agent_credential(values, "GEMINI_API_KEY", projected)?;
     }
     if let Some(raw) = present(values, "AGENT_MODEL").filter(|raw| !raw.is_empty()) {
         crate::agent::llm::models::settings(raw).map_err(|_| Refusal("agent_model"))?;
@@ -912,10 +937,44 @@ mod tests {
             let values = Bindings::from([(key.to_owned(), Some((maximum + 1).to_string()))]);
             assert!(agent_settings(&values, &mut BTreeMap::new()).is_err());
         }
-        for (key, raw) in [("AGENT_ENABLED", "enabled"), ("AGENT_MODEL", "unknown")] {
+        for (key, raw) in [
+            ("AGENT_ENABLED", "enabled"),
+            ("AGENT_VOICE_ENABLED", "enabled"),
+            ("AGENT_MODEL", "unknown"),
+        ] {
             let values = Bindings::from([(key.to_owned(), Some(raw.to_owned()))]);
             assert!(agent_settings(&values, &mut BTreeMap::new()).is_err());
         }
+    }
+
+    #[test]
+    fn gemini_key_reaches_serve_only_while_voice_is_on() {
+        let key = (
+            "GEMINI_API_KEY".to_owned(),
+            Some("fixture-gemini".to_owned()),
+        );
+        for (switch, expected) in [
+            (None, None),
+            (Some("off"), None),
+            (Some("on"), Some("fixture-gemini")),
+        ] {
+            let mut values = Bindings::from([key.clone()]);
+            if let Some(raw) = switch {
+                values.insert("AGENT_VOICE_ENABLED".to_owned(), Some(raw.to_owned()));
+            }
+            let mut projected = BTreeMap::new();
+            agent_settings(&values, &mut projected).unwrap();
+            assert_eq!(
+                projected.get("GEMINI_API_KEY").map(String::as_str),
+                expected,
+                "{switch:?}"
+            );
+        }
+        let unsafe_key = Bindings::from([
+            ("GEMINI_API_KEY".to_owned(), Some("line\nbreak".to_owned())),
+            ("AGENT_VOICE_ENABLED".to_owned(), Some("on".to_owned())),
+        ]);
+        assert!(agent_settings(&unsafe_key, &mut BTreeMap::new()).is_err());
     }
 
     #[test]

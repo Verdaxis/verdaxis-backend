@@ -17,7 +17,7 @@ use sqlx::Row;
 
 pub type Facts = PartyFacts;
 
-const ACTIONS: [&str; 24] = [
+const ACTIONS: [&str; 25] = [
     "place_bid_order",
     "place_ask_order",
     "amend_order",
@@ -42,6 +42,7 @@ const ACTIONS: [&str; 24] = [
     "market_support_access",
     "market_support_assisted_orders",
     "use_agent",
+    "use_agent_voice",
 ];
 const PATH: &str = "/api/auth/me/abilities";
 
@@ -52,6 +53,17 @@ pub struct Ability {
     reason_code: Option<&'static str>,
     reason: Option<&'static str>,
 }
+/// The assistant state that the agent hints need, read once for each request.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgentHints {
+    /// The assistant routes are mounted.
+    pub mounted: bool,
+    /// The voice routes are mounted (voice switch on and Gemini key accepted).
+    pub voice_mounted: bool,
+    /// A global, organization or user pause applies to this buyer.
+    pub paused: bool,
+}
+
 #[derive(Serialize)]
 pub struct Abilities {
     schema_version: u8,
@@ -74,6 +86,7 @@ fn message(code: &str) -> &'static str {
         "ORGANIZATION_NOT_APPROVED" => "Your organization has not been approved yet.",
         "AGENT_DISABLED" => "The assistant is not enabled.",
         "AGENT_PAUSED" => "The assistant is paused.",
+        "AGENT_VOICE_DISABLED" => "Voice input is not enabled.",
         "BUYER_REQUIRED" | "BUYER_ROLE_REQUIRED" => "Only buyer accounts can do this.",
         "SUPPLIER_ROLE_REQUIRED" => "Only supplier accounts can do this.",
         "ADMIN_ROLE_REQUIRED" => "Only administrator accounts can do this.",
@@ -92,7 +105,26 @@ fn message(code: &str) -> &'static str {
     }
 }
 
-pub fn build_abilities(f: &Facts, agent_mounted: bool, agent_paused: bool) -> Abilities {
+/// `use_agent`: the first assistant denial, in route order.
+fn agent_denial(f: &Facts, agent: AgentHints) -> Option<&'static str> {
+    if !agent.mounted {
+        return Some("AGENT_DISABLED");
+    }
+    if f.role.as_deref() != Some("BUYER") {
+        return Some("BUYER_REQUIRED");
+    }
+    agent.paused.then_some("AGENT_PAUSED")
+}
+
+/// `use_agent_voice`: voice off first, then the same result as `use_agent`.
+fn agent_voice_denial(f: &Facts, agent: AgentHints) -> Option<&'static str> {
+    if !agent.voice_mounted {
+        return Some("AGENT_VOICE_DISABLED");
+    }
+    agent_denial(f, agent)
+}
+
+pub fn build_abilities(f: &Facts, agent: AgentHints) -> Abilities {
     // ADMIN cannot execute at all: show the role restriction, not a KYC task.
     // This display precedence does not change the enforcing routes' gate order.
     let administrator = (f.role.as_deref() == Some("ADMIN")).then_some("ADMIN_CANNOT_EXECUTE");
@@ -117,9 +149,14 @@ pub fn build_abilities(f: &Facts, agent_mounted: bool, agent_paused: bool) -> Ab
         .into_iter()
         .map(|action| {
             let denial = match action {
-                "use_agent" if !agent_mounted => Some("AGENT_DISABLED"),
-                "use_agent" if f.role.as_deref() != Some("BUYER") => Some("BUYER_REQUIRED"),
-                "use_agent" => agent_paused.then_some("AGENT_PAUSED"),
+                "use_agent" => agent_denial(f, agent),
+                "use_agent_voice" => agent_voice_denial(
+                    f,
+                    AgentHints {
+                        voice_mounted: false,
+                        ..agent
+                    },
+                ),
                 "place_bid_order" => create.or(role_denial(f.role.as_deref(), "BUYER")),
                 "place_ask_order" => create.or(role_denial(f.role.as_deref(), "SUPPLIER")),
                 "publish_inventory" => create.or(role_denial(f.role.as_deref(), "SUPPLIER")),
@@ -182,6 +219,7 @@ async fn read(State(state): State<AppState>, request: Request) -> Response {
         Err(error) => return crate::business::error::authentication(error).into_response(),
     };
     let agent_mounted = crate::runtime::agent::mounts(&state);
+    let voice_mounted = crate::runtime::agent::voice_mounts(&state);
     let gate = state.config.kyc_execution_gate_enabled;
     let support = state.config.phase2.market_write.support_enabled;
     let result = run_authenticated(
@@ -229,7 +267,12 @@ async fn read(State(state): State<AppState>, request: Request) -> Response {
             let agent_paused = agent_mounted && facts.role.as_deref() == Some("BUYER")
                 && crate::agent::turn::paused_reason(transaction.connection(), user, organization)
                     .await.map_err(|_| ApiError::database())?.is_some();
-            Ok(build_abilities(&facts, agent_mounted, agent_paused))
+            let agent = AgentHints {
+                mounted: agent_mounted,
+                voice_mounted,
+                paused: agent_paused,
+            };
+            Ok(build_abilities(&facts, agent))
         }),
     ).await;
     let mut response = match result {

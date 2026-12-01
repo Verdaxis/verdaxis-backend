@@ -104,6 +104,9 @@ pub struct AppState {
     /// One model transport for this process, absent while the assistant is off
     /// or startup credentials cannot be accepted.
     pub(crate) agent_model: Option<std::sync::Arc<dyn agent::turn::ModelClient>>,
+    /// One short-life token issuer for this process, absent while voice is off
+    /// or the Gemini key cannot be accepted.
+    pub(crate) agent_voice: Option<std::sync::Arc<dyn agent::voice::VoiceTokenIssuer>>,
     pub reference_cache:
         std::sync::Arc<runtime::cache::ReferenceCache<runtime::cache::ReferenceKey>>,
     /// Verified Phase 2 settings; `None` means this composition does not mount
@@ -154,6 +157,7 @@ impl AppState {
             agent::turn::turn_slot_capacity(config.read_admission_slots),
         ));
         let agent_model = runtime::agent::startup_model(&config.phase2.agent);
+        let agent_voice = runtime::agent::startup_voice(&config.phase2.agent);
         let phase2 = runtime::phase2::Phase2Settings::from_options(&config.phase2)?;
         let phase3 = runtime::phase3::Phase3Settings::from_options(&config.phase2)?;
         let host_policy = runtime::host::HostPolicy::parse(config.phase2.allowed_hosts.as_deref())?;
@@ -185,6 +189,7 @@ impl AppState {
             reads,
             agent_turn_slots,
             agent_model,
+            agent_voice,
             reference_cache,
             phase2,
             streams: None,

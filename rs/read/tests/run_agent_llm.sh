@@ -21,4 +21,4 @@ cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
 check_count 1
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --features contract-tests --test group_phase10 phase10_ops_env::serve_env_ -- --test-threads=1 2>&1 | tee "$log"
-check_count 9
+check_count 10
