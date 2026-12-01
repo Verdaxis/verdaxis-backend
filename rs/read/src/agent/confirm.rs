@@ -5,9 +5,12 @@
 //! runs in three steps:
 //!
 //! 1. One transaction locks the draft and checks its status, terms and digest.
-//!    If the order of the draft exists already, the draft goes to step 3.
+//!    If an order holds the draft's key already, only the checks that stop a
+//!    new order are skipped: step 2 must still prove that it is the draft's.
 //! 2. The order command places the order with the key `agent-draft-<draft_id>`.
 //!    A second click, a second tab or a retry after a crash replays that order.
+//!    The replay compares the request hash, the owner and the creator, so an
+//!    order with other terms or of another user gives `DRAFT_ORDER_MISMATCH`.
 //! 3. One transaction locks the draft again, marks it `confirmed` and appends
 //!    one `draft_confirmed` event, unless an earlier request already did.
 use std::net::IpAddr;
@@ -31,7 +34,7 @@ use super::{
 use crate::{
     ApiError, AppState, MarketPolicy,
     auth::{CurrentActor, VerifiedAccess},
-    market_create::{AuditContext, CreateRequest, MarketWriteError},
+    market_create::{AuditContext, CreateRequest, MarketErrorCode, MarketWriteError},
     routes::market_write::order_create::CreateInput,
 };
 
@@ -68,17 +71,17 @@ pub async fn confirm_draft(
     // Each step opens its own transaction and consumes its own copy.
     let order_access = copy_access(&access);
     let record_access = copy_access(&access);
-    let open = match check_draft(state, access, draft_id, now).await? {
+    let draft = match check_draft(state, access, draft_id, now).await? {
         Checked::AlreadyConfirmed(result) => return Ok(result),
-        Checked::OrderExists(placed) => {
-            return record_confirmation(state, record_access, draft_id, placed).await;
+        Checked::KeyInUse(draft) => draft,
+        Checked::Open(draft) => {
+            refuse_demo_market(&state.app, &draft, now)
+                .await
+                .map_err(api_response)?;
+            draft
         }
-        Checked::Open(draft) => draft,
     };
-    refuse_demo_market(&state.app, &open, now)
-        .await
-        .map_err(api_response)?;
-    let placed = place_order(&state.app, order_access, &open, draft_id, audit, now)
+    let placed = place_order(&state.app, order_access, &draft, draft_id, audit, now)
         .await
         .map_err(api_response)?;
     record_confirmation(state, record_access, draft_id, placed).await
@@ -86,19 +89,20 @@ pub async fn confirm_draft(
 
 enum Checked {
     AlreadyConfirmed(Value),
-    /// The order of the draft exists, but no request has marked the draft.
-    OrderExists(PlacedOrder),
+    /// An order holds the draft's key, but no request has marked the draft.
+    /// The order is not trusted yet: the order command's replay must prove
+    /// that it has the draft's terms, owner and creator.
+    KeyInUse(Value),
     Open(Value),
 }
 
 /// Step 1: buyer, owner, not paused, status, terms and digest.
 ///
-/// A retry after a crash between step 2 and step 3 finds the order of the
-/// draft. That order is live, so the draft records it: the pause, status,
-/// terms, digest and demo checks only stop a new order, and a draft that
-/// expired or became unplaceable after its order was placed must still be
-/// marked. A discarded draft whose order exists is marked `confirmed` too,
-/// because its order is live.
+/// A retry after a crash between step 2 and step 3 finds an order under the
+/// draft's key. The pause, status, terms, digest and demo checks only stop a
+/// new order, so they are skipped: a draft that expired, was discarded or
+/// became unplaceable after its order was placed must still be marked. The
+/// order itself is proven in step 2.
 async fn check_draft(
     state: &RouteState,
     access: VerifiedAccess,
@@ -110,13 +114,11 @@ async fn check_draft(
         Box::pin(async move {
             let actor = tx.actor().clone();
             let draft = owned_draft(tx.connection(), &actor, draft_id, true).await?;
-            let order_exists = draft["order_id"].is_string();
-            if order_exists && draft["status"] != "confirmed" {
-                let placed = PlacedOrder {
-                    order_id: draft["order_id"].clone(),
-                    replayed: true,
-                };
-                return Ok(Checked::OrderExists(placed));
+            // Any member of the organization can use the key on the public
+            // order route, so this order ID decides only which checks run.
+            let key_in_use = draft["order_id"].is_string();
+            if key_in_use && draft["status"] != "confirmed" {
+                return Ok(Checked::KeyInUse(draft));
             }
             ensure_available(tx.connection(), &actor).await?;
             match draft["status"].as_str() {
@@ -308,8 +310,8 @@ async fn record_confirmation(
                 .await
                 .map_err(|_| ApiError::database())?;
             let draft = owned_draft(&mut write, &actor, draft_id, true).await?;
-            // The order exists, so the draft records it even if the draft
-            // expired or was discarded while the order command ran.
+            // The order command placed or replayed the draft's order, so the
+            // draft records it even if the draft expired or was discarded.
             if draft["status"] != "confirmed" {
                 mark_confirmed(&mut write, draft_id).await?;
                 let event = confirmed_event(&actor, &draft, draft_id, &placed)?;
@@ -422,6 +424,13 @@ fn audit_unavailable() -> ApiError {
 fn order_refused(error: MarketWriteError) -> ApiError {
     if !error.status.is_client_error() {
         return order_unavailable();
+    }
+    // An order holds the draft's key with another body, owner or creator.
+    if error.code == MarketErrorCode::IdempotencyConflict {
+        return conflict(
+            "DRAFT_ORDER_MISMATCH",
+            "An order with this draft's key exists but does not have the draft's terms.",
+        );
     }
     let mut result = refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
