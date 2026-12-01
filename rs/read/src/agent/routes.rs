@@ -468,7 +468,7 @@ async fn confirm_draft(
 async fn transcription_token(State(state): State<RouteState>, headers: HeaderMap) -> Response {
     let access = match verify_access(&state, &headers) {
         Ok(access) => access,
-        Err(error) => return error,
+        Err(refused) => return *refused,
     };
     response(voice::issue_transcription_token(&state, access).await)
 }
