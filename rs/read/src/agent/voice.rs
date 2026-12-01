@@ -530,9 +530,13 @@ mod tests {
         }
     }
 
+    /// An environment lookup that returns `value` for every name.
+    fn lookup(value: Option<&str>) -> impl Fn(&str) -> Option<String> {
+        move |_: &str| value.map(str::to_owned)
+    }
+
     #[test]
     fn key_loading_refuses_absent_empty_and_unsafe_values() {
-        let lookup = |value: Option<&str>| move |_: &str| value.map(str::to_owned);
         assert!(load_key(lookup(Some("fixture-gemini-key"))).is_ok());
         assert!(matches!(
             load_key(lookup(None)),
