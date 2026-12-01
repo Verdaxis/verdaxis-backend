@@ -465,3 +465,6 @@ fn catalog_matches_the_stored_copy() {
     let actual = catalog().to_string();
     assert_eq!(actual, stored.to_string(), "actual catalog: {actual}");
 }
+
+#[path = "agent_question_tools/offers_postgres.rs"]
+mod offers_postgres;

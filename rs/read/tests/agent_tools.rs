@@ -411,3 +411,6 @@ fn invalid_draft_fields_return_fixed_guidance() {
         assert_eq!(err.message, expected);
     }
 }
+
+#[path = "agent_question_tools/offers_unit.rs"]
+mod offers_unit;
