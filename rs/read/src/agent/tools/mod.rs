@@ -24,6 +24,7 @@ mod market;
 
 pub use account::{GetMyOrdersArguments, GetMyTradesArguments, OrderStatus};
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
+pub use market::{CompareSlicesArguments, FindOffersArguments, REGION_ALIASES};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
 
 pub const MAX_CONTENT_CHARS: usize = 12_000;
@@ -43,6 +44,8 @@ pub enum AgentTool {
     GetMyTrades(GetMyTradesArguments),
     CreateDraft(CreateDraftArguments),
     AskUser(AskUserArguments),
+    FindOffers(FindOffersArguments),
+    CompareSlices(CompareSlicesArguments),
 }
 
 impl AgentTool {
@@ -55,6 +58,8 @@ impl AgentTool {
             Self::GetMyTrades(_) => "get_my_trades",
             Self::CreateDraft(_) => "create_draft",
             Self::AskUser(_) => "ask_user",
+            Self::FindOffers(_) => "find_offers",
+            Self::CompareSlices(_) => "compare_slices",
         }
     }
     /// The provenance of a refusal. A successful result can give a more exact one.
@@ -67,6 +72,8 @@ impl AgentTool {
             Self::GetMyTrades(_) => ToolProvenance::UserData,
             Self::CreateDraft(_) => ToolProvenance::UserData,
             Self::AskUser(_) => ToolProvenance::Calculated,
+            Self::FindOffers(_) => ToolProvenance::Calculated,
+            Self::CompareSlices(_) => ToolProvenance::Benchmark,
         }
     }
     pub fn validate(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Result<(), ToolError> {
@@ -78,6 +85,8 @@ impl AgentTool {
             Self::GetMyTrades(args) => args.validate(),
             Self::CreateDraft(args) => args.validate(policy, now),
             Self::AskUser(args) => args.validate(),
+            Self::FindOffers(args) => args.validate(policy, now),
+            Self::CompareSlices(args) => args.validate(policy, now),
         }
     }
 }
@@ -351,6 +360,8 @@ async fn execute_inner(
             .await
         }
         AgentTool::AskUser(args) => drafts::ask_user(args),
+        AgentTool::FindOffers(args) => market::find_offers(context, args, now).await,
+        AgentTool::CompareSlices(args) => market::compare_slices(context, args, now).await,
     }
 }
 
@@ -449,6 +460,23 @@ pub fn catalog() -> Value {
         entry::<AskUserArguments>(
             "ask_user",
             "Ask one short question with up to six short answer options."
+        ),
+        entry::<FindOffersArguments>(
+            "find_offers",
+            concat!(
+                "Find open offers (asks) for one product and window at delivery_points, in a region, ",
+                "or at every delivery point of the product, sorted by price then quantity. ",
+                "Tell the user the searched_delivery_points; use cheapest for the cheapest offer; ",
+                "do not calculate values."
+            )
+        ),
+        entry::<CompareSlicesArguments>(
+            "compare_slices",
+            concat!(
+                "Compare one product and window at two delivery points. ",
+                "Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; ",
+                "do not calculate differences."
+            )
         )
     ])
 }
