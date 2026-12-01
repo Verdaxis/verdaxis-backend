@@ -174,15 +174,24 @@ fn load_key(lookup: impl Fn(&str) -> Option<String>) -> Result<GeminiKey, IssueE
 pub struct GeminiTokenIssuer {
     http: Client,
     key: GeminiKey,
-    endpoint: &'static str,
+    endpoint: String,
 }
 
 impl GeminiTokenIssuer {
     pub fn from_environment() -> Result<Self, IssueError> {
         let key = load_key(|name| std::env::var(name).ok())?;
+        Self::build(key, TOKEN_ENDPOINT.to_owned(), TOTAL_TIMEOUT)
+    }
+
+    /// Tests pass a local stub endpoint and a short timeout.
+    fn build(
+        key: GeminiKey,
+        endpoint: String,
+        total_timeout: Duration,
+    ) -> Result<Self, IssueError> {
         let http = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT)
+            .timeout(total_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Verdaxis/1.0 Rust agent")
             .build()
@@ -190,7 +199,7 @@ impl GeminiTokenIssuer {
         Ok(Self {
             http,
             key,
-            endpoint: TOKEN_ENDPOINT,
+            endpoint,
         })
     }
 
@@ -206,7 +215,7 @@ impl GeminiTokenIssuer {
             serde_json::to_vec(&grant.request_body()).map_err(|_| IssueError::InvalidRequest)?;
         let response = self
             .http
-            .post(self.endpoint)
+            .post(&self.endpoint)
             .header("x-goog-api-key", self.key_header()?)
             .header("content-type", "application/json")
             .header("accept", "application/json")
@@ -412,6 +421,15 @@ fn audit_unavailable() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+    };
+
+    const FIXTURE_KEY: &str = "fixture-gemini-key";
+    /// Long enough for a local answer, short enough to test the timeout fast.
+    const STUB_TIMEOUT: Duration = Duration::from_millis(500);
 
     fn probe_time() -> DateTime<Utc> {
         "2026-12-01T04:32:59.750Z".parse().unwrap()
@@ -495,5 +513,132 @@ mod tests {
                 Err(IssueError::CredentialRejected)
             ));
         }
+    }
+
+    /// A one-connection HTTP stub on the loopback address. It reads one request,
+    /// waits `delay`, writes `response` and returns the request text.
+    struct Stub {
+        endpoint: String,
+        server: JoinHandle<String>,
+    }
+
+    impl Stub {
+        async fn start(response: Vec<u8>, delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = read_request(&mut socket).await;
+                tokio::time::sleep(delay).await;
+                // The client may already have stopped reading.
+                let _ = socket.write_all(&response).await;
+                request
+            });
+            Self {
+                endpoint: format!("http://{address}/v1beta/auth_tokens"),
+                server,
+            }
+        }
+
+        fn issuer(&self) -> GeminiTokenIssuer {
+            let key = GeminiKey(FIXTURE_KEY.to_owned());
+            GeminiTokenIssuer::build(key, self.endpoint.clone(), STUB_TIMEOUT).unwrap()
+        }
+
+        async fn request(self) -> String {
+            self.server.await.unwrap()
+        }
+    }
+
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while !request_is_complete(&bytes) {
+            let count = socket.read(&mut buffer).await.unwrap();
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn request_is_complete(bytes: &[u8]) -> bool {
+        let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        bytes.len() >= end + 4 + length
+    }
+
+    fn http_response(status: &str, body: &str) -> Vec<u8> {
+        let length = body.len();
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+            Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        );
+        [head.as_bytes(), body.as_bytes()].concat()
+    }
+
+    async fn issue_against(stub: &Stub) -> Result<String, IssueError> {
+        let grant = TokenGrant::dictation(Utc::now());
+        stub.issuer().issue(&grant).await
+    }
+
+    #[tokio::test]
+    async fn issuer_sends_the_locked_body_with_the_key_header_and_reads_the_token() {
+        let response = http_response("200 OK", r#"{"name":"auth_tokens/stub-fixture"}"#);
+        let stub = Stub::start(response, Duration::ZERO).await;
+        assert_eq!(
+            issue_against(&stub).await.as_deref(),
+            Ok("auth_tokens/stub-fixture")
+        );
+        let request = stub.request().await;
+        assert!(
+            request.starts_with("POST /v1beta/auth_tokens "),
+            "{request}"
+        );
+        let lowercase = request.to_ascii_lowercase();
+        assert!(lowercase.contains(&format!("x-goog-api-key: {FIXTURE_KEY}")));
+        assert!(
+            request.contains(r#""bidiGenerateContentSetup""#),
+            "{request}"
+        );
+        assert!(request.contains(r#""uses":1"#), "{request}");
+    }
+
+    #[tokio::test]
+    async fn issuer_refuses_an_answer_that_is_not_200() {
+        let body = r#"{"error":{"message":"provider detail"}}"#;
+        let stub = Stub::start(http_response("400 Bad Request", body), Duration::ZERO).await;
+        assert_eq!(issue_against(&stub).await, Err(IssueError::HttpStatus));
+    }
+
+    #[tokio::test]
+    async fn issuer_refuses_an_oversized_answer() {
+        let body = "x".repeat(RESPONSE_LIMIT + 1);
+        let stub = Stub::start(http_response("200 OK", &body), Duration::ZERO).await;
+        assert_eq!(issue_against(&stub).await, Err(IssueError::ResponseLimit));
+    }
+
+    #[tokio::test]
+    async fn issuer_refuses_an_answer_that_echoes_the_key() {
+        let body = format!(r#"{{"name":"auth_tokens/stub-fixture","detail":"{FIXTURE_KEY}"}}"#);
+        let stub = Stub::start(http_response("200 OK", &body), Duration::ZERO).await;
+        assert_eq!(issue_against(&stub).await, Err(IssueError::CredentialEcho));
+    }
+
+    #[tokio::test]
+    async fn issuer_stops_at_its_timeout() {
+        let late = STUB_TIMEOUT * 4;
+        let body = r#"{"name":"auth_tokens/too-late"}"#;
+        let stub = Stub::start(http_response("200 OK", body), late).await;
+        assert_eq!(issue_against(&stub).await, Err(IssueError::Timeout));
+        stub.server.abort();
     }
 }

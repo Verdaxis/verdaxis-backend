@@ -51,6 +51,10 @@ const DEMO_ORGANIZATION: &str = "4da7b285-34ee-5443-9406-f96b4ed1a251";
 const TRANSCRIPTION_TOKENS: &str = "/api/agent/voice/transcription-tokens";
 /// The fake issuer's tokens are this text and a sequence number.
 const FAKE_TOKEN_STEM: &str = "auth_tokens/voice-fixture-";
+/// The audit payload of every dictation token request and token.
+const DICTATION_PAYLOAD: &str = r#"{"purpose":"dictate","model":"gemini-3.5-transcribe-live"}"#;
+/// Token requests sent at the same time when one slot is left in the window.
+const PARALLEL_TOKEN_REQUESTS: usize = 5;
 
 struct Fixture {
     app: PgPool,
@@ -358,11 +362,45 @@ impl Fixture {
             .await
     }
 
+    /// The payloads of the `voice_token_issued` events: one for each token.
     async fn voice_events(&self) -> Vec<Value> {
+        self.audit_payloads("voice_token_issued").await
+    }
+
+    /// The payloads of the `voice_token_requested` events: one for each
+    /// request that passed the rate limit.
+    async fn voice_requests(&self) -> Vec<Value> {
+        self.audit_payloads("voice_token_requested").await
+    }
+
+    async fn audit_payloads(&self, kind: &str) -> Vec<Value> {
         sqlx::query_scalar(
-            "SELECT payload FROM public.agent_audit_events WHERE kind='voice_token_issued' ORDER BY id",
+            "SELECT payload FROM public.agent_audit_events WHERE kind=$1 ORDER BY id",
         )
+        .bind(kind)
         .fetch_all(&self.app)
+        .await
+        .unwrap()
+    }
+
+    /// Sessions of other roles that wait inside an open transaction.
+    async fn idle_transactions(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+            WHERE usename <> current_user AND state LIKE 'idle in transaction%'",
+        )
+        .fetch_one(&self.admin)
+        .await
+        .unwrap()
+    }
+
+    /// Advisory locks that sessions of other roles hold.
+    async fn advisory_locks(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+            WHERE l.locktype = 'advisory' AND l.granted AND a.usename <> current_user",
+        )
+        .fetch_one(&self.admin)
         .await
         .unwrap()
     }
@@ -561,11 +599,15 @@ impl ModelClient for TestModel {
 }
 
 /// Records the body of each grant and returns a token of the probe's shape.
-/// It never calls Google.
+/// It never calls Google. With `hold_first`, the next call waits for `release`,
+/// as a slow Google answer would.
 #[derive(Default)]
 struct FakeVoiceIssuer {
     bodies: Mutex<Vec<Value>>,
     fail: AtomicBool,
+    hold_first: AtomicBool,
+    started: Notify,
+    release: Notify,
 }
 
 impl FakeVoiceIssuer {
@@ -576,14 +618,18 @@ impl FakeVoiceIssuer {
 
 impl VoiceTokenIssuer for FakeVoiceIssuer {
     fn issue<'a>(&'a self, grant: &'a TokenGrant) -> IssueFuture<'a> {
-        let result = if self.fail.load(Ordering::SeqCst) {
-            Err(IssueError::HttpStatus)
-        } else {
+        Box::pin(async move {
+            if self.hold_first.swap(false, Ordering::SeqCst) {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(IssueError::HttpStatus);
+            }
             let mut bodies = self.bodies.lock().unwrap();
             bodies.push(grant.request_body());
             Ok(format!("{FAKE_TOKEN_STEM}{}", bodies.len()))
-        };
-        Box::pin(std::future::ready(result))
+        })
     }
 }
 
@@ -1701,10 +1747,9 @@ async fn transcription_token_is_locked_short_and_audited_without_the_token() {
     assert_eq!(sent[0]["expireTime"], body["expires_at"]);
     let start_by = parse_time(&sent[0]["newSessionExpireTime"]);
     assert!(start_by <= after + ChronoDuration::seconds(60));
-    assert_eq!(
-        f.voice_events().await,
-        vec![json!({"purpose": "dictate", "model": "gemini-3.5-transcribe-live"})]
-    );
+    let payload: Value = serde_json::from_str(DICTATION_PAYLOAD).unwrap();
+    assert_eq!(f.voice_requests().await, vec![payload.clone()]);
+    assert_eq!(f.voice_events().await, vec![payload]);
     assert_eq!(f.audit_rows_containing(FAKE_TOKEN_STEM).await, 0);
     assert!(!logs.text().contains(FAKE_TOKEN_STEM));
 }
@@ -1724,6 +1769,7 @@ async fn transcription_token_route_is_absent_while_voice_is_off() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(f.voice.bodies().is_empty());
+    assert!(f.voice_requests().await.is_empty());
     assert!(f.voice_events().await.is_empty());
 }
 
@@ -1741,6 +1787,7 @@ async fn the_twenty_first_transcription_token_is_rate_limited() {
     assert_eq!(body["detail"]["code"], "AGENT_RATE_LIMITED");
     assert_eq!(headers["retry-after"], "600");
     assert_eq!(f.voice.bodies().len(), limit);
+    assert_eq!(f.voice_requests().await.len(), limit);
     assert_eq!(f.voice_events().await.len(), limit);
     // The limit is for each user.
     let (status, _, body) = f.transcription_token(f.other_buyer).await;
@@ -1763,12 +1810,13 @@ async fn transcription_token_is_buyer_only_and_follows_the_pause() {
     let (status, _, body) = f.transcription_token(f.buyer).await;
     assert_eq!(status, StatusCode::LOCKED, "{body}");
     assert!(f.voice.bodies().is_empty());
+    assert!(f.voice_requests().await.is_empty());
     assert!(f.voice_events().await.is_empty());
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
-async fn a_refused_token_request_returns_unavailable_without_evidence() {
+async fn a_refused_token_request_returns_unavailable_and_records_only_the_request() {
     let f = Fixture::new(json!({}), false).await;
     f.voice.fail.store(true, Ordering::SeqCst);
     let logs = LogCapture::default();
@@ -1778,8 +1826,89 @@ async fn a_refused_token_request_returns_unavailable_without_evidence() {
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["detail"]["code"], "AGENT_VOICE_UNAVAILABLE");
+    // The request counts against the limit; no token event is written.
+    let payload: Value = serde_json::from_str(DICTATION_PAYLOAD).unwrap();
+    assert_eq!(f.voice_requests().await, vec![payload]);
     assert!(f.voice_events().await.is_empty());
     let text = logs.text();
     assert!(text.contains("voice token was not issued"), "{text}");
     assert!(text.contains("HttpStatus"), "{text}");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn parallel_token_requests_cannot_pass_the_limit_together() {
+    let f = Fixture::new(json!({}), false).await;
+    let limit = usize::try_from(voice::RATE_LIMIT_TOKENS).unwrap();
+    for _ in 1..limit {
+        let (status, _, body) = f.transcription_token(f.buyer).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..PARALLEL_TOKEN_REQUESTS {
+        let router = f.router.clone();
+        let buyer = f.buyer;
+        requests.spawn(async move {
+            let (status, _, _) = send(
+                &router,
+                Method::POST,
+                TRANSCRIPTION_TOKENS,
+                Some(buyer),
+                None,
+            )
+            .await;
+            status
+        });
+    }
+    let statuses = requests.join_all().await;
+    let issued = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::OK)
+        .count();
+    let refused = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(issued, 1, "{statuses:?}");
+    assert_eq!(refused, PARALLEL_TOKEN_REQUESTS - 1, "{statuses:?}");
+    assert_eq!(f.voice.bodies().len(), limit);
+    assert_eq!(f.voice_requests().await.len(), limit);
+    assert_eq!(f.voice_events().await.len(), limit);
+}
+
+/// A slow Google answer must not hold a database transaction, a pooled
+/// connection or the user's voice lock.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_token_call_in_flight_holds_no_transaction_or_lock() {
+    let f = Fixture::new(json!({}), false).await;
+    f.voice.hold_first.store(true, Ordering::SeqCst);
+    let router = f.router.clone();
+    let buyer = f.buyer;
+    let held_request = tokio::spawn(async move {
+        send(
+            &router,
+            Method::POST,
+            TRANSCRIPTION_TOKENS,
+            Some(buyer),
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), f.voice.started.notified())
+        .await
+        .expect("first request reached the issuer");
+    assert_eq!(f.idle_transactions().await, 0);
+    assert_eq!(f.advisory_locks().await, 0);
+    // The same user's next request does not wait for the first Google call.
+    let (status, _, body) =
+        tokio::time::timeout(Duration::from_secs(10), f.transcription_token(f.buyer))
+            .await
+            .expect("second request is not blocked by the first");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    f.voice.release.notify_one();
+    let (held_status, _, held_body) = held_request.await.unwrap();
+    assert_eq!(held_status, StatusCode::OK, "{held_body}");
+    assert_eq!(f.voice_requests().await.len(), 2);
+    assert_eq!(f.voice_events().await.len(), 2);
 }
