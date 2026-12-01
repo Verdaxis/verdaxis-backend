@@ -5,6 +5,7 @@
 //! runs in three steps:
 //!
 //! 1. One transaction locks the draft and checks its status, terms and digest.
+//!    If the order of the draft exists already, the draft goes to step 3.
 //! 2. The order command places the order with the key `agent-draft-<draft_id>`.
 //!    A second click, a second tab or a retry after a crash replays that order.
 //! 3. One transaction locks the draft again, marks it `confirmed` and appends
@@ -69,6 +70,9 @@ pub async fn confirm_draft(
     let record_access = copy_access(&access);
     let open = match check_draft(state, access, draft_id, now).await? {
         Checked::AlreadyConfirmed(result) => return Ok(result),
+        Checked::OrderExists(placed) => {
+            return record_confirmation(state, record_access, draft_id, placed).await;
+        }
         Checked::Open(draft) => draft,
     };
     refuse_demo_market(&state.app, &open, now)
@@ -82,10 +86,19 @@ pub async fn confirm_draft(
 
 enum Checked {
     AlreadyConfirmed(Value),
+    /// The order of the draft exists, but no request has marked the draft.
+    OrderExists(PlacedOrder),
     Open(Value),
 }
 
 /// Step 1: buyer, owner, not paused, status, terms and digest.
+///
+/// A retry after a crash between step 2 and step 3 finds the order of the
+/// draft. That order is live, so the draft records it: the pause, status,
+/// terms, digest and demo checks only stop a new order, and a draft that
+/// expired or became unplaceable after its order was placed must still be
+/// marked. A discarded draft whose order exists is marked `confirmed` too,
+/// because its order is live.
 async fn check_draft(
     state: &RouteState,
     access: VerifiedAccess,
@@ -96,8 +109,16 @@ async fn check_draft(
     authenticated_as(state, access, "POST", CONFIRM, false, move |tx| {
         Box::pin(async move {
             let actor = tx.actor().clone();
-            ensure_available(tx.connection(), &actor).await?;
             let draft = owned_draft(tx.connection(), &actor, draft_id, true).await?;
+            let order_exists = draft["order_id"].is_string();
+            if order_exists && draft["status"] != "confirmed" {
+                let placed = PlacedOrder {
+                    order_id: draft["order_id"].clone(),
+                    replayed: true,
+                };
+                return Ok(Checked::OrderExists(placed));
+            }
+            ensure_available(tx.connection(), &actor).await?;
             match draft["status"].as_str() {
                 Some("confirmed") => {
                     let result = confirmed_result(tx.connection(), draft).await?;
