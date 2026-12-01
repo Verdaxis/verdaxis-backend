@@ -326,17 +326,21 @@ fn assert_ok(output: &Output, what: &str) {
     );
 }
 
-/// Prepare a full staging projection and return the scratch area and the
-/// output directory.
-fn prepared_staging_full() -> (Scratch, PathBuf) {
-    let scratch = Scratch::new();
-    let environment_file = EnvFile::staging_full().write(&scratch.path("be"));
-    // The deployed unit's second file supplies the Umami reader credentials.
+/// The deployed unit's second file supplies the Umami reader credentials.
+fn write_analytics_credentials(scratch: &Scratch) {
     std::fs::write(
         scratch.path("be/.env.analytics"),
         "UMAMI_API_USERNAME=reader\nUMAMI_API_PASSWORD=analytics-password\n",
     )
     .unwrap();
+}
+
+/// Prepare a full staging projection and return the scratch area and the
+/// output directory.
+fn prepared_staging_full() -> (Scratch, PathBuf) {
+    let scratch = Scratch::new();
+    let environment_file = EnvFile::staging_full().write(&scratch.path("be"));
+    write_analytics_credentials(&scratch);
     let output = scratch.path("be/.runtime-rust");
     let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
     assert_ok(&result, "rust prepare-runtime");
@@ -547,6 +551,8 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     let environment_file = EnvFile::staging_full()
         .with(&["AGENT_VOICE_ENABLED=yes"])
         .write(&scratch.path("be"));
+    // Every serve row is then present, so the key set is the whole policy.
+    write_analytics_credentials(&scratch);
     let output = scratch.path("be/.runtime-rust");
     let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
     assert_ok(&result, "voice on");

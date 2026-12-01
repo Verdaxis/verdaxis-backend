@@ -681,4 +681,80 @@ mod tests {
         assert_eq!(issue_against(&stub).await, Err(IssueError::Timeout));
         stub.server.abort();
     }
+
+    /// Collects the log lines that the code under test writes.
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + 'static {
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(self.clone())
+                .finish()
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// Everything a failed call leaves behind: the log, the error's Debug text
+    /// and the response body that the browser gets.
+    async fn failure_traces(response: Vec<u8>) -> String {
+        use tracing::instrument::WithSubscriber;
+        let stub = Stub::start(response, Duration::ZERO).await;
+        let issuer: Arc<dyn VoiceTokenIssuer> = Arc::new(stub.issuer());
+        let grant = TokenGrant::dictation(Utc::now());
+        let logs = LogCapture::default();
+        let error = issue(issuer, &grant)
+            .with_subscriber(logs.subscriber())
+            .await
+            .expect_err("the stub refuses the call");
+        let debug = format!("{error:?}");
+        let body = axum::body::to_bytes(error.into_response().into_body(), RESPONSE_LIMIT)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let log = logs.text();
+        assert!(log.contains("voice token was not issued"), "{log}");
+        assert!(body.contains("AGENT_VOICE_UNAVAILABLE"), "{body}");
+        [log, debug, body].join("\n")
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_leaves_no_key_in_the_log_the_error_or_the_response() {
+        let echo = format!(r#"{{"error":{{"message":"key {FIXTURE_KEY} was refused"}}}}"#);
+        let responses = [
+            http_response("403 Forbidden", &echo),
+            http_response("200 OK", &echo),
+            http_response("500 Internal Server Error", "{}"),
+        ];
+        for response in responses {
+            let traces = failure_traces(response).await;
+            assert!(!traces.contains(FIXTURE_KEY), "{traces}");
+            assert!(!traces.contains("was refused"), "{traces}");
+        }
+    }
 }

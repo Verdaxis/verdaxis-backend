@@ -53,8 +53,8 @@ const TRANSCRIPTION_TOKENS: &str = "/api/agent/voice/transcription-tokens";
 const FAKE_TOKEN_STEM: &str = "auth_tokens/voice-fixture-";
 /// The audit payload of every dictation token request and token.
 const DICTATION_PAYLOAD: &str = r#"{"purpose":"dictate","model":"gemini-3.5-transcribe-live"}"#;
-/// Token requests sent at the same time when one slot is left in the window.
-const PARALLEL_TOKEN_REQUESTS: usize = 5;
+/// Token requests of one user sent at the same time: five more than the limit.
+const PARALLEL_TOKEN_REQUESTS: usize = 25;
 
 struct Fixture {
     app: PgPool,
@@ -1840,10 +1840,6 @@ async fn a_refused_token_request_returns_unavailable_and_records_only_the_reques
 async fn parallel_token_requests_cannot_pass_the_limit_together() {
     let f = Fixture::new(json!({}), false).await;
     let limit = usize::try_from(voice::RATE_LIMIT_TOKENS).unwrap();
-    for _ in 1..limit {
-        let (status, _, body) = f.transcription_token(f.buyer).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-    }
     let mut requests = tokio::task::JoinSet::new();
     for _ in 0..PARALLEL_TOKEN_REQUESTS {
         let router = f.router.clone();
@@ -1869,8 +1865,8 @@ async fn parallel_token_requests_cannot_pass_the_limit_together() {
         .iter()
         .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
         .count();
-    assert_eq!(issued, 1, "{statuses:?}");
-    assert_eq!(refused, PARALLEL_TOKEN_REQUESTS - 1, "{statuses:?}");
+    assert_eq!(issued, limit, "{statuses:?}");
+    assert_eq!(refused, PARALLEL_TOKEN_REQUESTS - limit, "{statuses:?}");
     assert_eq!(f.voice.bodies().len(), limit);
     assert_eq!(f.voice_requests().await.len(), limit);
     assert_eq!(f.voice_events().await.len(), limit);
