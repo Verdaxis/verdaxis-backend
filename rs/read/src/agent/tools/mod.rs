@@ -22,7 +22,9 @@ mod account;
 mod drafts;
 mod market;
 
-pub use account::{GetMyOrdersArguments, GetMyTradesArguments, OrderStatus};
+pub use account::{
+    GetMyOrdersArguments, GetMyTradesArguments, OrderStatus, PeriodBounds, TradePeriod,
+};
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
 
@@ -152,6 +154,8 @@ fn summarize_content(content: &Value, original_chars: usize) -> Value {
             "total_order_count",
             "total_value_usd",
             "total_trade_count",
+            "period_start",
+            "period_end",
         ] {
             if let Some(value) = content.get(key) {
                 summary[key] = value.clone();
@@ -440,7 +444,11 @@ pub fn catalog() -> Value {
         ),
         entry::<GetMyTradesArguments>(
             "get_my_trades",
-            "Read the signed-in user's trades, default 20 and maximum 50. Use value_usd for each trade and total_value_usd for the total over the returned rows (total_trade_count); do not calculate these values."
+            "Read the signed-in user's trades, default 20 and maximum 50. \
+             With period, read only trades confirmed in it: this_week starts on Monday 00:00 UTC, \
+             last_week is the full week before it; period_start and period_end give the covered range \
+             (null with no period). Use value_usd for each trade and total_value_usd for the total \
+             over the returned rows (total_trade_count); do not calculate these values."
         ),
         entry::<CreateDraftArguments>(
             "create_draft",
