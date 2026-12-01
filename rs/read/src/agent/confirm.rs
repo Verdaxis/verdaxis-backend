@@ -2,13 +2,15 @@
 //!
 //! The user's click is the only caller. The order command runs its own checks
 //! (account, role, KYC, market rules) in its own transaction, so the confirm
-//! runs in three steps:
+//! runs in three steps. The draft lock (`draft_lock`) is held across all three,
+//! so a discard of the same draft runs before step 1 or after step 3:
 //!
 //! 1. One transaction locks the draft and checks its status, terms and digest.
 //!    If an order holds the draft's key already, only the checks that stop a
 //!    new order are skipped: step 2 must still prove that it is the draft's.
 //! 2. The order command places the order with the key `agent-draft-<draft_id>`.
-//!    A second click, a second tab or a retry after a crash replays that order.
+//!    A retry after a crash replays that order. A second click or a second
+//!    tab waits for the draft lock and then finds the draft confirmed.
 //!    The replay compares the request hash, the owner and the creator, so an
 //!    order with other terms or of another user gives `DRAFT_ORDER_MISMATCH`.
 //! 3. One transaction locks the draft again, marks it `confirmed` and appends
@@ -26,6 +28,7 @@ use uuid::Uuid;
 
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
+    draft_lock::with_draft_lock,
     routes::{
         CONFIRM, RouteState, api_response, authenticated_as, ensure_available, owned_draft, refusal,
     },
@@ -61,7 +64,24 @@ pub(super) fn audit_context(
 }
 
 /// Confirm the draft `draft_id` for the account of `access`.
+///
+/// The draft lock keeps a discard out from step 1 until step 3 is complete.
+/// Without it, a discard between the steps could mark the draft `rejected`
+/// while the order command places a new order for it.
 pub async fn confirm_draft(
+    state: &RouteState,
+    access: VerifiedAccess,
+    draft_id: Uuid,
+    audit: AuditContext,
+    now: DateTime<Utc>,
+) -> Result<Value, Response> {
+    let state = state.clone();
+    let app = state.app.clone();
+    let work = async move { confirm_locked(&state, access, draft_id, audit, now).await };
+    with_draft_lock(app, draft_id, work).await
+}
+
+async fn confirm_locked(
     state: &RouteState,
     access: VerifiedAccess,
     draft_id: Uuid,
@@ -114,8 +134,8 @@ async fn check_draft(
         Box::pin(async move {
             let actor = tx.actor().clone();
             let draft = owned_draft(tx.connection(), &actor, draft_id, true).await?;
-            // Any member of the organization can use the key on the public
-            // order route, so this order ID decides only which checks run.
+            // This order ID is an order of the draft's user under the draft's
+            // key. It decides only which checks run: step 2 proves its terms.
             let key_in_use = draft["order_id"].is_string();
             if key_in_use && draft["status"] != "confirmed" {
                 return Ok(Checked::KeyInUse(draft));
