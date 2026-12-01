@@ -138,6 +138,7 @@ async fn find_offers_sorts_asks_marks_the_cheapest_and_hides_owners() {
             "offers": offers,
             "cheapest": offers[0],
             "offer_count": 3,
+            "truncated": false,
         })
     );
     assert_eq!(result.provenance, ToolProvenance::Live);
@@ -162,13 +163,43 @@ async fn find_offers_certified_only_drops_an_ask_without_a_scheme() {
         &[unnamed_scheme, certified_ask("Singapore", "1000.00", "100")],
     )
     .await;
+    let certified = json!([offer("Singapore", "1000", "100")]);
     let search = json!({"delivery_points": ["Singapore"], "certified_only": true});
     let result = find_offers(&f, search).await;
-    assert_eq!(
-        result.content["offers"],
-        json!([offer("Singapore", "1000", "100")])
-    );
+    assert_eq!(result.content["offers"], certified);
     assert_eq!(result.content["offer_count"], 1);
+    // The public order book hides an ask without a scheme, so find_offers never shows it.
+    let every_ask = find_offers(&f, json!({"delivery_points": ["Singapore"]})).await;
+    assert_eq!(every_ask.content["offers"], certified);
+    assert_eq!(every_ask.content["offer_count"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn find_offers_counts_every_match_and_returns_at_most_limit() {
+    let f = Fixture::new().await;
+    insert_asks(
+        &f,
+        &[
+            certified_ask("Singapore", "1002.00", "100"),
+            certified_ask("Singapore", "1001.00", "100"),
+            certified_ask("Singapore", "1003.00", "100"),
+        ],
+    )
+    .await;
+    let limited = find_offers(&f, json!({"delivery_points": ["Singapore"], "limit": 2})).await;
+    let cheapest = offer("Singapore", "1001", "100");
+    assert_eq!(
+        limited.content["offers"],
+        json!([cheapest, offer("Singapore", "1002", "100")])
+    );
+    assert_eq!(limited.content["cheapest"], cheapest);
+    assert_eq!(limited.content["offer_count"], 3);
+    assert_eq!(limited.content["truncated"], true);
+    let all = find_offers(&f, json!({"delivery_points": ["Singapore"]})).await;
+    assert_eq!(all.content["offers"].as_array().unwrap().len(), 3);
+    assert_eq!(all.content["offer_count"], 3);
+    assert_eq!(all.content["truncated"], false);
 }
 
 #[tokio::test]
@@ -193,6 +224,7 @@ async fn find_offers_region_ara_searches_rotterdam() {
             "offers": [rotterdam],
             "cheapest": rotterdam,
             "offer_count": 1,
+            "truncated": false,
         })
     );
     let asia = find_offers(&f, json!({"region": "Asia"})).await;
@@ -208,6 +240,8 @@ async fn find_offers_region_ara_searches_rotterdam() {
     let empty = find_offers(&f, json!({"delivery_points": ["Santos"]})).await;
     assert_eq!(empty.content["offers"], json!([]));
     assert!(empty.content["cheapest"].is_null());
+    assert_eq!(empty.content["offer_count"], 0);
+    assert_eq!(empty.content["truncated"], false);
     assert_eq!(empty.provenance, ToolProvenance::Calculated);
 }
 
