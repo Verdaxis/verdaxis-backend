@@ -268,7 +268,12 @@ impl Fixture {
         let digest = digest_terms(&terms).unwrap();
         let id = Uuid::new_v4();
         let mut tx = self.admin.begin_with("BEGIN READ WRITE").await.unwrap();
-        sqlx::query("INSERT INTO public.order_drafts(id,conversation_id,user_id,side,market_product,delivery_point,availability_window,quantity_mt,limit_price_usd,terms_digest,source_text,status) SELECT $1,id,user_id,$3,$4,$5,'SPOT',$6::numeric,$7::numeric,$8,'Prepare a draft.','draft' FROM public.agent_conversations WHERE id=$2")
+        sqlx::query(
+            "INSERT INTO public.order_drafts(id,conversation_id,user_id,side,market_product,\
+            delivery_point,availability_window,quantity_mt,limit_price_usd,terms_digest,source_text,\
+            status) SELECT $1,id,user_id,$3,$4,$5,'SPOT',$6::numeric,$7::numeric,$8,\
+            'Prepare a draft.','draft' FROM public.agent_conversations WHERE id=$2",
+        )
             .bind(id).bind(conversation).bind(side).bind(DRAFT_PRODUCT).bind(DRAFT_POINT)
             .bind(DRAFT_QUANTITY).bind(price).bind(&digest)
             .execute(&mut *tx).await.unwrap();
@@ -292,11 +297,26 @@ impl Fixture {
     /// One open DEMO bid makes the draft's market slice `DEMO_ONLY`.
     async fn demo_only_market(&self) {
         let organization: Uuid = DEMO_ORGANIZATION.parse().unwrap();
-        sqlx::query("INSERT INTO public.organizations(id,name,type,verification_status,provenance,created_at) VALUES($1,'Demo liquidity','SHIP_OPERATOR','APPROVED','DEMO',now())")
-            .bind(organization).execute(&self.admin).await.unwrap();
-        sqlx::query("INSERT INTO public.orderbook_orders(id,organization_id,side,quantity_mt,remaining_quantity_mt,price_per_mt_usd,availability_window,status,expires_at,product_id,delivery_point_id,provenance) VALUES(gen_random_uuid(),$1,'BID',300,300,880,'SPOT','OPEN',now()+interval '1 day',$2,$3,'DEMO')")
-            .bind(organization).bind(product_id()).bind(point_id())
-            .execute(&self.admin).await.unwrap();
+        sqlx::query(
+            "INSERT INTO public.organizations(id,name,type,verification_status,provenance,\
+            created_at) VALUES($1,'Demo liquidity','SHIP_OPERATOR','APPROVED','DEMO',now())",
+        )
+        .bind(organization)
+        .execute(&self.admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO public.orderbook_orders(id,organization_id,side,quantity_mt,\
+            remaining_quantity_mt,price_per_mt_usd,availability_window,status,expires_at,\
+            product_id,delivery_point_id,provenance) VALUES(gen_random_uuid(),$1,'BID',300,300,\
+            880,'SPOT','OPEN',now()+interval '1 day',$2,$3,'DEMO')",
+        )
+        .bind(organization)
+        .bind(product_id())
+        .bind(point_id())
+        .execute(&self.admin)
+        .await
+        .unwrap();
     }
 
     async fn confirm(&self, draft: Uuid, user: Uuid) -> (StatusCode, HeaderMap, Value) {
@@ -1043,11 +1063,16 @@ async fn confirm_places_one_order_with_the_draft_terms() {
     assert_eq!(body["order"]["status"], "OPEN");
     assert_eq!(body["draft"]["status"], "confirmed");
     assert_eq!(body["draft"]["order_id"], order_id);
-    let order: Value = sqlx::query_scalar("SELECT jsonb_build_object('side',side,'product_id',product_id,'delivery_point_id',delivery_point_id,'availability_window',availability_window,'quantity_mt',quantity_mt::text,'price_per_mt_usd',price_per_mt_usd::text,'owner_user_id',owner_user_id) FROM public.orderbook_orders WHERE id=$1")
-        .bind(order_id.parse::<Uuid>().unwrap())
-        .fetch_one(&f.app)
-        .await
-        .unwrap();
+    let order: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('side',side,'product_id',product_id,\
+        'delivery_point_id',delivery_point_id,'availability_window',availability_window,\
+        'quantity_mt',quantity_mt::text,'price_per_mt_usd',price_per_mt_usd::text,\
+        'owner_user_id',owner_user_id) FROM public.orderbook_orders WHERE id=$1",
+    )
+    .bind(order_id.parse::<Uuid>().unwrap())
+    .fetch_one(&f.app)
+    .await
+    .unwrap();
     let expected = json!({
         "side":"BID","product_id":product_id(),"delivery_point_id":point_id(),
         "availability_window":"SPOT","quantity_mt":DRAFT_QUANTITY,

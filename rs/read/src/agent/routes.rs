@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
+    confirm,
     tools::ToolContext,
     turn::{self, AdmissionLimits, ModelClient, TurnDeps, TurnError, TurnLimits, UntrustedBlock},
 };
@@ -24,7 +25,7 @@ use crate::{
     ApiError, ApiErrorKind, AppState,
     auth::{
         AuthenticatedError, AuthenticatedRequest, AuthenticatedTransaction, CurrentActor,
-        request::RequestError, run_authenticated, verify_authorization,
+        VerifiedAccess, request::RequestError, run_authenticated, verify_authorization,
     },
     business::membership::require_admin,
 };
@@ -34,6 +35,7 @@ const CONVERSATION: &str = "/api/agent/conversations/{conversation_id}";
 const MESSAGES: &str = "/api/agent/conversations/{conversation_id}/messages";
 const DRAFT: &str = "/api/agent/drafts/{draft_id}";
 const DISCARD: &str = "/api/agent/drafts/{draft_id}/discard";
+pub(super) const CONFIRM: &str = "/api/agent/drafts/{draft_id}/confirm";
 const AUDIT: &str = "/api/auth/admin/agent/audit";
 const VERIFY: &str = "/api/auth/admin/agent/audit/verify";
 const CONTROLS: &str = "/api/auth/admin/agent/controls";
@@ -55,6 +57,7 @@ pub fn user_routes(state: RouteState) -> Router {
         )
         .route(DRAFT, get(read_draft))
         .route(DISCARD, post(discard_draft))
+        .route(CONFIRM, post(confirm_draft))
         .route(CONVERSATION, get(history))
         .route(MESSAGES, post(send_message))
         .with_state(state)
@@ -69,7 +72,7 @@ pub fn admin_routes(state: RouteState) -> Router {
         .with_state(state)
 }
 
-fn refusal(status: StatusCode, code: &str, message: &str) -> ApiError {
+pub(super) fn refusal(status: StatusCode, code: &str, message: &str) -> ApiError {
     ApiError {
         kind: ApiErrorKind::Expected,
         status,
@@ -111,7 +114,7 @@ fn turn_error(error: TurnError) -> ApiError {
     }
     result
 }
-fn api_response(error: ApiError) -> Response {
+pub(super) fn api_response(error: ApiError) -> Response {
     if error.status == StatusCode::LOCKED {
         return (
             error.status,
@@ -155,6 +158,26 @@ fn auth_failure(error: AuthenticatedError) -> Response {
     }
 }
 
+/// Check the bearer token. The account is checked later, in the transaction.
+fn verify_access(state: &RouteState, headers: &HeaderMap) -> Result<VerifiedAccess, Response> {
+    let Some(settings) = state.app.phase2.as_ref() else {
+        return Err(refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AGENT_UNAVAILABLE",
+            "The assistant is unavailable.",
+        )
+        .into_response());
+    };
+    verify_authorization(
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        &settings.verification,
+        Utc::now(),
+    )
+    .map_err(|error| RequestError::Authentication(error).into_response())
+}
+
 async fn authenticated<T: Send + 'static>(
     state: &RouteState,
     headers: &HeaderMap,
@@ -167,22 +190,24 @@ async fn authenticated<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, Response> {
-    let Some(settings) = state.app.phase2.as_ref() else {
-        return Err(refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AGENT_UNAVAILABLE",
-            "The assistant is unavailable.",
-        )
-        .into_response());
-    };
-    let access = verify_authorization(
-        headers
-            .get("authorization")
-            .and_then(|value| value.to_str().ok()),
-        &settings.verification,
-        Utc::now(),
-    )
-    .map_err(|error| RequestError::Authentication(error).into_response())?;
+    let access = verify_access(state, headers)?;
+    authenticated_as(state, access, method, path, admin, work).await
+}
+
+/// Run `work` in one READ WRITE transaction for the account of `access`,
+/// after the role check (administrator or buyer) and the release switch.
+pub(super) async fn authenticated_as<T: Send + 'static>(
+    state: &RouteState,
+    access: VerifiedAccess,
+    method: &str,
+    path: &str,
+    admin: bool,
+    work: impl for<'a> FnOnce(
+        &'a mut AuthenticatedTransaction<'_>,
+    ) -> Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send + 'a>>
+    + Send
+    + 'static,
+) -> Result<T, Response> {
     let enabled = state.app.config.phase2.agent.enabled;
     run_authenticated(
         &state.app,
@@ -243,7 +268,10 @@ async fn body<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
 #[serde(deny_unknown_fields)]
 struct EmptyBody {}
 
-async fn ensure_available(conn: &mut PgConnection, actor: &CurrentActor) -> Result<(), ApiError> {
+pub(super) async fn ensure_available(
+    conn: &mut PgConnection,
+    actor: &CurrentActor,
+) -> Result<(), ApiError> {
     if let Some(reason) = turn::paused_reason(conn, actor.id, actor.organization_id)
         .await
         .map_err(turn_error)?
@@ -302,17 +330,31 @@ async fn list_conversations(
 
 const DRAFT_STATUS: &str =
     "CASE WHEN d.status='draft' AND d.expires_at<=now() THEN 'expired' ELSE d.status END";
+/// `$3` is the actor's organization. The key is `confirm::order_key`.
+const DRAFT_ORDER_ID: &str = "(SELECT o.id FROM public.orderbook_orders o \
+    WHERE o.idempotency_operation='order.create' AND o.idempotency_key='agent-draft-'||d.id \
+    AND o.organization_id=$3)";
 
-async fn owned_draft(
+/// The draft's `order_id` is the order that the confirm route placed with the
+/// draft's idempotency key, or null. The order belongs to the actor's organization.
+pub(super) async fn owned_draft(
     conn: &mut PgConnection,
     actor: &CurrentActor,
     id: Uuid,
     lock: bool,
 ) -> Result<Value, ApiError> {
     let lock_clause = if lock { "FOR UPDATE OF d" } else { "" };
-    let sql = format!("SELECT jsonb_build_object('id',d.id,'conversation_id',d.conversation_id,'side',d.side,'market_product',d.market_product,'delivery_point',d.delivery_point,'availability_window',d.availability_window,'quantity_mt',d.quantity_mt::text,'limit_price_usd',d.limit_price_usd::text,'expires_at',d.expires_at,'status',{DRAFT_STATUS},'terms_digest',d.terms_digest,'source_text',d.source_text,'created_at',d.created_at,'updated_at',d.updated_at)
+    let sql = format!(
+        "SELECT jsonb_build_object('id',d.id,'conversation_id',d.conversation_id,'side',d.side,\
+        'market_product',d.market_product,'delivery_point',d.delivery_point,\
+        'availability_window',d.availability_window,'quantity_mt',d.quantity_mt::text,\
+        'limit_price_usd',d.limit_price_usd::text,'expires_at',d.expires_at,'status',{DRAFT_STATUS},\
+        'terms_digest',d.terms_digest,'source_text',d.source_text,'created_at',d.created_at,\
+        'updated_at',d.updated_at,'order_id',{DRAFT_ORDER_ID})
         FROM public.order_drafts d JOIN public.agent_conversations c ON c.id=d.conversation_id
-        WHERE d.id=$1 AND d.user_id=$2 AND c.user_id=$2 AND c.organization_id IS NOT DISTINCT FROM $3 {lock_clause}");
+        WHERE d.id=$1 AND d.user_id=$2 AND c.user_id=$2 \
+        AND c.organization_id IS NOT DISTINCT FROM $3 {lock_clause}"
+    );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(actor.id)
@@ -372,6 +414,26 @@ async fn discard_draft(
     })).await)
 }
 
+/// The logic is in `confirm`; this handler reads the request metadata only.
+async fn confirm_draft(
+    State(state): State<RouteState>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let now = Utc::now();
+    let access = match verify_access(&state, &headers) {
+        Ok(access) => access,
+        Err(error) => return error,
+    };
+    let peer_ip = peer.map(|peer| peer.0.0.ip());
+    let audit = match confirm::audit_context(peer_ip, &headers) {
+        Ok(audit) => audit,
+        Err(error) => return api_response(error),
+    };
+    response(confirm::confirm_draft(&state, access, id, audit, now).await)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
@@ -397,12 +459,30 @@ async fn history(
                 JOIN public.order_drafts d ON d.conversation_id=$1 AND d.user_id=$4 AND d.id::text=ref.item->>'id'),'question',content->'question','assistant_seq',seq,'stopped',content->'stopped') END) FROM public.agent_messages WHERE conversation_id=$1 AND role IN ('user','assistant') AND ($2::integer IS NULL OR seq<$2) ORDER BY seq DESC LIMIT $3")
             .bind(id).bind(query.before_seq).bind(i64::from(limit)).bind(actor.id).fetch_all(tx.connection()).await.map_err(|_| ApiError::database())?;
         let messages: Vec<Value> = rows.into_iter().rev().map(safe_message).collect();
-        let drafts: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'side',side,'market_product',market_product,'delivery_point',delivery_point,'availability_window',availability_window,'quantity_mt',quantity_mt::text,'limit_price_usd',limit_price_usd::text,'expires_at',expires_at,'status',CASE WHEN status='draft' AND expires_at<=now() THEN 'expired' ELSE status END,'created_at',created_at,'updated_at',updated_at) FROM public.order_drafts WHERE conversation_id=$1 AND user_id=$2 ORDER BY created_at DESC,id DESC LIMIT 200")
-            .bind(id).bind(actor.id).fetch_all(tx.connection()).await.map_err(|_| ApiError::database())?;
+        let drafts: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(history_drafts_sql()))
+            .bind(id)
+            .bind(actor.id)
+            .bind(actor.organization_id)
+            .fetch_all(tx.connection())
+            .await
+            .map_err(|_| ApiError::database())?;
         conversation["messages"] = json!(messages);
         conversation["drafts"] = json!(drafts);
         Ok(conversation)
     })).await)
+}
+
+/// `$1` is the conversation, `$2` the user and `$3` the user's organization.
+fn history_drafts_sql() -> String {
+    format!(
+        "SELECT jsonb_build_object('id',d.id,'side',d.side,'market_product',d.market_product,\
+        'delivery_point',d.delivery_point,'availability_window',d.availability_window,\
+        'quantity_mt',d.quantity_mt::text,'limit_price_usd',d.limit_price_usd::text,\
+        'expires_at',d.expires_at,'status',{DRAFT_STATUS},'created_at',d.created_at,\
+        'updated_at',d.updated_at,'order_id',{DRAFT_ORDER_ID}) \
+        FROM public.order_drafts d WHERE d.conversation_id=$1 AND d.user_id=$2 \
+        ORDER BY d.created_at DESC,d.id DESC LIMIT 200"
+    )
 }
 
 fn safe_message(mut message: Value) -> Value {
@@ -522,6 +602,18 @@ async fn send_message(
     }
 }
 
+/// The audit kinds that the administrator list can filter on.
+const AUDIT_KINDS: [&str; 8] = [
+    "model_request_intent",
+    "model_request_receipt",
+    "tool_call_intent",
+    "tool_call_receipt",
+    "draft_created",
+    "draft_discarded",
+    "draft_confirmed",
+    "control_changed",
+];
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuditQuery {
@@ -534,6 +626,17 @@ struct AuditQuery {
     to: Option<DateTime<Utc>>,
     limit: Option<u16>,
 }
+impl AuditQuery {
+    fn is_valid(&self) -> bool {
+        let reversed = matches!((self.from, self.to), (Some(from), Some(to)) if from > to);
+        let known_kind = self
+            .kind
+            .as_ref()
+            .is_none_or(|kind| AUDIT_KINDS.contains(&kind.as_str()));
+        !self.before_id.is_some_and(|id| id <= 0) && !reversed && known_kind
+    }
+}
+
 async fn list_audit(
     State(state): State<RouteState>,
     query: Result<Query<AuditQuery>, axum::extract::rejection::QueryRejection>,
@@ -542,7 +645,7 @@ async fn list_audit(
     response(authenticated(&state, &headers, "GET", AUDIT, true, move |tx| Box::pin(async move {
         let Query(query) = query.map_err(|_| invalid())?;
         let limit = query.limit.unwrap_or(100);
-        if !(1..=200).contains(&limit) || query.before_id.is_some_and(|v| v<=0) || matches!((query.from,query.to),(Some(a),Some(b)) if a>b) || query.kind.as_ref().is_some_and(|kind| !matches!(kind.as_str(),"model_request_intent"|"model_request_receipt"|"tool_call_intent"|"tool_call_receipt"|"draft_created"|"draft_discarded"|"control_changed")) { return Err(invalid()); }
+        if !(1..=200).contains(&limit) || !query.is_valid() { return Err(invalid()); }
         let events: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'at',at,'user_id',user_id,'organization_id',organization_id,'conversation_id',conversation_id,'kind',kind,'payload',payload,'prev_hash',prev_hash,'hash',hash) FROM public.agent_audit_events WHERE ($1::uuid IS NULL OR user_id=$1) AND ($2::uuid IS NULL OR organization_id=$2) AND ($3::uuid IS NULL OR conversation_id=$3) AND ($4::text IS NULL OR kind=$4) AND ($5::bigint IS NULL OR id<$5) AND ($6::timestamptz IS NULL OR at>=$6) AND ($7::timestamptz IS NULL OR at<=$7) ORDER BY id DESC LIMIT $8")
             .bind(query.user_id).bind(query.organization_id).bind(query.conversation_id).bind(query.kind).bind(query.before_id).bind(query.from).bind(query.to).bind(i64::from(limit)).fetch_all(tx.connection()).await.map_err(|_| ApiError::database())?;
         Ok(json!({"events":events}))

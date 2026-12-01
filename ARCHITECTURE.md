@@ -36,7 +36,10 @@ Local mock HTTP tests do not contact the provider.
 controls. Other trading roles cannot use the assistant. Conversation reads and
 turns enforce user ownership; missing and foreign identifiers both return 404.
 History exposes user text and safe assistant outcome fields, not tool observations
-or contract feedback. Drafts remain drafts; these routes cannot place orders.
+or contract feedback. The model cannot place orders. Only the buyer's confirm
+request turns an open bid draft into an order, through the present order command
+with the idempotency key `agent-draft-<draft id>`; a repeated confirm returns the
+same order.
 Administrator routes use the existing administrator authorization and the shared
 `/api/admin/` quota layer.
 
@@ -45,6 +48,7 @@ Administrator routes use the existing administrator authorization and the shared
 | GET | `/api/agent/conversations` | BUYER; lists own conversations, newest update first |
 | GET | `/api/agent/drafts/{id}` | BUYER; own draft, including effective expiry |
 | POST | `/api/agent/drafts/{id}/discard` | BUYER; rejects an open draft and appends one audit event atomically |
+| POST | `/api/agent/drafts/{id}/confirm` | BUYER; places one order for an open bid draft and appends one audit event |
 | POST | `/api/agent/conversations` | BUYER; creates an open conversation |
 | GET | `/api/agent/conversations/{id}` | BUYER; own history and drafts |
 | POST | `/api/agent/conversations/{id}/messages` | BUYER; own conversation turn |
