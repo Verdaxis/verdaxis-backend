@@ -18,19 +18,33 @@ use tokio::sync::Notify;
 use tower::ServiceExt;
 use uuid::Uuid;
 use verdaxis_read::{
-    AppState,
+    AppState, MarketPolicy,
     agent::{
         audit::{self, AuditActor, AuditEvent, AuditKind},
         llm,
         routes::{RouteState, admin_routes, user_routes},
+        tools::{CreateDraftArguments, DraftSide},
         turn::{ModelClient, ModelFuture},
     },
+    market::terms::digest_terms,
+    routes::market_write::order_create::{CreateSettings, contract_router},
 };
 
 const SECRET: &str = "agent-routes-test-secret-at-least-32-characters";
 const CONVERSATIONS: &str = "/api/agent/conversations";
 const ADMIN: &str = "/api/auth/admin/agent";
 const SAFE_REPLY: &str = "I can help with your market request.";
+const AGENT_ISSUER: &str = "agent-routes-test";
+/// The order component's contract router verifies this issuer and audience.
+const ORDER_ISSUER: &str = "create-tests";
+const DRAFT_PRODUCT: &str = "BIO_METHANOL";
+const DRAFT_POINT: &str = "Singapore";
+/// Above the 200 MT minimum lot of the product, so the order command accepts it.
+const DRAFT_QUANTITY: &str = "250.5";
+const DRAFT_PRICE: &str = "905.25";
+const DRAFT_SOURCE_SEQ: i32 = 1;
+/// A deterministic seed identity: only these may hold DEMO provenance.
+const DEMO_ORGANIZATION: &str = "4da7b285-34ee-5443-9406-f96b4ed1a251";
 
 struct Fixture {
     app: PgPool,
@@ -215,6 +229,128 @@ impl Fixture {
             .unwrap();
         assert_eq!(mode, "on");
     }
+
+    /// Give the buyer the KYC state that the order command accepts or refuses.
+    async fn set_buyer_kyc(&self, approved: bool) {
+        let sql = if approved {
+            "UPDATE public.users SET kyc_status='APPROVED',kyc_organization_id=$2 WHERE id=$1"
+        } else {
+            "UPDATE public.users SET kyc_status='REJECTED',kyc_organization_id=$2 WHERE id=$1"
+        };
+        sqlx::query(sql)
+            .bind(self.buyer)
+            .bind(self.organization)
+            .execute(&self.admin)
+            .await
+            .unwrap();
+    }
+
+    /// Store a buyer draft with the digest that the draft tool computes, and
+    /// the `draft_created` evidence that holds its source message.
+    async fn confirmable_draft(&self, conversation: Uuid, side: &str, price: Option<&str>) -> Uuid {
+        let arguments = CreateDraftArguments {
+            side: if side == "ASK" {
+                DraftSide::Ask
+            } else {
+                DraftSide::Bid
+            },
+            market_product: DRAFT_PRODUCT.into(),
+            delivery_point: DRAFT_POINT.into(),
+            availability_window: "SPOT".into(),
+            quantity_mt: DRAFT_QUANTITY.into(),
+            limit_price_usd: price.map(str::to_owned),
+            expires_at: None,
+            source_message_seq: DRAFT_SOURCE_SEQ,
+        };
+        let terms = arguments
+            .canonical_terms(&policy(), Utc::now())
+            .unwrap_or_else(|_| panic!("fixture draft terms are valid"));
+        let digest = digest_terms(&terms).unwrap();
+        let id = Uuid::new_v4();
+        let mut tx = self.admin.begin_with("BEGIN READ WRITE").await.unwrap();
+        sqlx::query("INSERT INTO public.order_drafts(id,conversation_id,user_id,side,market_product,delivery_point,availability_window,quantity_mt,limit_price_usd,terms_digest,source_text,status) SELECT $1,id,user_id,$3,$4,$5,'SPOT',$6::numeric,$7::numeric,$8,'Prepare a draft.','draft' FROM public.agent_conversations WHERE id=$2")
+            .bind(id).bind(conversation).bind(side).bind(DRAFT_PRODUCT).bind(DRAFT_POINT)
+            .bind(DRAFT_QUANTITY).bind(price).bind(&digest)
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let actor = AuditActor {
+            user_id: Some(self.buyer),
+            organization_id: Some(self.organization),
+            conversation_id: Some(conversation),
+        };
+        let payload =
+            json!({"draft_id":id,"terms_digest":digest,"source_message_seq":DRAFT_SOURCE_SEQ});
+        let event = AuditEvent {
+            kind: AuditKind::DraftCreated,
+            actor,
+            payload,
+        };
+        audit::append(&self.app, event).await.unwrap();
+        id
+    }
+
+    /// One open DEMO bid makes the draft's market slice `DEMO_ONLY`.
+    async fn demo_only_market(&self) {
+        let organization: Uuid = DEMO_ORGANIZATION.parse().unwrap();
+        sqlx::query("INSERT INTO public.organizations(id,name,type,verification_status,provenance,created_at) VALUES($1,'Demo liquidity','SHIP_OPERATOR','APPROVED','DEMO',now())")
+            .bind(organization).execute(&self.admin).await.unwrap();
+        sqlx::query("INSERT INTO public.orderbook_orders(id,organization_id,side,quantity_mt,remaining_quantity_mt,price_per_mt_usd,availability_window,status,expires_at,product_id,delivery_point_id,provenance) VALUES(gen_random_uuid(),$1,'BID',300,300,880,'SPOT','OPEN',now()+interval '1 day',$2,$3,'DEMO')")
+            .bind(organization).bind(product_id()).bind(point_id())
+            .execute(&self.admin).await.unwrap();
+    }
+
+    async fn confirm(&self, draft: Uuid, user: Uuid) -> (StatusCode, HeaderMap, Value) {
+        self.send(Method::POST, &confirm_path(draft), Some(user), None)
+            .await
+    }
+
+    async fn buyer_order_count(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM public.orderbook_orders WHERE organization_id=$1")
+            .bind(self.organization)
+            .fetch_one(&self.app)
+            .await
+            .unwrap()
+    }
+
+    async fn confirm_events(&self) -> Vec<Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM public.agent_audit_events WHERE kind='draft_confirmed' ORDER BY id",
+        )
+        .fetch_all(&self.app)
+        .await
+        .unwrap()
+    }
+
+    async fn draft_status(&self, draft: Uuid) -> String {
+        sqlx::query_scalar("SELECT status FROM public.order_drafts WHERE id=$1")
+            .bind(draft)
+            .fetch_one(&self.app)
+            .await
+            .unwrap()
+    }
+}
+
+fn policy() -> MarketPolicy {
+    serde_json::from_str(include_str!("../../../deploy/rust/market-policy.json")).unwrap()
+}
+
+fn product_id() -> Uuid {
+    let policy = policy();
+    let product = policy
+        .products
+        .iter()
+        .find(|item| item.code == DRAFT_PRODUCT);
+    product.unwrap().id
+}
+
+fn point_id() -> Uuid {
+    let policy = policy();
+    let point = policy.points.iter().find(|item| item.name == DRAFT_POINT);
+    point.unwrap().id
+}
+
+fn confirm_path(draft: Uuid) -> String {
+    format!("/api/agent/drafts/{draft}/confirm")
 }
 
 struct TestModel {
@@ -256,11 +392,15 @@ impl ModelClient for TestModel {
 }
 
 fn token(user: Uuid) -> String {
+    token_for(user, AGENT_ISSUER)
+}
+
+fn token_for(user: Uuid, issuer: &str) -> String {
     let now = Utc::now().timestamp();
     jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &json!({"sub":user,"type":"access","iat":now-1,"exp":now+600,
-            "iss":"agent-routes-test","aud":"agent-routes-test"}),
+            "iss":issuer,"aud":issuer}),
         &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
     )
     .unwrap()
@@ -807,7 +947,8 @@ async fn draft_read_and_discard_enforce_scope_and_audit_once() {
     }
     let (status, _, before) = f.send(Method::GET, &path, Some(f.buyer), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(before.as_object().unwrap().len(), 14);
+    assert_eq!(before.as_object().unwrap().len(), 15);
+    assert!(before["order_id"].is_null());
     assert_eq!(before["quantity_mt"], "10.50");
     assert_eq!(before["limit_price_usd"], "905.25");
     let (a, b) = tokio::join!(
@@ -872,4 +1013,218 @@ async fn expired_and_confirmed_drafts_cannot_be_discarded() {
             .2;
         assert_eq!(history["drafts"][0]["status"], shown);
     }
+}
+
+fn same_order_ids(bodies: &[&Value]) -> bool {
+    let first = &bodies[0]["order"]["id"];
+    first.is_string() && bodies.iter().all(|body| &body["order"]["id"] == first)
+}
+
+async fn draft_digest(pool: &PgPool, draft: Uuid) -> String {
+    sqlx::query_scalar("SELECT terms_digest FROM public.order_drafts WHERE id=$1")
+        .bind(draft)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_places_one_order_with_the_draft_terms() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let order_id = body["order"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(body["order"]["status"], "OPEN");
+    assert_eq!(body["draft"]["status"], "confirmed");
+    assert_eq!(body["draft"]["order_id"], order_id);
+    let order: Value = sqlx::query_scalar("SELECT jsonb_build_object('side',side,'product_id',product_id,'delivery_point_id',delivery_point_id,'availability_window',availability_window,'quantity_mt',quantity_mt::text,'price_per_mt_usd',price_per_mt_usd::text,'owner_user_id',owner_user_id) FROM public.orderbook_orders WHERE id=$1")
+        .bind(order_id.parse::<Uuid>().unwrap())
+        .fetch_one(&f.app)
+        .await
+        .unwrap();
+    let expected = json!({
+        "side":"BID","product_id":product_id(),"delivery_point_id":point_id(),
+        "availability_window":"SPOT","quantity_mt":DRAFT_QUANTITY,
+        "price_per_mt_usd":DRAFT_PRICE,"owner_user_id":f.buyer
+    });
+    assert_eq!(order, expected);
+    assert_eq!(f.buyer_order_count().await, 1);
+    let read_path = format!("/api/agent/drafts/{draft}");
+    let (status, _, read) = f.send(Method::GET, &read_path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["status"], "confirmed");
+    assert_eq!(read["order_id"], order_id);
+    let history_path = format!("{CONVERSATIONS}/{conversation}");
+    let (status, _, history) = f
+        .send(Method::GET, &history_path, Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    assert_eq!(history["drafts"][0]["order_id"], order_id);
+    let digest = draft_digest(&f.app, draft).await;
+    assert_eq!(
+        f.confirm_events().await,
+        [json!({"draft_id":draft,"terms_digest":digest,"order_id":order_id,"replayed":false})]
+    );
+    let report = audit::verify_chain(&f.app, None, None).await.unwrap();
+    assert_eq!(report.first_broken_id, None);
+    f.assert_read_only().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_twice_and_concurrently_gives_one_order() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (first, second) = tokio::join!(f.confirm(draft, f.buyer), f.confirm(draft, f.buyer));
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.2);
+    let later = f.confirm(draft, f.buyer).await;
+    assert_eq!(later.0, StatusCode::OK, "{}", later.2);
+    assert!(same_order_ids(&[&first.2, &second.2, &later.2]));
+    assert_eq!(later.2["draft"]["status"], "confirmed");
+    assert_eq!(f.buyer_order_count().await, 1);
+    assert_eq!(f.confirm_events().await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_after_order_without_draft_mark_replays() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    // The order route runs the same order command with the confirm route's key.
+    let orders = contract_router(f.app.clone(), SECRET, CreateSettings::default());
+    let order_body = json!({
+        "side":"BID","product_id":product_id(),"delivery_point_id":point_id(),
+        "quantity_mt":DRAFT_QUANTITY,"price_per_mt_usd":DRAFT_PRICE,
+        "availability_window":"SPOT","is_anonymous":true
+    });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/orderbook")
+        .header(
+            "authorization",
+            format!("Bearer {}", token_for(f.buyer, ORDER_ISSUER)),
+        )
+        .header("content-type", "application/json")
+        .header("idempotency-key", format!("agent-draft-{draft}"))
+        .body(Body::from(order_body.to_string()))
+        .unwrap();
+    let response = orders.oneshot(request).await.unwrap();
+    let order_status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let order: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(order_status, StatusCode::CREATED, "{order}");
+    assert_eq!(f.draft_status(draft).await, "draft");
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["order"]["id"], order["id"]);
+    assert_eq!(body["draft"]["status"], "confirmed");
+    assert_eq!(f.draft_status(draft).await, "confirmed");
+    assert_eq!(f.buyer_order_count().await, 1);
+    let digest = draft_digest(&f.app, draft).await;
+    assert_eq!(
+        f.confirm_events().await,
+        [json!({"draft_id":draft,"terms_digest":digest,"order_id":order["id"],"replayed":true})]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_refuses() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let no_price = f.confirmable_draft(conversation, "BID", None).await;
+    let ask = f
+        .confirmable_draft(conversation, "ASK", Some(DRAFT_PRICE))
+        .await;
+    let discarded = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let discard_path = format!("/api/agent/drafts/{discarded}/discard");
+    let (status, _, body) = f
+        .send(Method::POST, &discard_path, Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expired = f.draft(conversation, "draft", true).await;
+    // The fixture digest is not the digest of the stored terms.
+    let changed = f.draft(conversation, "draft", false).await;
+    for (draft, code) in [
+        (no_price, "DRAFT_NO_LIMIT_PRICE"),
+        (ask, "DRAFT_SIDE_NOT_SUPPORTED"),
+        (discarded, "DRAFT_NOT_OPEN"),
+        (expired, "DRAFT_NOT_OPEN"),
+        (changed, "DRAFT_CHANGED"),
+    ] {
+        let (status, _, body) = f.confirm(draft, f.buyer).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{code}: {body}");
+        assert_eq!(body["detail"]["code"], code);
+    }
+    f.demo_only_market().await;
+    let demo = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, body) = f.confirm(demo, f.buyer).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "DRAFT_DEMO_MARKET");
+    assert_eq!(f.buyer_order_count().await, 0);
+    assert!(f.confirm_events().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_passes_order_refusal() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(false).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "ORDER_REFUSED");
+    assert_eq!(body["detail"]["order_error"]["code"], "KYC_REQUIRED");
+    assert!(body["detail"]["order_error"]["message"].is_string());
+    assert_eq!(f.draft_status(draft).await, "draft");
+    assert_eq!(f.buyer_order_count().await, 0);
+    assert!(f.confirm_events().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_is_owner_only_and_buyer_only() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, body) = f.send(Method::POST, &confirm_path(draft), None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, _, body) = f.confirm(draft, f.other_buyer).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["detail"]["code"], "DRAFT_NOT_FOUND");
+    let (status, _, body) = f.confirm(draft, f.supplier).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"]["code"], "BUYER_REQUIRED");
+    f.control("user", Some(f.buyer), true).await;
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    assert_eq!(status, StatusCode::LOCKED, "{body}");
+    assert_eq!(f.draft_status(draft).await, "draft");
+    assert_eq!(f.buyer_order_count().await, 0);
+    assert!(f.confirm_events().await.is_empty());
 }
