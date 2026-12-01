@@ -48,15 +48,15 @@ impl TradePeriod {
     }
 }
 
+// The two filters carry no doc comment: a doc comment would replace the catalog choices
+// that their schema functions give.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetMarketTradesArguments {
     pub period: TradePeriod,
-    /// Omit to read all products.
     #[serde(default)]
     #[schemars(schema_with = "market_product_schema")]
     pub market_product: Option<String>,
-    /// Omit to read all delivery points.
     #[serde(default)]
     #[schemars(schema_with = "delivery_point_schema")]
     pub delivery_point: Option<String>,

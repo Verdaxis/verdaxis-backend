@@ -461,7 +461,8 @@ pub fn catalog() -> Value {
             "get_market_trades",
             concat!(
                 "Read matched trades of the whole market for this_week or last_7_days, newest first, ",
-                "at most 50, without party names. yours is true for a trade of the user's organization. ",
+                "at most 50, without party names. Omit market_product or delivery_point to read all. ",
+                "yours is true for a trade of the user's organization. ",
                 "Use value_usd for each trade and by_product for totals over the returned trades; ",
                 "do not calculate these values. truncated is true when more trades exist."
             )
