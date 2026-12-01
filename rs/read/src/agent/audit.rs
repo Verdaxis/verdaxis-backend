@@ -49,6 +49,7 @@ pub enum AuditKind {
     DraftDiscarded,
     DraftConfirmed,
     ControlChanged,
+    VoiceTokenRequested,
     VoiceTokenIssued,
 }
 impl AuditKind {
@@ -62,6 +63,7 @@ impl AuditKind {
             Self::DraftDiscarded => "draft_discarded",
             Self::DraftConfirmed => "draft_confirmed",
             Self::ControlChanged => "control_changed",
+            Self::VoiceTokenRequested => "voice_token_requested",
             Self::VoiceTokenIssued => "voice_token_issued",
         }
     }

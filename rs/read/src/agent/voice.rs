@@ -22,12 +22,12 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Timelike, Utc};
 use reqwest::{Client, header::HeaderValue};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
-    routes::{RouteState, authenticated_as, ensure_available, refusal},
+    routes::{RouteState, api_response, authenticated_as, ensure_available, refusal},
 };
 use crate::{
     ApiError,
@@ -61,7 +61,7 @@ const MAX_KEY_BYTES: usize = 512;
 /// The token response is `{"name": ...}`; anything much larger is not one.
 const RESPONSE_LIMIT: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The token call runs while the user's voice lock is held, so keep it short.
+/// The longest wait for Google. No database transaction or lock is held then.
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why a token was not made. The codes carry no provider body and no key.
@@ -282,6 +282,14 @@ fn token_name(bytes: &[u8]) -> Result<String, IssueError> {
 }
 
 /// Make one dictation token for the buyer of `access`.
+///
+/// No database transaction, connection or lock is held while Google answers:
+/// 1. A short transaction reserves one slot of the user's rate limit.
+/// 2. The issuer calls Google.
+/// 3. A second short transaction appends `voice_token_issued`.
+///
+/// A failed Google call keeps its reservation, so failed calls also count
+/// against the limit.
 pub async fn issue_transcription_token(
     state: &RouteState,
     access: VerifiedAccess,
@@ -289,6 +297,20 @@ pub async fn issue_transcription_token(
     let Some(issuer) = state.voice_issuer.clone() else {
         return Err(voice_unavailable_response());
     };
+    let (actor, grant) = reserve_token(state, access).await?;
+    let token = issue(issuer, &grant).await.map_err(api_response)?;
+    record_issued(&state.app.pools.read, &actor, &grant)
+        .await
+        .map_err(api_response)?;
+    Ok(token_response(&grant, token))
+}
+
+/// Check the account, the pause and the rate limit, and reserve one token in
+/// the authenticated transaction. That transaction commits when this returns.
+async fn reserve_token(
+    state: &RouteState,
+    access: VerifiedAccess,
+) -> Result<(CurrentActor, TokenGrant), Response> {
     authenticated_as(
         state,
         access,
@@ -299,31 +321,45 @@ pub async fn issue_transcription_token(
             Box::pin(async move {
                 let actor = tx.actor().clone();
                 ensure_available(tx.connection(), &actor).await?;
-                issue_within_limit(tx.connection(), &actor, issuer).await
+                let grant = TokenGrant::dictation(Utc::now());
+                reserve_within_limit(tx.connection(), &actor, &grant).await?;
+                Ok((actor, grant))
             })
         },
     )
     .await
 }
 
-/// One READ WRITE transaction holds the user's voice lock while it checks the
-/// rate limit, calls Google, and appends the audit event. So two requests at
-/// the same time cannot pass the limit together.
-async fn issue_within_limit(
+/// The user's voice lock is held while the reservations are counted and the
+/// new one is appended, so two requests at the same time cannot pass the limit
+/// together. The lock ends with the authenticated transaction.
+async fn reserve_within_limit(
     conn: &mut PgConnection,
     actor: &CurrentActor,
-    issuer: Arc<dyn VoiceTokenIssuer>,
-) -> Result<Value, ApiError> {
+    grant: &TokenGrant,
+) -> Result<(), ApiError> {
     let mut write = conn.begin().await.map_err(|_| ApiError::database())?;
     lock_user_tokens(&mut write, actor.id).await?;
     refuse_over_limit(&mut write, actor.id).await?;
-    let grant = TokenGrant::dictation(Utc::now());
-    let token = issue(issuer, &grant).await?;
-    audit::append_in(&mut write, issued_event(actor, &grant))
+    let requested = token_event(AuditKind::VoiceTokenRequested, actor, grant);
+    audit::append_in(&mut write, requested)
         .await
         .map_err(|_| audit_unavailable())?;
     write.commit().await.map_err(|_| ApiError::database())?;
-    Ok(token_response(&grant, token))
+    Ok(())
+}
+
+/// Appends `voice_token_issued` in its own READ WRITE transaction.
+async fn record_issued(
+    pool: &PgPool,
+    actor: &CurrentActor,
+    grant: &TokenGrant,
+) -> Result<(), ApiError> {
+    let issued = token_event(AuditKind::VoiceTokenIssued, actor, grant);
+    audit::append(pool, issued)
+        .await
+        .map_err(|_| audit_unavailable())?;
+    Ok(())
 }
 
 async fn issue(issuer: Arc<dyn VoiceTokenIssuer>, grant: &TokenGrant) -> Result<String, ApiError> {
@@ -343,10 +379,10 @@ fn token_response(grant: &TokenGrant, token: String) -> Value {
     })
 }
 
-/// The audit event names the purpose and the model. It never holds the token.
-fn issued_event(actor: &CurrentActor, grant: &TokenGrant) -> AuditEvent {
+/// A token audit event names the purpose and the model. It never holds the token.
+fn token_event(kind: AuditKind, actor: &CurrentActor, grant: &TokenGrant) -> AuditEvent {
     AuditEvent {
-        kind: AuditKind::VoiceTokenIssued,
+        kind,
         actor: AuditActor {
             user_id: Some(actor.id),
             organization_id: actor.organization_id,
@@ -374,11 +410,11 @@ fn user_lock_key(user: Uuid) -> i64 {
     i64::from_be_bytes(bytes)
 }
 
-/// The issued tokens are counted from the audit events, so the limit holds
+/// The reservations are counted from the audit events, so the limit holds
 /// across restarts and instances.
 async fn refuse_over_limit(conn: &mut PgConnection, user: Uuid) -> Result<(), ApiError> {
     const ISSUED_IN_WINDOW: &str = "SELECT count(*) FROM public.agent_audit_events \
-        WHERE kind='voice_token_issued' AND user_id=$1 \
+        WHERE kind='voice_token_requested' AND user_id=$1 \
         AND at >= now() - make_interval(secs => $2::double precision)";
     let issued: i64 = sqlx::query_scalar(ISSUED_IN_WINDOW)
         .bind(user)

@@ -89,12 +89,16 @@ with input transcription), one use, a 60-second start window and a 10-minute
 life. A token without the locked setup would be a general Live key, so no caller
 can request one. Google returns only the token name, so `expires_at` is the
 expiry that the backend sent. The response is
-`{"token","model","expires_at","endpoint"}`. Each user can get 20 tokens in 10
-minutes, counted from `voice_token_issued` audit events under a per-user
-advisory lock; the next request gets 429 `AGENT_RATE_LIMITED` with
-`Retry-After: 600`. The audit payload holds the purpose and the model, never
-the token; a failed token call logs only its error code and returns 503
-`AGENT_VOICE_UNAVAILABLE`. Tests use a fake issuer and never call Google.
+`{"token","model","expires_at","endpoint"}`. Each user can make 20 token
+requests in 10 minutes. A short READ WRITE transaction takes a per-user advisory
+lock, counts the user's `voice_token_requested` audit events and appends one;
+the next request gets 429 `AGENT_RATE_LIMITED` with `Retry-After: 600`. The
+Google call then runs with no transaction, connection or lock held, and a second
+short transaction appends `voice_token_issued`. The audit payloads hold the
+purpose and the model, never the token; a failed token call keeps its
+`voice_token_requested` event (it counts against the limit), logs only its error
+code and returns 503 `AGENT_VOICE_UNAVAILABLE`. Tests use a fake issuer or a
+loopback stub and never call Google.
 
 Unreleased migration 3 includes partial message-window and user/organization
 audit-time indexes. The catalog fingerprint includes their definitions; the

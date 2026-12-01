@@ -621,7 +621,7 @@ async fn send_message(
 }
 
 /// The audit kinds that the administrator list can filter on.
-const AUDIT_KINDS: [&str; 9] = [
+const AUDIT_KINDS: [&str; 10] = [
     "model_request_intent",
     "model_request_receipt",
     "tool_call_intent",
@@ -630,6 +630,7 @@ const AUDIT_KINDS: [&str; 9] = [
     "draft_discarded",
     "draft_confirmed",
     "control_changed",
+    "voice_token_requested",
     "voice_token_issued",
 ];
 
