@@ -269,7 +269,7 @@ requires seven pool-budget, prompt, history and strict-decision cases.
 production session options, including draft persistence, contract feedback,
 stops, evidence-write failures, stored history summaries, concurrent-turn
 serialization and bounded busy admission without writes or model dispatch.
-`run_agent_routes.sh` requires thirty-four HTTP cases with an injected scripted
+`run_agent_routes.sh` requires thirty-five HTTP cases with an injected scripted
 model, a fake voice token issuer and production session options. It covers buyer
 and administrator access, conversation isolation, all pause scopes and resume,
 durable limits, busy responses, safe history, strict body validation,
