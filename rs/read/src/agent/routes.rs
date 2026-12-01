@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
     confirm,
+    draft_lock::with_draft_lock,
     tools::ToolContext,
     turn::{self, AdmissionLimits, ModelClient, TurnDeps, TurnError, TurnLimits, UntrustedBlock},
 };
@@ -159,14 +160,15 @@ fn auth_failure(error: AuthenticatedError) -> Response {
 }
 
 /// Check the bearer token. The account is checked later, in the transaction.
-fn verify_access(state: &RouteState, headers: &HeaderMap) -> Result<VerifiedAccess, Response> {
+/// The refusal is boxed because a `Response` is large.
+fn verify_access(state: &RouteState, headers: &HeaderMap) -> Result<VerifiedAccess, Box<Response>> {
     let Some(settings) = state.app.phase2.as_ref() else {
-        return Err(refusal(
+        let refused = refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "AGENT_UNAVAILABLE",
             "The assistant is unavailable.",
-        )
-        .into_response());
+        );
+        return Err(Box::new(refused.into_response()));
     };
     verify_authorization(
         headers
@@ -175,7 +177,7 @@ fn verify_access(state: &RouteState, headers: &HeaderMap) -> Result<VerifiedAcce
         &settings.verification,
         Utc::now(),
     )
-    .map_err(|error| RequestError::Authentication(error).into_response())
+    .map_err(|error| Box::new(RequestError::Authentication(error).into_response()))
 }
 
 async fn authenticated<T: Send + 'static>(
@@ -190,7 +192,7 @@ async fn authenticated<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<T, Response> {
-    let access = verify_access(state, headers)?;
+    let access = verify_access(state, headers).map_err(|refused| *refused)?;
     authenticated_as(state, access, method, path, admin, work).await
 }
 
@@ -330,13 +332,16 @@ async fn list_conversations(
 
 const DRAFT_STATUS: &str =
     "CASE WHEN d.status='draft' AND d.expires_at<=now() THEN 'expired' ELSE d.status END";
-/// `$3` is the actor's organization. The key is `confirm::order_key`.
+/// `$3` is the actor's organization. The key is `confirm::order_key`. The
+/// draft's user must own and have created the order, as the confirm's replay
+/// requires: another member can use the same key on the public order route.
 const DRAFT_ORDER_ID: &str = "(SELECT o.id FROM public.orderbook_orders o \
     WHERE o.idempotency_operation='order.create' AND o.idempotency_key='agent-draft-'||d.id \
-    AND o.organization_id=$3)";
+    AND o.organization_id=$3 AND o.owner_user_id=d.user_id \
+    AND o.created_by_actor_user_id=d.user_id)";
 
 /// The draft's `order_id` is the order that the confirm route placed with the
-/// draft's idempotency key, or null. The order belongs to the actor's organization.
+/// draft's idempotency key, or null. The draft's user owns and created the order.
 pub(super) async fn owned_draft(
     conn: &mut PgConnection,
     actor: &CurrentActor,
@@ -388,12 +393,28 @@ async fn read_draft(
     )
 }
 
+/// The draft lock makes a discard wait until a running confirm of the same
+/// draft is complete, so the discard then sees the draft `confirmed`.
 async fn discard_draft(
     State(state): State<RouteState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Response {
-    response(authenticated(&state,&headers,"POST",DISCARD,false,move |tx| Box::pin(async move {
+    let access = match verify_access(&state, &headers) {
+        Ok(access) => access,
+        Err(refused) => return *refused,
+    };
+    let app = state.app.clone();
+    let work = async move { discard_locked(&state, access, id).await };
+    response(with_draft_lock(app, id, work).await)
+}
+
+async fn discard_locked(
+    state: &RouteState,
+    access: VerifiedAccess,
+    id: Uuid,
+) -> Result<Value, Response> {
+    authenticated_as(state,access,"POST",DISCARD,false,move |tx| Box::pin(async move {
         let actor = tx.actor().clone();
         ensure_available(tx.connection(), &actor).await?;
         // The authenticated outer transaction is READ WRITE. Keep the row lock,
@@ -411,7 +432,7 @@ async fn discard_draft(
         let result = owned_draft(&mut write, &actor, id, false).await?;
         write.commit().await.map_err(|_| ApiError::database())?;
         Ok(result)
-    })).await)
+    })).await
 }
 
 /// The logic is in `confirm`; this handler reads the request metadata only.
@@ -424,7 +445,7 @@ async fn confirm_draft(
     let now = Utc::now();
     let access = match verify_access(&state, &headers) {
         Ok(access) => access,
-        Err(error) => return error,
+        Err(refused) => return *refused,
     };
     let peer_ip = peer.map(|peer| peer.0.0.ip());
     let audit = match confirm::audit_context(peer_ip, &headers) {
@@ -633,7 +654,7 @@ impl AuditQuery {
             .kind
             .as_ref()
             .is_none_or(|kind| AUDIT_KINDS.contains(&kind.as_str()));
-        !self.before_id.is_some_and(|id| id <= 0) && !reversed && known_kind
+        self.before_id.is_none_or(|id| id > 0) && !reversed && known_kind
     }
 }
 
