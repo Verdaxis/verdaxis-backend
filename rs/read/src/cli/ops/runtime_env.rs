@@ -495,7 +495,7 @@ fn agent_settings(
 ) -> Result<(), Refusal> {
     agent_credential(values, "MISTRAL_API_KEY", projected)?;
     agent_switch(values, "AGENT_ENABLED", projected)?;
-    let voice_enabled = false && agent_switch(values, "AGENT_VOICE_ENABLED", projected)?;
+    let voice_enabled = agent_switch(values, "AGENT_VOICE_ENABLED", projected)?;
     if voice_enabled {
         agent_credential(values, "GEMINI_API_KEY", projected)?;
     }

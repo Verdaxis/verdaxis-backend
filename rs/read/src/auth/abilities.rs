@@ -150,13 +150,7 @@ pub fn build_abilities(f: &Facts, agent: AgentHints) -> Abilities {
         .map(|action| {
             let denial = match action {
                 "use_agent" => agent_denial(f, agent),
-                "use_agent_voice" => agent_voice_denial(
-                    f,
-                    AgentHints {
-                        voice_mounted: false,
-                        ..agent
-                    },
-                ),
+                "use_agent_voice" => agent_voice_denial(f, agent),
                 "place_bid_order" => create.or(role_denial(f.role.as_deref(), "BUYER")),
                 "place_ask_order" => create.or(role_denial(f.role.as_deref(), "SUPPLIER")),
                 "publish_inventory" => create.or(role_denial(f.role.as_deref(), "SUPPLIER")),

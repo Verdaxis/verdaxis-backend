@@ -53,7 +53,7 @@ pub struct RouteState {
 }
 
 pub fn user_routes(state: RouteState) -> Router {
-    let voice_mounted = false && state.voice_issuer.is_some();
+    let voice_mounted = state.voice_issuer.is_some();
     let router = Router::new()
         .route(
             CONVERSATIONS,
