@@ -249,6 +249,7 @@ async fn agent_mounting_respects_startup_gates() {
         ("GET", "/api/agent/conversations".to_owned()),
         ("GET", format!("/api/agent/drafts/{ID}")),
         ("POST", format!("/api/agent/drafts/{ID}/discard")),
+        ("POST", format!("/api/agent/drafts/{ID}/confirm")),
         ("POST", "/api/agent/conversations".to_owned()),
         ("GET", format!("/api/agent/conversations/{ID}")),
         ("POST", format!("/api/agent/conversations/{ID}/messages")),

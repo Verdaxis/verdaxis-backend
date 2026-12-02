@@ -47,6 +47,7 @@ pub enum AuditKind {
     ToolCallReceipt,
     DraftCreated,
     DraftDiscarded,
+    DraftConfirmed,
     ControlChanged,
 }
 impl AuditKind {
@@ -58,6 +59,7 @@ impl AuditKind {
             Self::ToolCallReceipt => "tool_call_receipt",
             Self::DraftCreated => "draft_created",
             Self::DraftDiscarded => "draft_discarded",
+            Self::DraftConfirmed => "draft_confirmed",
             Self::ControlChanged => "control_changed",
         }
     }

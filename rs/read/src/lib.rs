@@ -101,6 +101,12 @@ pub struct AppState {
     pub reads: std::sync::Arc<tokio::sync::Semaphore>,
     /// Bounded agent capacity preserves the shared marketplace read budget.
     pub(crate) agent_turn_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Slots for draft confirms and discards, the only requests that hold or
+    /// wait for a draft row lock. See `agent::draft_lock::draft_slot_capacity`.
+    pub(crate) agent_draft_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The confirms and discards in flight of each user, taken before a
+    /// request waits for a draft slot. See `agent::draft_user_limit`.
+    pub(crate) agent_draft_actions: std::sync::Arc<agent::draft_user_limit::DraftActionsInFlight>,
     /// One model transport for this process, absent while the assistant is off
     /// or startup credentials cannot be accepted.
     pub(crate) agent_model: Option<std::sync::Arc<dyn agent::turn::ModelClient>>,
@@ -153,6 +159,9 @@ impl AppState {
         let agent_turn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
             agent::turn::turn_slot_capacity(config.read_admission_slots),
         ));
+        let agent_draft_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            agent::draft_lock::draft_slot_capacity(config.read_admission_slots),
+        ));
         let agent_model = runtime::agent::startup_model(&config.phase2.agent);
         let phase2 = runtime::phase2::Phase2Settings::from_options(&config.phase2)?;
         let phase3 = runtime::phase3::Phase3Settings::from_options(&config.phase2)?;
@@ -184,6 +193,8 @@ impl AppState {
             policy: std::sync::Arc::new(policy),
             reads,
             agent_turn_slots,
+            agent_draft_slots,
+            agent_draft_actions: std::sync::Arc::default(),
             agent_model,
             reference_cache,
             phase2,
@@ -502,7 +513,9 @@ pub(crate) mod market_create {
     pub(crate) use crate::order_write::effects::AuditContext;
     #[cfg(feature = "contract-tests")]
     pub(crate) use crate::order_write::idempotency_lock_key as contract_key;
-    pub(crate) use crate::order_write::order_create::{CreateRequest, dispatch};
+    pub(crate) use crate::order_write::order_create::{
+        CreateRequest, dispatch, dispatch_with_permit,
+    };
     pub(crate) use crate::order_write::{
         Canonical, MarketErrorCode, MarketWriteError, OrderQuantity, Price, command_request_hash,
         idempotency_request_hash,

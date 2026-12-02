@@ -18,8 +18,8 @@ use super::{
     },
     outbox::{OrderActivity, ParticipantEvent, ParticipantFields},
     transaction::{
-        BoxFuture, LockedMarketTransaction, MarketAttemptError, MarketCommand, MarketPreview,
-        run_market_command,
+        BoxFuture, CommandPermit, LockedMarketTransaction, MarketAttemptError, MarketCommand,
+        MarketPreview, run_market_command_with,
     },
 };
 use crate::{
@@ -57,6 +57,31 @@ pub(crate) async fn dispatch(
     app: AppState,
     access: crate::auth::VerifiedAccess,
     request: CreateRequest,
+) -> Result<CommittedCommand, MarketWriteError> {
+    let permit = CommandPermit::Wait(app.reads.clone());
+    dispatch_with(app, access, request, permit).await
+}
+
+/// [`dispatch`] with a read admission permit and a read pool connection that
+/// the caller reserved. The assistant's draft confirm holds the draft row lock
+/// while the command runs, so the command's first attempt must not wait for a
+/// permit or a connection then.
+pub(crate) async fn dispatch_with_permit(
+    app: AppState,
+    access: crate::auth::VerifiedAccess,
+    request: CreateRequest,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> Result<CommittedCommand, MarketWriteError> {
+    let reserved = CommandPermit::Reserved { permit, connection };
+    dispatch_with(app, access, request, reserved).await
+}
+
+async fn dispatch_with(
+    app: AppState,
+    access: crate::auth::VerifiedAccess,
+    request: CreateRequest,
+    permit: CommandPermit,
 ) -> Result<CommittedCommand, MarketWriteError> {
     let CreateRequest {
         input,
@@ -131,9 +156,9 @@ pub(crate) async fn dispatch(
         policy: app.policy,
         config: app.config,
     };
-    run_market_command(
+    run_market_command_with(
         app.pools.read,
-        app.reads,
+        permit,
         crate::auth::VerifiedAccess {
             subject: access.subject,
             expires_at: access.expires_at,
