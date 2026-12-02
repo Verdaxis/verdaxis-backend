@@ -329,15 +329,17 @@ mod tests {
     use super::*;
     use crate::agent::tools::MAX_CONTENT_CHARS;
 
+    /// Product codes as long as real ones. Real codes may not appear in executable
+    /// sources (see the policy test), so these are made up.
     const PRODUCTS: [&str; 8] = [
-        "SYNTHETIC_ETHANOL",
-        "BIO_METHANOL",
-        "UCOME_B100",
-        "UCOME_B30",
-        "HVO_B100",
-        "BIO_LNG",
-        "GREEN_AMMONIA",
-        "E_METHANOL",
+        "TEST_PRODUCT_CODE_1",
+        "TEST_PRODUCT_CODE_2",
+        "TEST_PRODUCT_CODE_3",
+        "TEST_PRODUCT_CODE_4",
+        "TEST_PRODUCT_CODE_5",
+        "TEST_PRODUCT_CODE_6",
+        "TEST_PRODUCT_CODE_7",
+        "TEST_PRODUCT_CODE_8",
     ];
 
     fn decimal(text: &str) -> Decimal {
