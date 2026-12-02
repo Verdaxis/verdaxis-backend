@@ -330,10 +330,14 @@ fn check_decision(
     }
     Ok(decision)
 }
+/// The step of a successful call of this turn that reads the same data. The
+/// arguments are compared after their defaults are applied: find_offers with
+/// limit 10 repeats find_offers without a limit.
 fn repeated_step(tool: &AgentTool, completed_calls: &[(usize, AgentTool)]) -> Option<usize> {
+    let tool = tool.with_defaults();
     completed_calls
         .iter()
-        .find(|(_, completed)| completed == tool)
+        .find(|(_, completed)| completed.with_defaults() == tool)
         .map(|(step, _)| *step)
 }
 /// The successful tool rows of the history, by sequence number, with their content.

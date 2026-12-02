@@ -315,6 +315,15 @@ impl OfferSearch {
 }
 
 impl FindOffersArguments {
+    /// These arguments with the default limit and certified_only filled in.
+    pub(super) fn with_defaults(&self) -> Self {
+        Self {
+            limit: Some(self.limit.unwrap_or(DEFAULT_OFFER_LIMIT)),
+            certified_only: Some(self.certified_only.unwrap_or(false)),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn validate(
         &self,
         policy: &MarketPolicy,

@@ -83,6 +83,15 @@ impl AgentTool {
             Self::GetMarketTrades(_) => ToolProvenance::Live,
         }
     }
+    /// The call with each omitted optional argument set to the default that its
+    /// execution uses, so that two calls that read the same data are equal.
+    pub fn with_defaults(&self) -> Self {
+        match self {
+            Self::FindOffers(args) => Self::FindOffers(args.with_defaults()),
+            Self::GetMyTrades(args) => Self::GetMyTrades(args.with_defaults()),
+            other => other.clone(),
+        }
+    }
     pub fn validate(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Result<(), ToolError> {
         match self {
             Self::ListMarkets(_) => Ok(()),
