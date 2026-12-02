@@ -1391,20 +1391,21 @@ async fn confirm_refuses_an_order_of_another_buyer_under_the_draft_key() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
-async fn confirm_marks_a_discarded_draft_whose_order_exists() {
+async fn discard_of_a_draft_whose_order_exists_is_refused_and_confirm_marks_it() {
     let f = Fixture::new(json!({}), false).await;
     f.set_buyer_kyc(true).await;
     let conversation = f.conversation(f.buyer).await;
     let draft = f
         .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
         .await;
+    // A confirm placed the order and stopped before it marked the draft.
     let order = f.order_without_draft_mark(draft).await;
-    let discard_path = format!("/api/agent/drafts/{draft}/discard");
-    let (status, _, body) = f
-        .send(Method::POST, &discard_path, Some(f.buyer), None)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(f.draft_status(draft).await, "rejected");
+    // The order is live, so the draft must not read as discarded.
+    let (status, _, body) = f.discard(draft, f.buyer).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], "DRAFT_HAS_ORDER");
+    assert_eq!(f.draft_status(draft).await, "draft");
+    assert_eq!(f.discard_event_count().await, 0);
     let (status, _, body) = f.confirm(draft, f.buyer).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_marked_with_order(&f, draft, &order, &body).await;
@@ -1596,6 +1597,47 @@ async fn confirm_of_a_held_draft_gives_draft_busy_within_the_lock_timeout() {
 
 /// The fixture has 6 read admission permits, so (6 - 1) / 2 = 2 confirm slots.
 const CONFIRM_SLOTS: i64 = 2;
+/// The fixture's read pool has one connection for each read admission permit.
+const READ_POOL_CONNECTIONS: usize = 6;
+
+/// Hold all read pool connections but one, without read admission permits,
+/// as long agent turns do. The confirm's steps before the row lock use one
+/// connection at a time, so they still run.
+async fn hold_all_pool_connections_but_one(
+    pool: &PgPool,
+) -> Vec<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+    let mut held = Vec::new();
+    for _ in 1..READ_POOL_CONNECTIONS {
+        held.push(pool.acquire().await.unwrap());
+    }
+    held
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_without_free_pool_connections_gives_busy_at_once_and_takes_no_row_lock() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let held = hold_all_pool_connections_but_one(&f.app).await;
+    // The read permits are free, but the confirm needs two connections: one
+    // for its locked transaction and one for the order command.
+    let started = std::time::Instant::now();
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    let elapsed = started.elapsed();
+    drop(held);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["detail"]["code"], "DRAFT_ACTIONS_BUSY");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(f.draft_status(draft).await, "draft");
+    assert_eq!(f.buyer_order_count().await, 0);
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.buyer_order_count().await, 1);
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
