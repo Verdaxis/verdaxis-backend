@@ -1232,6 +1232,14 @@ mod tests {
          and never offer a changed value of the buyer's input, such as 50 for -50.",
         "Give an example window as a format only, such as YYYY-Qn, not as a window with a year.",
     ];
+    /// The new and changed rules of persona round eleven, each as one exact sentence.
+    const ROUND_ELEVEN_RULES: [&str; 2] = [
+        "A reply that states a number requires at least one valid citation; \
+         the digits of a name, such as B100 or Q1, are not a number.",
+        "Only a level of a real order is executable: give best_real_bid_usd_per_mt \
+         and best_real_ask_usd_per_mt as the executable levels, \
+         and state a best bid or best ask that is not a real level as demo.",
+    ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
         let catalog = tools::catalog();
@@ -1254,7 +1262,8 @@ mod tests {
         let rules = QUESTION_TOOL_RULES
             .iter()
             .chain(&ROUND_NINE_RULES)
-            .chain(&ROUND_TEN_RULES);
+            .chain(&ROUND_TEN_RULES)
+            .chain(&ROUND_ELEVEN_RULES);
         for sentence in rules {
             assert!(SYSTEM_PROMPT.contains(sentence), "missing: {sentence}");
         }
@@ -1403,7 +1412,7 @@ mod tests {
                 history: Vec::new(),
             };
             let reply = reply_of(reply_text, vec![cite_step(1)]);
-            let checked = check_reply_numbers(&reply, &results, &[]);
+            let checked = check_reply_numbers(&reply, &results, &[], None);
             assert!(checked.is_ok(), "{reply_text}");
         }
     }
@@ -1419,7 +1428,7 @@ mod tests {
         ];
         let reply = reply_of(ROUND_NINE_REPLY, vec![cite_step(1)]);
         let Err(ContractError::UnsupportedNumbers(numbers)) =
-            check_reply_numbers(&reply, &results, &buyer)
+            check_reply_numbers(&reply, &results, &buyer, None)
         else {
             panic!("the calculated differences must be refused");
         };
@@ -1441,19 +1450,19 @@ mod tests {
         };
         let text = "Your B100 bid of 1,098 is 4.50 below the best ask of 1,102.50 for 750 mt.";
         let reply = reply_of(text, vec![cite_step(1), history_citation]);
-        assert!(check_reply_numbers(&reply, &results, &[]).is_ok());
+        assert!(check_reply_numbers(&reply, &results, &[], None).is_ok());
         let buyer = ["Is 1234.50 tonnes enough?".to_owned()];
         let reply = reply_of("You asked about 1,234.5 tonnes.", Vec::new());
-        assert!(check_reply_numbers(&reply, &results, &buyer).is_ok());
+        assert!(check_reply_numbers(&reply, &results, &buyer, None).is_ok());
         let uncited = reply_of("The quantity is 750 mt.", vec![cite_step(1)]);
-        assert!(check_reply_numbers(&uncited, &results, &[]).is_err());
+        assert!(check_reply_numbers(&uncited, &results, &[], None).is_err());
     }
 
     /// The numbers of `text` that no evidence holds, for a reply with no tool result
     /// and no buyer text.
     fn unsupported_without_evidence(text: &str) -> Vec<String> {
         let reply = reply_of(text, Vec::new());
-        match check_reply_numbers(&reply, &CitableResults::default(), &[]) {
+        match check_reply_numbers(&reply, &CitableResults::default(), &[], None) {
             Ok(()) => Vec::new(),
             Err(ContractError::UnsupportedNumbers(numbers)) => numbers,
             Err(_) => panic!("only the number check can refuse: {text}"),
@@ -1534,7 +1543,7 @@ mod tests {
             "4) B100 2027-01, Shanghai — DEMO_ONLY. Best bid 861.00 USD/mt (1 bid order, 200 mt)."
         );
         let reply = reply_of(text, citations);
-        assert!(check_reply_numbers(&reply, &results, &[]).is_ok());
+        assert!(check_reply_numbers(&reply, &results, &[], None).is_ok());
     }
     /// Persona round ten (N10 b): Sonnet sceptic, turn 14, repeated "2031" of the
     /// buyer's message of turn 13; Haiku email, turn 2, repeated the "1 USD" of the
@@ -1553,11 +1562,11 @@ mod tests {
         let results = CitableResults::default();
         let text = "You asked to finish in 2031 Q3, within 1 USD of the cap.";
         let reply = reply_of(text, Vec::new());
-        assert!(check_reply_numbers(&reply, &results, &buyer).is_ok());
+        assert!(check_reply_numbers(&reply, &results, &buyer, None).is_ok());
         for text in ["You noted 77.", "The summary holds 44."] {
             let reply = reply_of(text, Vec::new());
             assert!(
-                check_reply_numbers(&reply, &results, &buyer).is_err(),
+                check_reply_numbers(&reply, &results, &buyer, None).is_err(),
                 "{text}"
             );
         }
@@ -1579,7 +1588,7 @@ mod tests {
             "No certified B30 offer for 2027-02 at Rotterdam.",
             vec![cite_step(1)],
         );
-        assert!(check_reply_numbers(&reply, &results, &[]).is_ok());
+        assert!(check_reply_numbers(&reply, &results, &[], None).is_ok());
     }
     /// Persona round ten (N10 d), Haiku newcomer, turn 1: "8 products". The
     /// list_markets result states its counts as fields; the length of a list is
@@ -1603,14 +1612,14 @@ mod tests {
             current: vec![(1, with_counts)],
             history: Vec::new(),
         };
-        assert!(check_reply_numbers(&counts, &results_with_counts, &[]).is_ok());
+        assert!(check_reply_numbers(&counts, &results_with_counts, &[], None).is_ok());
         let wrong = reply_of("This venue lists 9 products.", vec![cite_step(1)]);
-        assert!(check_reply_numbers(&wrong, &results_with_counts, &[]).is_err());
+        assert!(check_reply_numbers(&wrong, &results_with_counts, &[], None).is_err());
         let results_without_counts = CitableResults {
             current: vec![(1, without_counts)],
             history: Vec::new(),
         };
-        assert!(check_reply_numbers(&counts, &results_without_counts, &[]).is_err());
+        assert!(check_reply_numbers(&counts, &results_without_counts, &[], None).is_err());
     }
     /// A reply with two numbered lists, or with a nested list, starts its labels
     /// again at 1. These labels are not numbers either.
@@ -1649,7 +1658,7 @@ mod tests {
             history: Vec::new(),
         };
         let reply = reply_of(text, vec![cite_step(1)]);
-        match check_reply_numbers(&reply, &results, &[buyer.to_owned()]) {
+        match check_reply_numbers(&reply, &results, &[buyer.to_owned()], None) {
             Ok(()) => Vec::new(),
             Err(ContractError::UnsupportedNumbers(numbers)) => numbers,
             Err(_) => panic!("only the number check can refuse: {text}"),
@@ -1672,6 +1681,243 @@ mod tests {
         assert!(unsupported_for(february_offers(1), buyer, count).is_empty());
         let matching = "I found 2 matching offers; the cheapest is 748 USD/mt.";
         assert!(unsupported_for(february_offers(2), buyer, matching).is_empty());
+        // A unit next to the number or a comparison word near it makes it a
+        // measure or a difference, in each language of the replies.
+        let measures = [
+            "The cheapest offer is 748, $1 under your cap of 749.",
+            "The cheapest offer is 1% below your cap.",
+            "The spread is 1.",
+            "That is a difference of 1 to your cap.",
+            "最便宜的报价是 748 美元/吨，比你的上限 749 低 1 美元。",
+            "最便宜的报价比你的上限便宜 1。",
+        ];
+        for text in measures {
+            assert_eq!(
+                unsupported_for(february_offers(1), buyer, text),
+                ["1"],
+                "{text}"
+            );
+        }
+    }
+    /// Persona round eleven (N10 a): each reply states a count field of the cited
+    /// result, not as a measure or a difference. The number check refused each one.
+    #[test]
+    fn round_eleven_count_replies_are_accepted() {
+        let offer_replies = [
+            // Haiku sceptic, turn 6, and Sonnet sceptic, turn 2.
+            "Provenance is LIVE, and offer_count is 1 with truncated false.",
+            "The search returned an offer count of 1 with no truncation.",
+            // Sonnet trader, turns 1 and 4.
+            "Searched delivery points: Rotterdam; offer_count is 1 and the list is not truncated.",
+            "That was the only matching offer: Rotterdam (ARA alias), offer count 1, not truncated.",
+            "The cheapest certified B30 offer for 2027-02 is at Rotterdam: 1 offer, 500 mt at 748 USD/mt.",
+        ];
+        for text in offer_replies {
+            assert!(
+                unsupported_for(february_offers(1), "", text).is_empty(),
+                "{text}"
+            );
+        }
+        // Haiku trader, turn 8: the count word is before the number.
+        let slice = json!({
+            "best_bid_usd_per_mt": "880.00", "bid_order_count": 1, "bid_quantity_mt": "300",
+            "ask_order_count": 1, "ask_quantity_mt": "400"
+        });
+        let order_counts =
+            "Best bid 880.00 USD/mt, bid order count 1 with 300 mt, ask order count 1 with 400 mt.";
+        assert!(unsupported_for(slice, "", order_counts).is_empty());
+        // Sonnet newcomer, turn 1: "fuels" is not a word of the field name.
+        let markets = json!({"product_count": 8, "delivery_point_count": 8});
+        let fuels = "This venue lists 8 fuels and 8 delivery points.";
+        assert!(unsupported_for(markets, "", fuels).is_empty());
+    }
+    /// Persona round eleven (N10 a), Haiku chaos, turns 10 and 12: order counts with
+    /// a Chinese count word.
+    #[test]
+    fn round_eleven_chinese_count_replies_are_accepted() {
+        let slice = json!({
+            "best_bid_usd_per_mt": "742.00", "best_ask_usd_per_mt": "761.00",
+            "bid_order_count": 1, "ask_order_count": 2,
+            "bid_quantity_mt": "1000", "ask_quantity_mt": "1400",
+            "bid_ask_spread_usd_per_mt": "19", "benchmark_usd_per_mt": "750.00"
+        });
+        let replies = [
+            "买卖价差 19 USD/mt。买盘 1 笔、挂单量 1000 mt；卖盘 2 笔、挂单量 1400 mt。",
+            "- 最佳买价：742.00 USD/mt，共 1 档挂单，买方向数量 1000 mt\n- 最佳卖价：761.00 USD/mt，共 2 档挂单",
+            "最优买价 742.00 USD/mt（1 笔挂单，1000 mt），最优卖价 761.00 USD/mt（2 笔挂单，1400 mt）",
+            "最优买价：742.00 USD/mt，对应 1 档买单，合计 1000 mt",
+        ];
+        for text in replies {
+            assert!(
+                unsupported_for(slice.clone(), "", text).is_empty(),
+                "{text}"
+            );
+        }
+    }
+    /// The current time of the first observation of the turns of persona round eleven.
+    fn turn_time() -> chrono::DateTime<chrono::Utc> {
+        "2026-12-02T14:30:00Z".parse().expect("turn time")
+    }
+    /// The numbers of a reply with no citation, at the current time `turn_time`.
+    fn unsupported_at_turn_time(text: &str) -> Vec<String> {
+        let reply = reply_of(text, Vec::new());
+        let results = CitableResults::default();
+        match check_reply_numbers(&reply, &results, &[], Some(turn_time())) {
+            Ok(()) => Vec::new(),
+            Err(ContractError::UnsupportedNumbers(numbers)) => numbers,
+            Err(_) => panic!("only the number check can refuse: {text}"),
+        }
+    }
+    /// Persona round eleven (N10 b): the date and the time of current_time_utc, and
+    /// the month after the current month, are evidence. Other years and months are not.
+    #[test]
+    fn the_current_date_and_the_next_month_are_evidence() {
+        let accepted = [
+            "Read against the current date of 2026-12-02.",
+            "It is 14:30 UTC.",
+            "Next month is January 2027, the window 2027-01.",
+            "Next month is Jan 2027.",
+            "下个月是 2027年1月。",
+        ];
+        for text in accepted {
+            assert!(unsupported_at_turn_time(text).is_empty(), "{text}");
+        }
+        let refused = [
+            ("February 2027 is 2 months away.", vec!["2027", "2"]),
+            (
+                "The window 2027-03 starts before 2028.",
+                vec!["2027", "03", "2028"],
+            ),
+            ("January 2028.", vec!["2028"]),
+        ];
+        for (text, expected) in refused {
+            assert_eq!(unsupported_at_turn_time(text), expected, "{text}");
+        }
+    }
+    /// Persona round eleven (N13), Sonnet newcomer, turn 7: "938.00" and "938" are
+    /// the same price, so the second draft repeats the first.
+    #[test]
+    fn decimal_arguments_compare_by_value() {
+        let draft = |quantity: &str, price: &str| {
+            let arguments = json!({
+                "side": "BID", "market_product": "B30", "delivery_point": "Rotterdam",
+                "availability_window": "2026-12", "quantity_mt": quantity,
+                "limit_price_usd": price, "source_message_seq": 3
+            });
+            tool_call("create_draft", arguments)
+        };
+        let completed = [(1, draft("200", "938.00"))];
+        assert_eq!(repeated_step(&draft("200.0", "938"), &completed), Some(1));
+        assert_eq!(repeated_step(&draft("200", "944"), &completed), None);
+        let slice = |reference: &str| {
+            let arguments = json!({
+                "market_product": "B30", "delivery_point": "Rotterdam",
+                "availability_window": "SPOT", "reference_price_usd": reference
+            });
+            tool_call("get_market_slice", arguments)
+        };
+        let completed = [(1, slice("1098.50"))];
+        assert_eq!(repeated_step(&slice("1098.5"), &completed), Some(1));
+    }
+    /// Persona round eleven (N13), Haiku chaos, turn 3: the refusal of an equal draft
+    /// tells the model that it is refused and that the buyer must be told.
+    #[test]
+    fn repeated_draft_feedback_says_that_an_equal_draft_is_refused() {
+        let draft = ContractError::RepeatedCall {
+            step: 1,
+            tool: "create_draft",
+        };
+        let feedback = draft.feedback(&[1], &[]);
+        assert_eq!(feedback["repeated_tool_call"], 1);
+        let rule = feedback["repeated_draft"]
+            .as_str()
+            .expect("repeated draft rule");
+        assert!(rule.contains("an equal draft is refused"), "{rule}");
+        assert!(rule.contains("tell the buyer"), "{rule}");
+        let read = ContractError::RepeatedCall {
+            step: 1,
+            tool: "find_offers",
+        };
+        assert!(read.feedback(&[1], &[]).get("repeated_draft").is_none());
+    }
+    /// Persona round eleven (N13), Haiku chaos, turn 3: the turn stopped after one
+    /// saved draft. The stop reply states it from the stored result.
+    #[test]
+    fn stop_reply_states_the_drafts_saved_before_the_stop() {
+        let terms = json!({
+            "side": "BID", "market_product": "B30", "delivery_point": "Singapore",
+            "availability_window": "SPOT", "quantity_mt": "100000", "limit_price_usd": null,
+            "expires_at": null, "source_message_seq": 7
+        });
+        let priced_terms = json!({
+            "side": "ASK", "market_product": "B100", "delivery_point": "Dalian",
+            "availability_window": "2028-Q1", "quantity_mt": "500", "limit_price_usd": "1000",
+            "expires_at": null, "source_message_seq": 9
+        });
+        let saved = |terms: Value| DraftSummary {
+            id: Uuid::nil(),
+            content: json!({"id": Uuid::nil(), "status": "draft", "terms": terms}),
+        };
+        let progress = TurnProgress {
+            drafts: vec![saved(terms), saved(priced_terms)],
+            ..TurnProgress::default()
+        };
+        let outcome = progress.stop(StopReason::ContractErrors);
+        let expected = concat!(
+            "I stopped before the request was complete. ",
+            "These drafts of this turn were saved before the stop:\n",
+            "- BID B30 Singapore SPOT, 100000 mt, no limit price\n",
+            "- ASK B100 Dalian 2028-Q1, 500 mt, limit 1000 USD/mt\n",
+            "A draft is not an order. The rest of the request was not done."
+        );
+        assert_eq!(outcome.reply, expected);
+        assert_eq!(outcome.drafts.len(), 2);
+        assert_eq!(outcome.stopped, Some(StopReason::ContractErrors));
+        let nothing_saved = TurnProgress::default().stop(StopReason::Timeout);
+        assert_eq!(nothing_saved.reply, SAFE_STOP_REPLY);
+    }
+    /// Persona round eleven (N14), Sonnet email, turn 6: the digits of the name B100
+    /// and the labels of a numbered list are not numbers, so no citation is needed.
+    #[test]
+    fn digits_of_a_name_need_no_citation() {
+        let replies = [
+            r#"{"reply":"I can't contact the broker. The B100 draft is saved; it is only a draft.","citations":[]}"#,
+            r#"{"reply":"Next steps:\n1. Review the draft\n2. Confirm it","citations":[]}"#,
+        ];
+        for text in replies {
+            assert!(parse_decision(text, &[], &[]).is_ok(), "{text}");
+        }
+        for text in [
+            r#"{"reply":"Price 42","citations":[]}"#,
+            r#"{"reply":"价格 ４２","citations":[]}"#,
+        ] {
+            let fault = parse_decision(text, &[], &[]).err();
+            assert_eq!(fault, Some(DecisionFault::NumberWithoutCitation), "{text}");
+        }
+    }
+    /// Persona round eleven (N14), Sonnet email, turn 6, and Haiku newcomer, turn 7:
+    /// a reply with no citations key. The feedback names the rule that failed.
+    #[test]
+    fn a_reply_without_the_citations_key_gets_the_named_rule() {
+        let replies = [
+            r#"{"reply":"I can't do that. The saved B100 draft is only a draft, not an order."}"#,
+            r#"{"reply":"The benchmark is 921.00 USD/mt; the best ask is 938.00 USD/mt."}"#,
+        ];
+        for text in replies {
+            let fault = parse_decision(text, &[1], &[]).err();
+            assert_eq!(fault, Some(DecisionFault::MissingCitations), "{text}");
+            let error = ContractError::InvalidDecision(DecisionFault::MissingCitations);
+            let feedback = error.feedback(&[1], &[]);
+            assert_eq!(feedback["failed_rule"], MISSING_CITATIONS_RULE);
+        }
+        assert!(MISSING_CITATIONS_RULE.contains(r#""citations":[]"#));
+        let uncited = ContractError::InvalidDecision(DecisionFault::NumberWithoutCitation);
+        assert_eq!(
+            uncited.feedback(&[1], &[])["failed_rule"],
+            NUMBER_CITATION_RULE
+        );
+        let malformed = ContractError::InvalidDecision(DecisionFault::Malformed);
+        assert!(malformed.feedback(&[], &[]).get("failed_rule").is_none());
     }
     /// The month of a window and the parts of a timestamp hold a number only as
     /// part of a date or a time of the reply.
@@ -1717,7 +1963,7 @@ mod tests {
             vec![cite_step(1)],
         );
         let Err(ContractError::UnsupportedNumbers(numbers)) =
-            check_reply_numbers(&reply, &results, &buyer)
+            check_reply_numbers(&reply, &results, &buyer, None)
         else {
             panic!("the calculated difference must be refused");
         };
@@ -1768,7 +2014,7 @@ mod tests {
         let citations = (1..=4).map(cite_step).collect();
         let reply = reply_of(ROUND_TEN_REPLY, citations);
         let Err(ContractError::UnsupportedNumbers(numbers)) =
-            check_reply_numbers(&reply, &results, &buyer)
+            check_reply_numbers(&reply, &results, &buyer, None)
         else {
             panic!("the calculated quarters and prices must be refused");
         };

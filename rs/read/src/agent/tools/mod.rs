@@ -635,7 +635,7 @@ pub fn catalog() -> Value {
 #[cfg(test)]
 mod tests {
     use super::account::{order_values, trade_period_values, trade_values};
-    use super::market::add_slice_differences;
+    use super::market::{add_best_real_levels, add_slice_differences};
     use super::*;
     /// A reply can state "8 products" only from a field: the length of a list is
     /// not evidence for the number check of a reply.
@@ -855,6 +855,39 @@ mod tests {
         add_slice_differences(&mut no_reference, None).unwrap();
         assert!(no_reference["reference_price_usd"].is_null());
         assert!(no_reference["reference_vs_best_ask_usd_per_mt"].is_null());
+    }
+
+    /// Persona round eleven (N15), Haiku newcomer, turn 8: in a MIXED slice the best
+    /// ask 938.00 is a demo order. The best real ask is 944.00.
+    #[test]
+    fn best_real_levels_leave_out_demo_orders() {
+        let order = |side: &str, price: &str, provenance: &str| {
+            let mut order = json!({"side": side, "price": price, "quantity": "200"});
+            order["provenance"] = json!(provenance);
+            order
+        };
+        let orders = [
+            order("ASK", "938.00", "DEMO"),
+            order("ASK", "950.00", "REAL"),
+            order("ASK", "944.00", "REAL"),
+            order("BID", "910.00", "DEMO"),
+            order("BID", "890.00", "REAL"),
+            order("BID", "905.00", "REAL"),
+        ];
+        let mut mixed = json!({
+            "best_bid_usd_per_mt": "910.00",
+            "best_ask_usd_per_mt": "938.00",
+            "demo_status": "MIXED"
+        });
+        add_best_real_levels(&mut mixed, &orders).unwrap();
+        assert_eq!(mixed["best_real_ask_usd_per_mt"], "944.00");
+        assert_eq!(mixed["best_real_bid_usd_per_mt"], "905.00");
+        let mut demo_only = json!({"demo_status": "DEMO_ONLY"});
+        let demo_orders = [orders[0].clone(), orders[3].clone()];
+        add_best_real_levels(&mut demo_only, &demo_orders).unwrap();
+        for field in ["best_real_bid_usd_per_mt", "best_real_ask_usd_per_mt"] {
+            assert!(demo_only.get(field).is_some_and(Value::is_null), "{field}");
+        }
     }
 
     /// Persona round nine (N9): after "temporarily unavailable" the model told the

@@ -718,6 +718,9 @@ mod tests {
             "For a buyer, the best ask is the price to buy now; never say that a buyer pays the best bid.",
             "Do not offer again a tool that failed in this call, \
              and do not offer a changed value of the buyer's input, such as 50 for minus 50.",
+            // Persona round eleven (N15): the new rule of the text assistant that applies to speech.
+            "Only a level of a real order is executable; \
+             say a best bid or best ask that is not a real level as demo.",
             "\"Spore\" is Singapore.",
             "B30, B100, UCOME, bio methanol, e-methanol, bio ethanol, synthetic ethanol",
         ];

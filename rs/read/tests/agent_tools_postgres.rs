@@ -816,6 +816,10 @@ async fn market_slice_gives_the_spread_and_the_differences_to_a_reference_price(
         &content["best_ask_usd_per_mt"],
     );
     assert_eq!(content["bid_ask_spread_usd_per_mt"], spread);
+    // Persona round eleven (N15): the best levels of real orders, next to the best levels.
+    for field in ["best_real_bid_usd_per_mt", "best_real_ask_usd_per_mt"] {
+        assert!(content.get(field).is_some(), "{field}");
+    }
     let reference = json!("1098.5");
     for (field, market) in [
         ("reference_vs_best_bid_usd_per_mt", "best_bid_usd_per_mt"),
