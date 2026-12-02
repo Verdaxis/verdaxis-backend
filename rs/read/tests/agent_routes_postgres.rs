@@ -761,6 +761,7 @@ impl ModelClient for TestModel {
                     },
                     cost: Some(serde_json::Number::from(0)),
                     error: None,
+                    refused_check: None,
                 }],
             })
         })

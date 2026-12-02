@@ -349,6 +349,7 @@ fn model_receipt(request: &Request, error: Option<llm::ErrorCode>) -> llm::Recei
         },
         cost: Some(serde_json::Number::from(0)),
         error,
+        refused_check: None,
     }
 }
 
