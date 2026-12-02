@@ -241,6 +241,20 @@ impl ToolError {
     const PRICE: Self = Self::invalid(
         "Use exact decimal text greater than zero and at most 100000 for limit_price_usd.",
     );
+    const QUANTITY_ABOVE_LIMIT: Self = Self::invalid(
+        "quantity_mt is above the limit: one draft holds at most 100000 metric tonnes. \
+         Ask the buyer for a quantity of at most 100000 metric tonnes.",
+    );
+    const PRICE_ABOVE_LIMIT: Self = Self::invalid(
+        "limit_price_usd is above the limit: a draft price is at most 100000 USD per metric tonne. \
+         Ask the buyer for a price of at most 100000 USD per metric tonne.",
+    );
+    /// A voyage plan that failed for a reason other than its arguments.
+    const VOYAGE_UNAVAILABLE: Self = Self {
+        code: "UNAVAILABLE",
+        message: "Voyage fuel planning could not be completed for this request. \
+                  Tell the buyer that it is not available now; do not tell the buyer to try again.",
+    };
     const EXPIRY: Self =
         Self::invalid("Use a future RFC3339 timestamp within 90 days for expires_at.");
     const SOURCE: Self =
@@ -391,7 +405,9 @@ async fn execute_inner(
     match tool {
         AgentTool::ListMarkets(_) => market::list_markets(),
         AgentTool::GetMarketSlice(args) => market::get_market_slice(context, args, now).await,
-        AgentTool::PlanVoyageFuel(args) => market::plan_voyage_fuel(context, args, now).await,
+        AgentTool::PlanVoyageFuel(args) => market::plan_voyage_fuel(context, args, now)
+            .await
+            .map_err(voyage_refusal),
         AgentTool::GetMyOrders(args) => {
             run_private(context, move |conn, scope| {
                 Box::pin(account::get_my_orders(conn, scope, args, now))
@@ -414,6 +430,15 @@ async fn execute_inner(
         AgentTool::FindOffers(args) => market::find_offers(context, args, now).await,
         AgentTool::CompareSlices(args) => market::compare_slices(context, args, now).await,
         AgentTool::GetMarketTrades(args) => tape::get_market_trades(context, args, now).await,
+    }
+}
+
+/// A voyage failure that is not about the arguments does not ask for a retry.
+fn voyage_refusal(error: ToolError) -> ToolError {
+    if error.code == ToolError::VOYAGE_UNAVAILABLE.code {
+        ToolError::VOYAGE_UNAVAILABLE
+    } else {
+        error
     }
 }
 
@@ -817,5 +842,22 @@ mod tests {
         add_slice_differences(&mut no_reference, None).unwrap();
         assert!(no_reference["reference_price_usd"].is_null());
         assert!(no_reference["reference_vs_best_ask_usd_per_mt"].is_null());
+    }
+
+    /// Persona round nine (N9): after "temporarily unavailable" the model told the
+    /// buyer to try again.
+    #[test]
+    fn voyage_failures_do_not_ask_for_a_retry() {
+        let refusal = voyage_refusal(ToolError::unavailable());
+        assert_eq!(refusal.code, "UNAVAILABLE");
+        assert!(
+            refusal
+                .message
+                .contains("do not tell the buyer to try again")
+        );
+        assert!(!refusal.message.contains("temporarily"));
+        let invalid = voyage_refusal(ToolError::validation());
+        assert_eq!(invalid.code, "INVALID_ARGUMENTS");
+        assert_eq!(invalid.message, ToolError::validation().message);
     }
 }

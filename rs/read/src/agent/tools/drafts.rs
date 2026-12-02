@@ -81,11 +81,30 @@ pub(super) fn ask_user(args: AskUserArguments) -> Result<(ToolProvenance, Value)
     ))
 }
 
-fn amount(text: &str, error: ToolError) -> Result<Decimal, ToolError> {
+/// The refusals of one draft amount: invalid text, and a value above the limit.
+/// The second states the limit, so the model can tell it to the buyer.
+#[derive(Clone, Copy)]
+struct AmountRefusals {
+    invalid: ToolError,
+    above_limit: ToolError,
+}
+const QUANTITY_REFUSALS: AmountRefusals = AmountRefusals {
+    invalid: ToolError::QUANTITY,
+    above_limit: ToolError::QUANTITY_ABOVE_LIMIT,
+};
+const PRICE_REFUSALS: AmountRefusals = AmountRefusals {
+    invalid: ToolError::PRICE,
+    above_limit: ToolError::PRICE_ABOVE_LIMIT,
+};
+
+fn amount(text: &str, refusals: AmountRefusals) -> Result<Decimal, ToolError> {
     // from_str_exact refuses values that would lose precision in NUMERIC binding.
-    let value = Decimal::from_str_exact(text).map_err(|_| error)?;
-    if value <= Decimal::ZERO || value > MAX_DRAFT_AMOUNT {
-        return Err(error);
+    let value = Decimal::from_str_exact(text).map_err(|_| refusals.invalid)?;
+    if value <= Decimal::ZERO {
+        return Err(refusals.invalid);
+    }
+    if value > MAX_DRAFT_AMOUNT {
+        return Err(refusals.above_limit);
     }
     Ok(value.normalize())
 }
@@ -115,11 +134,11 @@ impl CreateDraftArguments {
         if self.source_message_seq <= 0 {
             return Err(ToolError::SOURCE);
         }
-        let quantity = amount(&self.quantity_mt, ToolError::QUANTITY)?;
+        let quantity = amount(&self.quantity_mt, QUANTITY_REFUSALS)?;
         let price = self
             .limit_price_usd
             .as_deref()
-            .map(|text| amount(text, ToolError::PRICE))
+            .map(|text| amount(text, PRICE_REFUSALS))
             .transpose()?;
         let expires = self
             .expires_at
@@ -183,11 +202,11 @@ pub(super) async fn create_draft(
         other => other.to_string(),
     };
     let id = Uuid::new_v4();
-    let quantity = amount(&args.quantity_mt, ToolError::QUANTITY)?;
+    let quantity = amount(&args.quantity_mt, QUANTITY_REFUSALS)?;
     let price = args
         .limit_price_usd
         .as_deref()
-        .map(|text| amount(text, ToolError::PRICE))
+        .map(|text| amount(text, PRICE_REFUSALS))
         .transpose()?;
     let expiry = terms["expires_at"]
         .as_str()
