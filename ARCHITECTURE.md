@@ -173,7 +173,12 @@ Decisions are strict JSON: one typed tool call with a reason, or one reply
 with field citations to successful tool steps in the current turn (`tool_call`) or
 successful tool rows present in the history sent to the model (`message_seq`).
 Stored assistant outcomes keep the citation form and field. Summaries, omitted
-rows, user and assistant messages, and failed tool results are not evidence. Contract
+rows, user and assistant messages, and failed tool results are not evidence.
+`agent/turn/numbers.rs` checks each number of a reply: a result that the reply
+cites, or the buyer's text and blocks of this turn, must hold it; digits inside
+names such as B100 are not numbers. A repeated tool call is compared after its
+argument defaults are applied. One model output of white space only is sent
+again without contract feedback; a second one is a contract error. Contract
 feedback stays in model observations, not user replies. Questions end the turn;
 successful drafts are collected without placing orders. Limits permit at most
 six tool calls, two consecutive contract errors and a 90-second loop deadline.
