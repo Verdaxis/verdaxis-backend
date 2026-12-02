@@ -252,6 +252,9 @@ impl Fixture {
 enum ScriptStep {
     Text(String),
     Failure,
+    /// A provider response that the client refused for control text (DSML): the
+    /// client returns no content, only a receipt with the check code.
+    ControlTextRefusal,
     Sleep(Duration, String),
     Wait {
         started: Arc<tokio::sync::Notify>,
@@ -323,6 +326,16 @@ impl ModelClient for ScriptedModel {
                     return Err(Failure {
                         code: llm::ErrorCode::Transport,
                         receipts: vec![model_receipt(request, Some(llm::ErrorCode::Transport))],
+                    });
+                }
+                ScriptStep::ControlTextRefusal => {
+                    let code = llm::ErrorCode::InvalidResponse;
+                    let mut receipt = model_receipt(request, Some(code));
+                    receipt.status = Some(200);
+                    receipt.refused_check = Some(llm::ResponseCheck::ControlText);
+                    return Err(Failure {
+                        code,
+                        receipts: vec![receipt],
                     });
                 }
             };
@@ -1528,4 +1541,93 @@ async fn find_offers_with_the_default_limit_repeats_the_first_call() {
     let feedback = last_message(&model.request(2));
     assert_eq!(feedback["repeated_tool_call"], 1);
     f.assert_audit_pairs(3, 1).await;
+}
+
+/// The model receipts of the turn, in the order of their audit events.
+async fn model_receipt_outcomes(f: &Fixture) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT payload->'outcome' FROM public.agent_audit_events \
+         WHERE kind='model_request_receipt' ORDER BY id",
+    )
+    .fetch_all(&f.app)
+    .await
+    .unwrap()
+}
+
+/// Persona round ten (N11): one provider response with DSML text stopped the turn.
+/// The same request is sent again one time, as for a blank output (N6).
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn one_control_text_refusal_is_retried_with_the_same_request() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![ScriptStep::ControlTextRefusal, reply("Ready.", &[])]);
+    let outcome = run_turn(&deps(model.clone()), f.context(), "Hello.".into(), vec![])
+        .await
+        .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(outcome.reply, "Ready.");
+    assert_eq!(model.calls(), 2);
+    assert_eq!(model.request(1), model.request(0));
+    assert_eq!(feedback_count(&model.request(1)), 0);
+    let outcomes = model_receipt_outcomes(&f).await;
+    assert_eq!(outcomes[0]["ok"], false);
+    assert_eq!(outcomes[0]["error_code"], "invalid_response");
+    assert_eq!(outcomes[0]["receipts"][0]["refused_check"], "control_text");
+    assert_eq!(outcomes[1]["ok"], true);
+    f.assert_messages(1, 1).await;
+    f.assert_audit_pairs(2, 0).await;
+}
+
+/// A second refused response in a row stops the turn as before, with no content
+/// of either response in the conversation.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn a_second_control_text_refusal_stops_the_turn() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![
+        ScriptStep::ControlTextRefusal,
+        ScriptStep::ControlTextRefusal,
+    ]);
+    let outcome = run_turn(&deps(model.clone()), f.context(), "Hello.".into(), vec![])
+        .await
+        .unwrap();
+    assert_eq!(outcome.stopped, Some(StopReason::ModelFailure));
+    assert_eq!(outcome.reply, SAFE_STOP_REPLY);
+    assert_eq!(model.calls(), 2);
+    assert_eq!(model.request(1), model.request(0));
+    let outcomes = model_receipt_outcomes(&f).await;
+    for outcome in &outcomes {
+        assert_eq!(outcome["receipts"][0]["refused_check"], "control_text");
+    }
+    let stored = json!(f.messages().await).to_string();
+    assert!(!stored.contains("DSML"));
+    f.assert_messages(1, 1).await;
+    f.assert_audit_pairs(2, 0).await;
+}
+
+/// The retry is once for each streak: a usable response between two refusals
+/// gives the second refusal its own retry.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn each_streak_of_control_text_refusals_has_one_retry() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![
+        ScriptStep::ControlTextRefusal,
+        f.market_slice(),
+        ScriptStep::ControlTextRefusal,
+        reply("The slice is read.", &[(1, "bid_order_count")]),
+    ]);
+    let outcome = run_turn(
+        &deps(model.clone()),
+        f.context(),
+        "Show the market.".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(outcome.reply, "The slice is read.");
+    assert_eq!(model.calls(), 4);
+    assert_eq!(model.request(3), model.request(2));
+    f.assert_audit_pairs(4, 1).await;
 }

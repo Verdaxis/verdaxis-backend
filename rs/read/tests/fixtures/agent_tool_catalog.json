@@ -30,7 +30,7 @@
           "type": "string"
         },
         "reference_price_usd": {
-          "description": "Optional exact decimal text above zero and at most 100000: a price in USD/mt to compare with the market.",
+          "description": "Optional exact decimal text above zero and at most 100000: a price in USD/mt that the buyer gave, to compare with the market. Never a market price or a benchmark.",
           "type": [
             "string",
             "null"

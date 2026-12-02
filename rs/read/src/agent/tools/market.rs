@@ -18,7 +18,7 @@ pub struct GetMarketSliceArguments {
     pub delivery_point: String,
     /// Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.
     pub availability_window: String,
-    /// Optional exact decimal text above zero and at most 100000: a price in USD/mt to compare with the market.
+    /// Optional exact decimal text above zero and at most 100000: a price in USD/mt that the buyer gave, to compare with the market. Never a market price or a benchmark.
     pub reference_price_usd: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -90,11 +90,19 @@ pub(super) fn market_window(
     Ok(window)
 }
 
+/// The supported products and delivery points, with the count of each list. A
+/// reply can state a count only from a field of a cited result.
 pub(super) fn list_markets() -> Result<(ToolProvenance, Value), ToolError> {
-    Ok((
-        ToolProvenance::Calculated,
-        crate::mcp::prices::list_markets()?,
-    ))
+    let mut markets = crate::mcp::prices::list_markets()?;
+    let product_count = list_len(&markets["products"]);
+    let delivery_point_count = list_len(&markets["delivery_points"]);
+    markets["product_count"] = json!(product_count);
+    markets["delivery_point_count"] = json!(delivery_point_count);
+    Ok((ToolProvenance::Calculated, markets))
+}
+
+fn list_len(list: &Value) -> usize {
+    list.as_array().map_or(0, Vec::len)
 }
 
 pub(super) async fn get_market_slice(
@@ -458,7 +466,11 @@ pub(super) async fn find_offers(
     let provenance = offers_provenance(&page.offers);
     let cheapest = page.offers.first().cloned().unwrap_or(Value::Null);
     let truncated = page.offers.len() < page.match_count;
+    // The result repeats the requested product and window, so that a reply that
+    // cites it can state them.
     let content = json!({
+        "market_product": args.market_product,
+        "availability_window": search.window,
         "searched_delivery_points": search.point_names(),
         "region_alias": search.region_alias,
         "offers": page.offers,
