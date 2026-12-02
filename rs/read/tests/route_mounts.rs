@@ -157,6 +157,10 @@ fn app() -> axum::Router {
 }
 
 fn app_state(agent_enabled: bool) -> AppState {
+    app_state_with_voice(agent_enabled, false)
+}
+
+fn app_state_with_voice(agent_enabled: bool, voice_enabled: bool) -> AppState {
     let mut config = Config {
         environment: "test".into(),
         release_sha: verdaxis_read::compiled_sha().into(),
@@ -196,6 +200,7 @@ fn app_state(agent_enabled: bool) -> AppState {
     let policy =
         serde_json::from_str(include_str!("../../../deploy/rust/market-policy.json")).unwrap();
     config.phase2.agent.enabled = agent_enabled;
+    config.phase2.agent.voice_enabled = voice_enabled;
     AppState::new(config, pools, policy).unwrap()
 }
 
@@ -204,7 +209,15 @@ fn app_state(agent_enabled: bool) -> AppState {
 async fn agent_mounting_respects_startup_gates() {
     const CASE: &str = "VERDAXIS_AGENT_MOUNT_CASE";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["disabled", "missing", "rejected", "ready"] {
+        for case in [
+            "disabled",
+            "missing",
+            "rejected",
+            "ready",
+            "voice_missing",
+            "voice_rejected",
+            "voice_ready",
+        ] {
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -214,7 +227,19 @@ async fn agent_mounting_respects_startup_gates() {
                 ])
                 .env(CASE, case);
             command.env_remove("MISTRAL_API_KEY");
+            command.env_remove("GEMINI_API_KEY");
             match case {
+                "voice_missing" => {
+                    command.env("MISTRAL_API_KEY", "mount-fixture-mistral");
+                }
+                "voice_rejected" => {
+                    command.env("MISTRAL_API_KEY", "mount-fixture-mistral");
+                    command.env("GEMINI_API_KEY", "not-ascii-\u{e9}");
+                }
+                "voice_ready" => {
+                    command.env("MISTRAL_API_KEY", "mount-fixture-mistral");
+                    command.env("GEMINI_API_KEY", "mount-fixture-gemini");
+                }
                 "disabled" | "ready" => {
                     command.env(
                         "MISTRAL_API_KEY",
@@ -239,12 +264,32 @@ async fn agent_mounting_respects_startup_gates() {
         }
         return;
     };
-    let state = app_state(case != "disabled");
+    let voice_case = case.starts_with("voice_");
+    let agent_ready = case == "ready" || voice_case;
+    let voice_ready = case == "voice_ready";
+    let state = app_state_with_voice(case != "disabled", voice_case);
+    assert_eq!(verdaxis_read::runtime::agent::mounts(&state), agent_ready);
     assert_eq!(
-        verdaxis_read::runtime::agent::mounts(&state),
-        case == "ready"
+        verdaxis_read::runtime::agent::voice_mounts(&state),
+        voice_ready
     );
     let app = verdaxis_read::router(state);
+    let voice = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/agent/voice/transcription-tokens")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        voice.status().as_u16(),
+        if voice_ready { 401 } else { 404 },
+        "voice route: {case}"
+    );
     for (method, path) in [
         ("GET", "/api/agent/conversations".to_owned()),
         ("GET", format!("/api/agent/drafts/{ID}")),
@@ -272,7 +317,7 @@ async fn agent_mounting_respects_startup_gates() {
             .unwrap();
         assert_eq!(
             response.status().as_u16(),
-            if case == "ready" { 401 } else { 404 },
+            if agent_ready { 401 } else { 404 },
             "{method} {path}: {case}"
         );
     }

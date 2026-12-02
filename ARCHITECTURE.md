@@ -67,6 +67,7 @@ Administrator routes use the existing administrator authorization and the shared
 | POST | `/api/agent/conversations` | BUYER; creates an open conversation |
 | GET | `/api/agent/conversations/{id}` | BUYER; own history and drafts |
 | POST | `/api/agent/conversations/{id}/messages` | BUYER; own conversation turn |
+| POST | `/api/agent/voice/transcription-tokens` | BUYER; one short-life dictation token; mounted only while voice is on |
 | GET | `/api/auth/admin/agent/audit` | ADMIN; filtered stored evidence |
 | GET | `/api/auth/admin/agent/audit/verify` | ADMIN; audit-chain report |
 | GET, PUT | `/api/auth/admin/agent/controls` | ADMIN; list or upsert pause controls |
@@ -78,6 +79,8 @@ Administrator routes use the existing administrator authorization and the shared
 | `AGENT_RATE_LIMIT_MESSAGES` | 20 | 1–10000 |
 | `AGENT_RATE_LIMIT_WINDOW_SECONDS` | 600 | 1–86400 |
 | `AGENT_DAILY_TOKEN_BUDGET` | 200000 | 1–1000000000 |
+| `AGENT_VOICE_ENABLED` | false | Deployed boolean spellings |
+| `GEMINI_API_KEY` | absent | Serve receives it only while `AGENT_VOICE_ENABLED` is true |
 
 The settings are optional serve rows projected by `ops prepare-runtime`; runtime
 parsing applies the same bounds. Global, organization and user pause controls
@@ -86,6 +89,31 @@ user messages across the user's conversations and sums model-receipt token usage
 for the UTC day. Limits survive process restarts and multiple instances. Rate and
 budget refusals return 429; busy turns return 503 with `Retry-After: 5`. Provider
 and database details never appear in user responses.
+
+## Agent voice tokens
+
+`agent/voice.rs` makes short-life Gemini Live tokens. The browser opens the Live
+session directly at the `BidiGenerateContentConstrained` endpoint with
+`?access_token=<token>`; the Gemini key never leaves the backend. The voice
+route is mounted only when `AGENT_ENABLED` and `AGENT_VOICE_ENABLED` are true and
+startup accepts `GEMINI_API_KEY`; the `use_agent_voice` ability then follows
+`use_agent`, and otherwise reports `AGENT_VOICE_DISABLED`.
+
+Each token request sends the locked setup (`models/gemini-3.5-transcribe-live`
+with input transcription), one use, a 60-second start window and a 10-minute
+life. A token without the locked setup would be a general Live key, so no caller
+can request one. Google returns only the token name, so `expires_at` is the
+expiry that the backend sent. The response is
+`{"token","model","expires_at","endpoint"}`. Each user can make 20 token
+requests in 10 minutes. A short READ WRITE transaction takes a per-user advisory
+lock, counts the user's `voice_token_requested` audit events and appends one;
+the next request gets 429 `AGENT_RATE_LIMITED` with `Retry-After: 600`. The
+Google call then runs with no transaction, connection or lock held, and a second
+short transaction appends `voice_token_issued`. The audit payloads hold the
+purpose and the model, never the token; a failed token call keeps its
+`voice_token_requested` event (it counts against the limit), logs only its error
+code and returns 503 `AGENT_VOICE_UNAVAILABLE`. Tests use a fake issuer or a
+loopback stub and never call Google.
 
 Unreleased migration 3 includes partial message-window and user/organization
 audit-time indexes. The catalog fingerprint includes their definitions; the
@@ -260,10 +288,14 @@ requires seven pool-budget, prompt, history and strict-decision cases.
 production session options, including draft persistence, contract feedback,
 stops, evidence-write failures, stored history summaries, concurrent-turn
 serialization and bounded busy admission without writes or model dispatch.
-`run_agent_routes.sh` requires thirteen HTTP cases with an injected scripted
-model and production session options. It covers buyer and administrator access,
-conversation isolation, all pause scopes and resume, durable limits, busy
-responses, safe history, strict body validation and transactional control evidence.
+`run_agent_routes.sh` requires thirty-seven HTTP cases with an injected scripted
+model, a fake voice token issuer and production session options. It covers buyer
+and administrator access, conversation isolation, all pause scopes and resume,
+durable limits, busy responses, safe history, strict body validation,
+transactional control evidence, draft confirm, and the voice token lock, rate
+limit and audit. `run_agent_llm.sh` requires sixteen library transport cases, one
+runtime case and ten `serve_env_` projection cases. `run_abilities.sh` requires
+nine ability cases.
 `tests/tooling/` and
 `tests/monitor/` cover retained host tools. Disposable test resources and temporary
 logs are not committed.
