@@ -19,6 +19,7 @@ use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
     confirm,
     draft_lock::{self, DraftAction},
+    draft_user_limit,
     tools::ToolContext,
     turn::{self, AdmissionLimits, ModelClient, TurnDeps, TurnError, TurnLimits, UntrustedBlock},
 };
@@ -463,6 +464,11 @@ async fn discard_draft(
     let (actor, _) = match read_owned_draft(&state, access, DISCARD, id).await {
         Ok(owned) => owned,
         Err(refused) => return refused,
+    };
+    // Given back when the discard ends.
+    let _user_place = match draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id) {
+        Ok(place) => place,
+        Err(refused) => return api_response(refused),
     };
     response(
         discard_locked(&state.app, &actor, id)

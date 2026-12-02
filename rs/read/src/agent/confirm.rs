@@ -6,6 +6,9 @@
 //!    lock, with the ownership filter. A draft of another user gives 404 here.
 //!    For a draft that may get a new order, the demo-market check follows; it
 //!    takes its own read admission permit.
+//!    Then one place of the user's confirms and discards in flight
+//!    (`draft_user_limit`); a user at the limit gets 429 at once. The place
+//!    ends when the confirm's work ends, in the spawned task too.
 //! 2. One draft slot, two read admission permits and two read pool
 //!    connections (`draft_lock::reserve`): one permit and one connection for
 //!    the locked transaction, and one of each for the order command. If they
@@ -40,6 +43,7 @@ use uuid::Uuid;
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
     draft_lock::{self, DraftAction, OrderReservation},
+    draft_user_limit::{self, DraftActionPlace},
     routes::{
         CONFIRM, RouteState, api_response, ensure_available, owned_draft, read_owned_draft, refusal,
     },
@@ -84,6 +88,8 @@ pub async fn confirm_draft(
 ) -> Result<Value, Response> {
     let order_access = copy_access(&access);
     let (actor, unlocked) = read_owned_draft(state, access, CONFIRM, draft_id).await?;
+    let user_place = draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id)
+        .map_err(api_response)?;
     let demo_checked = may_get_new_order(&unlocked);
     if demo_checked {
         refuse_demo_market(&state.app, &unlocked, now)
@@ -98,6 +104,7 @@ pub async fn confirm_draft(
         audit,
         now,
         demo_checked,
+        user_place,
     };
     // A task of its own: if the client goes away, the confirm still marks
     // the draft after its order is placed.
@@ -125,6 +132,9 @@ struct LockedConfirm {
     now: DateTime<Utc>,
     /// True when step 1 ran the demo-market check.
     demo_checked: bool,
+    /// The user's place among the confirms and discards in flight. It is
+    /// given back when `run` ends.
+    user_place: DraftActionPlace,
 }
 
 impl LockedConfirm {
@@ -137,6 +147,7 @@ impl LockedConfirm {
             audit,
             now,
             demo_checked,
+            user_place: _user_place,
         } = self;
         let mut reservation = draft_lock::reserve(&app, DraftAction::Confirm).await?;
         let order_reservation = reservation.take_order().ok_or_else(ApiError::internal)?;
