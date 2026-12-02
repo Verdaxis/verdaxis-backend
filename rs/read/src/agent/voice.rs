@@ -685,6 +685,13 @@ mod tests {
             "Answer in one or two short sentences.",
             "Say which places and which period a result covers.",
             "After a draft, say: \"Check the card and click Confirm.\"",
+            // Persona round nine: the rules of the text assistant that apply to speech.
+            "Say a difference between prices only from a tool field, \
+             such as reference_vs_best_ask_usd_per_mt of get_market_slice with reference_price_usd.",
+            "A turn can save at most 6 drafts; if a request needs more, save none, \
+             and say how many drafts it needs and that limit.",
+            "When the buyer asks which prices are real or executable, \
+             name each result of this call with its provenance.",
             "\"Spore\" is Singapore.",
             "B30, B100, UCOME, bio methanol, e-methanol, bio ethanol, synthetic ethanol",
         ];
