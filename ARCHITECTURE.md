@@ -135,20 +135,26 @@ per-user token limit, and the `voice_token_issued` event of a call (conversation
 `voice-tool-calls` takes `{session_id, call_id, tool, arguments}` and runs the
 call through `tools::execute_for`: the argument types, validation, owner and
 conversation checks and audit pair of a text tool call, with `model`,
-`session_id` and `call_id` added to the intent envelope. Arguments that are not
-an object of exactly the tool's fields, and tools outside the catalog, get
-`ok: false` without execution. The first call of a turn stores a placeholder
+`session_id` and `call_id` added to the intent envelope. Arguments longer than
+8,192 bytes as JSON get 422 `INVALID_AGENT_REQUEST` before anything is stored.
+Arguments that are not an object of exactly the tool's fields, and tools outside
+the catalog, get `ok: false` without execution. The first call of a turn stores a placeholder
 user row ("(voice request)"), whose seq is the `source_message_seq` of the
 turn's drafts; each call stores a tool row with the call and its result. A
 repeated `call_id`, or an identical successful call in the same turn, returns
 the stored result. Six calls in a turn or 60 in a session give 429
 `AGENT_VOICE_TOOL_LIMIT`. `voice-turns` stores the heard text in a user row that
-replaces the placeholder, sets the turn drafts' `source_text` to it, and stores
+replaces the placeholder, sets the `source_text` of the turn drafts that are
+still in the `draft` status to it, and stores
 the said text in an assistant row of the text outcome's shape; both rows have
 `mode: "call"`. The history route returns `mode` for each message and hides a
 replaced placeholder, the text turn reads the call rows as history, and the
 text message limit counts typed user rows only. Calls and turns of one session
 run under a session advisory lock on a dedicated connection and a turn slot.
+Before they wait for these, each takes one of its user's two places for voice
+requests in flight (`agent_voice_requests`); a third request of the user gets
+429 `AGENT_VOICE_TOO_MANY_REQUESTS` at once, so one buyer cannot fill the turn
+slots that text turns share.
 No route or tool confirms, places, amends or withdraws an order.
 
 Unreleased migration 3 includes partial message-window and user/organization

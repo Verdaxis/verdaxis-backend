@@ -17,6 +17,10 @@
 //!   history routes and the text turn hide a replaced placeholder.
 //!
 //! The calls and turns of one session run one at a time under a session lock.
+//! Before a request waits for that lock and for a turn slot, it takes one of
+//! its user's two places for voice requests in flight; a third request of the
+//! user gets 429 `AGENT_VOICE_TOO_MANY_REQUESTS` at once and holds nothing.
+//! So one buyer cannot fill the turn slots that text turns share.
 use axum::{http::StatusCode, response::Response};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
@@ -28,6 +32,7 @@ use tokio::{sync::OwnedSemaphorePermit, time::timeout};
 use uuid::Uuid;
 
 use super::{
+    draft_user_limit::DraftActionPlace,
     routes::{
         RouteState, api_response, authenticated_as, ensure_available, invalid, open_conversation,
         refusal, turn_error,
@@ -51,12 +56,18 @@ const PLACEHOLDER_TEXT: &str = "(voice request)";
 const MAX_CALL_ID_BYTES: usize = 128;
 const MAX_TOOL_NAME_CHARS: usize = 64;
 const MAX_TRANSCRIPT_CHARS: usize = 4_000;
+/// The serialized arguments of one call. The text model's whole output is
+/// at most 2,048 tokens; this is about the same size, and far more than the
+/// longest valid arguments (an `ask_user` question and its options).
+const MAX_ARGUMENTS_BYTES: usize = 8_192;
 /// The last turn of a call can arrive shortly after the token expires.
 const TURN_GRACE: TimeDelta = TimeDelta::minutes(2);
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const UNLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// A valid value for the shape check; the backend then sets the real one.
 const SOURCE_SET_BY_BACKEND: i32 = 1;
+/// The seconds after which a client refused for too many requests can try again.
+const RETRY_AFTER_SECONDS: u32 = 1;
 
 /// `POST .../voice-tool-calls`: one function call of the voice model.
 #[derive(Deserialize)]
@@ -92,7 +103,8 @@ impl SessionRequest for ToolCallBody {
     fn validate(&self) -> Result<(), ApiError> {
         let tool_chars = self.tool.chars().count();
         let valid_tool = (1..=MAX_TOOL_NAME_CHARS).contains(&tool_chars);
-        if valid_call_id(&self.call_id) && valid_tool {
+        let arguments_fit = arguments_fit(&self.arguments);
+        if valid_call_id(&self.call_id) && valid_tool && arguments_fit {
             Ok(())
         } else {
             Err(invalid())
@@ -122,6 +134,13 @@ impl SessionRequest for TurnBody {
 fn valid_call_id(id: &str) -> bool {
     let fits = (1..=MAX_CALL_ID_BYTES).contains(&id.len());
     fits && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The arguments are stored in the audit intent and in the tool row, so a
+/// call with longer arguments is refused before it runs.
+fn arguments_fit(arguments: &Value) -> bool {
+    let serialized_bytes = arguments.to_string().len();
+    serialized_bytes <= MAX_ARGUMENTS_BYTES
 }
 
 fn valid_transcript(text: &str) -> bool {
@@ -184,6 +203,7 @@ pub(super) async fn run_tool_call(
     let Some(tool) = parse_call(&body.tool, body.arguments) else {
         return Ok(refused_call());
     };
+    let _user_place = take_voice_place(state, &actor).map_err(api_response)?;
     let session = CallSession::new(state, &actor, conversation_id, body.session_id);
     let mut lock = SessionLock::acquire(state, body.session_id)
         .await
@@ -209,6 +229,7 @@ pub(super) async fn record_turn(
         TURN_GRACE,
     )
     .await?;
+    let _user_place = take_voice_place(state, &actor).map_err(api_response)?;
     let session = CallSession::new(state, &actor, conversation_id, body.session_id);
     let mut lock = SessionLock::acquire(state, body.session_id)
         .await
@@ -216,6 +237,27 @@ pub(super) async fn record_turn(
     let result = store_turn(lock.connection(), &session, &body).await;
     lock.release().await.map_err(api_response)?;
     result.map_err(api_response)
+}
+
+/// One place of the user's voice requests in flight, or 429 at once. The
+/// place is given back when the request ends.
+fn take_voice_place(
+    state: &RouteState,
+    actor: &CurrentActor,
+) -> Result<DraftActionPlace, ApiError> {
+    state
+        .app
+        .agent_voice_requests
+        .try_take(actor.id)
+        .ok_or_else(too_many_voice_requests)
+}
+
+fn too_many_voice_requests() -> ApiError {
+    let message = "You have too many voice requests running. Try again.";
+    let code = "AGENT_VOICE_TOO_MANY_REQUESTS";
+    let mut error = refusal(StatusCode::TOO_MANY_REQUESTS, code, message);
+    error.retry_after = Some(RETRY_AFTER_SECONDS);
+    error
 }
 
 /// Check the account, the conversation, the pause, the body and the session
@@ -593,6 +635,8 @@ impl TurnRows {
 
 /// The user row, the drafts' source text and the assistant row in one
 /// READ WRITE transaction under the conversation lock of the text turn.
+/// Only a draft in the `draft` status takes the heard text: the source of a
+/// confirmed or discarded draft stays as it was.
 async fn write_turn(
     conn: &mut PgConnection,
     context: &ToolContext,
@@ -605,8 +649,8 @@ async fn write_turn(
     let user_seq = turn::insert_message(&mut tx, context, "user", rows.user).await?;
     if !rows.draft_ids.is_empty() {
         sqlx::query(
-            "UPDATE public.order_drafts SET source_text=$1 \
-            WHERE conversation_id=$2 AND user_id=$3 AND id=ANY($4)",
+            "UPDATE public.order_drafts SET source_text=$1,updated_at=now() \
+            WHERE conversation_id=$2 AND user_id=$3 AND id=ANY($4) AND status='draft'",
         )
         .bind(&rows.source_text)
         .bind(context.conversation_id)
