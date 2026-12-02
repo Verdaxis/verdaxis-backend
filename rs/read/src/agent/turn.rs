@@ -1481,12 +1481,14 @@ mod tests {
     /// reply cannot hide an invented number in the shape of a label.
     #[test]
     fn numbers_in_the_shape_of_a_label_outside_a_numbered_list_are_checked() {
-        let cases: [(&str, &[&str]); 7] = [
+        let cases: [(&str, &[&str]); 9] = [
             ("Volume needed:\n15.", &["15"]),
             ("Spread in USD/mt:\n33.", &["33"]),
             ("48) B30 Singapore SPOT", &["48"]),
             ("1) B30 Singapore SPOT", &["1"]),
+            ("1) B30\n1) Houston", &["1"]),
             ("1) B30\n2) B100\n4) Houston", &["1", "2", "4"]),
+            ("1) B30\n2) B100\n1) Houston\n3) Busan", &["1", "2", "3"]),
             ("2) B30\n3) B100", &["2", "3"]),
             ("1) B30\n2)\nB100", &["1", "2"]),
         ];
@@ -1609,6 +1611,86 @@ mod tests {
             history: Vec::new(),
         };
         assert!(check_reply_numbers(&counts, &results_without_counts, &[]).is_err());
+    }
+    /// A reply with two numbered lists, or with a nested list, starts its labels
+    /// again at 1. These labels are not numbers either.
+    #[test]
+    fn labels_of_lists_that_start_again_at_one_are_not_numbers() {
+        let two_lists = concat!(
+            "Offers:\n1. Rotterdam\n2. Antwerp\n",
+            "Next steps:\n1. Review the draft\n2. Confirm it"
+        );
+        let nested = "1. Rotterdam\n   1. Review the draft\n2. Antwerp";
+        let nested_twice = "1. Rotterdam\n   1. Review\n   2. Confirm\n2. Antwerp\n   1. Review";
+        for text in [two_lists, nested, nested_twice] {
+            assert_eq!(
+                unsupported_without_evidence(text),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+    }
+    /// A find_offers result of one or more Rotterdam February B30 asks, with the
+    /// cheapest at 748 USD/mt.
+    fn february_offers(offer_count: usize) -> Value {
+        let offer =
+            json!({"delivery_point": "Rotterdam", "price_usd_per_mt": "748", "quantity_mt": "500"});
+        json!({
+            "market_product": "B30", "availability_window": "2027-02",
+            "searched_delivery_points": ["Rotterdam"], "region_alias": "ARA",
+            "offers": vec![offer.clone(); offer_count], "cheapest": offer,
+            "offer_count": offer_count, "truncated": false
+        })
+    }
+    /// The numbers of a reply that cites `result`, for the buyer text `buyer`.
+    fn unsupported_for(result: Value, buyer: &str, text: &str) -> Vec<String> {
+        let results = CitableResults {
+            current: vec![(1, result)],
+            history: Vec::new(),
+        };
+        let reply = reply_of(text, vec![cite_step(1)]);
+        match check_reply_numbers(&reply, &results, &[buyer.to_owned()]) {
+            Ok(()) => Vec::new(),
+            Err(ContractError::UnsupportedNumbers(numbers)) => numbers,
+            Err(_) => panic!("only the number check can refuse: {text}"),
+        }
+    }
+    /// A count field holds a number only for the thing that it counts: offer_count 1
+    /// is not evidence of a difference of 1 USD/mt.
+    #[test]
+    fn count_field_is_not_evidence_of_a_difference() {
+        let buyer = "My cap is 749 USD/mt for B30 in ARA in February.";
+        let difference =
+            "The cheapest offer, 748 USD/mt at Rotterdam, is 1 USD/mt under your cap of 749.";
+        assert_eq!(
+            unsupported_for(february_offers(1), buyer, difference),
+            ["1"]
+        );
+        let below = "The cheapest offer is 748 USD/mt, 1 below your cap of 749. Offers are thin.";
+        assert_eq!(unsupported_for(february_offers(1), buyer, below), ["1"]);
+        let count = "There is 1 offer for 2027-02 at Rotterdam: 748 USD/mt.";
+        assert!(unsupported_for(february_offers(1), buyer, count).is_empty());
+        let matching = "I found 2 matching offers; the cheapest is 748 USD/mt.";
+        assert!(unsupported_for(february_offers(2), buyer, matching).is_empty());
+    }
+    /// The month of a window and the parts of a timestamp hold a number only as
+    /// part of a date or a time of the reply.
+    #[test]
+    fn parts_of_a_date_are_not_evidence_of_a_difference() {
+        let buyer = "My cap is 750 USD/mt for B30 in ARA in February.";
+        let difference = "The cheapest offer, 748 USD/mt, is 2 USD/mt under your cap of 750.";
+        assert_eq!(
+            unsupported_for(february_offers(3), buyer, difference),
+            ["2"]
+        );
+        let window = "The cheapest 2027-02 offer is 748 USD/mt, in February 2027.";
+        assert!(unsupported_for(february_offers(3), buyer, window).is_empty());
+        let slice =
+            json!({"best_ask_usd_per_mt": "1102.50", "observed_at": "2026-12-02T09:58:14Z"});
+        let minute = "Best ask 1,102.50 USD/mt; 14 below the bid.";
+        assert_eq!(unsupported_for(slice.clone(), "", minute), ["14"]);
+        let time = "Best ask 1,102.50 USD/mt as of 09:58 on 2026-12-02.";
+        assert!(unsupported_for(slice, "", time).is_empty());
     }
     /// A difference that the model calculated is refused, also when it equals the
     /// length of a list of the cited result (here the one searched delivery point).
