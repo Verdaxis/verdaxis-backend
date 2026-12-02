@@ -567,3 +567,29 @@ fn catalog_names_the_volume_and_the_spread_of_one_place() {
         assert!(compare.contains(phrase), "compare_slices: {phrase}");
     }
 }
+
+/// Persona round nine (N9): the question card for 250000 mt did not state the limit.
+/// The refusal of a draft amount above the limit states it.
+#[test]
+fn draft_amounts_above_the_limit_state_the_limit() {
+    for (field, expected) in [
+        (
+            "quantity_mt",
+            "quantity_mt is above the limit: one draft holds at most 100000 metric tonnes. \
+             Ask the buyer for a quantity of at most 100000 metric tonnes.",
+        ),
+        (
+            "limit_price_usd",
+            "limit_price_usd is above the limit: a draft price is at most 100000 USD per metric tonne. \
+             Ask the buyer for a price of at most 100000 USD per metric tonne.",
+        ),
+    ] {
+        let mut args = draft();
+        args[field] = json!("250000");
+        let err = tool("create_draft", args)
+            .validate(&policy(), now())
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENTS");
+        assert_eq!(err.message, expected, "{field}");
+    }
+}
