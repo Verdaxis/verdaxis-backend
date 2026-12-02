@@ -39,7 +39,22 @@ History exposes user text and safe assistant outcome fields, not tool observatio
 or contract feedback. The model cannot place orders. Only the buyer's confirm
 request turns an open bid draft into an order, through the present order command
 with the idempotency key `agent-draft-<draft id>`; a repeated confirm returns the
-same order.
+same order. A confirm and a discard of one draft are ordered by the draft row
+lock (`agent/draft_lock.rs`). Each first authenticates and reads the draft
+without a lock, so a foreign draft gives 404 before any lock. Then it takes one
+of its user's two places for confirms and discards in flight
+(`agent/draft_user_limit.rs`; a third request of the user gets 429
+`DRAFT_TOO_MANY_REQUESTS` at once, so one user cannot fill the slot queue).
+The place ends when the request's work ends. Then it takes one
+draft slot, its read admission permits and its read pool connections (two of
+each for a confirm, one for a discard; 503 `DRAFT_ACTIONS_BUSY` after 500 ms),
+because agent turns and other pool users hold connections without a permit. It
+locks the row with a 3 s lock timeout (503 `DRAFT_BUSY`). The confirm runs the
+order command with its reserved permit and, for the first attempt, its reserved
+connection while it holds the row lock, then marks the draft and appends
+`draft_confirmed` in the same transaction. A discard of an open draft whose
+order exists gets 409 `DRAFT_HAS_ORDER`; the next confirm marks it. There are
+fewer slots than half of the read admission permits (2 of the default 16).
 Administrator routes use the existing administrator authorization and the shared
 `/api/admin/` quota layer.
 

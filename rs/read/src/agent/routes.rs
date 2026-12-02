@@ -18,7 +18,8 @@ use uuid::Uuid;
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
     confirm,
-    draft_lock::with_draft_lock,
+    draft_lock::{self, DraftAction},
+    draft_user_limit,
     tools::ToolContext,
     turn::{
         self, AdmissionLimits, ModelClient, NOT_REPLACED, TurnDeps, TurnError, TurnLimits,
@@ -370,25 +371,35 @@ const DRAFT_ORDER_ID: &str = "(SELECT o.id FROM public.orderbook_orders o \
     AND o.organization_id=$3 AND o.owner_user_id=d.user_id \
     AND o.created_by_actor_user_id=d.user_id)";
 
+/// The owner filter of the draft queries: `$1` is the draft, `$2` the user
+/// and `$3` the user's organization.
+const OWNED_DRAFT: &str = "FROM public.order_drafts d \
+    JOIN public.agent_conversations c ON c.id=d.conversation_id \
+    WHERE d.id=$1 AND d.user_id=$2 AND c.user_id=$2 AND c.organization_id IS NOT DISTINCT FROM $3";
+
 /// The draft's `order_id` is the order that the confirm route placed with the
 /// draft's idempotency key, or null. The draft's user owns and created the order.
+///
+/// With `lock`, the draft row is locked first, in a statement of its own. A
+/// statement that waited for a row lock sees the new row, but its other
+/// tables (the order) as they were when it started. The read that follows is
+/// a new statement, so it also sees the order that the lock holder committed.
 pub(super) async fn owned_draft(
     conn: &mut PgConnection,
     actor: &CurrentActor,
     id: Uuid,
     lock: bool,
 ) -> Result<Value, ApiError> {
-    let lock_clause = if lock { "FOR UPDATE OF d" } else { "" };
+    if lock {
+        lock_owned_draft(conn, actor, id).await?;
+    }
     let sql = format!(
         "SELECT jsonb_build_object('id',d.id,'conversation_id',d.conversation_id,'side',d.side,\
         'market_product',d.market_product,'delivery_point',d.delivery_point,\
         'availability_window',d.availability_window,'quantity_mt',d.quantity_mt::text,\
         'limit_price_usd',d.limit_price_usd::text,'expires_at',d.expires_at,'status',{DRAFT_STATUS},\
         'terms_digest',d.terms_digest,'source_text',d.source_text,'created_at',d.created_at,\
-        'updated_at',d.updated_at,'order_id',{DRAFT_ORDER_ID})
-        FROM public.order_drafts d JOIN public.agent_conversations c ON c.id=d.conversation_id
-        WHERE d.id=$1 AND d.user_id=$2 AND c.user_id=$2 \
-        AND c.organization_id IS NOT DISTINCT FROM $3 {lock_clause}"
+        'updated_at',d.updated_at,'order_id',{DRAFT_ORDER_ID}) {OWNED_DRAFT}"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
@@ -397,13 +408,59 @@ pub(super) async fn owned_draft(
         .fetch_optional(conn)
         .await
         .map_err(|_| ApiError::database())?
-        .ok_or_else(|| {
-            refusal(
-                StatusCode::NOT_FOUND,
-                "DRAFT_NOT_FOUND",
-                "The draft was not found.",
-            )
+        .ok_or_else(draft_not_found)
+}
+
+/// Lock the row of the user's draft. A lock timeout gives `DRAFT_BUSY`.
+async fn lock_owned_draft(
+    conn: &mut PgConnection,
+    actor: &CurrentActor,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let sql = format!("SELECT d.id {OWNED_DRAFT} FOR UPDATE OF d");
+    let locked: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(actor.id)
+        .bind(actor.organization_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(draft_query_error)?;
+    locked.map(|_| ()).ok_or_else(draft_not_found)
+}
+
+fn draft_not_found() -> ApiError {
+    refusal(
+        StatusCode::NOT_FOUND,
+        "DRAFT_NOT_FOUND",
+        "The draft was not found.",
+    )
+}
+
+/// Only the locking draft query waits for a lock.
+fn draft_query_error(error: sqlx::Error) -> ApiError {
+    if draft_lock::is_lock_timeout(&error) {
+        return draft_lock::draft_busy();
+    }
+    ApiError::database()
+}
+
+/// Authenticate the buyer and read the draft without a lock. A draft of
+/// another user gives 404 here, before the request takes a slot or a lock.
+/// The transaction ends before the caller takes the draft row lock.
+pub(super) async fn read_owned_draft(
+    state: &RouteState,
+    access: VerifiedAccess,
+    path: &str,
+    id: Uuid,
+) -> Result<(CurrentActor, Value), Response> {
+    authenticated_as(state, access, "POST", path, false, move |tx| {
+        Box::pin(async move {
+            let actor = tx.actor().clone();
+            let draft = owned_draft(tx.connection(), &actor, id, false).await?;
+            Ok((actor, draft))
         })
+    })
+    .await
 }
 
 async fn read_draft(
@@ -423,8 +480,8 @@ async fn read_draft(
     )
 }
 
-/// The draft lock makes a discard wait until a running confirm of the same
-/// draft is complete, so the discard then sees the draft `confirmed`.
+/// The discard waits for the draft row lock, so it waits for a running
+/// confirm of the same draft and then sees the draft `confirmed`.
 async fn discard_draft(
     State(state): State<RouteState>,
     Path(id): Path<Uuid>,
@@ -434,35 +491,79 @@ async fn discard_draft(
         Ok(access) => access,
         Err(refused) => return *refused,
     };
-    let app = state.app.clone();
-    let work = async move { discard_locked(&state, access, id).await };
-    response(with_draft_lock(app, id, work).await)
+    let (actor, _) = match read_owned_draft(&state, access, DISCARD, id).await {
+        Ok(owned) => owned,
+        Err(refused) => return refused,
+    };
+    // Given back when the discard ends.
+    let _user_place = match draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id) {
+        Ok(place) => place,
+        Err(refused) => return api_response(refused),
+    };
+    response(
+        discard_locked(&state.app, &actor, id)
+            .await
+            .map_err(api_response),
+    )
 }
 
-async fn discard_locked(
-    state: &RouteState,
-    access: VerifiedAccess,
-    id: Uuid,
-) -> Result<Value, Response> {
-    authenticated_as(state,access,"POST",DISCARD,false,move |tx| Box::pin(async move {
-        let actor = tx.actor().clone();
-        ensure_available(tx.connection(), &actor).await?;
-        // The authenticated outer transaction is READ WRITE. Keep the row lock,
-        // status transition and audit append together until it commits.
-        let mut write = tx.connection().begin().await.map_err(|_| ApiError::database())?;
-        let draft = owned_draft(&mut write, &actor, id, true).await?;
-        match draft["status"].as_str() {
-            Some("rejected") => { write.commit().await.map_err(|_| ApiError::database())?; return Ok(draft); }
-            Some("draft") => (),
-            _ => return Err(refusal(StatusCode::CONFLICT,"DRAFT_NOT_OPEN","The draft is not open.")),
+/// Mark the draft `rejected` and append one audit event, under the row lock.
+///
+/// An open draft with an order under its key is refused: a confirm placed the
+/// order and stopped before it marked the draft. The order is live, so the
+/// draft must not read as discarded. The next confirm marks it `confirmed`.
+async fn discard_locked(app: &AppState, actor: &CurrentActor, id: Uuid) -> Result<Value, ApiError> {
+    let reservation = draft_lock::reserve(app, DraftAction::Discard).await?;
+    let mut locked = draft_lock::begin(reservation).await?;
+    ensure_available(&mut locked.tx, actor).await?;
+    let draft = owned_draft(&mut locked.tx, actor, id, true).await?;
+    match draft["status"].as_str() {
+        Some("rejected") => {
+            locked.commit().await?;
+            return Ok(draft);
         }
-        let conversation_id = serde_json::from_value(draft["conversation_id"].clone()).map_err(|_| ApiError::database())?;
-        sqlx::query("UPDATE public.order_drafts SET status='rejected',updated_at=now() WHERE id=$1 AND status='draft'").bind(id).execute(&mut *write).await.map_err(|_| ApiError::database())?;
-        audit::append_in(&mut write, AuditEvent {kind:AuditKind::DraftDiscarded, actor:AuditActor {user_id:Some(actor.id),organization_id:actor.organization_id,conversation_id:Some(conversation_id)},payload:json!({"draft_id":id,"terms_digest":draft["terms_digest"]})}).await.map_err(|_| refusal(StatusCode::SERVICE_UNAVAILABLE,"AGENT_AUDIT_UNAVAILABLE","The assistant evidence could not be saved."))?;
-        let result = owned_draft(&mut write, &actor, id, false).await?;
-        write.commit().await.map_err(|_| ApiError::database())?;
-        Ok(result)
-    })).await
+        Some("draft") => (),
+        _ => {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "DRAFT_NOT_OPEN",
+                "The draft is not open.",
+            ));
+        }
+    }
+    if draft["order_id"].is_string() {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "DRAFT_HAS_ORDER",
+            "An order was placed for this draft. Confirm the draft to record it.",
+        ));
+    }
+    let conversation_id = serde_json::from_value(draft["conversation_id"].clone())
+        .map_err(|_| ApiError::database())?;
+    sqlx::query("UPDATE public.order_drafts SET status='rejected',updated_at=now() WHERE id=$1 AND status='draft'")
+        .bind(id)
+        .execute(&mut *locked.tx)
+        .await
+        .map_err(|_| ApiError::database())?;
+    let event = AuditEvent {
+        kind: AuditKind::DraftDiscarded,
+        actor: AuditActor {
+            user_id: Some(actor.id),
+            organization_id: actor.organization_id,
+            conversation_id: Some(conversation_id),
+        },
+        payload: json!({"draft_id":id,"terms_digest":draft["terms_digest"]}),
+    };
+    audit::append_in(&mut locked.tx, event).await.map_err(|_| {
+        refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AGENT_AUDIT_UNAVAILABLE",
+            "The assistant evidence could not be saved.",
+        )
+    })?;
+    let result = owned_draft(&mut locked.tx, actor, id, false).await?;
+    locked.commit().await?;
+    Ok(result)
 }
 
 /// The logic is in `confirm`; this handler reads the request metadata only.

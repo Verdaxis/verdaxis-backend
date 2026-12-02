@@ -2239,6 +2239,22 @@ impl MarketAttemptError {
     }
 }
 
+/// How a market command gets its read admission permit and its connection.
+pub enum CommandPermit {
+    /// Wait up to 30 s for a permit of these read admission permits. Each
+    /// attempt then takes a connection from the pool.
+    Wait(Arc<Semaphore>),
+    /// A permit and a pool connection that the caller reserved, so that the
+    /// command's first attempt waits for neither while the caller holds a
+    /// lock. Some pool users hold connections without a permit, so a free
+    /// permit does not prove a free connection. An attempt after a failed
+    /// attempt takes a new connection from the pool and can wait for it.
+    Reserved {
+        permit: OwnedSemaphorePermit,
+        connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    },
+}
+
 /// Cancellation does not release the permit or connection while SQL still runs.
 /// Preview drift and genuine aborts rebuild discovery, at most twice.
 pub async fn run_market_command<C: MarketCommand>(
@@ -2248,11 +2264,31 @@ pub async fn run_market_command<C: MarketCommand>(
     command: C,
     class: super::authority::admission::AdmissionClass,
 ) -> Result<C::Output, super::MarketWriteError> {
+    let permit = CommandPermit::Wait(permits);
+    run_market_command_with(pool, permit, access, command, class).await
+}
+
+/// [`run_market_command`] with the permit that `permit` gives.
+pub async fn run_market_command_with<C: MarketCommand>(
+    pool: sqlx::PgPool,
+    permit: CommandPermit,
+    access: crate::auth::VerifiedAccess,
+    command: C,
+    class: super::authority::admission::AdmissionClass,
+) -> Result<C::Output, super::MarketWriteError> {
     tokio::spawn(async move {
-        let _permit = tokio::time::timeout(Duration::from_secs(30), permits.acquire_owned())
-            .await
-            .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::MarketBusy))?
-            .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::DatabaseError))?;
+        let (_permit, mut reserved_connection) = match permit {
+            CommandPermit::Wait(permits) => {
+                let permit = tokio::time::timeout(Duration::from_secs(30), permits.acquire_owned())
+                    .await
+                    .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::MarketBusy))?
+                    .map_err(|_| {
+                        super::MarketWriteError::new(super::MarketErrorCode::DatabaseError)
+                    })?;
+                (permit, None)
+            }
+            CommandPermit::Reserved { permit, connection } => (permit, Some(connection)),
+        };
         let access = Arc::new(access);
         let user_attempt = UserAttempt {
             command: &command,
@@ -2260,13 +2296,15 @@ pub async fn run_market_command<C: MarketCommand>(
             class,
         };
         for attempt in 0..DEFAULT_MARKET_TRANSACTION_ATTEMPTS {
-            match market_attempt(&pool, &user_attempt, false).await {
+            // Only the first attempt uses the reserved connection.
+            let connection = reserved_connection.take();
+            match market_attempt(&pool, connection, &user_attempt, false).await {
                 Ok(value) => return Ok(value),
                 Err(MarketAttemptError::PublicationFlush(error))
                     if command.recovers_publication_flush() =>
                 {
                     command.before_publication_recovery().await;
-                    return match market_attempt(&pool, &user_attempt, true).await {
+                    return match market_attempt(&pool, None, &user_attempt, true).await {
                         Ok(value) => Ok(value),
                         Err(MarketAttemptError::RecoveryAbsent) => Err(error.into()),
                         Err(other) => Err(other.response()),
@@ -2281,7 +2319,7 @@ pub async fn run_market_command<C: MarketCommand>(
                                         == Some("uq_orderbook_orders_org_operation_idempotency")
                             })) =>
                 {
-                    return market_attempt(&pool, &user_attempt, true)
+                    return market_attempt(&pool, None, &user_attempt, true)
                         .await
                         .map_err(MarketAttemptError::response);
                 }
@@ -2377,13 +2415,19 @@ impl<C: MarketCommand> AttemptAuthority for UserAttempt<'_, C> {
     }
 }
 
+/// One attempt on `reserved`, or on a new connection from `pool` when the
+/// caller reserved none.
 pub(super) async fn market_attempt<A: AttemptAuthority>(
     pool: &sqlx::PgPool,
+    reserved: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     authority: &A,
     recovery_only: bool,
 ) -> Result<A::Output, MarketAttemptError> {
     use sqlx::Connection;
-    let mut connection = pool.acquire().await?;
+    let mut connection = match reserved {
+        Some(connection) => connection,
+        None => pool.acquire().await?,
+    };
     connection.close_on_drop();
     let mut preview_tx = connection
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
