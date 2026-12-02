@@ -141,6 +141,10 @@ static MARKET_CHOICES: std::sync::LazyLock<MarketChoices> = std::sync::LazyLock:
     MarketChoices { products, points }
 });
 
+pub(super) fn delivery_point_names() -> &'static str {
+    &MARKET_CHOICES.points
+}
+
 pub(super) fn market_product_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     let guidance = include_str!("../../../../../docs/agent-market-product-field.md").trim();
     schemars::json_schema!({"type":"string","description":format!("{guidance} Choices: {}", MARKET_CHOICES.products)})

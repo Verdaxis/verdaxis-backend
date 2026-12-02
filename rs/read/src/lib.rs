@@ -107,6 +107,9 @@ pub struct AppState {
     /// The confirms and discards in flight of each user, taken before a
     /// request waits for a draft slot. See `agent::draft_user_limit`.
     pub(crate) agent_draft_actions: std::sync::Arc<agent::draft_user_limit::DraftActionsInFlight>,
+    /// The voice tool calls and voice turns in flight of each user, taken
+    /// before a request waits for a turn slot. See `agent::voice_call`.
+    pub(crate) agent_voice_requests: std::sync::Arc<agent::draft_user_limit::DraftActionsInFlight>,
     /// One model transport for this process, absent while the assistant is off
     /// or startup credentials cannot be accepted.
     pub(crate) agent_model: Option<std::sync::Arc<dyn agent::turn::ModelClient>>,
@@ -199,6 +202,7 @@ impl AppState {
             agent_turn_slots,
             agent_draft_slots,
             agent_draft_actions: std::sync::Arc::default(),
+            agent_voice_requests: std::sync::Arc::default(),
             agent_model,
             agent_voice,
             reference_cache,
