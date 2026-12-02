@@ -516,9 +516,16 @@ impl Fixture {
     /// One more buyer of the organization, with a pending KYC state.
     async fn add_buyer(&self) -> Uuid {
         let buyer = Uuid::new_v4();
-        sqlx::query("INSERT INTO public.users(id,email,password_hash,role,status,email_verified,organization_id,kyc_status) VALUES($1,$2,'test-hash','BUYER','APPROVED',true,$3,'PENDING')")
-            .bind(buyer).bind(format!("{buyer}@example.test"))
-            .bind(self.organization).execute(&self.admin).await.unwrap();
+        let insert = "INSERT INTO public.users(id,email,password_hash,role,status,\
+            email_verified,organization_id,kyc_status) \
+            VALUES($1,$2,'test-hash','BUYER','APPROVED',true,$3,'PENDING')";
+        sqlx::query(insert)
+            .bind(buyer)
+            .bind(format!("{buyer}@example.test"))
+            .bind(self.organization)
+            .execute(&self.admin)
+            .await
+            .unwrap();
         buyer
     }
 

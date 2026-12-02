@@ -9,10 +9,13 @@
 //!    Then one place of the user's confirms and discards in flight
 //!    (`draft_user_limit`); a user at the limit gets 429 at once. The place
 //!    ends when the confirm's work ends, in the spawned task too.
-//! 2. One draft slot, two read admission permits and two read pool
-//!    connections (`draft_lock::reserve`): one permit and one connection for
-//!    the locked transaction, and one of each for the order command. If they
-//!    are not free in a short time, the confirm holds nothing and gets 503.
+//! 2. The user's turn (`draft_user_limit`): the confirm waits, with only its
+//!    place, until the user's earlier confirm or discard ends (503 `DRAFT_BUSY`
+//!    after 3 s), so one user holds at most one draft slot. Then one draft
+//!    slot, two read admission permits and two read pool connections
+//!    (`draft_lock::reserve`): one permit and one connection for the locked
+//!    transaction, and one of each for the order command. If they are not
+//!    free in a short time, the confirm holds nothing and gets 503.
 //! 3. One transaction with the draft lock timeout locks the draft row with the
 //!    ownership filter and checks its status, expiry, terms and digest. If an
 //!    order holds the draft's key already, only the checks that stop a new
@@ -27,8 +30,8 @@
 //!    `draft_confirmed` event and commits.
 //!
 //! A discard locks the same row (`draft_lock`), so a confirm and a discard of
-//! one draft never both win. A second click waits for the row lock and then
-//! finds the draft confirmed.
+//! one draft never both win. A second click waits for the user's turn and
+//! then finds the draft confirmed.
 use std::{net::IpAddr, time::Duration};
 
 use axum::{
@@ -44,7 +47,7 @@ use uuid::Uuid;
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
     draft_lock::{self, DraftAction, OrderReservation},
-    draft_user_limit::{self, DraftActionPlace},
+    draft_user_limit::{self, UserRequestPlace},
     routes::{
         CONFIRM, RouteState, api_response, ensure_available, owned_draft, read_owned_draft, refusal,
     },
@@ -100,7 +103,7 @@ pub async fn confirm_draft(
 ) -> Result<Value, Response> {
     let order_access = copy_access(&access);
     let (actor, unlocked) = read_owned_draft(state, access, CONFIRM, draft_id).await?;
-    let user_place = draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id)
+    let mut user_place = draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id)
         .map_err(api_response)?;
     let demo_checked = may_get_new_order(&unlocked);
     if demo_checked {
@@ -108,6 +111,9 @@ pub async fn confirm_draft(
             .await
             .map_err(api_response)?;
     }
+    // Before the spawn: a confirm that waits for its turn holds nothing, and
+    // nothing is lost if its client goes away.
+    user_place.wait_for_turn().await.map_err(api_response)?;
     let confirm = LockedConfirm {
         app: state.app.clone(),
         actor,
@@ -144,9 +150,9 @@ struct LockedConfirm {
     now: DateTime<Utc>,
     /// True when step 1 ran the demo-market check.
     demo_checked: bool,
-    /// The user's place among the confirms and discards in flight. It is
-    /// given back when `run` ends.
-    user_place: DraftActionPlace,
+    /// The user's place among the confirms and discards in flight, with the
+    /// user's turn. Both are given back when `run` ends.
+    user_place: UserRequestPlace,
 }
 
 impl LockedConfirm {

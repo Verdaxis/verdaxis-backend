@@ -45,8 +45,12 @@ without a lock, so a foreign draft gives 404 before any lock. Then it takes one
 of its user's two places for confirms and discards in flight
 (`agent/draft_user_limit.rs`; a third request of the user gets 429
 `DRAFT_TOO_MANY_REQUESTS` at once, so one user cannot fill the slot queue).
-The place ends when the request's work ends. Then it takes one
-draft slot, its read admission permits and its read pool connections (two of
+Then it waits for its user's turn: the confirms and discards of one user run
+one after the other, and a request that waits for the turn holds no slot,
+permit or connection (503 `DRAFT_BUSY` after 3 s). So one user holds at most
+one of the 2 draft slots, and a double click's second confirm takes a slot
+after the first ends and returns the stored result. The place and the turn
+end when the request's work ends. Then it takes one draft slot, its read admission permits and its read pool connections (two of
 each for a confirm, one for a discard; 503 `DRAFT_ACTIONS_BUSY` after 500 ms),
 because agent turns and other pool users hold connections without a permit. It
 locks the row with a 3 s lock timeout (503 `DRAFT_BUSY`). The confirm runs the

@@ -480,8 +480,9 @@ async fn read_draft(
     )
 }
 
-/// The discard waits for the draft row lock, so it waits for a running
-/// confirm of the same draft and then sees the draft `confirmed`.
+/// The discard waits for the user's turn and for the draft row lock, so it
+/// waits for a running confirm of the same draft and then sees the draft
+/// `confirmed`.
 async fn discard_draft(
     State(state): State<RouteState>,
     Path(id): Path<Uuid>,
@@ -496,10 +497,15 @@ async fn discard_draft(
         Err(refused) => return refused,
     };
     // Given back when the discard ends.
-    let _user_place = match draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id) {
-        Ok(place) => place,
-        Err(refused) => return api_response(refused),
-    };
+    let mut user_place =
+        match draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id) {
+            Ok(place) => place,
+            Err(refused) => return api_response(refused),
+        };
+    // One draft action of the user at a time, so one user holds at most one draft slot.
+    if let Err(busy) = user_place.wait_for_turn().await {
+        return api_response(busy);
+    }
     response(
         discard_locked(&state.app, &actor, id)
             .await
