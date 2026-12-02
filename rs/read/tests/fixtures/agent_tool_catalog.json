@@ -28,6 +28,13 @@
         "availability_window": {
           "description": "Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.",
           "type": "string"
+        },
+        "reference_price_usd": {
+          "description": "Optional exact decimal text above zero and at most 100000: a price in USD/mt to compare with the market.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,

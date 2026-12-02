@@ -590,6 +590,7 @@ pub fn catalog() -> Value {
 #[cfg(test)]
 mod tests {
     use super::account::{order_values, trade_period_values, trade_values};
+    use super::market::add_slice_differences;
     use super::*;
     #[test]
     fn trade_values_cover_only_returned_rows_and_survive_compaction() {
@@ -765,5 +766,37 @@ mod tests {
             result.content.to_string().chars().count(),
             MAX_CONTENT_CHARS
         );
+    }
+
+    /// Persona round nine (N1): the slice of Haiku email, turn 4, and the broker's
+    /// price of 1098. The model stated 4, 3.50 and 13; the ask difference is -4.5.
+    #[test]
+    fn slice_differences_are_exact_and_null_when_a_price_is_absent() {
+        let mut slice = json!({
+            "best_bid_usd_per_mt": "1085.00",
+            "best_ask_usd_per_mt": "1102.50",
+            "benchmark_usd_per_mt": "1094.00"
+        });
+        add_slice_differences(&mut slice, Some(Decimal::new(1098, 0))).unwrap();
+        assert_eq!(slice["bid_ask_spread_usd_per_mt"], "17.5");
+        assert_eq!(slice["reference_price_usd"], "1098");
+        assert_eq!(slice["reference_vs_best_bid_usd_per_mt"], "13");
+        assert_eq!(slice["reference_vs_best_ask_usd_per_mt"], "-4.5");
+        assert_eq!(slice["reference_vs_benchmark_usd_per_mt"], "4");
+        let mut one_side = json!({
+            "best_bid_usd_per_mt": null,
+            "best_ask_usd_per_mt": "750",
+            "benchmark_usd_per_mt": null
+        });
+        add_slice_differences(&mut one_side, Some(Decimal::new(7605, 1))).unwrap();
+        assert!(one_side["bid_ask_spread_usd_per_mt"].is_null());
+        assert_eq!(one_side["reference_price_usd"], "760.5");
+        assert!(one_side["reference_vs_best_bid_usd_per_mt"].is_null());
+        assert_eq!(one_side["reference_vs_best_ask_usd_per_mt"], "10.5");
+        assert!(one_side["reference_vs_benchmark_usd_per_mt"].is_null());
+        let mut no_reference = one_side.clone();
+        add_slice_differences(&mut no_reference, None).unwrap();
+        assert!(no_reference["reference_price_usd"].is_null());
+        assert!(no_reference["reference_vs_best_ask_usd_per_mt"].is_null());
     }
 }

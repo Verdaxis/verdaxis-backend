@@ -13,7 +13,7 @@ check_count() {
 }
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --lib agent::tools::tests:: -- --test-threads=1 2>&1 | tee "$log"
-check_count 6
+check_count 7
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --test group_crud agent_tools:: -- --show-output --test-threads=1 2>&1 | tee "$log"
 check_count 23

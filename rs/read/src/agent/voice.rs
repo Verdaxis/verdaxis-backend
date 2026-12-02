@@ -117,6 +117,8 @@ const VOICE_RULES: &str = concat!(
     "Never place, confirm, amend or cancel an order. A draft is not an order. ",
     "Every number that you say comes from a tool result of this call. ",
     "Do not invent a price or an estimate. ",
+    "Say a difference between prices only from a tool field, ",
+    "such as reference_vs_best_ask_usd_per_mt of get_market_slice with reference_price_usd. ",
     "When a value is missing or unclear, ask for it. Do not change the user's values. ",
     "Call list_markets before the first market lookup. ",
     "Answer in one or two short sentences. ",

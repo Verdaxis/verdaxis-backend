@@ -1,6 +1,7 @@
 //! Bounded buyer-assistant turns. Tools can save drafts, never place orders.
 use super::{audit, llm, tools};
 use audit::{AuditActor, IntentKind};
+use numbers::NumberEvidence;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -9,6 +10,8 @@ use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 use tools::{AgentTool, ToolContext};
 use uuid::Uuid;
+
+mod numbers;
 
 pub const SAFE_STOP_REPLY: &str = "I could not complete that. Please try again.";
 pub const SYSTEM_PROMPT: &str = r#"You are the Verdaxis buyer assistant. Help the signed-in buyer understand markets and prepare drafts. You never place, confirm, cancel, or execute orders. A draft is not an order and requires separate human review.
@@ -20,6 +23,7 @@ When the buyer asks if a draft was bought or placed, say only that this draft is
 Before saying that a price, a benchmark or liquidity is missing, call get_market_slice in this turn for the exact product, delivery point and window requested; never substitute another product, and ask with ask_user if the product is unclear.
 Use find_offers for the cheapest offer or a search across places, and say which places were searched.
 Use compare_slices for a spread or a difference; never calculate a spread or a difference yourself.
+To compare a price with the market, call get_market_slice with reference_price_usd; a difference between two prices comes only from a tool field, never from your own arithmetic.
 Use get_market_trades for market-wide matched trades and get_my_trades with a period for the buyer's own.
 Say the period that a result covers, from its period_start and period_end.
 If a date has two readings, such as "feb 27" as a day or as February 2027, ask with ask_user with both as options.
@@ -249,7 +253,105 @@ fn contract_feedback(successful: &[usize], history_evidence: &[i32]) -> Value {
         Some(catalog) => catalog.iter().map(|entry| entry["name"].clone()).collect(),
         None => Vec::new(),
     };
-    json!({"contract_error":"INVALID_DECISION","valid_tool_calls":successful,"valid_message_seqs":history_evidence,"allowed_tools":names,"expected":"Exactly {tool,arguments,reason} OR {reply,citations}; each citation needs a nonempty field and either tool_call for a successful current-turn step or message_seq for a supplied history tool row with tool_result.ok true; exact tool argument fields, no tags or extra keys. Every number needs tool evidence and citation. Do not repeat a successful tool call; use its result and reply."})
+    json!({"contract_error":"INVALID_DECISION","valid_tool_calls":successful,"valid_message_seqs":history_evidence,"allowed_tools":names,"expected":"Exactly {tool,arguments,reason} OR {reply,citations}; each citation needs a nonempty field and either tool_call for a successful current-turn step or message_seq for a supplied history tool row with tool_result.ok true; exact tool argument fields, no tags or extra keys. Every number needs tool evidence and citation: each number of a reply must be in a cited tool result or in the buyer's latest message; unsupported_numbers lists the others. Do not repeat a successful tool call; use its result and reply."})
+}
+/// Why the turn refused a model output. Each one adds to the contract feedback.
+enum ContractError {
+    InvalidDecision,
+    RepeatedCall(usize),
+    UnsupportedNumbers(Vec<String>),
+}
+impl ContractError {
+    fn feedback(&self, successful: &[usize], history_evidence: &[i32]) -> Value {
+        let mut feedback = contract_feedback(successful, history_evidence);
+        match self {
+            Self::InvalidDecision => {}
+            Self::RepeatedCall(step) => feedback["repeated_tool_call"] = json!(step),
+            Self::UnsupportedNumbers(numbers) => feedback["unsupported_numbers"] = json!(numbers),
+        }
+        feedback
+    }
+}
+/// The successful tool results that a reply can cite: the steps of this turn and
+/// the citable tool rows of the history.
+#[derive(Default)]
+struct CitableResults {
+    current: Vec<(usize, Value)>,
+    history: Vec<(i32, Value)>,
+}
+impl CitableResults {
+    fn cited(&self, citation: &Citation) -> Option<&Value> {
+        match citation {
+            Citation::Current { tool_call, .. } => find_result(&self.current, tool_call),
+            Citation::History { message_seq, .. } => find_result(&self.history, message_seq),
+        }
+    }
+}
+fn find_result<'a, K: PartialEq>(results: &'a [(K, Value)], key: &K) -> Option<&'a Value> {
+    results
+        .iter()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, result)| result)
+}
+/// Checks after parsing: a tool call must not repeat a successful call of this
+/// turn, and each number of a reply must be in a result that the reply cites or
+/// in the buyer's text of this turn.
+fn check_decision(
+    decision: Decision,
+    completed_calls: &[(usize, AgentTool)],
+    results: &CitableResults,
+    buyer_texts: &[String],
+) -> Result<Decision, ContractError> {
+    match &decision {
+        Decision::Tool(tool) => {
+            if let Some(step) = repeated_step(tool, completed_calls) {
+                return Err(ContractError::RepeatedCall(step));
+            }
+        }
+        Decision::Reply(reply) => check_reply_numbers(reply, results, buyer_texts)?,
+    }
+    Ok(decision)
+}
+fn repeated_step(tool: &AgentTool, completed_calls: &[(usize, AgentTool)]) -> Option<usize> {
+    completed_calls
+        .iter()
+        .find(|(_, completed)| completed == tool)
+        .map(|(step, _)| *step)
+}
+/// The successful tool rows of the history, by sequence number, with their content.
+fn citable_history(history: &[Value]) -> Result<Vec<(i32, Value)>, TurnError> {
+    history
+        .iter()
+        .filter(|row| row["role"] == "tool" && row["content"]["tool_result"]["ok"] == true)
+        .map(|row| {
+            let seq = row["seq"]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or(TurnError::StorageUnavailable)?;
+            Ok((seq, row["content"].clone()))
+        })
+        .collect()
+}
+fn check_reply_numbers(
+    reply: &ReplyDecision,
+    results: &CitableResults,
+    buyer_texts: &[String],
+) -> Result<(), ContractError> {
+    let mut evidence = NumberEvidence::default();
+    for text in buyer_texts {
+        evidence.add_text(text);
+    }
+    for citation in &reply.citations {
+        if let Some(result) = results.cited(citation) {
+            evidence.add_value(result);
+        }
+    }
+    let unsupported = evidence.unsupported(&reply.reply);
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    let unsupported = unsupported.into_iter().map(str::to_owned).collect();
+    Err(ContractError::UnsupportedNumbers(unsupported))
 }
 #[derive(Default)]
 struct TurnProgress {
@@ -498,16 +600,14 @@ async fn run_loop(
         .map_err(|_| TurnError::InvalidConfiguration)?;
     let history = load_history(conn, context).await?;
     // load_history returns the visible rows in ascending sequence order.
-    let history_evidence = history
-        .iter()
-        .filter(|row| row["role"] == "tool" && row["content"]["tool_result"]["ok"] == true)
-        .map(|row| {
-            row["seq"]
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or(TurnError::StorageUnavailable)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut results = CitableResults {
+        history: citable_history(&history)?,
+        ..CitableResults::default()
+    };
+    let history_evidence: Vec<i32> = results.history.iter().map(|(seq, _)| *seq).collect();
+    // A reply can repeat a number that the buyer wrote in this turn.
+    let mut buyer_texts = vec![user.clone()];
+    buyer_texts.extend(blocks.iter().map(|block| block.text.clone()));
     let mut messages = vec![
         llm::Message {
             role: llm::Role::System,
@@ -560,28 +660,18 @@ async fn run_loop(
             return Ok(progress.stop(StopReason::ModelFailure));
         };
         let decision = parse_decision(&content, &successful, &history_evidence)
-            .map_err(|()| None)
+            .map_err(|()| ContractError::InvalidDecision)
             .and_then(|decision| {
-                if let Decision::Tool(tool) = &decision
-                    && let Some((step, _)) = completed_calls
-                        .iter()
-                        .find(|(_, completed)| completed == tool)
-                {
-                    return Err(Some(*step));
-                }
-                Ok(decision)
+                check_decision(decision, &completed_calls, &results, &buyer_texts)
             });
         let decision = match decision {
             Ok(decision) => {
                 errors = 0;
                 decision
             }
-            Err(repeated_step) => {
+            Err(error) => {
                 errors += 1;
-                let mut feedback = contract_feedback(&successful, &history_evidence);
-                if let Some(step) = repeated_step {
-                    feedback["repeated_tool_call"] = json!(step);
-                }
+                let feedback = error.feedback(&successful, &history_evidence);
                 persist(conn, context, "tool", feedback.clone()).await?;
                 messages.push(observation(feedback));
                 if errors >= deps.limits.max_consecutive_errors {
@@ -625,6 +715,7 @@ async fn run_loop(
                 messages.push(observation(value));
                 if result.ok {
                     successful.push(tool_calls);
+                    results.current.push((tool_calls, result.content));
                     completed_calls.push((tool_calls, tool));
                     if let Some(question) = question {
                         if contains_control_text(&question.question) {
@@ -1083,5 +1174,89 @@ mod tests {
                 .count()
                 <= 160
         );
+    }
+
+    /// The market slice of persona round nine, Haiku email, turn 4.
+    fn round_nine_slice() -> Value {
+        json!({
+            "market_product": "B100", "delivery_point": "Singapore", "availability_window": "SPOT",
+            "best_bid_usd_per_mt": "1085.00", "best_ask_usd_per_mt": "1102.50",
+            "bid_order_count": 2, "ask_order_count": 1,
+            "bid_quantity_mt": "800", "ask_quantity_mt": "400",
+            "demo_status": "REAL_ONLY", "benchmark_usd_per_mt": "1094.00",
+            "observed_at": "2026-12-02T09:58:14Z"
+        })
+    }
+    /// The reply of that turn: three differences (4, 3.50 and 13) that the model
+    /// calculated, and two numbers (1,098 and 750) of results that it did not cite.
+    const ROUND_NINE_REPLY: &str = concat!(
+        "Straight answer for the B100 leg: the broker's USD 1,098 cap is reasonable but not a bargain ",
+        "— it sits 4 USD/mt above the live benchmark of 1,094 and 3.50 below the best ask of 1,102.50, ",
+        "so a bid there would rest inside the spread rather than hit the offer. ",
+        "Best bid is 1,085, so you'd be bidding 13 above it. ",
+        "Depth is thin on both sides: 800 mt bid across 2 orders and only 400 mt offered on 1 ask, ",
+        "so even if you lifted the ask you couldn't fill 750 mt at that one price. ",
+        "Treat the benchmark as an indicative reference only — it is not executable, ",
+        "and the 1,102.50 ask covers just 400 mt. ",
+        "I have no comparable live read on the B30 leg in hand, so I won't guess at that one."
+    );
+    fn cite_step(step: usize) -> Citation {
+        Citation::Current {
+            tool_call: step,
+            field: "content".to_owned(),
+        }
+    }
+    fn reply_of(text: &str, citations: Vec<Citation>) -> ReplyDecision {
+        ReplyDecision {
+            reply: text.to_owned(),
+            citations,
+        }
+    }
+    #[test]
+    fn numbers_in_a_reply_skip_names_and_keep_groups_and_fractions() {
+        let text = "B100 at 1,102.50 USD, 2027-Q1, 40,00 and 19. Id c1d9bc74; 750mt; 数量为0吨.";
+        let expected = ["1,102.50", "2027", "40", "00", "19", "750", "0"];
+        assert_eq!(numbers::numbers_in(text), expected);
+    }
+    #[test]
+    fn reply_numbers_that_no_cited_result_holds_are_refused() {
+        let results = CitableResults {
+            current: vec![(1, round_nine_slice())],
+            history: Vec::new(),
+        };
+        let buyer = [
+            "Is the broker's price good against the current market? Be straight with me."
+                .to_owned(),
+        ];
+        let reply = reply_of(ROUND_NINE_REPLY, vec![cite_step(1)]);
+        let Err(ContractError::UnsupportedNumbers(numbers)) =
+            check_reply_numbers(&reply, &results, &buyer)
+        else {
+            panic!("the calculated differences must be refused");
+        };
+        assert_eq!(numbers, ["1,098", "4", "3.50", "13", "750"]);
+    }
+    #[test]
+    fn reply_numbers_of_cited_results_and_the_buyer_text_are_accepted() {
+        let mut slice = round_nine_slice();
+        slice["reference_price_usd"] = json!("1098");
+        slice["reference_vs_best_ask_usd_per_mt"] = json!("-4.5");
+        let draft = json!({"tool_result":{"ok":true,"content":{"terms":{"quantity_mt":"750"}}}});
+        let results = CitableResults {
+            current: vec![(1, slice)],
+            history: vec![(7, draft)],
+        };
+        let history_citation = Citation::History {
+            message_seq: 7,
+            field: "terms.quantity_mt".to_owned(),
+        };
+        let text = "Your B100 bid of 1,098 is 4.50 below the best ask of 1,102.50 for 750 mt.";
+        let reply = reply_of(text, vec![cite_step(1), history_citation]);
+        assert!(check_reply_numbers(&reply, &results, &[]).is_ok());
+        let buyer = ["Is 1234.50 tonnes enough?".to_owned()];
+        let reply = reply_of("You asked about 1,234.5 tonnes.", Vec::new());
+        assert!(check_reply_numbers(&reply, &results, &buyer).is_ok());
+        let uncited = reply_of("The quantity is 750 mt.", vec![cite_step(1)]);
+        assert!(check_reply_numbers(&uncited, &results, &[]).is_err());
     }
 }
