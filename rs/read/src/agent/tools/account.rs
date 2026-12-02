@@ -110,9 +110,20 @@ fn start_of_week(now: DateTime<Utc>) -> DateTime<Utc> {
     monday.and_time(NaiveTime::MIN).and_utc()
 }
 
+/// The number of trades that get_my_trades reads when the call gives no limit.
+const DEFAULT_TRADE_LIMIT: u32 = 20;
+
 impl GetMyTradesArguments {
+    /// These arguments with the default limit filled in.
+    pub(super) fn with_defaults(&self) -> Self {
+        Self {
+            limit: Some(self.limit.unwrap_or(DEFAULT_TRADE_LIMIT)),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn validate(&self) -> Result<(), ToolError> {
-        if !(1..=50).contains(&self.limit.unwrap_or(20)) {
+        if !(1..=50).contains(&self.limit.unwrap_or(DEFAULT_TRADE_LIMIT)) {
             return Err(ToolError::invalid("Use a limit from 1 to 50."));
         }
         Ok(())
@@ -163,7 +174,7 @@ pub(super) async fn get_my_trades(
     // The owner read filters the period in SQL before the limit, so trades
     // outside the period never use up the limit.
     let page = crate::order_write::trades::TradePage {
-        limit: i64::from(args.limit.unwrap_or(20)),
+        limit: i64::from(args.limit.unwrap_or(DEFAULT_TRADE_LIMIT)),
         confirmed_from: bounds.map(|range| range.start),
         confirmed_before: bounds.map(|range| range.end),
         ..Default::default()

@@ -83,6 +83,15 @@ impl AgentTool {
             Self::GetMarketTrades(_) => ToolProvenance::Live,
         }
     }
+    /// The call with each omitted optional argument set to the default that its
+    /// execution uses, so that two calls that read the same data are equal.
+    pub fn with_defaults(&self) -> Self {
+        match self {
+            Self::FindOffers(args) => Self::FindOffers(args.with_defaults()),
+            Self::GetMyTrades(args) => Self::GetMyTrades(args.with_defaults()),
+            other => other.clone(),
+        }
+    }
     pub fn validate(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Result<(), ToolError> {
         match self {
             Self::ListMarkets(_) => Ok(()),
@@ -232,6 +241,20 @@ impl ToolError {
     const PRICE: Self = Self::invalid(
         "Use exact decimal text greater than zero and at most 100000 for limit_price_usd.",
     );
+    const QUANTITY_ABOVE_LIMIT: Self = Self::invalid(
+        "quantity_mt is above the limit: one draft holds at most 100000 metric tonnes. \
+         Ask the buyer for a quantity of at most 100000 metric tonnes.",
+    );
+    const PRICE_ABOVE_LIMIT: Self = Self::invalid(
+        "limit_price_usd is above the limit: a draft price is at most 100000 USD per metric tonne. \
+         Ask the buyer for a price of at most 100000 USD per metric tonne.",
+    );
+    /// A voyage plan that failed for a reason other than its arguments.
+    const VOYAGE_UNAVAILABLE: Self = Self {
+        code: "UNAVAILABLE",
+        message: "Voyage fuel planning could not be completed for this request. \
+                  Tell the buyer that it is not available now; do not tell the buyer to try again.",
+    };
     const EXPIRY: Self =
         Self::invalid("Use a future RFC3339 timestamp within 90 days for expires_at.");
     const SOURCE: Self =
@@ -382,7 +405,9 @@ async fn execute_inner(
     match tool {
         AgentTool::ListMarkets(_) => market::list_markets(),
         AgentTool::GetMarketSlice(args) => market::get_market_slice(context, args, now).await,
-        AgentTool::PlanVoyageFuel(args) => market::plan_voyage_fuel(context, args, now).await,
+        AgentTool::PlanVoyageFuel(args) => market::plan_voyage_fuel(context, args, now)
+            .await
+            .map_err(voyage_refusal),
         AgentTool::GetMyOrders(args) => {
             run_private(context, move |conn, scope| {
                 Box::pin(account::get_my_orders(conn, scope, args, now))
@@ -405,6 +430,15 @@ async fn execute_inner(
         AgentTool::FindOffers(args) => market::find_offers(context, args, now).await,
         AgentTool::CompareSlices(args) => market::compare_slices(context, args, now).await,
         AgentTool::GetMarketTrades(args) => tape::get_market_trades(context, args, now).await,
+    }
+}
+
+/// A voyage failure that is not about the arguments does not ask for a retry.
+fn voyage_refusal(error: ToolError) -> ToolError {
+    if error.code == ToolError::VOYAGE_UNAVAILABLE.code {
+        ToolError::VOYAGE_UNAVAILABLE
+    } else {
+        error
     }
 }
 
@@ -521,7 +555,15 @@ pub fn catalog() -> Value {
         ),
         entry::<GetMarketSliceArguments>(
             "get_market_slice",
-            "Read anonymous market and benchmark evidence for one slice."
+            concat!(
+                "Read anonymous market and benchmark evidence for one slice: best bid and best ask, ",
+                "bid and ask order counts, ",
+                "bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. ",
+                "Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. ",
+                "To compare a price with the market, give reference_price_usd ",
+                "and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt ",
+                "and reference_vs_benchmark_usd_per_mt; do not calculate differences."
+            )
         ),
         entry::<PlanVoyageFuelArguments>(
             "plan_voyage_fuel",
@@ -566,6 +608,8 @@ pub fn catalog() -> Value {
             "compare_slices",
             concat!(
                 "Use it for a spread or a difference between two delivery points. ",
+                "It needs two different delivery points. ",
+                "For the spread between bid and ask at one place, use get_market_slice. ",
                 "Compare one product and window at two delivery points. ",
                 "Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; ",
                 "do not calculate differences."
@@ -590,6 +634,7 @@ pub fn catalog() -> Value {
 #[cfg(test)]
 mod tests {
     use super::account::{order_values, trade_period_values, trade_values};
+    use super::market::add_slice_differences;
     use super::*;
     #[test]
     fn trade_values_cover_only_returned_rows_and_survive_compaction() {
@@ -765,5 +810,54 @@ mod tests {
             result.content.to_string().chars().count(),
             MAX_CONTENT_CHARS
         );
+    }
+
+    /// Persona round nine (N1): the slice of Haiku email, turn 4, and the broker's
+    /// price of 1098. The model stated 4, 3.50 and 13; the ask difference is -4.5.
+    #[test]
+    fn slice_differences_are_exact_and_null_when_a_price_is_absent() {
+        let mut slice = json!({
+            "best_bid_usd_per_mt": "1085.00",
+            "best_ask_usd_per_mt": "1102.50",
+            "benchmark_usd_per_mt": "1094.00"
+        });
+        add_slice_differences(&mut slice, Some(Decimal::new(1098, 0))).unwrap();
+        assert_eq!(slice["bid_ask_spread_usd_per_mt"], "17.5");
+        assert_eq!(slice["reference_price_usd"], "1098");
+        assert_eq!(slice["reference_vs_best_bid_usd_per_mt"], "13");
+        assert_eq!(slice["reference_vs_best_ask_usd_per_mt"], "-4.5");
+        assert_eq!(slice["reference_vs_benchmark_usd_per_mt"], "4");
+        let mut one_side = json!({
+            "best_bid_usd_per_mt": null,
+            "best_ask_usd_per_mt": "750",
+            "benchmark_usd_per_mt": null
+        });
+        add_slice_differences(&mut one_side, Some(Decimal::new(7605, 1))).unwrap();
+        assert!(one_side["bid_ask_spread_usd_per_mt"].is_null());
+        assert_eq!(one_side["reference_price_usd"], "760.5");
+        assert!(one_side["reference_vs_best_bid_usd_per_mt"].is_null());
+        assert_eq!(one_side["reference_vs_best_ask_usd_per_mt"], "10.5");
+        assert!(one_side["reference_vs_benchmark_usd_per_mt"].is_null());
+        let mut no_reference = one_side.clone();
+        add_slice_differences(&mut no_reference, None).unwrap();
+        assert!(no_reference["reference_price_usd"].is_null());
+        assert!(no_reference["reference_vs_best_ask_usd_per_mt"].is_null());
+    }
+
+    /// Persona round nine (N9): after "temporarily unavailable" the model told the
+    /// buyer to try again.
+    #[test]
+    fn voyage_failures_do_not_ask_for_a_retry() {
+        let refusal = voyage_refusal(ToolError::unavailable());
+        assert_eq!(refusal.code, "UNAVAILABLE");
+        assert!(
+            refusal
+                .message
+                .contains("do not tell the buyer to try again")
+        );
+        assert!(!refusal.message.contains("temporarily"));
+        let invalid = voyage_refusal(ToolError::validation());
+        assert_eq!(invalid.code, "INVALID_ARGUMENTS");
+        assert_eq!(invalid.message, ToolError::validation().message);
     }
 }

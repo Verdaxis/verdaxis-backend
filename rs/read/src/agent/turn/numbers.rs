@@ -1,0 +1,137 @@
+//! The numbers of a reply and the evidence that holds them. A reply may state a
+//! number only when a tool result that it cites, or the buyer's text of this
+//! turn, holds the same number. A difference that the model calculated is in
+//! neither, so the turn refuses it.
+use serde_json::Value;
+use std::collections::HashSet;
+
+/// Each number of a text as written, such as "1,102.50" or "4". Digits that
+/// follow an ASCII letter, a digit or an underscore are part of a name, such as
+/// B100, Q1 or a hexadecimal identifier, and are not numbers. The hour after the
+/// 'T' of a timestamp is a number. A sign is not part
+/// of a number: a reply can say "19 below" for a difference of -19.
+pub(super) fn numbers_in(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut numbers = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let starts_a_number = bytes[index].is_ascii_digit() && !follows_a_name(bytes, index);
+        if !starts_a_number {
+            index += 1;
+            continue;
+        }
+        let end = number_end(bytes, index);
+        // The number starts and ends at ASCII bytes, so both are character boundaries.
+        numbers.push(&text[index..end]);
+        index = end;
+    }
+    numbers
+}
+
+fn follows_a_name(bytes: &[u8], index: usize) -> bool {
+    index > 0 && is_name_byte(bytes[index - 1]) && !follows_a_date_time_separator(bytes, index)
+}
+
+/// The 'T' that separates the date from the time of an RFC 3339 timestamp, as
+/// in "2026-12-02T09:58:14Z", follows the day "-02". The hour after it is a
+/// number, not part of a name.
+fn follows_a_date_time_separator(bytes: &[u8], index: usize) -> bool {
+    let Some(start) = index.checked_sub(4) else {
+        return false;
+    };
+    match &bytes[start..index] {
+        [b'-', tens, units, b'T'] => tens.is_ascii_digit() && units.is_ascii_digit(),
+        _ => false,
+    }
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The end of the number that starts at `start`: its digits, each group of three
+/// digits after a comma, and a decimal fraction.
+fn number_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = digits_end(bytes, start);
+    while bytes.get(end) == Some(&b',') && is_thousands_group(bytes, end + 1) {
+        end = digits_end(bytes, end + 1);
+    }
+    let has_fraction =
+        bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit);
+    if has_fraction {
+        end = digits_end(bytes, end + 1);
+    }
+    end
+}
+
+fn digits_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    end
+}
+
+/// Exactly three digits start at `start`.
+fn is_thousands_group(bytes: &[u8], start: usize) -> bool {
+    digits_end(bytes, start) == start + 3
+}
+
+/// A number as text that compares by value: no group commas, no leading zeros
+/// and no trailing zeros of a fraction. "1,102.50" and "1102.5" are both "1102.5".
+fn comparable(number: &str) -> String {
+    let plain = number.replace(',', "");
+    let (whole, fraction) = plain.split_once('.').unwrap_or((plain.as_str(), ""));
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fraction}")
+    }
+}
+
+/// The numbers that a set of tool results and buyer texts holds.
+#[derive(Default)]
+pub(super) struct NumberEvidence {
+    numbers: HashSet<String>,
+}
+
+impl NumberEvidence {
+    pub(super) fn add_text(&mut self, text: &str) {
+        let numbers = numbers_in(text).into_iter().map(comparable);
+        self.numbers.extend(numbers);
+    }
+
+    /// Each string and number of a JSON value. Object keys are names, not evidence.
+    pub(super) fn add_value(&mut self, value: &Value) {
+        match value {
+            Value::String(text) => self.add_text(text),
+            Value::Number(number) => self.add_text(&number.to_string()),
+            Value::Array(items) => {
+                for item in items {
+                    self.add_value(item);
+                }
+            }
+            Value::Object(fields) => {
+                for field in fields.values() {
+                    self.add_value(field);
+                }
+            }
+            Value::Bool(_) | Value::Null => {}
+        }
+    }
+
+    /// The numbers of `reply` that no evidence holds, as written and each one time.
+    pub(super) fn unsupported<'a>(&self, reply: &'a str) -> Vec<&'a str> {
+        let mut unsupported: Vec<&str> = Vec::new();
+        for number in numbers_in(reply) {
+            let held = self.numbers.contains(&comparable(number));
+            if !held && !unsupported.contains(&number) {
+                unsupported.push(number);
+            }
+        }
+        unsupported
+    }
+}

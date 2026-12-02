@@ -11,7 +11,7 @@
   },
   {
     "name": "get_market_slice",
-    "description": "Read anonymous market and benchmark evidence for one slice.",
+    "description": "Read anonymous market and benchmark evidence for one slice: best bid and best ask, bid and ask order counts, bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. To compare a price with the market, give reference_price_usd and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt and reference_vs_benchmark_usd_per_mt; do not calculate differences.",
     "input_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "GetMarketSliceArguments",
@@ -28,6 +28,13 @@
         "availability_window": {
           "description": "Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.",
           "type": "string"
+        },
+        "reference_price_usd": {
+          "description": "Optional exact decimal text above zero and at most 100000: a price in USD/mt to compare with the market.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -330,7 +337,7 @@
   },
   {
     "name": "compare_slices",
-    "description": "Use it for a spread or a difference between two delivery points. Compare one product and window at two delivery points. Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; do not calculate differences.",
+    "description": "Use it for a spread or a difference between two delivery points. It needs two different delivery points. For the spread between bid and ask at one place, use get_market_slice. Compare one product and window at two delivery points. Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; do not calculate differences.",
     "input_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "CompareSlicesArguments",

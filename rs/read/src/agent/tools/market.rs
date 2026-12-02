@@ -18,6 +18,8 @@ pub struct GetMarketSliceArguments {
     pub delivery_point: String,
     /// Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.
     pub availability_window: String,
+    /// Optional exact decimal text above zero and at most 100000: a price in USD/mt to compare with the market.
+    pub reference_price_usd: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -38,8 +40,26 @@ impl GetMarketSliceArguments {
             &self.availability_window,
             now,
         )?;
+        if let Some(reference) = &self.reference_price_usd {
+            reference_price(reference)?;
+        }
         Ok(())
     }
+}
+
+const REFERENCE_PRICE: ToolError = ToolError::invalid(
+    "Use exact decimal text greater than zero and at most 100000 for reference_price_usd.",
+);
+/// The same bound as a draft price: 100000 USD per metric tonne.
+const MAX_REFERENCE_PRICE: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+
+/// The reference price as an exact, normalized decimal: "1098.50" is 1098.5.
+fn reference_price(text: &str) -> Result<Decimal, ToolError> {
+    let price = Decimal::from_str_exact(text).map_err(|_| REFERENCE_PRICE)?;
+    if price <= Decimal::ZERO || price > MAX_REFERENCE_PRICE {
+        return Err(REFERENCE_PRICE);
+    }
+    Ok(price.normalize())
 }
 
 impl PlanVoyageFuelArguments {
@@ -82,7 +102,12 @@ pub(super) async fn get_market_slice(
     args: GetMarketSliceArguments,
     now: DateTime<Utc>,
 ) -> Result<(ToolProvenance, Value), ToolError> {
-    let value = crate::mcp::prices::market_slice(
+    let reference = args
+        .reference_price_usd
+        .as_deref()
+        .map(reference_price)
+        .transpose()?;
+    let mut value = crate::mcp::prices::market_slice(
         &context.state,
         &args.market_product,
         &args.delivery_point,
@@ -90,7 +115,37 @@ pub(super) async fn get_market_slice(
         now,
     )
     .await?;
+    add_slice_differences(&mut value, reference)?;
     Ok((slice_provenance(&value), value))
+}
+
+/// Each difference of the reference price: the result field, and the market field
+/// that the reference price is compared with.
+const REFERENCE_DIFFERENCES: [(&str, &str); 3] = [
+    ("reference_vs_best_bid_usd_per_mt", "best_bid_usd_per_mt"),
+    ("reference_vs_best_ask_usd_per_mt", "best_ask_usd_per_mt"),
+    ("reference_vs_benchmark_usd_per_mt", "benchmark_usd_per_mt"),
+];
+
+/// The differences of one slice that the model must not calculate: the spread
+/// (best ask minus best bid), and the reference price minus the best bid, the best
+/// ask and the benchmark. Each is exact decimal text, or null when a price is absent.
+pub(super) fn add_slice_differences(
+    slice: &mut Value,
+    reference: Option<Decimal>,
+) -> Result<(), ToolError> {
+    let spread = price_difference(
+        slice["best_bid_usd_per_mt"].as_str(),
+        slice["best_ask_usd_per_mt"].as_str(),
+    )?;
+    slice["bid_ask_spread_usd_per_mt"] = json!(spread);
+    let reference = reference.map(|price| price.to_string());
+    slice["reference_price_usd"] = json!(reference);
+    for (field, market) in REFERENCE_DIFFERENCES {
+        let difference = price_difference(slice[market].as_str(), reference.as_deref())?;
+        slice[field] = json!(difference);
+    }
+    Ok(())
 }
 
 fn slice_provenance(slice: &Value) -> ToolProvenance {
@@ -260,6 +315,15 @@ impl OfferSearch {
 }
 
 impl FindOffersArguments {
+    /// These arguments with the default limit and certified_only filled in.
+    pub(super) fn with_defaults(&self) -> Self {
+        Self {
+            limit: Some(self.limit.unwrap_or(DEFAULT_OFFER_LIMIT)),
+            certified_only: Some(self.certified_only.unwrap_or(false)),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn validate(
         &self,
         policy: &MarketPolicy,

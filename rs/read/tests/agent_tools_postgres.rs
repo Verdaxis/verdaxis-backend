@@ -786,3 +786,61 @@ async fn market_trades_return_at_most_50_and_count_every_trade() {
 
 #[path = "agent_question_tools/offers_postgres.rs"]
 mod offers_postgres;
+
+/// b minus a as normalized exact decimal text; null when one of them is absent.
+fn expected_difference(a: &Value, b: &Value) -> Value {
+    let (Some(a), Some(b)) = (a.as_str(), b.as_str()) else {
+        return Value::Null;
+    };
+    let a = rust_decimal::Decimal::from_str_exact(a).unwrap();
+    let b = rust_decimal::Decimal::from_str_exact(b).unwrap();
+    json!((b - a).normalize().to_string())
+}
+
+/// Persona round nine (N1): the model must not calculate the difference between a
+/// price that the buyer gave and the market. get_market_slice gives it.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_slice_gives_the_spread_and_the_differences_to_a_reference_price() {
+    let f = Fixture::new().await;
+    let slice =
+        json!({"market_product":f.product,"delivery_point":f.point,"availability_window":"SPOT"});
+    let mut with_reference = slice.clone();
+    with_reference["reference_price_usd"] = json!("1098.50");
+    let result = execute(&f.context(), call("get_market_slice", with_reference)).await;
+    assert!(result.ok, "{:?}", result.content);
+    let content = &result.content;
+    assert_eq!(content["reference_price_usd"], "1098.5");
+    let spread = expected_difference(
+        &content["best_bid_usd_per_mt"],
+        &content["best_ask_usd_per_mt"],
+    );
+    assert_eq!(content["bid_ask_spread_usd_per_mt"], spread);
+    let reference = json!("1098.5");
+    for (field, market) in [
+        ("reference_vs_best_bid_usd_per_mt", "best_bid_usd_per_mt"),
+        ("reference_vs_best_ask_usd_per_mt", "best_ask_usd_per_mt"),
+        ("reference_vs_benchmark_usd_per_mt", "benchmark_usd_per_mt"),
+    ] {
+        assert!(content.get(field).is_some(), "{field}");
+        assert_eq!(
+            content[field],
+            expected_difference(&content[market], &reference)
+        );
+    }
+    let plain = execute(&f.context(), call("get_market_slice", slice.clone())).await;
+    assert!(plain.ok, "{:?}", plain.content);
+    assert_eq!(plain.content["bid_ask_spread_usd_per_mt"], spread);
+    assert!(plain.content["reference_price_usd"].is_null());
+    assert!(plain.content["reference_vs_benchmark_usd_per_mt"].is_null());
+    for invalid in ["-5", "0", "100000.01", "not a price"] {
+        let mut arguments = slice.clone();
+        arguments["reference_price_usd"] = json!(invalid);
+        let refused = execute(&f.context(), call("get_market_slice", arguments)).await;
+        assert!(!refused.ok, "{invalid}");
+        assert_eq!(
+            refused.content["message"],
+            "Use exact decimal text greater than zero and at most 100000 for reference_price_usd."
+        );
+    }
+}
