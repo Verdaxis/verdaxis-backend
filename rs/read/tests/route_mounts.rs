@@ -274,22 +274,29 @@ async fn agent_mounting_respects_startup_gates() {
         voice_ready
     );
     let app = verdaxis_read::router(state);
-    let voice = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/agent/voice/transcription-tokens")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        voice.status().as_u16(),
-        if voice_ready { 401 } else { 404 },
-        "voice route: {case}"
-    );
+    for path in [
+        "/api/agent/voice/transcription-tokens".to_owned(),
+        format!("/api/agent/conversations/{ID}/voice-sessions"),
+        format!("/api/agent/conversations/{ID}/voice-tool-calls"),
+        format!("/api/agent/conversations/{ID}/voice-turns"),
+    ] {
+        let voice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            voice.status().as_u16(),
+            if voice_ready { 401 } else { 404 },
+            "voice route {path}: {case}"
+        );
+    }
     for (method, path) in [
         ("GET", "/api/agent/conversations".to_owned()),
         ("GET", format!("/api/agent/drafts/{ID}")),

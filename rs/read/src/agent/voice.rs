@@ -489,6 +489,68 @@ mod tests {
         assert_eq!(grant.purpose().as_str(), "dictate");
     }
 
+    /// The probe report's call body: the token is locked to the model, the
+    /// instruction, the tool declarations and both transcriptions.
+    #[test]
+    fn call_body_locks_the_model_instruction_tools_and_transcriptions() {
+        let conversation = Uuid::nil();
+        let grant = TokenGrant::call(probe_time(), conversation);
+        let body = grant.request_body();
+        assert_eq!(body["uses"], 1);
+        assert_eq!(body["newSessionExpireTime"], "2026-12-01T04:33:59Z");
+        // The start window and the 15-minute call.
+        assert_eq!(body["expireTime"], "2026-12-01T04:48:59Z");
+        let setup = &body["bidiGenerateContentSetup"];
+        assert_eq!(setup["model"], "models/gemini-3.8-live");
+        assert_eq!(
+            setup["generationConfig"],
+            json!({"responseModalities": ["AUDIO"]})
+        );
+        let instruction = &setup["systemInstruction"]["parts"][0]["text"];
+        assert_eq!(instruction.as_str(), Some(voice_instruction().as_str()));
+        let declarations = &setup["tools"][0]["functionDeclarations"];
+        assert_eq!(
+            declarations,
+            &crate::agent::tools::live_function_declarations()
+        );
+        assert_eq!(setup["inputAudioTranscription"], json!({}));
+        assert_eq!(setup["outputAudioTranscription"], json!({}));
+        assert_eq!(grant.purpose().as_str(), "call");
+        assert_eq!(grant.conversation_id(), Some(conversation));
+        assert!(grant.session_id().is_some());
+        let other = TokenGrant::call(probe_time(), conversation);
+        assert_ne!(grant.session_id(), other.session_id());
+    }
+
+    /// Design section 6, "What the voice model is told", and the glossary.
+    #[test]
+    fn voice_instruction_holds_each_rule_and_the_glossary() {
+        let instruction = voice_instruction();
+        let rules = [
+            "Never place, confirm, amend or cancel an order.",
+            "A draft is not an order.",
+            "Every number that you say comes from a tool result of this call.",
+            "Do not invent a price or an estimate.",
+            "When a value is missing or unclear, ask for it.",
+            "Do not change the user's values.",
+            "Call list_markets before the first market lookup.",
+            "Answer in one or two short sentences.",
+            "Say which places and which period a result covers.",
+            "After a draft, say: \"Check the card and click Confirm.\"",
+            "\"Spore\" is Singapore.",
+            "B30, B100, UCOME, bio methanol, e-methanol, bio ethanol, synthetic ethanol",
+        ];
+        for rule in rules {
+            assert!(instruction.contains(rule), "missing: {rule}");
+        }
+        for point in crate::agent::tools::delivery_point_names().split(", ") {
+            assert!(
+                instruction.contains(point),
+                "missing delivery point: {point}"
+            );
+        }
+    }
+
     #[test]
     fn dictation_expiry_is_at_most_ten_minutes_ahead() {
         let now = probe_time();

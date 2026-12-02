@@ -619,6 +619,45 @@ mod tests {
             .is_err()
         );
     }
+    /// The voice model gets the text catalog and nothing else: no confirm tool,
+    /// and no `source_message_seq`, which the backend sets for a call.
+    #[test]
+    fn live_declarations_are_the_catalog_without_the_source_message() {
+        let declarations = live_function_declarations();
+        let declarations = declarations.as_array().expect("declaration array");
+        let catalog = catalog();
+        let catalog = catalog.as_array().expect("catalog array");
+        assert_eq!(declarations.len(), catalog.len());
+        for (declaration, entry) in declarations.iter().zip(catalog) {
+            assert_eq!(declaration["name"], entry["name"]);
+            assert_eq!(declaration["description"], entry["description"]);
+            let schema = &declaration["parametersJsonSchema"];
+            assert!(schema.is_object(), "{declaration}");
+            assert!(schema.get("$schema").is_none(), "{declaration}");
+        }
+        let draft = declarations
+            .iter()
+            .find(|declaration| declaration["name"] == "create_draft")
+            .expect("create_draft declaration");
+        let schema = &draft["parametersJsonSchema"];
+        assert!(schema["properties"].get("source_message_seq").is_none());
+        let required = schema["required"].as_array().expect("required fields");
+        assert!(!required.contains(&json!("source_message_seq")));
+        assert!(required.contains(&json!("quantity_mt")));
+        let ask = declarations
+            .iter()
+            .find(|declaration| declaration["name"] == "ask_user")
+            .expect("ask_user declaration");
+        let ask_entry = catalog
+            .iter()
+            .find(|entry| entry["name"] == "ask_user")
+            .expect("ask_user entry");
+        assert_eq!(
+            ask["parametersJsonSchema"]["properties"],
+            ask_entry["input_schema"]["properties"]
+        );
+    }
+
     #[test]
     fn content_cap_retains_complete_json_and_counts_serialized_characters() {
         for content in [

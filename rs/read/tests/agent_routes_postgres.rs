@@ -24,7 +24,7 @@ use verdaxis_read::{
         audit::{self, AuditActor, AuditEvent, AuditKind},
         llm,
         routes::{RouteState, admin_routes, user_routes},
-        tools::{CreateDraftArguments, DraftSide},
+        tools::{self, CreateDraftArguments, DraftSide},
         turn::{ModelClient, ModelFuture},
         voice::{self, IssueError, IssueFuture, TokenGrant, VoiceTokenIssuer},
     },
@@ -55,6 +55,14 @@ const FAKE_TOKEN_STEM: &str = "auth_tokens/voice-fixture-";
 const DICTATION_PAYLOAD: &str = r#"{"purpose":"dictate","model":"gemini-3.5-transcribe-live"}"#;
 /// Token requests of one user sent at the same time: five more than the limit.
 const PARALLEL_TOKEN_REQUESTS: usize = 25;
+const VOICE_SESSIONS: &str = "voice-sessions";
+const VOICE_TOOL_CALLS: &str = "voice-tool-calls";
+const VOICE_TURNS: &str = "voice-turns";
+/// What the transcription heard in a call turn, and what the voice model said.
+const VOICE_HEARD: &str = "Bid two hundred fifty tonnes of bio methanol in Singapore, spot.";
+const VOICE_SAID: &str = "I saved a draft. Check the card and click Confirm.";
+/// The tool calls that one voice turn can make.
+const VOICE_TURN_CALLS: usize = 6;
 
 struct Fixture {
     app: PgPool,
@@ -153,6 +161,7 @@ impl Fixture {
             blocking,
             started: Notify::new(),
             release: Notify::new(),
+            requests: Mutex::new(Vec::new()),
         });
         let voice = Arc::new(FakeVoiceIssuer::default());
         let route_state = RouteState {
@@ -535,6 +544,93 @@ impl Fixture {
             .await
             .unwrap()
     }
+
+    async fn voice_session(
+        &self,
+        conversation: Uuid,
+        user: Uuid,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let path = voice_path(conversation, VOICE_SESSIONS);
+        self.send(Method::POST, &path, Some(user), None).await
+    }
+
+    /// A buyer conversation with one started call: the conversation and the session ID.
+    async fn started_call(&self) -> (Uuid, String) {
+        let conversation = self.conversation(self.buyer).await;
+        let (status, _, body) = self.voice_session(conversation, self.buyer).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session = body["session_id"].as_str().unwrap().to_owned();
+        (conversation, session)
+    }
+
+    async fn voice_tool_call(&self, call: VoiceCall<'_>) -> (StatusCode, HeaderMap, Value) {
+        let path = voice_path(call.conversation, VOICE_TOOL_CALLS);
+        let body = json!({
+            "session_id": call.session,
+            "call_id": call.call_id,
+            "tool": call.tool,
+            "arguments": call.arguments,
+        });
+        self.send(Method::POST, &path, Some(call.user), Some(body))
+            .await
+    }
+
+    async fn voice_turn(
+        &self,
+        conversation: Uuid,
+        session: &str,
+        call_ids: &[&str],
+    ) -> (StatusCode, HeaderMap, Value) {
+        let path = voice_path(conversation, VOICE_TURNS);
+        let body = json!({
+            "session_id": session,
+            "heard": VOICE_HEARD,
+            "said": VOICE_SAID,
+            "call_ids": call_ids,
+        });
+        self.send(Method::POST, &path, Some(self.buyer), Some(body))
+            .await
+    }
+
+    async fn draft_rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM public.order_drafts")
+            .fetch_one(&self.app)
+            .await
+            .unwrap()
+    }
+
+    /// The numbers of `tool_call_intent` and `tool_call_receipt` events.
+    async fn tool_audit_pairs(&self) -> (usize, usize) {
+        let intents = self.audit_payloads("tool_call_intent").await.len();
+        let receipts = self.audit_payloads("tool_call_receipt").await.len();
+        (intents, receipts)
+    }
+}
+
+/// One voice tool call as the browser posts it.
+struct VoiceCall<'a> {
+    conversation: Uuid,
+    user: Uuid,
+    session: &'a str,
+    call_id: &'a str,
+    tool: &'a str,
+    arguments: Value,
+}
+
+fn voice_path(conversation: Uuid, route: &str) -> String {
+    format!("{CONVERSATIONS}/{conversation}/{route}")
+}
+
+/// The `create_draft` arguments of the voice declaration: no `source_message_seq`.
+fn voice_draft_arguments() -> Value {
+    json!({
+        "side": "BID",
+        "market_product": DRAFT_PRODUCT,
+        "delivery_point": DRAFT_POINT,
+        "availability_window": "SPOT",
+        "quantity_mt": DRAFT_QUANTITY,
+        "limit_price_usd": DRAFT_PRICE,
+    })
 }
 
 fn policy() -> MarketPolicy {
@@ -565,6 +661,15 @@ struct TestModel {
     blocking: bool,
     started: Notify,
     release: Notify,
+    /// The messages of each request, as JSON text.
+    requests: Mutex<Vec<String>>,
+}
+
+impl TestModel {
+    fn last_request(&self) -> String {
+        let requests = self.requests.lock().unwrap();
+        requests.last().cloned().expect("the model was called")
+    }
 }
 
 impl ModelClient for TestModel {
@@ -572,6 +677,8 @@ impl ModelClient for TestModel {
         Box::pin(async move {
             assert!(!remaining.is_zero());
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let messages = json!(request.messages).to_string();
+            self.requests.lock().unwrap().push(messages);
             if self.blocking {
                 self.started.notify_one();
                 self.release.notified().await;
@@ -1768,6 +1875,13 @@ async fn transcription_token_route_is_absent_while_voice_is_off() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // The call routes follow the same voice switch.
+    let conversation = f.conversation(f.buyer).await;
+    for route in [VOICE_SESSIONS, VOICE_TOOL_CALLS, VOICE_TURNS] {
+        let path = voice_path(conversation, route);
+        let (status, _, body) = send(&router, Method::POST, &path, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+    }
     assert!(f.voice.bodies().is_empty());
     assert!(f.voice_requests().await.is_empty());
     assert!(f.voice_events().await.is_empty());
@@ -1907,4 +2021,318 @@ async fn a_token_call_in_flight_holds_no_transaction_or_lock() {
     assert_eq!(held_status, StatusCode::OK, "{held_body}");
     assert_eq!(f.voice_requests().await.len(), 2);
     assert_eq!(f.voice_events().await.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn call_session_token_is_locked_to_the_call_setup_and_not_audited() {
+    let f = Fixture::new(json!({}), false).await;
+    let conversation = f.conversation(f.buyer).await;
+    let logs = LogCapture::default();
+    let before = Utc::now();
+    let (status, _, body) = f
+        .voice_session(conversation, f.buyer)
+        .with_subscriber(logs.subscriber())
+        .await;
+    let after = Utc::now();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let token = format!("{FAKE_TOKEN_STEM}1");
+    let session: Uuid = body["session_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "session_id": session,
+            "token": token,
+            "model": "gemini-3.8-live",
+            "expires_at": body["expires_at"],
+            "max_seconds": 900,
+            "endpoint": voice::LIVE_ENDPOINT,
+        })
+    );
+    // The start window and the 15-minute call; at most 30 minutes in every case.
+    let expires_at = parse_time(&body["expires_at"]);
+    assert!(expires_at > before + ChronoDuration::minutes(15));
+    assert!(expires_at <= after + ChronoDuration::seconds(60 + 900));
+    let sent = f.voice.bodies();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["uses"], 1);
+    assert_eq!(sent[0]["expireTime"], body["expires_at"]);
+    let expected_setup = json!({
+        "model": "models/gemini-3.8-live",
+        "generationConfig": {"responseModalities": ["AUDIO"]},
+        "systemInstruction": {"parts": [{"text": voice::voice_instruction()}]},
+        "tools": [{"functionDeclarations": tools::live_function_declarations()}],
+        "inputAudioTranscription": {},
+        "outputAudioTranscription": {},
+    });
+    assert_eq!(sent[0]["bidiGenerateContentSetup"], expected_setup);
+    let payload = json!({
+        "purpose": "call",
+        "model": "gemini-3.8-live",
+        "session_id": session,
+        "expires_at": body["expires_at"],
+    });
+    assert_eq!(f.voice_requests().await, vec![payload.clone()]);
+    assert_eq!(f.voice_events().await, vec![payload]);
+    assert_eq!(f.audit_rows_containing(FAKE_TOKEN_STEM).await, 0);
+    assert!(!logs.text().contains(FAKE_TOKEN_STEM));
+    // Call sessions and dictation tokens share the user's token limit.
+    let limit = usize::try_from(voice::RATE_LIMIT_TOKENS).unwrap();
+    for _ in 1..limit {
+        let (status, _, body) = f.transcription_token(f.buyer).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = f.voice_session(conversation, f.buyer).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn call_routes_refuse_another_buyers_conversation_and_session() {
+    let f = Fixture::new(json!({}), false).await;
+    let other = f.conversation(f.other_buyer).await;
+    let (status, _, body) = f.voice_session(other, f.other_buyer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other_session = body["session_id"].as_str().unwrap().to_owned();
+    // Review Focus 3: a call for the conversation of user B gives 404.
+    let (status, _, body) = f.voice_session(other, f.buyer).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let foreign_call = VoiceCall {
+        conversation: other,
+        user: f.buyer,
+        session: &other_session,
+        call_id: "call-foreign",
+        tool: "list_markets",
+        arguments: json!({}),
+    };
+    let (status, _, body) = f.voice_tool_call(foreign_call).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = f.voice_turn(other, &other_session, &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // The session of user B does not open the conversation of user A.
+    let own = f.conversation(f.buyer).await;
+    let borrowed_session = VoiceCall {
+        conversation: own,
+        user: f.buyer,
+        session: &other_session,
+        call_id: "call-borrowed",
+        tool: "list_markets",
+        arguments: json!({}),
+    };
+    let (status, _, body) = f.voice_tool_call(borrowed_session).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_SESSION_NOT_FOUND");
+    let (status, _, body) = f.voice_session(own, f.supplier).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    f.control("user", Some(f.buyer), true).await;
+    let (status, _, body) = f.voice_session(own, f.buyer).await;
+    assert_eq!(status, StatusCode::LOCKED, "{body}");
+    assert_eq!(f.tool_audit_pairs().await, (0, 0));
+    assert_eq!(f.voice_events().await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn voice_tool_calls_get_the_refusals_of_the_text_turn() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    // A product code outside the catalog: the content of the tool layer.
+    let mut arguments = voice_draft_arguments();
+    arguments["market_product"] = json!("NOT_IN_CATALOG");
+    let unknown_product = VoiceCall {
+        conversation,
+        user: f.buyer,
+        session: &session,
+        call_id: "call-product",
+        tool: "create_draft",
+        arguments,
+    };
+    let (status, _, body) = f.voice_tool_call(unknown_product).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], false);
+    assert_eq!(
+        body["content"],
+        json!({
+            "error_code": "INVALID_ARGUMENTS",
+            "message": "Use a market_product code from list_markets.",
+        })
+    );
+    assert_eq!(f.tool_audit_pairs().await, (1, 1));
+    // Review Focus 3: an extra key, a tool outside the catalog, and the
+    // source message that only the backend sets are refused before execution.
+    let mut extra_key = voice_draft_arguments();
+    extra_key["place_now"] = json!(true);
+    let mut own_source = voice_draft_arguments();
+    own_source["source_message_seq"] = json!(1);
+    let refused = [
+        ("create_draft", extra_key),
+        ("create_draft", own_source),
+        ("confirm_draft", json!({})),
+        ("place_order", voice_draft_arguments()),
+        ("list_markets", json!([])),
+    ];
+    for (index, (tool, arguments)) in refused.into_iter().enumerate() {
+        let call_id = format!("call-refused-{index}");
+        let call = VoiceCall {
+            conversation,
+            user: f.buyer,
+            session: &session,
+            call_id: &call_id,
+            tool,
+            arguments,
+        };
+        let (status, _, body) = f.voice_tool_call(call).await;
+        assert_eq!(status, StatusCode::OK, "{tool}: {body}");
+        assert_eq!(body["ok"], false, "{tool}: {body}");
+        assert_eq!(body["content"]["error_code"], "INVALID_ARGUMENTS");
+    }
+    assert_eq!(f.tool_audit_pairs().await, (1, 1));
+    assert_eq!(f.draft_rows().await, 0);
+    assert_eq!(f.buyer_order_count().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn the_seventh_voice_tool_call_of_a_turn_is_limited() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let mut call_ids = Vec::new();
+    for index in 0..=VOICE_TURN_CALLS {
+        let call_id = format!("call-question-{index}");
+        // Each question differs, so the repeat guard does not answer it.
+        let call = VoiceCall {
+            conversation,
+            user: f.buyer,
+            session: &session,
+            call_id: &call_id,
+            tool: "ask_user",
+            arguments: json!({"question": format!("Which port, {index}?")}),
+        };
+        let (status, _, body) = f.voice_tool_call(call).await;
+        if index < VOICE_TURN_CALLS {
+            assert_eq!(status, StatusCode::OK, "{index}: {body}");
+            assert_eq!(body["ok"], true, "{body}");
+            call_ids.push(call_id);
+        } else {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+            assert_eq!(body["detail"]["code"], "AGENT_VOICE_TOOL_LIMIT");
+        }
+    }
+    let pairs = (VOICE_TURN_CALLS, VOICE_TURN_CALLS);
+    assert_eq!(f.tool_audit_pairs().await, pairs);
+    // The end of the turn starts a new count.
+    let ids: Vec<&str> = call_ids.iter().map(String::as_str).collect();
+    let (status, _, body) = f.voice_turn(conversation, &session, &ids).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next_turn = VoiceCall {
+        conversation,
+        user: f.buyer,
+        session: &session,
+        call_id: "call-next-turn",
+        tool: "list_markets",
+        arguments: json!({}),
+    };
+    let (status, _, body) = f.voice_tool_call(next_turn).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn repeated_voice_drafts_and_call_ids_run_once() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let draft_call = |call_id: &'static str| VoiceCall {
+        conversation,
+        user: f.buyer,
+        session: &session,
+        call_id,
+        tool: "create_draft",
+        arguments: voice_draft_arguments(),
+    };
+    let (status, _, first) = f.voice_tool_call(draft_call("call-draft")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["provenance"], "USER_DATA");
+    assert_eq!(first["content"]["status"], "draft");
+    // The same call ID returns the stored result.
+    let (status, _, again) = f.voice_tool_call(draft_call("call-draft")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, first);
+    // An identical call in the same turn is not executed again.
+    let (status, _, repeat) = f.voice_tool_call(draft_call("call-draft-repeat")).await;
+    assert_eq!(status, StatusCode::OK, "{repeat}");
+    assert_eq!(repeat, first);
+    assert_eq!(f.draft_rows().await, 1);
+    assert_eq!(f.tool_audit_pairs().await, (1, 1));
+    let intent = &f.audit_payloads("tool_call_intent").await[0];
+    assert_eq!(intent["tool"], "create_draft");
+    assert_eq!(intent["model"], "gemini-3.8-live");
+    assert_eq!(intent["session_id"], session);
+    assert_eq!(intent["call_id"], "call-draft");
+    assert_eq!(f.audit_rows_containing(FAKE_TOKEN_STEM).await, 0);
+    assert!(!first.to_string().contains(FAKE_TOKEN_STEM));
+    assert_eq!(f.buyer_order_count().await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_call_turn_names_its_draft_and_reaches_the_next_text_turn() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let call = VoiceCall {
+        conversation,
+        user: f.buyer,
+        session: &session,
+        call_id: "call-draft",
+        tool: "create_draft",
+        arguments: voice_draft_arguments(),
+    };
+    let (status, _, result) = f.voice_tool_call(call).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let draft = result["content"]["id"].as_str().unwrap().to_owned();
+    let (status, _, turn) = f.voice_turn(conversation, &session, &["call-draft"]).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let user_seq = turn["user_seq"].as_i64().unwrap();
+    let assistant_seq = turn["assistant_seq"].as_i64().unwrap();
+    assert!(assistant_seq > user_seq, "{turn}");
+    // The draft's source text is the heard text.
+    let path = format!("/api/agent/drafts/{draft}");
+    let (status, _, stored) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let source: Value = serde_json::from_str(stored["source_text"].as_str().unwrap()).unwrap();
+    assert_eq!(source["text"], VOICE_HEARD);
+    // The history shows the call turn with its mode, and no placeholder.
+    let history_path = format!("{CONVERSATIONS}/{conversation}");
+    let (status, _, history) = f
+        .send(Method::GET, &history_path, Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let messages = history["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{history}");
+    assert_eq!(messages[0]["seq"], user_seq);
+    assert_eq!(messages[0]["mode"], "call");
+    assert_eq!(messages[0]["content"]["text"], VOICE_HEARD);
+    assert_eq!(messages[1]["seq"], assistant_seq);
+    assert_eq!(messages[1]["mode"], "call");
+    assert_eq!(messages[1]["content"]["reply"], VOICE_SAID);
+    assert_eq!(messages[1]["content"]["drafts"][0]["id"], draft);
+    // A typed message next: the text model gets the call turn as history.
+    let (status, _, body) = f.message(conversation).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let request = f.model.last_request();
+    assert!(request.contains(VOICE_HEARD), "{request}");
+    assert!(request.contains(VOICE_SAID), "{request}");
+    assert!(request.contains(&draft), "{request}");
+    let (status, _, history) = f
+        .send(Method::GET, &history_path, Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let modes: Vec<&str> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["call", "call", "text", "text"]);
 }

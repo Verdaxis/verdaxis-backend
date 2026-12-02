@@ -18,7 +18,7 @@ cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
 check_count 16
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --lib agent::voice::tests:: -- --test-threads=1 2>&1 | tee "$log"
-check_count 10
+check_count 12
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --test group_runtime agent_llm:: -- --test-threads=1 2>&1 | tee "$log"
 check_count 1
