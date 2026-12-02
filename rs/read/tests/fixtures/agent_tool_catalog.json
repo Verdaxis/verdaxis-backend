@@ -91,7 +91,7 @@
   },
   {
     "name": "get_my_trades",
-    "description": "Read the signed-in user's trades, default 20 and maximum 50. Use value_usd for each trade and total_value_usd for the total over the returned rows (total_trade_count); do not calculate these values.",
+    "description": "Read the signed-in user's own trades, default 20 and maximum 50. Use it for \"what did I trade last week\" with period last_week. With period, read only trades confirmed in it: this_week starts on Monday 00:00 UTC, last_week is the full week before it; period_start and period_end give the covered range (null with no period). Use value_usd for each trade and total_value_usd for the total over the returned rows (total_trade_count); do not calculate these values.",
     "input_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "GetMyTradesArguments",
@@ -105,9 +105,47 @@
           "format": "uint32",
           "minimum": 1,
           "maximum": 50
+        },
+        "period": {
+          "description": "Omit to read trades of any time. With a period, only trades confirmed in it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TradePeriod"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "$defs": {
+        "TradePeriod": {
+          "description": "A period of trade confirmation times. Weeks start on Monday 00:00 UTC.",
+          "oneOf": [
+            {
+              "description": "From Monday 00:00 UTC of this week to now.",
+              "type": "string",
+              "const": "this_week"
+            },
+            {
+              "description": "The full week before this week, Monday 00:00 UTC to Monday 00:00 UTC.",
+              "type": "string",
+              "const": "last_week"
+            },
+            {
+              "description": "The 7 days before now.",
+              "type": "string",
+              "const": "last_7_days"
+            },
+            {
+              "description": "The 30 days before now.",
+              "type": "string",
+              "const": "last_30_days"
+            }
+          ]
+        }
+      }
     }
   },
   {
@@ -212,6 +250,161 @@
         "question",
         "options"
       ]
+    }
+  },
+  {
+    "name": "find_offers",
+    "description": "Use it for \"cheapest\" or a search for offers across places. Find open offers (asks) of the public order book for one product and window at delivery_points, in a region, or at every delivery point of the product, sorted by price then quantity. offer_count is the number of every matching offer; offers holds at most limit of them and truncated is true when more exist. Tell the user the searched_delivery_points; use cheapest for the cheapest offer; do not calculate values.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "FindOffersArguments",
+      "type": "object",
+      "properties": {
+        "market_product": {
+          "description": "Product code from list_markets. Use the code of the product the buyer named; bio methanol and e-methanol are different products. Choices: B30 (B30), B100 (B100), BIO_LNG (Bio-LNG), UCOME_B100 (UCOME B100), BIO_METHANOL (Bio Methanol), E_METHANOL (e-Methanol), BIO_ETHANOL (Bio Ethanol), SYNTHETIC_ETHANOL (Synthetic Ethanol)",
+          "type": "string"
+        },
+        "availability_window": {
+          "description": "Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.",
+          "type": "string"
+        },
+        "delivery_points": {
+          "description": "1 to 8 delivery point names from list_markets. Give delivery_points or region, not both; give neither to search every delivery point of the product. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "region": {
+          "description": "A region of the delivery points, or an alias (ARA searches Rotterdam). Give delivery_points or region, not both.",
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "Asia",
+                "Europe",
+                "Americas",
+                "ARA"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "certified_only": {
+          "description": "True returns only asks with a declared certification scheme.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "The number of offers to return, 1 to 20; default 10.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "market_product",
+        "availability_window"
+      ]
+    }
+  },
+  {
+    "name": "compare_slices",
+    "description": "Use it for a spread or a difference between two delivery points. Compare one product and window at two delivery points. Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; do not calculate differences.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "CompareSlicesArguments",
+      "type": "object",
+      "properties": {
+        "market_product": {
+          "description": "Product code from list_markets. Use the code of the product the buyer named; bio methanol and e-methanol are different products. Choices: B30 (B30), B100 (B100), BIO_LNG (Bio-LNG), UCOME_B100 (UCOME B100), BIO_METHANOL (Bio Methanol), E_METHANOL (e-Methanol), BIO_ETHANOL (Bio Ethanol), SYNTHETIC_ETHANOL (Synthetic Ethanol)",
+          "type": "string"
+        },
+        "availability_window": {
+          "description": "Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.",
+          "type": "string"
+        },
+        "delivery_point_a": {
+          "description": "Delivery point name from list_markets. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "type": "string"
+        },
+        "delivery_point_b": {
+          "description": "Delivery point name from list_markets. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "market_product",
+        "availability_window",
+        "delivery_point_a",
+        "delivery_point_b"
+      ]
+    }
+  },
+  {
+    "name": "get_market_trades",
+    "description": "Use it for \"what has matched this week\" in the whole market; for the user's own trades use get_my_trades. Read matched trades of the whole market for this_week or last_7_days, newest first, at most 50, without party names. Omit market_product or delivery_point to read all. yours is true for a trade of the user's organization. Use value_usd for each trade; use trade_count and by_product for the count and totals of every matched trade in the period, also those not shown; do not calculate these values. truncated is true when more trades exist than are shown.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "GetMarketTradesArguments",
+      "type": "object",
+      "properties": {
+        "period": {
+          "$ref": "#/$defs/MarketTradePeriod"
+        },
+        "market_product": {
+          "description": "Product code from list_markets. Use the code of the product the buyer named; bio methanol and e-methanol are different products. Choices: B30 (B30), B100 (B100), BIO_LNG (Bio-LNG), UCOME_B100 (UCOME B100), BIO_METHANOL (Bio Methanol), E_METHANOL (e-Methanol), BIO_ETHANOL (Bio Ethanol), SYNTHETIC_ETHANOL (Synthetic Ethanol)",
+          "type": "string",
+          "default": null
+        },
+        "delivery_point": {
+          "description": "Delivery point name from list_markets. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "type": "string",
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "period"
+      ],
+      "$defs": {
+        "MarketTradePeriod": {
+          "description": "The periods of the market trade tape. The tape shows only the last 7 days, so\na market period never starts earlier; `last_week` is for the user's own trades.",
+          "oneOf": [
+            {
+              "description": "From Monday 00:00 UTC of the current week until now.",
+              "type": "string",
+              "const": "this_week"
+            },
+            {
+              "description": "The 7 days (168 hours) before now.",
+              "type": "string",
+              "const": "last_7_days"
+            }
+          ]
+        }
+      }
     }
   }
 ]
