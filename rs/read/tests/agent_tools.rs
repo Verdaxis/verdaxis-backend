@@ -82,6 +82,32 @@ fn trade_limit_has_bounded_default_and_endpoints() {
     }
 }
 #[test]
+fn trade_period_accepts_only_the_four_period_names() {
+    for period in ["this_week", "last_week", "last_7_days", "last_30_days"] {
+        assert!(valid("get_my_trades", json!({"period":period})), "{period}");
+        assert!(
+            valid("get_my_trades", json!({"period":period,"limit":50})),
+            "{period}"
+        );
+    }
+    for period in [
+        "last7_days",
+        "this-week",
+        "ThisWeek",
+        "last_month",
+        "today",
+        "",
+    ] {
+        let call = json!({"tool":"get_my_trades","arguments":{"period":period}});
+        assert!(
+            serde_json::from_value::<AgentTool>(call).is_err(),
+            "{period}"
+        );
+    }
+    let period: TradePeriod = serde_json::from_value(json!("last_7_days")).unwrap();
+    assert_eq!(period, TradePeriod::Last7Days);
+}
+#[test]
 fn draft_decimal_bounds_are_exact() {
     for field in ["quantity_mt", "limit_price_usd"] {
         for value in [

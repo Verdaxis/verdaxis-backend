@@ -23,7 +23,9 @@ mod drafts;
 mod market;
 mod tape;
 
-pub use account::{GetMyOrdersArguments, GetMyTradesArguments, OrderStatus};
+pub use account::{
+    GetMyOrdersArguments, GetMyTradesArguments, OrderStatus, PeriodBounds, TradePeriod,
+};
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
 pub use market::{CompareSlicesArguments, FindOffersArguments, REGION_ALIASES};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
@@ -167,6 +169,8 @@ fn summarize_content(content: &Value, original_chars: usize) -> Value {
             "total_order_count",
             "total_value_usd",
             "total_trade_count",
+            "period_start",
+            "period_end",
         ] {
             if let Some(value) = content.get(key) {
                 summary[key] = value.clone();
@@ -458,7 +462,11 @@ pub fn catalog() -> Value {
         ),
         entry::<GetMyTradesArguments>(
             "get_my_trades",
-            "Read the signed-in user's trades, default 20 and maximum 50. Use value_usd for each trade and total_value_usd for the total over the returned rows (total_trade_count); do not calculate these values."
+            "Read the signed-in user's trades, default 20 and maximum 50. \
+             With period, read only trades confirmed in it: this_week starts on Monday 00:00 UTC, \
+             last_week is the full week before it; period_start and period_end give the covered range \
+             (null with no period). Use value_usd for each trade and total_value_usd for the total \
+             over the returned rows (total_trade_count); do not calculate these values."
         ),
         entry::<CreateDraftArguments>(
             "create_draft",
@@ -500,7 +508,7 @@ pub fn catalog() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::account::{order_values, trade_values};
+    use super::account::{order_values, trade_period_values, trade_values};
     use super::*;
     #[test]
     fn trade_values_cover_only_returned_rows_and_survive_compaction() {
@@ -516,6 +524,73 @@ mod tests {
             assert_eq!(result["total_trade_count"], 2);
             assert_eq!(result["total"], 3);
         }
+    }
+    fn utc(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("RFC3339 test time")
+            .with_timezone(&Utc)
+    }
+    fn assert_bounds(period: TradePeriod, now: &str, start: &str, end: &str) {
+        let bounds = period.bounds(utc(now));
+        assert_eq!(bounds.start, utc(start), "{period:?} start at {now}");
+        assert_eq!(bounds.end, utc(end), "{period:?} end at {now}");
+    }
+    #[test]
+    fn trade_periods_start_on_monday_utc_and_end_on_whole_seconds() {
+        // 2026-12-02 is a Wednesday; its week starts on Monday 2026-11-30.
+        let wednesday = "2026-12-02T15:30:45.750Z";
+        let now = "2026-12-02T15:30:45Z";
+        assert_bounds(
+            TradePeriod::ThisWeek,
+            wednesday,
+            "2026-11-30T00:00:00Z",
+            now,
+        );
+        let this_monday = "2026-11-30T00:00:00Z";
+        assert_bounds(
+            TradePeriod::LastWeek,
+            wednesday,
+            "2026-11-23T00:00:00Z",
+            this_monday,
+        );
+        assert_bounds(
+            TradePeriod::Last7Days,
+            wednesday,
+            "2026-11-25T15:30:45Z",
+            now,
+        );
+        assert_bounds(
+            TradePeriod::Last30Days,
+            wednesday,
+            "2026-11-02T15:30:45Z",
+            now,
+        );
+        // A Sunday still belongs to the week that started on the Monday before it.
+        let sunday = "2026-12-06T23:59:59Z";
+        assert_bounds(TradePeriod::ThisWeek, sunday, this_monday, sunday);
+        // At Monday 00:00 the new week starts and last week is the full week before it.
+        let monday = "2026-12-07T00:00:00Z";
+        assert_bounds(TradePeriod::ThisWeek, monday, monday, monday);
+        assert_bounds(TradePeriod::LastWeek, monday, this_monday, monday);
+    }
+    #[test]
+    fn trade_of_twelve_days_ago_is_not_in_last_week_when_before_last_monday() {
+        let now = utc("2026-12-02T15:30:45Z");
+        let twelve_days_ago = now - chrono::Duration::days(12);
+        let last_week = TradePeriod::LastWeek.bounds(now);
+        assert_eq!(last_week.start, utc("2026-11-23T00:00:00Z"));
+        assert!(twelve_days_ago < last_week.start);
+        let page = json!({"items":[], "total":0, "skip":0, "limit":20});
+        let content = trade_period_values(page, Some(last_week)).unwrap();
+        assert_eq!(content["period_start"], "2026-11-23T00:00:00Z");
+        assert_eq!(content["period_end"], "2026-11-30T00:00:00Z");
+        let compacted = summarize_content(&content, MAX_CONTENT_CHARS + 1);
+        assert_eq!(compacted["period_start"], "2026-11-23T00:00:00Z");
+        assert_eq!(compacted["period_end"], "2026-11-30T00:00:00Z");
+        let page = json!({"items":[], "total":0, "skip":0, "limit":20});
+        let content = trade_period_values(page, None).unwrap();
+        assert!(content["period_start"].is_null());
+        assert!(content["period_end"].is_null());
     }
     #[test]
     fn remaining_values_use_exact_decimal_text_and_skip_unpriced_rows() {

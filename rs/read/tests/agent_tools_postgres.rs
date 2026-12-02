@@ -313,7 +313,8 @@ async fn two_users_cannot_read_or_create_each_others_private_data() {
     assert!(trades.ok);
     assert_eq!(
         trades.content,
-        json!({"items":[],"total":0,"skip":0,"limit":20,"total_value_usd":"0","total_trade_count":0})
+        json!({"items":[],"total":0,"skip":0,"limit":20,"total_value_usd":"0","total_trade_count":0,
+            "period_start":null,"period_end":null})
     );
     let forged = ToolContext {
         state: f.state.clone(),
@@ -449,6 +450,95 @@ async fn agent_open_includes_partly_filled_while_filled_is_exact() {
         };
         assert_eq!(row["remaining_value_usd"], value);
     }
+}
+
+/// Copy the fixture trade as a confirmed trade of `quantity_mt` at the fixture price
+/// of 100 USD. The trade is created and confirmed at `confirmed_at`.
+async fn insert_confirmed_trade(
+    f: &Fixture,
+    quantity_mt: i32,
+    confirmed_at: chrono::DateTime<chrono::Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO public.trades(id,ask_order_id,buyer_id,seller_id,buyer_user_id,seller_user_id,
+            initiator_org_id,initiated_by,quantity_mt,price_per_mt_usd,status,buyer_provenance,
+            seller_provenance,product_id,product_name,fuel_type,fuel_grade,market_product,
+            delivery_point_id,delivery_point_name,delivery_point_region,availability_window,
+            market_snapshot_version,confirmed_at,created_at)
+        SELECT gen_random_uuid(),ask_order_id,buyer_id,seller_id,buyer_user_id,seller_user_id,
+            initiator_org_id,initiated_by,$2,price_per_mt_usd,'CONFIRMED',buyer_provenance,
+            seller_provenance,product_id,product_name,fuel_type,fuel_grade,market_product,
+            delivery_point_id,delivery_point_name,delivery_point_region,availability_window,
+            market_snapshot_version,$3,$3
+        FROM public.trades WHERE ask_order_id=$1 AND status='PENDING_CONFIRMATION'",
+    )
+    .bind(f.order)
+    .bind(quantity_mt)
+    .bind(confirmed_at)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+}
+fn trade_values_of(result: &ToolResult) -> Vec<&str> {
+    result.content["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value_usd"].as_str().unwrap())
+        .collect()
+}
+fn rfc3339(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn trade_period_filters_confirmed_time_in_sql_before_the_limit() {
+    let f = Fixture::new().await;
+    let second = chrono::Duration::seconds(1);
+    let last_week = TradePeriod::LastWeek.bounds(chrono::Utc::now());
+    // Value 100 per tonne: the value of each trade names it.
+    insert_confirmed_trade(&f, 1, last_week.start - second).await;
+    insert_confirmed_trade(&f, 2, last_week.start).await;
+    insert_confirmed_trade(&f, 3, last_week.end - second).await;
+    insert_confirmed_trade(&f, 5, last_week.end).await;
+
+    let all = execute(&f.context(), call("get_my_trades", json!({}))).await;
+    assert!(all.ok, "{:?}", all.content);
+    assert!(all.content["period_start"].is_null());
+    assert!(all.content["period_end"].is_null());
+    // The pending fixture trade is the newest one; then the confirmed trades, newest first.
+    assert_eq!(trade_values_of(&all), ["400", "500", "300", "200", "100"]);
+
+    let period = execute(
+        &f.context(),
+        call("get_my_trades", json!({"period":"last_week"})),
+    )
+    .await;
+    assert!(period.ok, "{:?}", period.content);
+    assert_eq!(trade_values_of(&period), ["300", "200"]);
+    assert_eq!(period.content["total"], 2);
+    assert_eq!(period.content["total_trade_count"], 2);
+    assert_eq!(period.content["total_value_usd"], "500");
+    assert_eq!(period.content["period_start"], rfc3339(last_week.start));
+    assert_eq!(period.content["period_end"], rfc3339(last_week.end));
+
+    // The limit applies after the period filter: newer trades outside the period
+    // must not use up the limit.
+    let arguments = json!({"period":"last_week","limit":1});
+    let limited = execute(&f.context(), call("get_my_trades", arguments)).await;
+    assert!(limited.ok, "{:?}", limited.content);
+    assert_eq!(trade_values_of(&limited), ["300"]);
+    assert_eq!(limited.content["total"], 2);
+
+    // A trade that is not confirmed has no confirmed time and is in no period.
+    let this_week = execute(
+        &f.context(),
+        call("get_my_trades", json!({"period":"this_week"})),
+    )
+    .await;
+    assert!(this_week.ok, "{:?}", this_week.content);
+    assert_eq!(trade_values_of(&this_week), ["500"]);
 }
 
 // The model reads this catalog in every turn, so each change to it must be deliberate.
