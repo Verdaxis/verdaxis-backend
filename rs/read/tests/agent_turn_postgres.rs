@@ -1499,3 +1499,32 @@ async fn a_second_blank_model_output_is_a_contract_error() {
     assert_eq!(feedback_count(&model.request(2)), 1);
     f.assert_audit_pairs(3, 0).await;
 }
+
+/// Persona round nine (N8): find_offers with limit 10 and then without a limit read
+/// the same offers, because 10 is the default limit.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn find_offers_with_the_default_limit_repeats_the_first_call() {
+    let f = Fixture::new().await;
+    let search = json!({"market_product":f.product, "availability_window":"SPOT"});
+    let mut with_limit = search.clone();
+    with_limit["limit"] = json!(10);
+    let model = f.model(vec![
+        decision("find_offers", with_limit),
+        decision("find_offers", search),
+        reply("The offers are shown.", &[(1, "offers")]),
+    ]);
+    let outcome = run_turn(
+        &deps(model.clone()),
+        f.context(),
+        "Find the cheapest offer.".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(outcome.reply, "The offers are shown.");
+    let feedback = last_message(&model.request(2));
+    assert_eq!(feedback["repeated_tool_call"], 1);
+    f.assert_audit_pairs(3, 1).await;
+}
