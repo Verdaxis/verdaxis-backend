@@ -1,6 +1,6 @@
 //! Account tools: the signed-in user's own orders and trades.
 use super::{ToolContext, ToolError, exact_product, exact_sum};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveTime, SecondsFormat, SubsecRound, Utc};
 use rmcp::schemars::{self, JsonSchema};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -48,6 +48,66 @@ pub struct GetMyOrdersArguments {
 pub struct GetMyTradesArguments {
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<u32>,
+    /// Omit to read trades of any time. With a period, only trades confirmed in it.
+    pub period: Option<TradePeriod>,
+}
+
+/// A period of trade confirmation times. Weeks start on Monday 00:00 UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub enum TradePeriod {
+    /// From Monday 00:00 UTC of this week to now.
+    #[serde(rename = "this_week")]
+    ThisWeek,
+    /// The full week before this week, Monday 00:00 UTC to Monday 00:00 UTC.
+    #[serde(rename = "last_week")]
+    LastWeek,
+    /// The 7 days before now.
+    #[serde(rename = "last_7_days")]
+    Last7Days,
+    /// The 30 days before now.
+    #[serde(rename = "last_30_days")]
+    Last30Days,
+}
+
+/// A time range that includes `start` and excludes `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodBounds {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+impl TradePeriod {
+    /// The period that ends at `now`, or the week before this week for `LastWeek`.
+    /// The end is in whole seconds so that the result shows the exact range searched.
+    pub fn bounds(self, now: DateTime<Utc>) -> PeriodBounds {
+        let now = now.trunc_subsecs(0);
+        let this_week_start = start_of_week(now);
+        match self {
+            Self::ThisWeek => PeriodBounds {
+                start: this_week_start,
+                end: now,
+            },
+            Self::LastWeek => PeriodBounds {
+                start: this_week_start - Duration::weeks(1),
+                end: this_week_start,
+            },
+            Self::Last7Days => PeriodBounds {
+                start: now - Duration::days(7),
+                end: now,
+            },
+            Self::Last30Days => PeriodBounds {
+                start: now - Duration::days(30),
+                end: now,
+            },
+        }
+    }
+}
+
+/// Monday 00:00 UTC of the week that contains `now`.
+fn start_of_week(now: DateTime<Utc>) -> DateTime<Utc> {
+    let days_since_monday = i64::from(now.weekday().num_days_from_monday());
+    let monday = now.date_naive() - Duration::days(days_since_monday);
+    monday.and_time(NaiveTime::MIN).and_utc()
 }
 
 impl GetMyTradesArguments {
@@ -99,8 +159,13 @@ pub(super) async fn get_my_trades(
         supported: None,
         owner_only: true,
     };
+    let bounds = args.period.map(|period| period.bounds(now));
+    // The owner read filters the period in SQL before the limit, so trades
+    // outside the period never use up the limit.
     let page = crate::order_write::trades::TradePage {
         limit: i64::from(args.limit.unwrap_or(20)),
+        confirmed_from: bounds.map(|range| range.start),
+        confirmed_before: bounds.map(|range| range.end),
         ..Default::default()
     };
     let rows = crate::order_write::trades::owner_read(
@@ -113,7 +178,19 @@ pub(super) async fn get_my_trades(
     )
     .await
     .map_err(|_| ToolError::unavailable())?;
-    trade_values(rows)
+    trade_period_values(rows, bounds)
+}
+
+/// Add the trade values and the period that the rows cover (null with no period).
+pub(super) fn trade_period_values(
+    page: Value,
+    bounds: Option<PeriodBounds>,
+) -> Result<Value, ToolError> {
+    let mut page = trade_values(page)?;
+    let text = |time: DateTime<Utc>| json!(time.to_rfc3339_opts(SecondsFormat::Secs, true));
+    page["period_start"] = bounds.map_or(Value::Null, |range| text(range.start));
+    page["period_end"] = bounds.map_or(Value::Null, |range| text(range.end));
+    Ok(page)
 }
 
 fn row_value(row: &Value, quantity_key: &str) -> Result<Decimal, ToolError> {

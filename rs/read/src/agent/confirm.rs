@@ -1,20 +1,34 @@
 //! Turn one open buyer draft into an order through the present order command.
 //!
-//! The user's click is the only caller. The order command runs its own checks
-//! (account, role, KYC, market rules) in its own transaction, so the confirm
-//! runs in three steps. The draft lock (`draft_lock`) is held across all three,
-//! so a discard of the same draft runs before step 1 or after step 3:
+//! The user's click is the only caller. The confirm runs in this order:
 //!
-//! 1. One transaction locks the draft and checks its status, terms and digest.
-//!    If an order holds the draft's key already, only the checks that stop a
-//!    new order are skipped: step 2 must still prove that it is the draft's.
-//! 2. The order command places the order with the key `agent-draft-<draft_id>`.
-//!    A retry after a crash replays that order. A second click or a second
-//!    tab waits for the draft lock and then finds the draft confirmed.
-//!    The replay compares the request hash, the owner and the creator, so an
-//!    order with other terms or of another user gives `DRAFT_ORDER_MISMATCH`.
-//! 3. One transaction locks the draft again, marks it `confirmed` and appends
-//!    one `draft_confirmed` event, unless an earlier request already did.
+//! 1. Before any lock: authentication, role and a read of the draft without a
+//!    lock, with the ownership filter. A draft of another user gives 404 here.
+//!    For a draft that may get a new order, the demo-market check follows; it
+//!    takes its own read admission permit.
+//!    Then one place of the user's confirms and discards in flight
+//!    (`draft_user_limit`); a user at the limit gets 429 at once. The place
+//!    ends when the confirm's work ends, in the spawned task too.
+//! 2. One draft slot, two read admission permits and two read pool
+//!    connections (`draft_lock::reserve`): one permit and one connection for
+//!    the locked transaction, and one of each for the order command. If they
+//!    are not free in a short time, the confirm holds nothing and gets 503.
+//! 3. One transaction with the draft lock timeout locks the draft row with the
+//!    ownership filter and checks its status, expiry, terms and digest. If an
+//!    order holds the draft's key already, only the checks that stop a new
+//!    order are skipped: step 4 must still prove that the order is the draft's.
+//! 4. While the row lock is held, the order command places the order with the
+//!    key `agent-draft-<draft_id>`, the reserved permit and, for its first
+//!    attempt, the reserved connection. A retry after a
+//!    crash replays that order. The replay compares the request hash, the
+//!    owner and the creator, so an order with other terms or of another user
+//!    gives `DRAFT_ORDER_MISMATCH`. The command never touches `order_drafts`.
+//! 5. The same transaction marks the draft `confirmed`, appends one
+//!    `draft_confirmed` event and commits.
+//!
+//! A discard locks the same row (`draft_lock`), so a confirm and a discard of
+//! one draft never both win. A second click waits for the row lock and then
+//! finds the draft confirmed.
 use std::net::IpAddr;
 
 use axum::{
@@ -23,14 +37,15 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
-    draft_lock::with_draft_lock,
+    draft_lock::{self, DraftAction, OrderReservation},
+    draft_user_limit::{self, DraftActionPlace},
     routes::{
-        CONFIRM, RouteState, api_response, authenticated_as, ensure_available, owned_draft, refusal,
+        CONFIRM, RouteState, api_response, ensure_available, owned_draft, read_owned_draft, refusal,
     },
     tools::{CreateDraftArguments, DraftSide},
 };
@@ -64,10 +79,6 @@ pub(super) fn audit_context(
 }
 
 /// Confirm the draft `draft_id` for the account of `access`.
-///
-/// The draft lock keeps a discard out from step 1 until step 3 is complete.
-/// Without it, a discard between the steps could mark the draft `rejected`
-/// while the order command places a new order for it.
 pub async fn confirm_draft(
     state: &RouteState,
     access: VerifiedAccess,
@@ -75,36 +86,95 @@ pub async fn confirm_draft(
     audit: AuditContext,
     now: DateTime<Utc>,
 ) -> Result<Value, Response> {
-    let state = state.clone();
-    let app = state.app.clone();
-    let work = async move { confirm_locked(&state, access, draft_id, audit, now).await };
-    with_draft_lock(app, draft_id, work).await
+    let order_access = copy_access(&access);
+    let (actor, unlocked) = read_owned_draft(state, access, CONFIRM, draft_id).await?;
+    let user_place = draft_user_limit::take_place(&state.app.agent_draft_actions, actor.id)
+        .map_err(api_response)?;
+    let demo_checked = may_get_new_order(&unlocked);
+    if demo_checked {
+        refuse_demo_market(&state.app, &unlocked, now)
+            .await
+            .map_err(api_response)?;
+    }
+    let confirm = LockedConfirm {
+        app: state.app.clone(),
+        actor,
+        access: order_access,
+        draft_id,
+        audit,
+        now,
+        demo_checked,
+        user_place,
+    };
+    // A task of its own: if the client goes away, the confirm still marks
+    // the draft after its order is placed.
+    let result = match tokio::spawn(confirm.run()).await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::internal()),
+    };
+    result.map_err(api_response)
 }
 
-async fn confirm_locked(
-    state: &RouteState,
+/// An open draft without an order under its key. Only such a draft can get
+/// a new order, so only it needs the demo-market check.
+fn may_get_new_order(draft: &Value) -> bool {
+    draft["status"] == "draft" && draft["order_id"].is_null()
+}
+
+/// Steps 2 to 5 of the confirm, for an authenticated owner.
+struct LockedConfirm {
+    app: AppState,
+    actor: CurrentActor,
+    /// The order command authenticates the account again with this access.
     access: VerifiedAccess,
     draft_id: Uuid,
     audit: AuditContext,
     now: DateTime<Utc>,
-) -> Result<Value, Response> {
-    // Each step opens its own transaction and consumes its own copy.
-    let order_access = copy_access(&access);
-    let record_access = copy_access(&access);
-    let draft = match check_draft(state, access, draft_id, now).await? {
-        Checked::AlreadyConfirmed(result) => return Ok(result),
-        Checked::KeyInUse(draft) => draft,
-        Checked::Open(draft) => {
-            refuse_demo_market(&state.app, &draft, now)
-                .await
-                .map_err(api_response)?;
-            draft
-        }
-    };
-    let placed = place_order(&state.app, order_access, &draft, draft_id, audit, now)
-        .await
-        .map_err(api_response)?;
-    record_confirmation(state, record_access, draft_id, placed).await
+    /// True when step 1 ran the demo-market check.
+    demo_checked: bool,
+    /// The user's place among the confirms and discards in flight. It is
+    /// given back when `run` ends.
+    user_place: DraftActionPlace,
+}
+
+impl LockedConfirm {
+    async fn run(self) -> Result<Value, ApiError> {
+        let Self {
+            app,
+            actor,
+            access,
+            draft_id,
+            audit,
+            now,
+            demo_checked,
+            user_place: _user_place,
+        } = self;
+        let mut reservation = draft_lock::reserve(&app, DraftAction::Confirm).await?;
+        let order_reservation = reservation.take_order().ok_or_else(ApiError::internal)?;
+        let mut locked = draft_lock::begin(reservation).await?;
+        let draft = owned_draft(&mut locked.tx, &actor, draft_id, true).await?;
+        let checked = check_draft(&mut locked.tx, &actor, draft, &app.policy, now).await?;
+        let draft = match checked {
+            Checked::AlreadyConfirmed(result) => {
+                locked.commit().await?;
+                return Ok(result);
+            }
+            Checked::KeyInUse(draft) => draft,
+            Checked::Open(draft) if demo_checked => draft,
+            // The draft was not open in step 1, so the demo check did not run.
+            Checked::Open(_) => return Err(changed()),
+        };
+        let order = OrderCall {
+            access,
+            audit,
+            now,
+            reserved: order_reservation,
+        };
+        let placed = place_order(&app, order, &draft, draft_id).await?;
+        let result = record_confirmation(&mut locked.tx, &actor, &draft, draft_id, &placed).await?;
+        locked.commit().await?;
+        Ok(result)
+    }
 }
 
 enum Checked {
@@ -116,52 +186,46 @@ enum Checked {
     Open(Value),
 }
 
-/// Step 1: buyer, owner, not paused, status, terms and digest.
+/// Step 3, under the row lock: not paused, status, terms and digest.
 ///
-/// A retry after a crash between step 2 and step 3 finds an order under the
-/// draft's key. The pause, status, terms, digest and demo checks only stop a
-/// new order, so they are skipped: a draft that expired, was discarded or
+/// A retry after a crash between the order and the mark finds an order under
+/// the draft's key. The pause, status, terms, digest and demo checks only stop
+/// a new order, so they are skipped: a draft that expired, was discarded or
 /// became unplaceable after its order was placed must still be marked. The
-/// order itself is proven in step 2.
+/// order itself is proven in step 4.
 async fn check_draft(
-    state: &RouteState,
-    access: VerifiedAccess,
-    draft_id: Uuid,
+    conn: &mut PgConnection,
+    actor: &CurrentActor,
+    draft: Value,
+    policy: &MarketPolicy,
     now: DateTime<Utc>,
-) -> Result<Checked, Response> {
-    let policy = state.app.policy.clone();
-    authenticated_as(state, access, "POST", CONFIRM, false, move |tx| {
-        Box::pin(async move {
-            let actor = tx.actor().clone();
-            let draft = owned_draft(tx.connection(), &actor, draft_id, true).await?;
-            // This order ID is an order of the draft's user under the draft's
-            // key. It decides only which checks run: step 2 proves its terms.
-            let key_in_use = draft["order_id"].is_string();
-            if key_in_use && draft["status"] != "confirmed" {
-                return Ok(Checked::KeyInUse(draft));
-            }
-            ensure_available(tx.connection(), &actor).await?;
-            match draft["status"].as_str() {
-                Some("confirmed") => {
-                    let result = confirmed_result(tx.connection(), draft).await?;
-                    return Ok(Checked::AlreadyConfirmed(result));
-                }
-                Some("draft") => (),
-                _ => return Err(conflict("DRAFT_NOT_OPEN", "The draft is not open.")),
-            }
-            refuse_unplaceable_terms(&draft)?;
-            let conversation_id = conversation_of(&draft)?;
-            let source_seq = source_message_seq(tx.connection(), draft_id, conversation_id).await?;
-            let unchanged = source_seq
-                .and_then(|seq| recomputed_digest(&draft, seq, &policy, now))
-                .is_some_and(|digest| draft["terms_digest"] == digest);
-            if !unchanged {
-                return Err(conflict("DRAFT_CHANGED", "The draft terms have changed."));
-            }
-            Ok(Checked::Open(draft))
-        })
-    })
-    .await
+) -> Result<Checked, ApiError> {
+    // This order ID is an order of the draft's user under the draft's key.
+    // It decides only which checks run: step 4 proves its terms.
+    let key_in_use = draft["order_id"].is_string();
+    if key_in_use && draft["status"] != "confirmed" {
+        return Ok(Checked::KeyInUse(draft));
+    }
+    ensure_available(conn, actor).await?;
+    match draft["status"].as_str() {
+        Some("confirmed") => {
+            let result = confirmed_result(conn, draft).await?;
+            return Ok(Checked::AlreadyConfirmed(result));
+        }
+        Some("draft") => (),
+        _ => return Err(conflict("DRAFT_NOT_OPEN", "The draft is not open.")),
+    }
+    refuse_unplaceable_terms(&draft)?;
+    let draft_id = draft_id_of(&draft)?;
+    let conversation_id = conversation_of(&draft)?;
+    let source_seq = source_message_seq(conn, draft_id, conversation_id).await?;
+    let unchanged = source_seq
+        .and_then(|seq| recomputed_digest(&draft, seq, policy, now))
+        .is_some_and(|digest| draft["terms_digest"] == digest);
+    if !unchanged {
+        return Err(changed());
+    }
+    Ok(Checked::Open(draft))
 }
 
 fn refuse_unplaceable_terms(draft: &Value) -> Result<(), ApiError> {
@@ -257,29 +321,46 @@ struct PlacedOrder {
     replayed: bool,
 }
 
-/// Step 2: the present order command, with its own checks and transaction.
-async fn place_order(
-    app: &AppState,
+/// What the order command needs besides the draft.
+struct OrderCall {
     access: VerifiedAccess,
-    draft: &Value,
-    draft_id: Uuid,
     audit: AuditContext,
     now: DateTime<Utc>,
+    /// The read admission permit and connection reserved in step 2.
+    reserved: OrderReservation,
+}
+
+/// Step 4: the present order command, with its own checks and transaction.
+/// It uses the reserved permit, so it never waits for a permit under the row
+/// lock. Its first attempt uses the reserved connection, so it waits for no
+/// connection either. Only an attempt after a failed attempt (a retry after
+/// a serialization failure, for example) takes a new connection from the pool,
+/// and that wait is bounded by the pool's acquire timeout.
+async fn place_order(
+    app: &AppState,
+    order: OrderCall,
+    draft: &Value,
+    draft_id: Uuid,
 ) -> Result<PlacedOrder, ApiError> {
     let settings = app.market_write.as_ref().ok_or_else(order_unavailable)?;
     let body = order_body(draft, &app.policy)?;
-    let input = CreateInput::parse(body, now).map_err(order_refused)?;
+    let input = CreateInput::parse(body, order.now).map_err(order_refused)?;
     let request = CreateRequest {
         input,
         context: None,
         raw_key: Some(order_key(draft_id)),
-        audit,
+        audit: order.audit,
         settings: settings.create(),
-        now,
+        now: order.now,
     };
-    let committed = crate::market_create::dispatch(app.clone(), access, request)
-        .await
-        .map_err(order_refused)?;
+    let dispatch = crate::market_create::dispatch_with_permit(
+        app.clone(),
+        order.access,
+        request,
+        order.reserved.permit,
+        order.reserved.connection,
+    );
+    let committed = dispatch.await.map_err(order_refused)?;
     Ok(PlacedOrder {
         order_id: committed.response_body["id"].clone(),
         replayed: committed.replayed,
@@ -314,38 +395,23 @@ fn order_body(draft: &Value, policy: &MarketPolicy) -> Result<Value, ApiError> {
     Ok(body)
 }
 
-/// Step 3: mark the draft and append the evidence once, in one transaction.
+/// Step 5: mark the draft and append the evidence, in the locked transaction.
+/// The order command placed or replayed the draft's order, so the draft
+/// records it even if the draft expired or was discarded.
 async fn record_confirmation(
-    state: &RouteState,
-    access: VerifiedAccess,
+    tx: &mut Transaction<'static, Postgres>,
+    actor: &CurrentActor,
+    draft: &Value,
     draft_id: Uuid,
-    placed: PlacedOrder,
-) -> Result<Value, Response> {
-    authenticated_as(state, access, "POST", CONFIRM, false, move |tx| {
-        Box::pin(async move {
-            let actor = tx.actor().clone();
-            let mut write = tx
-                .connection()
-                .begin()
-                .await
-                .map_err(|_| ApiError::database())?;
-            let draft = owned_draft(&mut write, &actor, draft_id, true).await?;
-            // The order command placed or replayed the draft's order, so the
-            // draft records it even if the draft expired or was discarded.
-            if draft["status"] != "confirmed" {
-                mark_confirmed(&mut write, draft_id).await?;
-                let event = confirmed_event(&actor, &draft, draft_id, &placed)?;
-                audit::append_in(&mut write, event)
-                    .await
-                    .map_err(|_| audit_unavailable())?;
-            }
-            let draft = owned_draft(&mut write, &actor, draft_id, false).await?;
-            let result = confirmed_result(&mut write, draft).await?;
-            write.commit().await.map_err(|_| ApiError::database())?;
-            Ok(result)
-        })
-    })
-    .await
+    placed: &PlacedOrder,
+) -> Result<Value, ApiError> {
+    mark_confirmed(tx, draft_id).await?;
+    let event = confirmed_event(actor, draft, draft_id, placed)?;
+    audit::append_in(tx, event)
+        .await
+        .map_err(|_| audit_unavailable())?;
+    let draft = owned_draft(tx, actor, draft_id, false).await?;
+    confirmed_result(tx, draft).await
 }
 
 async fn mark_confirmed(conn: &mut PgConnection, draft_id: Uuid) -> Result<(), ApiError> {
@@ -399,6 +465,10 @@ async fn order_summary(conn: &mut PgConnection, id: &str) -> Result<Value, ApiEr
             .await
             .map_err(|_| ApiError::database())?;
     Ok(json!({"id": id, "status": status}))
+}
+
+fn draft_id_of(draft: &Value) -> Result<Uuid, ApiError> {
+    serde_json::from_value(draft["id"].clone()).map_err(|_| ApiError::database())
 }
 
 fn conversation_of(draft: &Value) -> Result<Uuid, ApiError> {
