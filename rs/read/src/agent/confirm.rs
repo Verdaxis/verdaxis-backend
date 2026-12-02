@@ -18,9 +18,9 @@
 //!    order holds the draft's key already, only the checks that stop a new
 //!    order are skipped: step 4 must still prove that the order is the draft's.
 //! 4. While the row lock is held, the order command places the order with the
-//!    key `agent-draft-<draft_id>`, the reserved permit and, for its first
-//!    attempt, the reserved connection. A retry after a
-//!    crash replays that order. The replay compares the request hash, the
+//!    key `agent-draft-<draft_id>`, the reserved permit and, for every
+//!    attempt, the reserved connection, by the deadline `ORDER_DEADLINE`.
+//!    A confirm after a crash replays that order. The replay compares the request hash, the
 //!    owner and the creator, so an order with other terms or of another user
 //!    gives `DRAFT_ORDER_MISMATCH`. The command never touches `order_drafts`.
 //! 5. The same transaction marks the draft `confirmed`, appends one
@@ -29,7 +29,7 @@
 //! A discard locks the same row (`draft_lock`), so a confirm and a discard of
 //! one draft never both win. A second click waits for the row lock and then
 //! finds the draft confirmed.
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -38,6 +38,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
@@ -55,6 +56,17 @@ use crate::{
     market_create::{AuditContext, CreateRequest, MarketErrorCode, MarketWriteError},
     routes::market_write::order_create::CreateInput,
 };
+
+/// The longest time that the order command of a confirm may run.
+///
+/// The confirm's locked transaction is idle while the order command runs, and
+/// the read pool's `idle_in_transaction_session_timeout` (60 s,
+/// `runtime/db.rs`) would end it and release the draft row lock. After this
+/// deadline the command starts no attempt and sends no commit. A commit sent
+/// before it ends within the command's 5 s statement timeout
+/// (`MARKET_STATEMENT_TIMEOUT`). So the order commits by 40 s + 5 s = 45 s,
+/// 15 s before the idle limit, and the row lock is still held then.
+const ORDER_DEADLINE: Duration = Duration::from_secs(40);
 
 /// The order idempotency key of a draft. `routes::DRAFT_ORDER_ID` reads it too.
 pub fn order_key(draft_id: Uuid) -> String {
@@ -186,13 +198,14 @@ enum Checked {
     Open(Value),
 }
 
-/// Step 3, under the row lock: not paused, status, terms and digest.
+/// Step 3, under the row lock: status, not paused, terms and digest.
 ///
-/// A retry after a crash between the order and the mark finds an order under
-/// the draft's key. The pause, status, terms, digest and demo checks only stop
-/// a new order, so they are skipped: a draft that expired, was discarded or
-/// became unplaceable after its order was placed must still be marked. The
-/// order itself is proven in step 4.
+/// A confirmed draft gives its stored result, also to a paused user: the
+/// repeated confirm places nothing. A retry after a crash between the order
+/// and the mark finds an order under the draft's key. The pause, status,
+/// terms, digest and demo checks only stop a new order, so they are skipped:
+/// a draft that expired, was discarded or became unplaceable after its order
+/// was placed must still be marked. The order itself is proven in step 4.
 async fn check_draft(
     conn: &mut PgConnection,
     actor: &CurrentActor,
@@ -200,20 +213,18 @@ async fn check_draft(
     policy: &MarketPolicy,
     now: DateTime<Utc>,
 ) -> Result<Checked, ApiError> {
+    if draft["status"] == "confirmed" {
+        let result = confirmed_result(conn, draft).await?;
+        return Ok(Checked::AlreadyConfirmed(result));
+    }
     // This order ID is an order of the draft's user under the draft's key.
     // It decides only which checks run: step 4 proves its terms.
-    let key_in_use = draft["order_id"].is_string();
-    if key_in_use && draft["status"] != "confirmed" {
+    if draft["order_id"].is_string() {
         return Ok(Checked::KeyInUse(draft));
     }
     ensure_available(conn, actor).await?;
-    match draft["status"].as_str() {
-        Some("confirmed") => {
-            let result = confirmed_result(conn, draft).await?;
-            return Ok(Checked::AlreadyConfirmed(result));
-        }
-        Some("draft") => (),
-        _ => return Err(conflict("DRAFT_NOT_OPEN", "The draft is not open.")),
+    if draft["status"] != "draft" {
+        return Err(conflict("DRAFT_NOT_OPEN", "The draft is not open."));
     }
     refuse_unplaceable_terms(&draft)?;
     let draft_id = draft_id_of(&draft)?;
@@ -331,11 +342,12 @@ struct OrderCall {
 }
 
 /// Step 4: the present order command, with its own checks and transaction.
-/// It uses the reserved permit, so it never waits for a permit under the row
-/// lock. Its first attempt uses the reserved connection, so it waits for no
-/// connection either. Only an attempt after a failed attempt (a retry after
-/// a serialization failure, for example) takes a new connection from the pool,
-/// and that wait is bounded by the pool's acquire timeout.
+/// It uses the reserved permit and, for every attempt, the reserved
+/// connection, so it never waits for a permit or a connection under the row
+/// lock. An attempt that leaves the connection unusable ends the command, and
+/// the confirm answers 503. So does the passed deadline `ORDER_DEADLINE`. In
+/// both cases the draft stays `draft`, and a later confirm replays the order
+/// if one was placed.
 async fn place_order(
     app: &AppState,
     order: OrderCall,
@@ -353,12 +365,14 @@ async fn place_order(
         settings: settings.create(),
         now: order.now,
     };
+    let deadline = Instant::now() + ORDER_DEADLINE;
     let dispatch = crate::market_create::dispatch_with_permit(
         app.clone(),
         order.access,
         request,
         order.reserved.permit,
         order.reserved.connection,
+        deadline,
     );
     let committed = dispatch.await.map_err(order_refused)?;
     Ok(PlacedOrder {

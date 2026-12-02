@@ -11,9 +11,9 @@
 //! order command) and a discard one. A free permit does not prove a free
 //! connection, because some pool users (agent turns, for example) hold
 //! connections without a permit. So the request takes the connections too.
-//! A request that holds the row lock therefore waits for no permit and, until
-//! the order command's first attempt fails, for no connection. Only a request
-//! with a slot can hold or wait for a draft row lock.
+//! A request that holds the row lock therefore waits for no permit and no
+//! connection: every attempt of the order command runs on its reserved
+//! connection. Only a request with a slot can hold or wait for a draft row lock.
 //!
 //! The locked transaction does not lock the user's `users` row, because the
 //! order command locks that row `FOR UPDATE` while the draft row is locked.
