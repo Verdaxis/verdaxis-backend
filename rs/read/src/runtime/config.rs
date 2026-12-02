@@ -256,6 +256,7 @@ fn deployed_agent_options(
     };
     let options = super::agent_config::AgentOptions {
         enabled: deployed_bool(environment, super::agent::SWITCH, false)?,
+        voice_enabled: deployed_bool(environment, super::agent::VOICE_SWITCH, false)?,
         model: environment
             .get("AGENT_MODEL")
             .cloned()
@@ -712,6 +713,29 @@ mod agent_tests {
         }
         for raw in ["", "enabled", "2"] {
             let environment = HashMap::from([("AGENT_ENABLED".to_owned(), raw.to_owned())]);
+            assert!(deployed_agent_options(&environment).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn deployed_voice_switch_is_off_by_default_and_uses_boolean_spellings() {
+        assert!(
+            !deployed_agent_options(&HashMap::new())
+                .unwrap()
+                .voice_enabled
+        );
+        for (raw, expected) in [
+            ("true", true),
+            (" on ", true),
+            ("false", false),
+            ("0", false),
+        ] {
+            let environment = HashMap::from([("AGENT_VOICE_ENABLED".to_owned(), raw.to_owned())]);
+            let options = deployed_agent_options(&environment).unwrap();
+            assert_eq!(options.voice_enabled, expected, "{raw}");
+        }
+        for raw in ["", "voice", "2"] {
+            let environment = HashMap::from([("AGENT_VOICE_ENABLED".to_owned(), raw.to_owned())]);
             assert!(deployed_agent_options(&environment).is_err(), "{raw}");
         }
     }

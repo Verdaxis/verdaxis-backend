@@ -51,13 +51,14 @@ export RUST_ABILITIES_DATABASE_URL="postgresql://rust_app:disposable_role_pw@127
 export RUST_ABILITIES_TEMPLATE_DATABASE="$template"
 # A process-local, non-secret transport fixture enables mounting. No model call is made.
 export MISTRAL_API_KEY="abilities-fixture-$$"
+export GEMINI_API_KEY="abilities-gemini-fixture-$$"
 run_log=$(mktemp)
 # CARGO_RUNNER carries the caller's shared target-directory lock.
 # shellcheck disable=SC2086
 ${CARGO_RUNNER:-} cargo test --manifest-path rs/Cargo.toml --locked -p verdaxis-read \
   --features contract-tests --test group_crud \
   -- abilities_postgres:: abilities_http:: --include-ignored --test-threads=1 2>&1 | tee "$run_log"
-grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored;' "$run_log" || {
-  printf 'abilities: expected 8 passed tests\n' >&2
+grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored;' "$run_log" || {
+  printf 'abilities: expected 9 passed tests\n' >&2
   exit 1
 }

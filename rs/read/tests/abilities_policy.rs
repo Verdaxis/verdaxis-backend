@@ -1,8 +1,8 @@
 use serde_json::Value;
-use verdaxis_read::auth::abilities::{Facts, build_abilities};
+use verdaxis_read::auth::abilities::{AgentHints, Facts, build_abilities};
 
 fn reason(facts: &Facts, action: &str) -> Option<String> {
-    let value = serde_json::to_value(build_abilities(facts, false, false)).unwrap();
+    let value = serde_json::to_value(build_abilities(facts, AgentHints::default())).unwrap();
     value["abilities"]
         .as_array()
         .unwrap()
@@ -268,7 +268,58 @@ fn retired_actions_and_cleanup_do_not_take_execution_gates() {
     for action in ["create_rfq", "quote_rfq"] {
         assert_eq!(reason(&facts, action).as_deref(), Some("ACTION_RETIRED"));
     }
-    let payload: Value = serde_json::to_value(build_abilities(&facts, false, false)).unwrap();
+    let payload: Value =
+        serde_json::to_value(build_abilities(&facts, AgentHints::default())).unwrap();
     assert_eq!(payload["schema_version"], 1);
-    assert_eq!(payload["abilities"].as_array().unwrap().len(), 24);
+    assert_eq!(payload["abilities"].as_array().unwrap().len(), 25);
+}
+
+fn agent_reason(facts: &Facts, agent: AgentHints, action: &str) -> Option<String> {
+    let value = serde_json::to_value(build_abilities(facts, agent)).unwrap();
+    value["abilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["action"] == action)
+        .unwrap()["reason_code"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+#[test]
+fn agent_voice_is_disabled_until_mounted_then_follows_use_agent() {
+    let buyer = Facts::approved_buyer();
+    let voice_off = AgentHints {
+        mounted: true,
+        voice_mounted: false,
+        paused: false,
+    };
+    assert_eq!(
+        agent_reason(&buyer, voice_off, "use_agent_voice").as_deref(),
+        Some("AGENT_VOICE_DISABLED")
+    );
+    assert_eq!(agent_reason(&buyer, voice_off, "use_agent"), None);
+    assert_eq!(
+        agent_reason(&buyer, AgentHints::default(), "use_agent_voice").as_deref(),
+        Some("AGENT_VOICE_DISABLED")
+    );
+    let voice_on = AgentHints {
+        voice_mounted: true,
+        ..voice_off
+    };
+    assert_eq!(agent_reason(&buyer, voice_on, "use_agent_voice"), None);
+    let paused = AgentHints {
+        paused: true,
+        ..voice_on
+    };
+    assert_eq!(
+        agent_reason(&buyer, paused, "use_agent_voice").as_deref(),
+        Some("AGENT_PAUSED")
+    );
+    let mut supplier = Facts::approved_buyer();
+    supplier.role = Some("SUPPLIER".into());
+    assert_eq!(
+        agent_reason(&supplier, voice_on, "use_agent_voice").as_deref(),
+        Some("BUYER_REQUIRED")
+    );
 }

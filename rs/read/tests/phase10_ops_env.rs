@@ -34,6 +34,8 @@ const WEBZ_TOKEN: &str = "WEBZ-SENTINEL";
 const ADMIN_PASSWORD: &str = "ADMIN-SENTINEL";
 const TELEGRAM_TOKEN: &str = "TELEGRAM-SENTINEL";
 const MONITOR_TOKEN: &str = "MONITOR-SENTINEL token";
+/// Serve receives these two rows only while `AGENT_VOICE_ENABLED` is true.
+const VOICE_KEYS: [&str; 2] = ["AGENT_VOICE_ENABLED", "GEMINI_API_KEY"];
 
 // ---- harness ------------------------------------------------------------------------
 
@@ -324,17 +326,21 @@ fn assert_ok(output: &Output, what: &str) {
     );
 }
 
-/// Prepare a full staging projection and return the scratch area and the
-/// output directory.
-fn prepared_staging_full() -> (Scratch, PathBuf) {
-    let scratch = Scratch::new();
-    let environment_file = EnvFile::staging_full().write(&scratch.path("be"));
-    // The deployed unit's second file supplies the Umami reader credentials.
+/// The deployed unit's second file supplies the Umami reader credentials.
+fn write_analytics_credentials(scratch: &Scratch) {
     std::fs::write(
         scratch.path("be/.env.analytics"),
         "UMAMI_API_USERNAME=reader\nUMAMI_API_PASSWORD=analytics-password\n",
     )
     .unwrap();
+}
+
+/// Prepare a full staging projection and return the scratch area and the
+/// output directory.
+fn prepared_staging_full() -> (Scratch, PathBuf) {
+    let scratch = Scratch::new();
+    let environment_file = EnvFile::staging_full().write(&scratch.path("be"));
+    write_analytics_credentials(&scratch);
     let output = scratch.path("be/.runtime-rust");
     let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
     assert_ok(&result, "rust prepare-runtime");
@@ -442,11 +448,12 @@ fn serve_env_contains_only_reviewed_http_credentials() {
     let (_scratch, output) = prepared_staging_full();
     let projected = read_environment_file(&output.join("runtime.env"));
     let keys: BTreeSet<String> = projected.keys().cloned().collect();
-    assert_eq!(
-        keys,
-        policy_keys("runtime.env"),
-        "serve keys are the reviewed policy rows"
-    );
+    // The full fixture leaves voice off, so the two voice rows are not projected.
+    let mut expected = policy_keys("runtime.env");
+    for voice_key in VOICE_KEYS {
+        assert!(expected.remove(voice_key), "{voice_key} is a policy row");
+    }
+    assert_eq!(keys, expected, "serve keys are the reviewed policy rows");
     // The KYC key ring is a systemd credential, never an environment key.
     assert!(
         !keys
@@ -539,10 +546,53 @@ fn serve_env_projects_agent_settings_only_to_serve_without_logging_values() {
 }
 
 #[test]
+fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
+    let scratch = Scratch::new();
+    let environment_file = EnvFile::staging_full()
+        .with(&["AGENT_VOICE_ENABLED=yes"])
+        .write(&scratch.path("be"));
+    // Every serve row is then present, so the key set is the whole policy.
+    write_analytics_credentials(&scratch);
+    let output = scratch.path("be/.runtime-rust");
+    let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
+    assert_ok(&result, "voice on");
+    assert!(!contains(&result.stdout, GEMINI_KEY));
+    assert!(!contains(&result.stderr, GEMINI_KEY));
+    let projected = read_environment_file(&output.join("runtime.env"));
+    let keys: BTreeSet<String> = projected.keys().cloned().collect();
+    assert_eq!(keys, policy_keys("runtime.env"));
+    assert_eq!(projected["AGENT_VOICE_ENABLED"], "true");
+    assert_eq!(projected["GEMINI_API_KEY"], GEMINI_KEY);
+    let news = read_environment_file(&output.join("jobs/news.env"));
+    assert_eq!(news["GEMINI_API_KEY"], GEMINI_KEY);
+    for switch in ["off", ""] {
+        let scratch = Scratch::new();
+        let switch_line = format!("AGENT_VOICE_ENABLED={switch}");
+        let environment_file = EnvFile::staging_full()
+            .with(&[switch_line.as_str()])
+            .write(&scratch.path("be"));
+        let output = scratch.path("be/.runtime-rust");
+        let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
+        assert_ok(&result, "voice off");
+        let bytes = std::fs::read(output.join("runtime.env")).unwrap();
+        assert!(!contains(&bytes, GEMINI_KEY), "voice switch {switch:?}");
+        assert!(
+            !contains(&bytes, "GEMINI_API_KEY"),
+            "voice switch {switch:?}"
+        );
+    }
+}
+
+#[test]
 fn serve_env_omits_absent_and_empty_agent_settings() {
     for file in [
         EnvFile::staging(),
-        EnvFile::staging().with(&["MISTRAL_API_KEY=", "AGENT_ENABLED=", "AGENT_MODEL="]),
+        EnvFile::staging().with(&[
+            "MISTRAL_API_KEY=",
+            "AGENT_ENABLED=",
+            "AGENT_MODEL=",
+            "AGENT_VOICE_ENABLED=",
+        ]),
     ] {
         let scratch = Scratch::new();
         let environment_file = file.write(&scratch.path("be"));
@@ -550,7 +600,13 @@ fn serve_env_omits_absent_and_empty_agent_settings() {
         let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
         assert_ok(&result, "optional agent settings");
         let projected = read_environment_file(&output.join("runtime.env"));
-        for key in ["MISTRAL_API_KEY", "AGENT_ENABLED", "AGENT_MODEL"] {
+        for key in [
+            "MISTRAL_API_KEY",
+            "AGENT_ENABLED",
+            "AGENT_MODEL",
+            "AGENT_VOICE_ENABLED",
+            "GEMINI_API_KEY",
+        ] {
             assert!(!projected.contains_key(key));
         }
     }
@@ -563,6 +619,7 @@ fn serve_env_refuses_invalid_agent_settings_without_logging_values() {
         ("MISTRAL_API_KEY", "\"fixture\\tprivate\""),
         ("MISTRAL_API_KEY", "\"fixture\u{7f}private\""),
         ("AGENT_ENABLED", "invalid-agent-switch"),
+        ("AGENT_VOICE_ENABLED", "invalid-voice-switch"),
         ("AGENT_MODEL", "unlisted-agent-model"),
     ] {
         let scratch = Scratch::new();
