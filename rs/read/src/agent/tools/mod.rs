@@ -286,14 +286,46 @@ impl From<sqlx::Error> for ToolError {
     }
 }
 
+/// A tool call that a voice model made in a call. The browser posts it; its
+/// fields join the audit envelope. Checks, execution and result are the same
+/// as for a call of the text model.
+pub struct CallOrigin {
+    pub model: &'static str,
+    pub session_id: Uuid,
+    pub call_id: String,
+}
+
 /// Every operation first commits its intent. Even validation and access refusals
 /// get a receipt. A failed receipt never returns a successful operation result.
 pub async fn execute(context: &ToolContext, tool: AgentTool) -> ToolResult {
+    execute_audited(context, tool, None).await
+}
+
+/// [`execute`] for a call of a voice model: the audit envelope also names the
+/// model, the call session and the call ID.
+pub async fn execute_for(
+    context: &ToolContext,
+    tool: AgentTool,
+    origin: &CallOrigin,
+) -> ToolResult {
+    execute_audited(context, tool, Some(origin)).await
+}
+
+async fn execute_audited(
+    context: &ToolContext,
+    tool: AgentTool,
+    origin: Option<&CallOrigin>,
+) -> ToolResult {
     let provenance = tool.provenance();
-    let envelope = match serde_json::to_value(&tool) {
+    let mut envelope = match serde_json::to_value(&tool) {
         Ok(value) => value,
         Err(_) => return ToolResult::failure(ToolError::validation(), provenance),
     };
+    if let Some(origin) = origin {
+        envelope["model"] = json!(origin.model);
+        envelope["session_id"] = json!(origin.session_id);
+        envelope["call_id"] = json!(origin.call_id);
+    }
     let handle = match audit::record_intent(
         &context.state.pools.read,
         IntentKind::ToolCall,
@@ -435,6 +467,45 @@ fn as_api(error: ToolError) -> ApiError {
         detail: json!(error.message),
         retry_after: None,
         kind: crate::ApiErrorKind::Expected,
+    }
+}
+
+/// The delivery point names of the catalog, joined with ", ".
+pub fn delivery_point_names() -> &'static str {
+    market::delivery_point_names()
+}
+
+/// The catalog as Gemini Live function declarations, with the JSON Schema of
+/// each tool under `parametersJsonSchema`. `create_draft` has no
+/// `source_message_seq`: in a call the backend sets it to the turn's user row.
+pub fn live_function_declarations() -> Value {
+    let catalog = catalog();
+    let entries = catalog.as_array().map(Vec::as_slice).unwrap_or_default();
+    let declarations: Vec<Value> = entries.iter().map(live_declaration).collect();
+    Value::Array(declarations)
+}
+
+fn live_declaration(entry: &Value) -> Value {
+    let mut schema = entry["input_schema"].clone();
+    if let Some(fields) = schema.as_object_mut() {
+        fields.remove("$schema");
+    }
+    if entry["name"] == "create_draft" {
+        remove_property(&mut schema, "source_message_seq");
+    }
+    json!({
+        "name": entry["name"],
+        "description": entry["description"],
+        "parametersJsonSchema": schema,
+    })
+}
+
+fn remove_property(schema: &mut Value, name: &str) {
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.remove(name);
+    }
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|field| field != name);
     }
 }
 
@@ -619,6 +690,45 @@ mod tests {
             .is_err()
         );
     }
+    /// The voice model gets the text catalog and nothing else: no confirm tool,
+    /// and no `source_message_seq`, which the backend sets for a call.
+    #[test]
+    fn live_declarations_are_the_catalog_without_the_source_message() {
+        let declarations = live_function_declarations();
+        let declarations = declarations.as_array().expect("declaration array");
+        let catalog = catalog();
+        let catalog = catalog.as_array().expect("catalog array");
+        assert_eq!(declarations.len(), catalog.len());
+        for (declaration, entry) in declarations.iter().zip(catalog) {
+            assert_eq!(declaration["name"], entry["name"]);
+            assert_eq!(declaration["description"], entry["description"]);
+            let schema = &declaration["parametersJsonSchema"];
+            assert!(schema.is_object(), "{declaration}");
+            assert!(schema.get("$schema").is_none(), "{declaration}");
+        }
+        let draft = declarations
+            .iter()
+            .find(|declaration| declaration["name"] == "create_draft")
+            .expect("create_draft declaration");
+        let schema = &draft["parametersJsonSchema"];
+        assert!(schema["properties"].get("source_message_seq").is_none());
+        let required = schema["required"].as_array().expect("required fields");
+        assert!(!required.contains(&json!("source_message_seq")));
+        assert!(required.contains(&json!("quantity_mt")));
+        let ask = declarations
+            .iter()
+            .find(|declaration| declaration["name"] == "ask_user")
+            .expect("ask_user declaration");
+        let ask_entry = catalog
+            .iter()
+            .find(|entry| entry["name"] == "ask_user")
+            .expect("ask_user entry");
+        assert_eq!(
+            ask["parametersJsonSchema"]["properties"],
+            ask_entry["input_schema"]["properties"]
+        );
+    }
+
     #[test]
     fn content_cap_retains_complete_json_and_counts_serialized_characters() {
         for content in [

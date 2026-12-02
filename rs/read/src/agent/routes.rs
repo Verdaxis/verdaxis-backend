@@ -21,8 +21,12 @@ use super::{
     draft_lock::{self, DraftAction},
     draft_user_limit,
     tools::ToolContext,
-    turn::{self, AdmissionLimits, ModelClient, TurnDeps, TurnError, TurnLimits, UntrustedBlock},
+    turn::{
+        self, AdmissionLimits, ModelClient, NOT_REPLACED, TurnDeps, TurnError, TurnLimits,
+        UntrustedBlock,
+    },
     voice::{self, VoiceTokenIssuer},
+    voice_call::{self, ToolCallBody, TurnBody},
 };
 use crate::{
     ApiError, ApiErrorKind, AppState,
@@ -67,7 +71,11 @@ pub fn user_routes(state: RouteState) -> Router {
         .route(CONVERSATION, get(history))
         .route(MESSAGES, post(send_message));
     let router = if voice_mounted {
-        router.route(voice::TRANSCRIPTION_TOKENS, post(transcription_token))
+        router
+            .route(voice::TRANSCRIPTION_TOKENS, post(transcription_token))
+            .route(voice::VOICE_SESSIONS, post(voice_session))
+            .route(voice::VOICE_TOOL_CALLS, post(voice_tool_call))
+            .route(voice::VOICE_TURNS, post(voice_turn))
     } else {
         router
     };
@@ -91,7 +99,7 @@ pub(super) fn refusal(status: StatusCode, code: &str, message: &str) -> ApiError
         retry_after: None,
     }
 }
-fn invalid() -> ApiError {
+pub(super) fn invalid() -> ApiError {
     refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
         "INVALID_AGENT_REQUEST",
@@ -105,7 +113,7 @@ fn missing() -> ApiError {
         "The conversation was not found.",
     )
 }
-fn turn_error(error: TurnError) -> ApiError {
+pub(super) fn turn_error(error: TurnError) -> ApiError {
     let (status, code) = match &error {
         TurnError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "AGENT_BUSY"),
         TurnError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "AGENT_RATE_LIMITED"),
@@ -300,6 +308,19 @@ async fn owned_conversation(
     sqlx::query_scalar("SELECT jsonb_build_object('id',id,'status',status,'created_at',created_at,'updated_at',updated_at) FROM public.agent_conversations WHERE id=$1 AND user_id=$2 AND organization_id IS NOT DISTINCT FROM $3")
         .bind(id).bind(actor.id).bind(actor.organization_id).fetch_optional(conn).await.map_err(|_| ApiError::database())?.ok_or_else(missing)
 }
+/// The buyer's own open conversation, else 404 `CONVERSATION_NOT_FOUND`.
+pub(super) async fn open_conversation(
+    conn: &mut PgConnection,
+    actor: &CurrentActor,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let conversation = owned_conversation(conn, actor, id).await?;
+    if conversation["status"] != "open" {
+        return Err(missing());
+    }
+    Ok(())
+}
+
 async fn create_conversation(State(state): State<RouteState>, request: Request) -> Response {
     let headers = request.headers().clone();
     let parsed = body::<EmptyBody>(request).await;
@@ -574,6 +595,47 @@ async fn transcription_token(State(state): State<RouteState>, headers: HeaderMap
     response(voice::issue_transcription_token(&state, access).await)
 }
 
+/// The logic is in `voice`; the request has no body.
+async fn voice_session(
+    State(state): State<RouteState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let access = match verify_access(&state, &headers) {
+        Ok(access) => access,
+        Err(refused) => return *refused,
+    };
+    response(voice::start_call_session(&state, access, id).await)
+}
+
+/// The logic is in `voice_call`; the body is checked after the account.
+async fn voice_tool_call(
+    State(state): State<RouteState>,
+    Path(id): Path<Uuid>,
+    request: Request,
+) -> Response {
+    let access = match verify_access(&state, request.headers()) {
+        Ok(access) => access,
+        Err(refused) => return *refused,
+    };
+    let parsed = body::<ToolCallBody>(request).await;
+    response(voice_call::run_tool_call(&state, access, id, parsed).await)
+}
+
+/// The logic is in `voice_call`; the body is checked after the account.
+async fn voice_turn(
+    State(state): State<RouteState>,
+    Path(id): Path<Uuid>,
+    request: Request,
+) -> Response {
+    let access = match verify_access(&state, request.headers()) {
+        Ok(access) => access,
+        Err(refused) => return *refused,
+    };
+    let parsed = body::<TurnBody>(request).await;
+    response(voice_call::record_turn(&state, access, id, parsed).await)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
@@ -586,31 +648,72 @@ async fn history(
     query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    response(authenticated(&state, &headers, "GET", CONVERSATION, false, move |tx| Box::pin(async move {
-        let actor = tx.actor().clone();
-        let mut conversation = owned_conversation(tx.connection(), &actor, id).await?;
-        ensure_available(tx.connection(), &actor).await?;
-        let Query(query) = query.map_err(|_| invalid())?;
-        let limit = query.limit.unwrap_or(100);
-        if !(1..=200).contains(&limit) || query.before_seq.is_some_and(|value| value <= 0) { return Err(invalid()); }
-        // Construct the public JSON in SQL. Never return stored content wholesale.
-        let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('seq',seq,'role',role,'created_at',created_at,'content',CASE WHEN role='user' THEN jsonb_build_object('text',content->'text') ELSE jsonb_build_object('reply',content->'reply','citations',content->'citations','drafts',(SELECT coalesce(jsonb_agg(jsonb_build_object('id',d.id,'status',CASE WHEN d.status='draft' AND d.expires_at<=now() THEN 'expired' ELSE d.status END) ORDER BY ref.pos),'[]'::jsonb)
-                FROM jsonb_array_elements(CASE WHEN jsonb_typeof(content->'drafts')='array' THEN content->'drafts' ELSE '[]'::jsonb END) WITH ORDINALITY ref(item,pos)
-                JOIN public.order_drafts d ON d.conversation_id=$1 AND d.user_id=$4 AND d.id::text=ref.item->>'id'),'question',content->'question','assistant_seq',seq,'stopped',content->'stopped') END) FROM public.agent_messages WHERE conversation_id=$1 AND role IN ('user','assistant') AND ($2::integer IS NULL OR seq<$2) ORDER BY seq DESC LIMIT $3")
-            .bind(id).bind(query.before_seq).bind(i64::from(limit)).bind(actor.id).fetch_all(tx.connection()).await.map_err(|_| ApiError::database())?;
-        let messages: Vec<Value> = rows.into_iter().rev().map(safe_message).collect();
-        let drafts: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(history_drafts_sql()))
-            .bind(id)
-            .bind(actor.id)
-            .bind(actor.organization_id)
-            .fetch_all(tx.connection())
-            .await
-            .map_err(|_| ApiError::database())?;
-        conversation["messages"] = json!(messages);
-        conversation["drafts"] = json!(drafts);
-        Ok(conversation)
-    })).await)
+    response(
+        authenticated(&state, &headers, "GET", CONVERSATION, false, move |tx| {
+            Box::pin(async move {
+                let actor = tx.actor().clone();
+                let mut conversation = owned_conversation(tx.connection(), &actor, id).await?;
+                ensure_available(tx.connection(), &actor).await?;
+                let Query(query) = query.map_err(|_| invalid())?;
+                let limit = query.limit.unwrap_or(100);
+                if !(1..=200).contains(&limit) || query.before_seq.is_some_and(|value| value <= 0) {
+                    return Err(invalid());
+                }
+                // Construct the public JSON in SQL. Never return stored content wholesale.
+                let rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(history_rows_sql()))
+                    .bind(id)
+                    .bind(query.before_seq)
+                    .bind(i64::from(limit))
+                    .bind(actor.id)
+                    .fetch_all(tx.connection())
+                    .await
+                    .map_err(|_| ApiError::database())?;
+                let messages: Vec<Value> = rows.into_iter().rev().map(safe_message).collect();
+                let drafts: Vec<Value> =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(history_drafts_sql()))
+                        .bind(id)
+                        .bind(actor.id)
+                        .bind(actor.organization_id)
+                        .fetch_all(tx.connection())
+                        .await
+                        .map_err(|_| ApiError::database())?;
+                conversation["messages"] = json!(messages);
+                conversation["drafts"] = json!(drafts);
+                Ok(conversation)
+            })
+        })
+        .await,
+    )
 }
+
+/// `call` for the rows of a voice call, `text` for every other row.
+const MESSAGE_MODE: &str = "CASE WHEN content->>'mode'='call' THEN 'call' ELSE 'text' END";
+
+/// `$1` is the conversation, `$2` the optional `before_seq`, `$3` the limit and
+/// `$4` the user. A placeholder row of a call turn is hidden once replaced.
+fn history_rows_sql() -> String {
+    format!(
+        "SELECT jsonb_build_object('seq',seq,'role',role,'created_at',created_at,\
+        'mode',{MESSAGE_MODE},'content',CASE WHEN role='user' \
+        THEN jsonb_build_object('text',content->'text') \
+        ELSE jsonb_build_object('reply',content->'reply','citations',content->'citations',\
+        'drafts',{HISTORY_DRAFT_REFS},'question',content->'question','assistant_seq',seq,\
+        'stopped',content->'stopped') END) \
+        FROM public.agent_messages m WHERE m.conversation_id=$1 \
+        AND m.role IN ('user','assistant') AND {NOT_REPLACED} \
+        AND ($2::integer IS NULL OR seq<$2) ORDER BY seq DESC LIMIT $3"
+    )
+}
+
+/// The id and effective status of each draft that an assistant row names, in
+/// its order. `$1` is the conversation and `$4` the user.
+const HISTORY_DRAFT_REFS: &str = "(SELECT coalesce(jsonb_agg(jsonb_build_object('id',d.id,\
+    'status',CASE WHEN d.status='draft' AND d.expires_at<=now() THEN 'expired' ELSE d.status END) \
+    ORDER BY ref.pos),'[]'::jsonb) \
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(content->'drafts')='array' \
+    THEN content->'drafts' ELSE '[]'::jsonb END) WITH ORDINALITY ref(item,pos) \
+    JOIN public.order_drafts d ON d.conversation_id=$1 AND d.user_id=$4 \
+    AND d.id::text=ref.item->>'id')";
 
 /// `$1` is the conversation, `$2` the user and `$3` the user's organization.
 fn history_drafts_sql() -> String {

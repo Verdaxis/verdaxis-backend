@@ -56,8 +56,9 @@ impl DraftActionsInFlight {
     }
 
     /// A place for one more request of `user`, or `None` when `user` has
-    /// `MAX_DRAFT_ACTIONS_PER_USER` requests in flight.
-    fn try_take(self: &Arc<Self>, user: Uuid) -> Option<DraftActionPlace> {
+    /// `MAX_DRAFT_ACTIONS_PER_USER` requests in flight. The voice call routes
+    /// use a count of their own with this limit (`voice_call`).
+    pub(super) fn try_take(self: &Arc<Self>, user: Uuid) -> Option<DraftActionPlace> {
         let mut counts = self.counts();
         let count = counts.entry(user).or_insert(0);
         if *count >= MAX_DRAFT_ACTIONS_PER_USER {

@@ -74,6 +74,9 @@ Administrator routes use the existing administrator authorization and the shared
 | GET | `/api/agent/conversations/{id}` | BUYER; own history and drafts |
 | POST | `/api/agent/conversations/{id}/messages` | BUYER; own conversation turn |
 | POST | `/api/agent/voice/transcription-tokens` | BUYER; one short-life dictation token; mounted only while voice is on |
+| POST | `/api/agent/conversations/{id}/voice-sessions` | BUYER; own open conversation; one call session and call token; voice on |
+| POST | `/api/agent/conversations/{id}/voice-tool-calls` | BUYER; one tool call of the voice model through the shared tool layer; voice on |
+| POST | `/api/agent/conversations/{id}/voice-turns` | BUYER; the heard and said transcripts of one call turn; voice on |
 | GET | `/api/auth/admin/agent/audit` | ADMIN; filtered stored evidence |
 | GET | `/api/auth/admin/agent/audit/verify` | ADMIN; audit-chain report |
 | GET, PUT | `/api/auth/admin/agent/controls` | ADMIN; list or upsert pause controls |
@@ -120,6 +123,45 @@ purpose and the model, never the token; a failed token call keeps its
 `voice_token_requested` event (it counts against the limit), logs only its error
 code and returns 503 `AGENT_VOICE_UNAVAILABLE`. Tests use a fake issuer or a
 loopback stub and never call Google.
+
+## Agent voice calls
+
+In Call mode the browser holds the Gemini Live session with a call token and
+`agent/voice_call.rs` runs the model's tool calls. `voice-sessions` makes a new
+session ID and a token locked to `models/gemini-3.8-live`, audio answers, the
+voice instruction (`voice::voice_instruction`: the speech rules of design
+section 6, a glossary and the catalog's delivery points), the function
+declarations of the text catalog (`tools::live_function_declarations`, with
+`source_message_seq` removed from `create_draft`) and input and output
+transcription. The token starts within 60 seconds and expires 60 + 900 seconds
+after it is made; Google closes the call at that expiry. Call tokens share the
+per-user token limit, and the `voice_token_issued` event of a call (conversation,
+`session_id`, `expires_at`, no token) is the session record.
+
+`voice-tool-calls` takes `{session_id, call_id, tool, arguments}` and runs the
+call through `tools::execute_for`: the argument types, validation, owner and
+conversation checks and audit pair of a text tool call, with `model`,
+`session_id` and `call_id` added to the intent envelope. Arguments longer than
+8,192 bytes as JSON get 422 `INVALID_AGENT_REQUEST` before anything is stored.
+Arguments that are not an object of exactly the tool's fields, and tools outside
+the catalog, get `ok: false` without execution. The first call of a turn stores a placeholder
+user row ("(voice request)"), whose seq is the `source_message_seq` of the
+turn's drafts; each call stores a tool row with the call and its result. A
+repeated `call_id`, or an identical successful call in the same turn, returns
+the stored result. Six calls in a turn or 60 in a session give 429
+`AGENT_VOICE_TOOL_LIMIT`. `voice-turns` stores the heard text in a user row that
+replaces the placeholder, sets the `source_text` of the turn drafts that are
+still in the `draft` status to it, and stores
+the said text in an assistant row of the text outcome's shape; both rows have
+`mode: "call"`. The history route returns `mode` for each message and hides a
+replaced placeholder, the text turn reads the call rows as history, and the
+text message limit counts typed user rows only. Calls and turns of one session
+run under a session advisory lock on a dedicated connection and a turn slot.
+Before they wait for these, each takes one of its user's two places for voice
+requests in flight (`agent_voice_requests`); a third request of the user gets
+429 `AGENT_VOICE_TOO_MANY_REQUESTS` at once, so one buyer cannot fill the turn
+slots that text turns share.
+No route or tool confirms, places, amends or withdraws an order.
 
 Unreleased migration 3 includes partial message-window and user/organization
 audit-time indexes. The catalog fingerprint includes their definitions; the
@@ -284,24 +326,26 @@ public-cache and alert targets whose database cases need their own variables.
 runtime role and production session options, plus explicit superuser tampering
 in the disposable database. It requires eight passed cases and zero ignored cases
 in the CI components cell.
-`rs/read/tests/run_agent_tools_unit.sh` requires one library content-cap case
-and eight typed validation/catalog/digest cases. `run_agent_tools.sh` requires
+`rs/read/tests/run_agent_tools_unit.sh` requires six library cases (content cap,
+trade values and periods, and the Live declarations) and twenty-one typed
+validation/catalog/digest cases. `run_agent_tools.sh` requires
 six PostgreSQL cases under production session options for draft transactions,
 source scope, private isolation, receipts and evidence-write failures. Both
 runners reject failed or ignored cases and run in CI. `run_agent_turn_unit.sh`
 requires seven pool-budget, prompt, history and strict-decision cases.
-`run_agent_turn.sh` requires eighteen scripted-model PostgreSQL cases under
+`run_agent_turn.sh` requires twenty-three scripted-model PostgreSQL cases under
 production session options, including draft persistence, contract feedback,
 stops, evidence-write failures, stored history summaries, concurrent-turn
 serialization and bounded busy admission without writes or model dispatch.
-`run_agent_routes.sh` requires forty-seven HTTP cases with an injected scripted
+`run_agent_routes.sh` requires fifty-five HTTP cases with an injected scripted
 model, a fake voice token issuer and production session options. It covers buyer
 and administrator access, conversation isolation, all pause scopes and resume,
 durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
-retry on the reserved connection with no free pool connection, and the voice
-token lock, rate limit and audit. `run_agent_llm.sh` requires sixteen library
-transport cases, one runtime case and ten `serve_env_` projection cases.
+retry on the reserved connection with no free pool connection, the voice token
+lock, rate limit and audit, and voice call sessions, tool calls and turns.
+`run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
+and instruction cases, one runtime case and ten `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.
 `tests/tooling/` and
 `tests/monitor/` cover retained host tools. Disposable test resources and temporary
