@@ -513,6 +513,15 @@ impl Fixture {
         .unwrap();
     }
 
+    /// One more buyer of the organization, with a pending KYC state.
+    async fn add_buyer(&self) -> Uuid {
+        let buyer = Uuid::new_v4();
+        sqlx::query("INSERT INTO public.users(id,email,password_hash,role,status,email_verified,organization_id,kyc_status) VALUES($1,$2,'test-hash','BUYER','APPROVED',true,$3,'PENDING')")
+            .bind(buyer).bind(format!("{buyer}@example.test"))
+            .bind(self.organization).execute(&self.admin).await.unwrap();
+        buyer
+    }
+
     /// Let the draft's expiry pass. The stored status stays `draft`.
     async fn expire_draft(&self, draft: Uuid) {
         sqlx::query("UPDATE public.order_drafts SET expires_at=now() WHERE id=$1")
@@ -2034,54 +2043,83 @@ async fn paused_user_gets_the_stored_result_of_a_confirmed_draft_and_423_for_an_
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
 async fn full_confirm_slots_give_busy_at_once_and_take_no_row_lock() {
+    let logs = LogCapture::default();
+    full_confirm_slots_test(&logs)
+        .with_subscriber(logs.subscriber())
+        .await;
+}
+
+/// One user holds at most one slot, so two buyers fill the slots: the buyer
+/// with a double click (one confirm at the row lock, one waiting for the
+/// buyer's turn) and the other buyer. A third buyer gets `DRAFT_ACTIONS_BUSY`.
+async fn full_confirm_slots_test(logs: &LogCapture) {
     let f = Fixture::new(json!({}), false).await;
     f.set_buyer_kyc(true).await;
+    f.approve_other_buyer_kyc().await;
     let conversation = f.conversation(f.buyer).await;
     let held = f
         .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
         .await;
-    // A draft of another buyer: the buyer of the held confirms is at the
-    // per-user limit, and a third request of that buyer gets 429.
     let other_conversation = f.conversation(f.other_buyer).await;
-    let free = f
+    let other_held = f
         .confirmable_draft(other_conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let third_buyer = f.add_buyer().await;
+    let third_conversation = f.conversation(third_buyer).await;
+    let free = f
+        .confirmable_draft(third_conversation, "BID", Some(DRAFT_PRICE))
         .await;
     let mut blocker = f.admin.begin().await.unwrap();
     hold_draft_row(&mut blocker, held).await;
-    // Two confirms of the held draft use every slot while they wait for its row.
+    hold_draft_row(&mut blocker, other_held).await;
     let refused_while_full = async {
         f.wait_for_row_lock_waiters(CONFIRM_SLOTS).await;
+        wait_for_log(logs, WAITS_FOR_TURN).await;
         let started = std::time::Instant::now();
-        let refused = f.confirm(free, f.other_buyer).await;
+        let refused = f.confirm(free, third_buyer).await;
         let elapsed = started.elapsed();
         let waiters = f.row_lock_waiters().await;
         let free_row = f.draft_row_is_free(free).await;
         blocker.commit().await.unwrap();
         (refused, elapsed, waiters, free_row)
     };
-    let (first, second, (refused, elapsed, waiters, free_row)) = tokio::join!(
+    let (first, second, other, (refused, elapsed, waiters, free_row)) = tokio::join!(
         f.confirm(held, f.buyer),
         f.confirm(held, f.buyer),
+        f.confirm(other_held, f.other_buyer),
         refused_while_full
     );
     let (status, _, body) = refused;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["detail"]["code"], "DRAFT_ACTIONS_BUSY");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    // The buyer's second confirm waits for the turn, not at the row lock.
     assert_eq!(waiters, CONFIRM_SLOTS);
     assert!(free_row);
     assert_eq!(first.0, StatusCode::OK, "{}", first.2);
     assert_eq!(second.0, StatusCode::OK, "{}", second.2);
     assert!(same_order_ids(&[&first.2, &second.2]));
+    assert_eq!(other.0, StatusCode::OK, "{}", other.2);
     assert_eq!(f.draft_status(free).await, "draft");
-    assert_eq!(f.buyer_order_count().await, 1);
-    assert_eq!(f.confirm_events().await.len(), 1);
+    assert_eq!(f.buyer_order_count().await, 2);
+    assert_eq!(f.confirm_events().await.len(), 2);
 }
 
-/// The most confirms and discards of one user in flight at the same time.
-const USER_DRAFT_ACTIONS: i64 = 2;
+/// The debug log line of a draft action that waits for its user's earlier one.
+const WAITS_FOR_TURN: &str = "a draft action waits for the user's earlier draft action";
 
-/// A user with `USER_DRAFT_ACTIONS` requests in flight gets 429 at once.
+/// Wait up to 5 s until the code under test has logged `line`.
+async fn wait_for_log(logs: &LogCapture, line: &str) {
+    for _ in 0..2_500 {
+        if logs.text().contains(line) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("no log line: {line}");
+}
+
+/// A user with two draft requests in flight gets 429 at once.
 fn assert_too_many_draft_requests(response: (StatusCode, HeaderMap, Value)) {
     let (status, _, body) = response;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
@@ -2091,6 +2129,16 @@ fn assert_too_many_draft_requests(response: (StatusCode, HeaderMap, Value)) {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
 async fn a_third_draft_request_of_one_user_gets_429_and_other_users_go_on() {
+    let logs = LogCapture::default();
+    third_draft_request_test(&logs)
+        .with_subscriber(logs.subscriber())
+        .await;
+}
+
+/// The buyer's first discard holds a slot at a held row lock and the second
+/// waits for the buyer's turn with no slot. A third request gets 429 at once,
+/// and the other buyer's confirm ends while the row lock is still held.
+async fn third_draft_request_test(logs: &LogCapture) {
     let f = Fixture::new(json!({}), false).await;
     f.set_buyer_kyc(true).await;
     f.approve_other_buyer_kyc().await;
@@ -2107,30 +2155,39 @@ async fn a_third_draft_request_of_one_user_gets_429_and_other_users_go_on() {
         .await;
     let mut blocker = f.admin.begin().await.unwrap();
     hold_draft_row(&mut blocker, held).await;
-    // Two discards of the held draft are the buyer's requests in flight.
     let during_hold = async {
-        f.wait_for_row_lock_waiters(USER_DRAFT_ACTIONS).await;
+        f.wait_for_row_lock_waiter().await;
+        wait_for_log(logs, WAITS_FOR_TURN).await;
         let started = std::time::Instant::now();
         let confirm = f.confirm(free, f.buyer).await;
         let discard = f.discard(free, f.buyer).await;
         let elapsed = started.elapsed();
         let free_row = f.draft_row_is_free(free).await;
-        // The other buyer's confirm starts while the buyer's discards are in
-        // flight; the blocker then lets them end.
-        let release = async { blocker.commit().await.unwrap() };
-        let (other_confirm, ()) = tokio::join!(f.confirm(other, f.other_buyer), release);
-        (confirm, discard, elapsed, free_row, other_confirm)
+        let other_started = std::time::Instant::now();
+        let other_confirm = f.confirm(other, f.other_buyer).await;
+        let other_elapsed = other_started.elapsed();
+        let other_status = f.draft_status(other).await;
+        let waiters = f.row_lock_waiters().await;
+        blocker.commit().await.unwrap();
+        let hold = (elapsed, free_row, other_elapsed, other_status, waiters);
+        (confirm, discard, other_confirm, hold)
     };
-    let (first, second, (confirm, discard, elapsed, free_row, other_confirm)) = tokio::join!(
+    let (first, second, (confirm, discard, other_confirm, hold)) = tokio::join!(
         f.discard(held, f.buyer),
         f.discard(held, f.buyer),
         during_hold
     );
+    let (elapsed, free_row, other_elapsed, other_status, waiters) = hold;
     assert_too_many_draft_requests(confirm);
     assert_too_many_draft_requests(discard);
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     assert!(free_row);
+    // The other buyer's confirm ended before the blocker let the buyer's
+    // requests go on, and only the buyer's first discard waited at the row.
     assert_eq!(other_confirm.0, StatusCode::OK, "{}", other_confirm.2);
+    assert!(other_elapsed < Duration::from_secs(2), "{other_elapsed:?}");
+    assert_eq!(other_status, "confirmed");
+    assert_eq!(waiters, 1);
     assert_eq!(first.0, StatusCode::OK, "{}", first.2);
     assert_eq!(second.0, StatusCode::OK, "{}", second.2);
     assert_eq!(f.draft_status(held).await, "rejected");
