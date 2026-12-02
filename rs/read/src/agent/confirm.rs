@@ -6,15 +6,17 @@
 //!    lock, with the ownership filter. A draft of another user gives 404 here.
 //!    For a draft that may get a new order, the demo-market check follows; it
 //!    takes its own read admission permit.
-//! 2. One draft slot and two read admission permits (`draft_lock::reserve`):
-//!    one for the locked transaction and one for the order command. If they
+//! 2. One draft slot, two read admission permits and two read pool
+//!    connections (`draft_lock::reserve`): one permit and one connection for
+//!    the locked transaction, and one of each for the order command. If they
 //!    are not free in a short time, the confirm holds nothing and gets 503.
 //! 3. One transaction with the draft lock timeout locks the draft row with the
 //!    ownership filter and checks its status, expiry, terms and digest. If an
 //!    order holds the draft's key already, only the checks that stop a new
 //!    order are skipped: step 4 must still prove that the order is the draft's.
 //! 4. While the row lock is held, the order command places the order with the
-//!    key `agent-draft-<draft_id>` and the reserved permit. A retry after a
+//!    key `agent-draft-<draft_id>`, the reserved permit and, for its first
+//!    attempt, the reserved connection. A retry after a
 //!    crash replays that order. The replay compares the request hash, the
 //!    owner and the creator, so an order with other terms or of another user
 //!    gives `DRAFT_ORDER_MISMATCH`. The command never touches `order_drafts`.
@@ -33,12 +35,11 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
-use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::{
     audit::{self, AuditActor, AuditEvent, AuditKind},
-    draft_lock::{self, DraftAction},
+    draft_lock::{self, DraftAction, OrderReservation},
     routes::{
         CONFIRM, RouteState, api_response, ensure_available, owned_draft, read_owned_draft, refusal,
     },
@@ -138,10 +139,8 @@ impl LockedConfirm {
             demo_checked,
         } = self;
         let mut reservation = draft_lock::reserve(&app, DraftAction::Confirm).await?;
-        let order_permit = reservation
-            .take_order_permit()
-            .ok_or_else(ApiError::internal)?;
-        let mut locked = draft_lock::begin(&app, reservation).await?;
+        let order_reservation = reservation.take_order().ok_or_else(ApiError::internal)?;
+        let mut locked = draft_lock::begin(reservation).await?;
         let draft = owned_draft(&mut locked.tx, &actor, draft_id, true).await?;
         let checked = check_draft(&mut locked.tx, &actor, draft, &app.policy, now).await?;
         let draft = match checked {
@@ -158,7 +157,7 @@ impl LockedConfirm {
             access,
             audit,
             now,
-            permit: order_permit,
+            reserved: order_reservation,
         };
         let placed = place_order(&app, order, &draft, draft_id).await?;
         let result = record_confirmation(&mut locked.tx, &actor, &draft, draft_id, &placed).await?;
@@ -316,12 +315,16 @@ struct OrderCall {
     access: VerifiedAccess,
     audit: AuditContext,
     now: DateTime<Utc>,
-    /// The read admission permit reserved in step 2.
-    permit: OwnedSemaphorePermit,
+    /// The read admission permit and connection reserved in step 2.
+    reserved: OrderReservation,
 }
 
 /// Step 4: the present order command, with its own checks and transaction.
-/// It uses the reserved permit, so it never waits for one under the row lock.
+/// It uses the reserved permit, so it never waits for a permit under the row
+/// lock. Its first attempt uses the reserved connection, so it waits for no
+/// connection either. Only an attempt after a failed attempt (a retry after
+/// a serialization failure, for example) takes a new connection from the pool,
+/// and that wait is bounded by the pool's acquire timeout.
 async fn place_order(
     app: &AppState,
     order: OrderCall,
@@ -343,7 +346,8 @@ async fn place_order(
         app.clone(),
         order.access,
         request,
-        order.permit,
+        order.reserved.permit,
+        order.reserved.connection,
     );
     let committed = dispatch.await.map_err(order_refused)?;
     Ok(PlacedOrder {

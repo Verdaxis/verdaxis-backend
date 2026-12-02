@@ -161,7 +161,7 @@ pub(crate) async fn run_system_market_command<C: SystemMarketCommand>(
         .map_err(|_| MarketWriteError::new(MarketErrorCode::DatabaseError))?;
     let attempt = SystemAttempt { command: &command };
     for index in 0..DEFAULT_MARKET_TRANSACTION_ATTEMPTS {
-        match market_attempt(&pool, &attempt, false).await {
+        match market_attempt(&pool, None, &attempt, false).await {
             Ok(value) => return Ok(value),
             Err(error) if error.retryable() && index + 1 < DEFAULT_MARKET_TRANSACTION_ATTEMPTS => {}
             Err(error) => return Err(error.response()),

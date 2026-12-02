@@ -62,16 +62,19 @@ pub(crate) async fn dispatch(
     dispatch_with(app, access, request, permit).await
 }
 
-/// [`dispatch`] with a read admission permit that the caller reserved. The
-/// assistant's draft confirm holds the draft row lock while the command runs,
-/// so the command must not wait for a permit then.
+/// [`dispatch`] with a read admission permit and a read pool connection that
+/// the caller reserved. The assistant's draft confirm holds the draft row lock
+/// while the command runs, so the command's first attempt must not wait for a
+/// permit or a connection then.
 pub(crate) async fn dispatch_with_permit(
     app: AppState,
     access: crate::auth::VerifiedAccess,
     request: CreateRequest,
     permit: tokio::sync::OwnedSemaphorePermit,
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
 ) -> Result<CommittedCommand, MarketWriteError> {
-    dispatch_with(app, access, request, CommandPermit::Reserved(permit)).await
+    let reserved = CommandPermit::Reserved { permit, connection };
+    dispatch_with(app, access, request, reserved).await
 }
 
 async fn dispatch_with(

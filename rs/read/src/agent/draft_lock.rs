@@ -6,9 +6,13 @@
 //! after a discard sees `rejected`. They never both win.
 //!
 //! Before a request takes the row lock, it takes everything that it needs:
-//! one draft slot and its read admission permits, two for a confirm (its own
-//! transaction and the order command) and one for a discard. A request that
-//! holds the row lock therefore never waits for a permit, and only a request
+//! one draft slot, and a read admission permit and a read pool connection for
+//! each transaction. A confirm takes two of each (its own transaction and the
+//! order command) and a discard one. A free permit does not prove a free
+//! connection, because some pool users (agent turns, for example) hold
+//! connections without a permit. So the request takes the connections too.
+//! A request that holds the row lock therefore waits for no permit and, until
+//! the order command's first attempt fails, for no connection. Only a request
 //! with a slot can hold or wait for a draft row lock.
 //!
 //! The locked transaction does not lock the user's `users` row, because the
@@ -16,7 +20,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, SqlSafeStr, Transaction, pool::PoolConnection};
 use tokio::{
     sync::OwnedSemaphorePermit,
     time::{Instant, timeout_at},
@@ -27,7 +31,8 @@ use crate::{ApiError, AppState};
 
 /// The most draft slots in one process.
 const MAX_DRAFT_SLOTS: u32 = 2;
-/// The longest time that a request waits for its slot and permits together.
+/// The longest time that a request waits for its slot, permits and
+/// connections together.
 const RESERVE_WAIT: Duration = Duration::from_millis(500);
 /// A request that waits longer than this for the draft row lock gets
 /// `DRAFT_BUSY`. A confirm holds the lock while its order command runs.
@@ -66,22 +71,35 @@ impl DraftAction {
     }
 }
 
+/// The read admission permit and the read pool connection of the order
+/// command. Only a confirm reservation has them.
+pub(super) struct OrderReservation {
+    pub(super) permit: OwnedSemaphorePermit,
+    pub(super) connection: PoolConnection<Postgres>,
+}
+
 /// What a request takes before it takes the draft row lock.
 pub(super) struct DraftReservation {
-    order_permit: Option<OwnedSemaphorePermit>,
+    order: Option<OrderReservation>,
+    transaction_connection: PoolConnection<Postgres>,
+    held: HeldPermits,
+}
+
+/// The draft slot and the permit of the locked transaction.
+struct HeldPermits {
     _transaction_permit: OwnedSemaphorePermit,
     _slot: OwnedSemaphorePermit,
 }
 
 impl DraftReservation {
-    /// The permit of the order command. Only a confirm reservation has one.
-    pub(super) fn take_order_permit(&mut self) -> Option<OwnedSemaphorePermit> {
-        self.order_permit.take()
+    /// The permit and connection of the order command.
+    pub(super) fn take_order(&mut self) -> Option<OrderReservation> {
+        self.order.take()
     }
 }
 
-/// Take one draft slot and the permits of `action`, or hold nothing and
-/// answer 503 `DRAFT_ACTIONS_BUSY` after a short wait.
+/// Take one draft slot and the permits and connections of `action`, or hold
+/// nothing and answer 503 `DRAFT_ACTIONS_BUSY` after a short wait.
 pub(super) async fn reserve(
     app: &AppState,
     action: DraftAction,
@@ -98,15 +116,35 @@ pub(super) async fn reserve(
         .await
         .map_err(|_| actions_busy())?
         .map_err(|_| ApiError::internal())?;
-    let order_permit = match action {
-        DraftAction::Confirm => transaction_permit.split(1),
+    let transaction_connection = reserve_connection(app, deadline).await?;
+    let order = match action {
+        DraftAction::Confirm => {
+            let permit = transaction_permit.split(1).ok_or_else(ApiError::internal)?;
+            let connection = reserve_connection(app, deadline).await?;
+            Some(OrderReservation { permit, connection })
+        }
         DraftAction::Discard => None,
     };
-    Ok(DraftReservation {
-        order_permit,
+    let held = HeldPermits {
         _transaction_permit: transaction_permit,
         _slot: slot,
+    };
+    Ok(DraftReservation {
+        order,
+        transaction_connection,
+        held,
     })
+}
+
+/// One read pool connection by `deadline`, or `DRAFT_ACTIONS_BUSY`.
+async fn reserve_connection(
+    app: &AppState,
+    deadline: Instant,
+) -> Result<PoolConnection<Postgres>, ApiError> {
+    timeout_at(deadline, app.pools.read.acquire())
+        .await
+        .map_err(|_| actions_busy())?
+        .map_err(|_| ApiError::database())
 }
 
 /// A READ WRITE transaction with the draft lock timeout. It keeps the slot
@@ -114,37 +152,35 @@ pub(super) async fn reserve(
 pub(super) struct DraftTransaction {
     // Declared first, so the transaction ends before the permits are released.
     pub(super) tx: Transaction<'static, Postgres>,
-    _reservation: DraftReservation,
+    _held: HeldPermits,
 }
 
 impl DraftTransaction {
     pub(super) async fn commit(self) -> Result<(), ApiError> {
-        let Self { tx, _reservation } = self;
+        let Self { tx, _held } = self;
         tx.commit().await.map_err(|_| ApiError::database())
     }
 }
 
-/// Open the transaction of `reservation`. The read pool has one connection for
-/// each read admission permit, so the reserved permit has a free connection.
-pub(super) async fn begin(
-    app: &AppState,
-    reservation: DraftReservation,
-) -> Result<DraftTransaction, ApiError> {
-    let begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
-    let mut tx = app
-        .pools
-        .read
-        .begin_with(begin)
+/// Open the transaction of `reservation` on its reserved connection, so it
+/// waits for no connection. A confirm takes its order reservation first;
+/// one that is still here is released.
+pub(super) async fn begin(reservation: DraftReservation) -> Result<DraftTransaction, ApiError> {
+    let DraftReservation {
+        order: _,
+        transaction_connection,
+        held,
+    } = reservation;
+    let begin = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE".into_sql_str();
+    // `Pool::begin_with` opens its transaction the same way, on a new connection.
+    let mut tx = Transaction::<'static, Postgres>::begin(transaction_connection, Some(begin))
         .await
         .map_err(|_| ApiError::database())?;
     sqlx::query(SET_DRAFT_LOCK_TIMEOUT)
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::database())?;
-    Ok(DraftTransaction {
-        tx,
-        _reservation: reservation,
-    })
+    Ok(DraftTransaction { tx, _held: held })
 }
 
 /// True when `error` is a lock timeout.

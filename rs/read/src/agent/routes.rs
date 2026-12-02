@@ -472,9 +472,13 @@ async fn discard_draft(
 }
 
 /// Mark the draft `rejected` and append one audit event, under the row lock.
+///
+/// An open draft with an order under its key is refused: a confirm placed the
+/// order and stopped before it marked the draft. The order is live, so the
+/// draft must not read as discarded. The next confirm marks it `confirmed`.
 async fn discard_locked(app: &AppState, actor: &CurrentActor, id: Uuid) -> Result<Value, ApiError> {
     let reservation = draft_lock::reserve(app, DraftAction::Discard).await?;
-    let mut locked = draft_lock::begin(app, reservation).await?;
+    let mut locked = draft_lock::begin(reservation).await?;
     ensure_available(&mut locked.tx, actor).await?;
     let draft = owned_draft(&mut locked.tx, actor, id, true).await?;
     match draft["status"].as_str() {
@@ -490,6 +494,13 @@ async fn discard_locked(app: &AppState, actor: &CurrentActor, id: Uuid) -> Resul
                 "The draft is not open.",
             ));
         }
+    }
+    if draft["order_id"].is_string() {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "DRAFT_HAS_ORDER",
+            "An order was placed for this draft. Confirm the draft to record it.",
+        ));
     }
     let conversation_id = serde_json::from_value(draft["conversation_id"].clone())
         .map_err(|_| ApiError::database())?;
