@@ -1438,3 +1438,26 @@ async fn reply_number_that_no_cited_result_holds_is_a_contract_error() {
     }
     f.assert_audit_pairs(3, 1).await;
 }
+
+/// Persona round nine (N3): a series of 15 drafts was cut at 2 or 3 drafts. The
+/// model gets the tool call limit of the turn, so it can state it before saving.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn first_observation_states_the_tool_call_limit_of_the_turn() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![reply("Ready.", &[])]);
+    let mut deps = deps(model.clone());
+    deps.limits.max_tool_calls = 4;
+    let outcome = run_turn(
+        &deps,
+        f.context(),
+        "Post fifteen quarterly offers.".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    let first = model.request(0);
+    let observation: Value = serde_json::from_str(first[1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(observation["max_tool_calls_per_turn"], 4);
+}
