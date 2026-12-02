@@ -414,7 +414,7 @@ fn check_decision(
     decision: Decision,
     completed_calls: &[(usize, AgentTool)],
     results: &CitableResults,
-    uncited: &UncitedEvidence,
+    uncited: &UncitedEvidence<'_>,
 ) -> Result<Decision, ContractError> {
     match &decision {
         Decision::Tool(tool) => {
