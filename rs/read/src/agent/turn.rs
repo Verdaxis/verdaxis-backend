@@ -1007,7 +1007,8 @@ mod tests {
     const QUESTION_TOOL_RULES: [&str; 5] = [
         "Use find_offers for the cheapest offer or a search across places, \
          and say which places were searched.",
-        "Use compare_slices for a spread or a difference; \
+        "Use compare_slices for a spread or a difference between two delivery points, \
+         and get_market_slice for the spread between bid and ask at one place; \
          never calculate a spread or a difference yourself.",
         "Use get_market_trades for market-wide matched trades \
          and get_my_trades with a period for the buyer's own.",

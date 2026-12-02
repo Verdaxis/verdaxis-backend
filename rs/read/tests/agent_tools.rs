@@ -535,3 +535,35 @@ fn catalog_names_the_tool_for_each_question() {
 
 #[path = "agent_question_tools/offers_unit.rs"]
 mod offers_unit;
+
+fn catalog_description(name: &str) -> String {
+    let catalog = catalog();
+    let entry = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap();
+    entry["description"].as_str().unwrap().to_owned()
+}
+
+/// Persona round nine (N5): the model said that it cannot read volume, and it asked
+/// for a second delivery point to give the spread of one place.
+#[test]
+fn catalog_names_the_volume_and_the_spread_of_one_place() {
+    let slice = catalog_description("get_market_slice");
+    for phrase in [
+        "bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt",
+        "bid_ask_spread_usd_per_mt",
+        "reference_price_usd",
+    ] {
+        assert!(slice.contains(phrase), "get_market_slice: {phrase}");
+    }
+    let compare = catalog_description("compare_slices");
+    for phrase in [
+        "It needs two different delivery points.",
+        "For the spread between bid and ask at one place, use get_market_slice.",
+    ] {
+        assert!(compare.contains(phrase), "compare_slices: {phrase}");
+    }
+}
