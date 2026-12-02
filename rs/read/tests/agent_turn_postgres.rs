@@ -1461,3 +1461,41 @@ async fn first_observation_states_the_tool_call_limit_of_the_turn() {
     let observation: Value = serde_json::from_str(first[1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(observation["max_tool_calls_per_turn"], 4);
 }
+
+/// A model output that holds only white space, as in persona round nine (N6).
+fn blank() -> ScriptStep {
+    ScriptStep::Text("\n\n                \n                                     \n".into())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn one_blank_model_output_is_retried_without_a_contract_error() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![blank(), reply("Ready.", &[])]);
+    let outcome = run_turn(&deps(model.clone()), f.context(), "Hello.".into(), vec![])
+        .await
+        .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(outcome.reply, "Ready.");
+    assert_eq!(model.calls(), 2);
+    assert_eq!(model.request(1), model.request(0));
+    assert_eq!(feedback_count(&model.request(1)), 0);
+    f.assert_messages(1, 1).await;
+    f.assert_audit_pairs(2, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn a_second_blank_model_output_is_a_contract_error() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![blank(), blank(), blank()]);
+    let outcome = run_turn(&deps(model.clone()), f.context(), "Hello.".into(), vec![])
+        .await
+        .unwrap();
+    assert_eq!(outcome.stopped, Some(StopReason::ContractErrors));
+    assert_eq!(outcome.reply, SAFE_STOP_REPLY);
+    assert_eq!(model.calls(), 3);
+    assert_eq!(model.request(1), model.request(0));
+    assert_eq!(feedback_count(&model.request(2)), 1);
+    f.assert_audit_pairs(3, 0).await;
+}
