@@ -521,7 +521,15 @@ pub fn catalog() -> Value {
         ),
         entry::<GetMarketSliceArguments>(
             "get_market_slice",
-            "Read anonymous market and benchmark evidence for one slice."
+            concat!(
+                "Read anonymous market and benchmark evidence for one slice: best bid and best ask, ",
+                "bid and ask order counts, ",
+                "bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. ",
+                "Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. ",
+                "To compare a price with the market, give reference_price_usd ",
+                "and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt ",
+                "and reference_vs_benchmark_usd_per_mt; do not calculate differences."
+            )
         ),
         entry::<PlanVoyageFuelArguments>(
             "plan_voyage_fuel",
@@ -566,6 +574,8 @@ pub fn catalog() -> Value {
             "compare_slices",
             concat!(
                 "Use it for a spread or a difference between two delivery points. ",
+                "It needs two different delivery points. ",
+                "For the spread between bid and ask at one place, use get_market_slice. ",
                 "Compare one product and window at two delivery points. ",
                 "Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; ",
                 "do not calculate differences."
