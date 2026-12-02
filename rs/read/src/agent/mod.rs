@@ -1,7 +1,7 @@
 //! Agent foundations. Route and decision-loop admission are separate concerns.
 pub mod audit;
 mod confirm;
-mod draft_lock;
+pub(crate) mod draft_lock;
 pub mod llm;
 pub mod routes;
 pub mod tools;

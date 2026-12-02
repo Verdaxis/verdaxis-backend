@@ -2239,6 +2239,15 @@ impl MarketAttemptError {
     }
 }
 
+/// How a market command gets its read admission permit.
+pub enum CommandPermit {
+    /// Wait up to 30 s for a permit of these read admission permits.
+    Wait(Arc<Semaphore>),
+    /// A read admission permit that the caller reserved, so that the command
+    /// never waits for a permit while the caller holds a lock.
+    Reserved(OwnedSemaphorePermit),
+}
+
 /// Cancellation does not release the permit or connection while SQL still runs.
 /// Preview drift and genuine aborts rebuild discovery, at most twice.
 pub async fn run_market_command<C: MarketCommand>(
@@ -2248,11 +2257,30 @@ pub async fn run_market_command<C: MarketCommand>(
     command: C,
     class: super::authority::admission::AdmissionClass,
 ) -> Result<C::Output, super::MarketWriteError> {
+    let permit = CommandPermit::Wait(permits);
+    run_market_command_with(pool, permit, access, command, class).await
+}
+
+/// [`run_market_command`] with the permit that `permit` gives.
+pub async fn run_market_command_with<C: MarketCommand>(
+    pool: sqlx::PgPool,
+    permit: CommandPermit,
+    access: crate::auth::VerifiedAccess,
+    command: C,
+    class: super::authority::admission::AdmissionClass,
+) -> Result<C::Output, super::MarketWriteError> {
     tokio::spawn(async move {
-        let _permit = tokio::time::timeout(Duration::from_secs(30), permits.acquire_owned())
-            .await
-            .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::MarketBusy))?
-            .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::DatabaseError))?;
+        let _permit = match permit {
+            CommandPermit::Wait(permits) => {
+                tokio::time::timeout(Duration::from_secs(30), permits.acquire_owned())
+                    .await
+                    .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::MarketBusy))?
+                    .map_err(|_| {
+                        super::MarketWriteError::new(super::MarketErrorCode::DatabaseError)
+                    })?
+            }
+            CommandPermit::Reserved(permit) => permit,
+        };
         let access = Arc::new(access);
         let user_attempt = UserAttempt {
             command: &command,
