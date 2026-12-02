@@ -65,6 +65,10 @@ const VOICE_SAID: &str = "I saved a draft. Check the card and click Confirm.";
 const VOICE_TURN_CALLS: usize = 6;
 /// The size limit of the serialized arguments of one voice tool call.
 const VOICE_ARGUMENTS_LIMIT_BYTES: usize = 8_192;
+/// The client's ID of one voice turn: a lowercase hyphenated UUID.
+const VOICE_TURN_ID: &str = "7d0f6c1e-3b2a-4c5d-8e9f-0a1b2c3d4e5f";
+/// The user text of a call turn in which nothing was heard.
+const VOICE_PLACEHOLDER: &str = "(voice request)";
 
 struct Fixture {
     app: PgPool,
@@ -659,15 +663,57 @@ impl Fixture {
         session: &str,
         call_ids: &[&str],
     ) -> (StatusCode, HeaderMap, Value) {
-        let path = voice_path(conversation, VOICE_TURNS);
         let body = json!({
             "session_id": session,
             "heard": VOICE_HEARD,
             "said": VOICE_SAID,
             "call_ids": call_ids,
         });
+        self.post_voice_turn(conversation, body).await
+    }
+
+    /// A `voice-turns` post of the buyer with any body.
+    async fn post_voice_turn(
+        &self,
+        conversation: Uuid,
+        body: Value,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let path = voice_path(conversation, VOICE_TURNS);
         self.send(Method::POST, &path, Some(self.buyer), Some(body))
             .await
+    }
+
+    /// The stored rows of one role in a conversation, replaced placeholders included.
+    async fn message_rows(&self, conversation: Uuid, role: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM public.agent_messages WHERE conversation_id=$1 AND role=$2",
+        )
+        .bind(conversation)
+        .bind(role)
+        .fetch_one(&self.app)
+        .await
+        .unwrap()
+    }
+
+    /// The stored content of one message row.
+    async fn message_content(&self, conversation: Uuid, seq: i64) -> Value {
+        let seq = i32::try_from(seq).unwrap();
+        sqlx::query_scalar(
+            "SELECT content FROM public.agent_messages WHERE conversation_id=$1 AND seq=$2",
+        )
+        .bind(conversation)
+        .bind(seq)
+        .fetch_one(&self.app)
+        .await
+        .unwrap()
+    }
+
+    /// The history route's messages of a conversation.
+    async fn history_messages(&self, conversation: Uuid) -> Vec<Value> {
+        let path = format!("{CONVERSATIONS}/{conversation}");
+        let (status, _, history) = self.send(Method::GET, &path, Some(self.buyer), None).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        history["messages"].as_array().unwrap().clone()
     }
 
     async fn draft_rows(&self) -> i64 {
@@ -2946,4 +2992,205 @@ async fn a_voice_turn_leaves_the_source_of_a_confirmed_draft_unchanged() {
     assert_eq!(f.draft_source_text(draft).await, source_before);
     assert!(!source_before.contains(VOICE_HEARD), "{source_before}");
     assert_eq!(f.draft_status(draft).await, "rejected");
+}
+
+/// A `voice-turns` body with the client's turn ID.
+fn identified_turn(session: &str, client_turn_id: &str, call_ids: &[&str]) -> Value {
+    json!({
+        "session_id": session,
+        "heard": VOICE_HEARD,
+        "said": VOICE_SAID,
+        "call_ids": call_ids,
+        "client_turn_id": client_turn_id,
+    })
+}
+
+/// A `create_draft` call of the buyer in a started call; returns the draft ID.
+async fn voice_draft(f: &Fixture, conversation: Uuid, session: &str, call_id: &str) -> Uuid {
+    let call = VoiceCall {
+        conversation,
+        user: f.buyer,
+        session,
+        call_id,
+        tool: "create_draft",
+        arguments: voice_draft_arguments(),
+    };
+    let (status, _, result) = f.voice_tool_call(call).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["ok"], true, "{result}");
+    result["content"]["id"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_repeated_voice_turn_post_with_one_id_is_stored_once() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    voice_draft(&f, conversation, &session, "call-draft").await;
+    let body = identified_turn(&session, VOICE_TURN_ID, &["call-draft"]);
+    let (status, _, first) = f.post_voice_turn(conversation, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // The response of the first post was lost; the client posts the same turn again.
+    let (status, _, again) = f.post_voice_turn(conversation, body).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, first);
+    // The placeholder and the heard row; one assistant row.
+    assert_eq!(f.message_rows(conversation, "user").await, 2);
+    assert_eq!(f.message_rows(conversation, "assistant").await, 1);
+    let user_row = f
+        .message_content(conversation, first["user_seq"].as_i64().unwrap())
+        .await;
+    assert_eq!(user_row["voice"]["client_turn_id"], VOICE_TURN_ID);
+    let history = f.history_messages(conversation).await;
+    assert_eq!(history.len(), 2, "{history:?}");
+    // A post without an ID is stored as a new turn, as before.
+    let unidentified = json!({
+        "session_id": session,
+        "heard": VOICE_HEARD,
+        "said": VOICE_SAID,
+        "call_ids": [],
+    });
+    let (status, _, later) = f.post_voice_turn(conversation, unidentified).await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    assert!(
+        later["assistant_seq"].as_i64() > first["assistant_seq"].as_i64(),
+        "{later}"
+    );
+    assert_eq!(f.message_rows(conversation, "assistant").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_voice_turn_id_that_is_not_a_lowercase_uuid_is_refused() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let messages_before = f.count("messages").await;
+    let refused_ids = [
+        json!(""),
+        json!("turn-1"),
+        json!("7D0F6C1E-3B2A-4C5D-8E9F-0A1B2C3D4E5F"),
+        json!("7d0f6c1e3b2a4c5d8e9f0a1b2c3d4e5f"),
+        json!("{7d0f6c1e-3b2a-4c5d-8e9f-0a1b2c3d4e5f}"),
+        json!("urn:uuid:7d0f6c1e-3b2a-4c5d-8e9f-0a1b2c3d4e5f"),
+        json!("00000000-0000-0000-0000-000000000000"),
+        json!(42),
+    ];
+    for client_turn_id in refused_ids {
+        let mut body = identified_turn(&session, VOICE_TURN_ID, &[]);
+        body["client_turn_id"] = client_turn_id.clone();
+        let (status, _, refused) = f.post_voice_turn(conversation, body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{client_turn_id}: {refused}"
+        );
+        assert_eq!(refused["detail"]["code"], "INVALID_AGENT_REQUEST");
+    }
+    assert_eq!(f.count("messages").await, messages_before);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_voice_turn_id_of_another_session_is_not_a_match() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, first_session) = f.started_call().await;
+    let (status, _, started) = f.voice_session(conversation, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let second_session = started["session_id"].as_str().unwrap().to_owned();
+    let first_body = identified_turn(&first_session, VOICE_TURN_ID, &[]);
+    let (status, _, first) = f.post_voice_turn(conversation, first_body).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let second_body = identified_turn(&second_session, VOICE_TURN_ID, &[]);
+    let (status, _, second) = f.post_voice_turn(conversation, second_body).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(second, first);
+    assert_eq!(f.message_rows(conversation, "user").await, 2);
+    assert_eq!(f.message_rows(conversation, "assistant").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn parallel_voice_turn_posts_with_one_id_store_one_turn() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let draft = voice_draft(&f, conversation, &session, "call-draft").await;
+    let body = identified_turn(&session, VOICE_TURN_ID, &["call-draft"]);
+    let (left, right) = tokio::join!(
+        f.post_voice_turn(conversation, body.clone()),
+        f.post_voice_turn(conversation, body)
+    );
+    let (left_status, _, left) = left;
+    let (right_status, _, right) = right;
+    assert_eq!(left_status, StatusCode::OK, "{left}");
+    assert_eq!(right_status, StatusCode::OK, "{right}");
+    assert_eq!(left, right);
+    assert_eq!(f.message_rows(conversation, "user").await, 2);
+    assert_eq!(f.message_rows(conversation, "assistant").await, 1);
+    let history = f.history_messages(conversation).await;
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[1]["content"]["drafts"][0]["id"], draft.to_string());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_tool_only_call_turn_keeps_the_placeholder_text_and_names_its_drafts() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let draft = voice_draft(&f, conversation, &session, "call-draft").await;
+    let source_before = f.draft_source_text(draft).await;
+    // The call ended before the transcription gave any heard text.
+    let body = json!({
+        "session_id": session,
+        "heard": "",
+        "said": "",
+        "call_ids": ["call-draft"],
+    });
+    let (status, _, turn) = f.post_voice_turn(conversation, body).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let user_seq = turn["user_seq"].as_i64().unwrap();
+    let assistant_seq = turn["assistant_seq"].as_i64().unwrap();
+    assert_eq!(f.draft_source_text(draft).await, source_before);
+    let assistant_row = f.message_content(conversation, assistant_seq).await;
+    assert_eq!(assistant_row["voice"]["call_ids"], json!(["call-draft"]));
+    assert_eq!(assistant_row["drafts"][0]["id"], draft.to_string());
+    // The history shows the placeholder text once, then the drafts of the turn.
+    let history = f.history_messages(conversation).await;
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[0]["seq"], user_seq);
+    assert_eq!(history[0]["mode"], "call");
+    assert_eq!(history[0]["content"]["text"], VOICE_PLACEHOLDER);
+    assert_eq!(history[1]["seq"], assistant_seq);
+    assert_eq!(history[1]["mode"], "call");
+    assert_eq!(history[1]["content"]["reply"], "");
+    assert_eq!(history[1]["content"]["drafts"][0]["id"], draft.to_string());
+    // The turn is closed: the next empty post has no open turn.
+    let again = json!({"session_id": session, "heard": "", "said": "", "call_ids": []});
+    let (status, _, refused) = f.post_voice_turn(conversation, again).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(f.message_rows(conversation, "assistant").await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn an_empty_heard_text_without_an_open_call_turn_is_refused() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let messages_before = f.count("messages").await;
+    for heard in ["", "   "] {
+        let body = json!({
+            "session_id": session,
+            "heard": heard,
+            "said": VOICE_SAID,
+            "call_ids": [],
+        });
+        let (status, _, refused) = f.post_voice_turn(conversation, body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{heard:?}: {refused}"
+        );
+        assert_eq!(refused["detail"]["code"], "INVALID_AGENT_REQUEST");
+    }
+    assert_eq!(f.count("messages").await, messages_before);
+    assert!(f.history_messages(conversation).await.is_empty());
 }
