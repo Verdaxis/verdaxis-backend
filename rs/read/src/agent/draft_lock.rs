@@ -11,9 +11,9 @@
 //! order command) and a discard one. A free permit does not prove a free
 //! connection, because some pool users (agent turns, for example) hold
 //! connections without a permit. So the request takes the connections too.
-//! A request that holds the row lock therefore waits for no permit and, until
-//! the order command's first attempt fails, for no connection. Only a request
-//! with a slot can hold or wait for a draft row lock.
+//! A request that holds the row lock therefore waits for no permit and no
+//! connection: every attempt of the order command runs on its reserved
+//! connection. Only a request with a slot can hold or wait for a draft row lock.
 //!
 //! The locked transaction does not lock the user's `users` row, because the
 //! order command locks that row `FOR UPDATE` while the draft row is locked.
@@ -29,7 +29,11 @@ use tokio::{
 use super::routes::refusal;
 use crate::{ApiError, AppState};
 
-/// The most draft slots in one process.
+/// The most draft slots in one process. A request takes a slot only while it
+/// has its user's turn (`draft_user_limit`), so one user holds at most one
+/// slot, and with 2 slots a second user always finds a slot that the first
+/// user cannot hold. A user's second request (a double click) waits for the
+/// turn and holds no slot while it waits.
 const MAX_DRAFT_SLOTS: u32 = 2;
 /// The longest time that a request waits for its slot, permits and
 /// connections together.

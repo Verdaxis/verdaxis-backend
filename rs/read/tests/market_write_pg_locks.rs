@@ -696,6 +696,169 @@ mod ordered_cases {
     }
 }
 
+/// A command on a reserved connection with a deadline, as the assistant's
+/// draft confirm runs the order command (`agent::confirm::ORDER_DEADLINE`).
+#[cfg(feature = "contract-tests")]
+mod reserved_deadline_cases {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration as StdDuration;
+    use tokio::time::Instant;
+
+    /// Stages one effect and then runs for `run_time` before it returns.
+    struct SlowCommand {
+        previews: Arc<AtomicUsize>,
+        executions: Arc<AtomicUsize>,
+        run_time: StdDuration,
+    }
+
+    impl transaction::MarketCommand for SlowCommand {
+        type Output = ();
+        fn preview<'a>(
+            &'a self,
+            _conn: &'a mut PgConnection,
+            actor: Uuid,
+        ) -> transaction::BoxFuture<
+            'a,
+            Result<transaction::MarketPreview, transaction::MarketAttemptError>,
+        > {
+            Box::pin(async move {
+                self.previews.fetch_add(1, Ordering::SeqCst);
+                let parties = PartyLockPreview::new(
+                    [id(10), id(20)],
+                    [id(1), id(2)],
+                    actor,
+                    serde_json::Value::Null,
+                );
+                let mut locks = OperationLockPlan::new(MarketOperation::Cancel);
+                locks.parties(&parties)?;
+                Ok(transaction::MarketPreview { parties, locks })
+            })
+        }
+        fn execute<'a>(
+            &'a self,
+            tx: &'a mut transaction::LockedMarketTransaction<'_>,
+            _actor: &'a AuthenticatedActor,
+        ) -> transaction::BoxFuture<'a, Result<(), transaction::MarketAttemptError>> {
+            Box::pin(async move {
+                self.executions.fetch_add(1, Ordering::SeqCst);
+                tx.test_stage_effect().await?;
+                tokio::time::sleep(self.run_time).await;
+                Ok(())
+            })
+        }
+    }
+
+    struct Outcome {
+        result: Result<(), error::MarketWriteError>,
+        previews: usize,
+        executions: usize,
+        effects: i64,
+    }
+
+    /// Run a `SlowCommand` on a reserved connection that has `deadline`.
+    async fn run_reserved(f: &mut Fixture, deadline: Instant, run_time: StdDuration) -> Outcome {
+        approve_user(f, id(1)).await;
+        let previews = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = transaction::CommandPermit::Reserved {
+            permit: permits.acquire_owned().await.unwrap(),
+            connection: f.pool.acquire().await.unwrap(),
+            deadline,
+        };
+        let command = SlowCommand {
+            previews: previews.clone(),
+            executions: executions.clone(),
+            run_time,
+        };
+        let access = f.access(id(1)).await;
+        let result = transaction::run_market_command_with(
+            f.pool.clone(),
+            permit,
+            access,
+            command,
+            AdmissionClass::Cleanup,
+        )
+        .await;
+        Outcome {
+            result,
+            previews: previews.load(Ordering::SeqCst),
+            executions: executions.load(Ordering::SeqCst),
+            effects: staged_effects(f).await,
+        }
+    }
+
+    async fn approve_user(f: &mut Fixture, user: Uuid) {
+        sqlx::query(
+            "UPDATE users SET status='APPROVED',authentication_revoked_at=NULL,\
+             must_change_password=false WHERE id=$1",
+        )
+        .bind(user)
+        .execute(&mut f.admin)
+        .await
+        .unwrap();
+    }
+
+    async fn staged_effects(f: &mut Fixture) -> i64 {
+        sqlx::query_scalar("SELECT value::bigint FROM lock_effects WHERE id=1")
+            .fetch_one(&mut f.admin)
+            .await
+            .unwrap()
+    }
+
+    fn error_code(result: &Result<(), error::MarketWriteError>) -> Option<MarketErrorCode> {
+        result.as_ref().err().map(|error| error.code)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit disposable PostgreSQL"]
+    async fn reserved_command_within_its_deadline_commits() {
+        let mut f = Fixture::open().await;
+        let deadline = Instant::now() + StdDuration::from_secs(30);
+        let outcome = run_reserved(&mut f, deadline, StdDuration::ZERO).await;
+        assert!(outcome.result.is_ok(), "{:?}", error_code(&outcome.result));
+        assert_eq!(outcome.executions, 1);
+        assert_eq!(outcome.effects, 1);
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit disposable PostgreSQL"]
+    async fn reserved_command_sends_no_commit_after_its_deadline() {
+        let mut f = Fixture::open().await;
+        // The command passes the deadline after it staged its effect.
+        let deadline = Instant::now() + StdDuration::from_millis(500);
+        let outcome = run_reserved(&mut f, deadline, StdDuration::from_secs(1)).await;
+        assert_eq!(
+            error_code(&outcome.result),
+            Some(MarketErrorCode::MarketTimeout)
+        );
+        assert_eq!(outcome.executions, 1, "a passed deadline is not retried");
+        assert_eq!(outcome.effects, 0, "the staged effect was rolled back");
+        f.finish().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires explicit disposable PostgreSQL"]
+    async fn reserved_command_starts_no_attempt_after_its_deadline() {
+        let mut f = Fixture::open().await;
+        let deadline = Instant::now();
+        let outcome = run_reserved(&mut f, deadline, StdDuration::ZERO).await;
+        assert_eq!(
+            error_code(&outcome.result),
+            Some(MarketErrorCode::MarketTimeout)
+        );
+        assert_eq!(outcome.previews, 0);
+        assert_eq!(outcome.executions, 0);
+        assert_eq!(outcome.effects, 0);
+        f.finish().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires explicit disposable PostgreSQL"]
 async fn assisted_context_uses_locked_customer_authority() {
