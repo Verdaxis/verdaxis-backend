@@ -523,7 +523,10 @@ fn catalog_names_the_tool_for_each_question() {
         ("find_offers", "\"cheapest\""),
         ("compare_slices", "a spread or a difference"),
         ("get_market_trades", "\"what has matched this week\""),
-        ("get_my_trades", "\"what did I trade last week\" with period last_week"),
+        (
+            "get_my_trades",
+            "\"what did I trade last week\" with period last_week",
+        ),
     ];
     for (name, question) in questions {
         assert!(description(name).contains(question), "{name}: {question}");
