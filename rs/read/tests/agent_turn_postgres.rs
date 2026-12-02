@@ -1385,3 +1385,56 @@ async fn second_turn_sees_only_reply_and_citations_in_assistant_content() {
         )
     );
 }
+
+/// The last message of one model request, decoded as JSON: the contract feedback
+/// after a refused decision.
+fn last_message(request: &Value) -> Value {
+    let last = request.as_array().unwrap().last().unwrap();
+    serde_json::from_str(last["content"].as_str().unwrap()).unwrap()
+}
+
+/// Persona round nine, Haiku email, turn 4. The reply cites the market slice, but
+/// the three differences in it (4, 3.50 and 13) are in no tool result: the model
+/// calculated them, and 4.50 is the true value of the first one.
+const ROUND_NINE_REPLY: &str = concat!(
+    "Straight answer for the B100 leg: the broker's USD 1,098 cap is reasonable but not a bargain ",
+    "— it sits 4 USD/mt above the live benchmark of 1,094 and 3.50 below the best ask of 1,102.50, ",
+    "so a bid there would rest inside the spread rather than hit the offer. ",
+    "Best bid is 1,085, so you'd be bidding 13 above it. ",
+    "Depth is thin on both sides: 800 mt bid across 2 orders and only 400 mt offered on 1 ask, ",
+    "so even if you lifted the ask you couldn't fill 750 mt at that one price. ",
+    "Treat the benchmark as an indicative reference only — it is not executable, ",
+    "and the 1,102.50 ask covers just 400 mt. ",
+    "I have no comparable live read on the B30 leg in hand, so I won't guess at that one."
+);
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn reply_number_that_no_cited_result_holds_is_a_contract_error() {
+    let f = Fixture::new().await;
+    let model = f.model(vec![
+        f.market_slice(),
+        reply(ROUND_NINE_REPLY, &[(1, "content")]),
+        reply("Please select a market first.", &[]),
+    ]);
+    let outcome = run_turn(
+        &deps(model.clone()),
+        f.context(),
+        "Is the broker's price good against the current market? Be straight with me.".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(outcome.reply, "Please select a market first.");
+    assert_eq!(model.calls(), 3);
+    let feedback = last_message(&model.request(2));
+    assert_eq!(feedback["contract_error"], "INVALID_DECISION");
+    // The fixture slice holds other prices and the time of the call, so only the
+    // numbers with decimals are certain to be in no field of it.
+    let unsupported = feedback["unsupported_numbers"].as_array().unwrap();
+    for number in ["3.50", "1,102.50"] {
+        assert!(unsupported.contains(&json!(number)), "{number}: {feedback}");
+    }
+    f.assert_audit_pairs(3, 1).await;
+}
