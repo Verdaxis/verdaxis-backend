@@ -14,7 +14,12 @@
 //!   of the turn. Each tool call stores a tool row with the call and its result.
 //! - The end of the turn (`voice-turns`) stores the heard text in a user row
 //!   that replaces the placeholder, and the said text in an assistant row. The
-//!   history routes and the text turn hide a replaced placeholder.
+//!   history routes and the text turn hide a replaced placeholder. A turn in
+//!   which nothing was heard (only tool calls, then the hang-up) can end only
+//!   while a placeholder is open; its user row keeps the placeholder text.
+//! - A `voice-turns` post can carry the client's turn ID, which both rows
+//!   store. A second post with that ID in the session returns the first
+//!   result and writes nothing, so a retry after a lost response is safe.
 //!
 //! The calls and turns of one session run one at a time under a session lock.
 //! Before a request waits for that lock and for a turn slot, it takes one of
@@ -87,6 +92,9 @@ pub(super) struct TurnBody {
     heard: String,
     said: String,
     call_ids: Vec<String>,
+    /// The client's UUID for this turn; a repeated post with it is not stored again.
+    #[serde(default)]
+    client_turn_id: Option<String>,
 }
 
 /// A request body that names a call session.
@@ -117,16 +125,28 @@ impl SessionRequest for TurnBody {
         self.session_id
     }
 
+    /// An empty heard text is checked in `store_turn`: it needs an open turn.
     fn validate(&self) -> Result<(), ApiError> {
-        let heard_given = !self.heard.trim().is_empty();
         let transcripts_fit = valid_transcript(&self.heard) && valid_transcript(&self.said);
         let call_count = i64::try_from(self.call_ids.len()).unwrap_or(i64::MAX);
+        let call_count_fits = call_count <= SESSION_CALL_LIMIT;
         let call_ids_valid = self.call_ids.iter().all(|id| valid_call_id(id));
-        if heard_given && transcripts_fit && call_count <= SESSION_CALL_LIMIT && call_ids_valid {
+        let turn_id_valid = self
+            .client_turn_id
+            .as_deref()
+            .is_none_or(valid_client_turn_id);
+        if transcripts_fit && call_count_fits && call_ids_valid && turn_id_valid {
             Ok(())
         } else {
             Err(invalid())
         }
+    }
+}
+
+impl TurnBody {
+    /// A turn of only tool calls can end before the transcription heard anything.
+    fn heard_nothing(&self) -> bool {
+        self.heard.trim().is_empty()
     }
 }
 
@@ -141,6 +161,15 @@ fn valid_call_id(id: &str) -> bool {
 fn arguments_fit(arguments: &Value) -> bool {
     let serialized_bytes = arguments.to_string().len();
     serialized_bytes <= MAX_ARGUMENTS_BYTES
+}
+
+/// A client turn ID: a UUID that is not nil, in the lowercase hyphenated form
+/// only, so that one turn has exactly one spelling.
+fn valid_client_turn_id(id: &str) -> bool {
+    match Uuid::try_parse(id) {
+        Ok(parsed) => !parsed.is_nil() && parsed.hyphenated().to_string() == id,
+        Err(_) => false,
+    }
 }
 
 fn valid_transcript(text: &str) -> bool {
@@ -525,11 +554,18 @@ async fn start_turn(conn: &mut PgConnection, session: &CallSession) -> Result<i3
         .map_err(turn_error)
 }
 
+/// Runs under the session lock, so a repeated post with the same client turn
+/// ID sees the rows of the first one.
 async fn store_turn(
     conn: &mut PgConnection,
     session: &CallSession,
     body: &TurnBody,
 ) -> Result<Value, ApiError> {
+    if let Some(client_turn_id) = body.client_turn_id.as_deref()
+        && let Some((user_seq, assistant_seq)) = stored_turn(conn, session, client_turn_id).await?
+    {
+        return Ok(turn_response(user_seq, assistant_seq));
+    }
     if session_turns(conn, session).await? >= SESSION_TURN_LIMIT {
         return Err(refusal(
             StatusCode::TOO_MANY_REQUESTS,
@@ -538,6 +574,10 @@ async fn store_turn(
         ));
     }
     let placeholder = open_turn_seq(conn, session).await?;
+    // Without heard text there must be tool calls: a turn with neither is not a turn.
+    if body.heard_nothing() && placeholder.is_none() {
+        return Err(invalid());
+    }
     let drafts = match placeholder {
         Some(turn_seq) => turn_drafts(conn, session, turn_seq).await?,
         None => Vec::new(),
@@ -546,7 +586,32 @@ async fn store_turn(
     let (user_seq, assistant_seq) = write_turn(conn, &session.context, rows)
         .await
         .map_err(turn_error)?;
-    Ok(json!({"user_seq": user_seq, "assistant_seq": assistant_seq}))
+    Ok(turn_response(user_seq, assistant_seq))
+}
+
+fn turn_response(user_seq: i32, assistant_seq: i32) -> Value {
+    json!({"user_seq": user_seq, "assistant_seq": assistant_seq})
+}
+
+/// The `(user_seq, assistant_seq)` of the session's turn with this client turn ID.
+async fn stored_turn(
+    conn: &mut PgConnection,
+    session: &CallSession,
+    client_turn_id: &str,
+) -> Result<Option<(i32, i32)>, ApiError> {
+    const STORED_TURN: &str = "SELECT u.seq, a.seq FROM public.agent_messages a \
+        JOIN public.agent_messages u ON u.conversation_id=a.conversation_id AND u.role='user' \
+        AND u.content->'voice'->>'session_id'=$2 AND u.content->'voice'->>'client_turn_id'=$3 \
+        WHERE a.conversation_id=$1 AND a.role='assistant' \
+        AND a.content->'voice'->>'session_id'=$2 AND a.content->'voice'->>'client_turn_id'=$3 \
+        LIMIT 1";
+    sqlx::query_as(STORED_TURN)
+        .bind(session.conversation_id())
+        .bind(session.key())
+        .bind(client_turn_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|_| ApiError::database())
 }
 
 async fn session_turns(conn: &mut PgConnection, session: &CallSession) -> Result<i64, ApiError> {
@@ -590,6 +655,11 @@ async fn turn_drafts(
 struct TurnRows {
     user: Value,
     assistant: Value,
+    source_update: Option<SourceUpdate>,
+}
+
+/// The heard text as the source of the turn's drafts.
+struct SourceUpdate {
     draft_ids: Vec<Uuid>,
     source_text: String,
 }
@@ -601,13 +671,21 @@ impl TurnRows {
         placeholder: Option<i32>,
         drafts: Vec<Value>,
     ) -> Self {
+        // A turn in which nothing was heard keeps the placeholder text, and its
+        // drafts keep their source.
+        let heard = (!body.heard_nothing()).then_some(body.heard.as_str());
+        let user_text = heard.unwrap_or(PLACEHOLDER_TEXT);
         let user = json!({
-            "text": body.heard,
+            "text": user_text,
             "untrusted": [],
             "mode": "call",
-            "voice": {"session_id": session.key(), "replaces_seq": placeholder},
+            "voice": {
+                "session_id": session.key(),
+                "replaces_seq": placeholder,
+                "client_turn_id": body.client_turn_id,
+            },
         });
-        let draft_ids = drafts
+        let draft_ids: Vec<Uuid> = drafts
             .iter()
             .filter_map(|draft| draft["id"].as_str())
             .filter_map(|id| Uuid::parse_str(id).ok())
@@ -620,13 +698,29 @@ impl TurnRows {
             "question": null,
             "stopped": null,
             "mode": "call",
-            "voice": {"session_id": session.key(), "call_ids": body.call_ids},
+            "voice": {
+                "session_id": session.key(),
+                "call_ids": body.call_ids,
+                "client_turn_id": body.client_turn_id,
+            },
         });
-        // The form of a typed draft's source: the user message content.
-        let source_text = json!({"text": body.heard, "untrusted": []}).to_string();
+        let source_update = match heard {
+            Some(heard) if !draft_ids.is_empty() => Some(SourceUpdate::new(draft_ids, heard)),
+            _ => None,
+        };
         Self {
             user,
             assistant,
+            source_update,
+        }
+    }
+}
+
+impl SourceUpdate {
+    fn new(draft_ids: Vec<Uuid>, heard: &str) -> Self {
+        // The form of a typed draft's source: the user message content.
+        let source_text = json!({"text": heard, "untrusted": []}).to_string();
+        Self {
             draft_ids,
             source_text,
         }
@@ -647,15 +741,15 @@ async fn write_turn(
         .await?;
     turn::lock_context(&mut tx, context).await?;
     let user_seq = turn::insert_message(&mut tx, context, "user", rows.user).await?;
-    if !rows.draft_ids.is_empty() {
+    if let Some(update) = &rows.source_update {
         sqlx::query(
             "UPDATE public.order_drafts SET source_text=$1,updated_at=now() \
             WHERE conversation_id=$2 AND user_id=$3 AND id=ANY($4) AND status='draft'",
         )
-        .bind(&rows.source_text)
+        .bind(&update.source_text)
         .bind(context.conversation_id)
         .bind(context.user_id)
-        .bind(&rows.draft_ids)
+        .bind(&update.draft_ids)
         .execute(&mut *tx)
         .await?;
     }
