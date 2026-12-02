@@ -90,11 +90,19 @@ pub(super) fn market_window(
     Ok(window)
 }
 
+/// The supported products and delivery points, with the count of each list. A
+/// reply can state a count only from a field of a cited result.
 pub(super) fn list_markets() -> Result<(ToolProvenance, Value), ToolError> {
-    Ok((
-        ToolProvenance::Calculated,
-        crate::mcp::prices::list_markets()?,
-    ))
+    let mut markets = crate::mcp::prices::list_markets()?;
+    let product_count = list_len(&markets["products"]);
+    let delivery_point_count = list_len(&markets["delivery_points"]);
+    markets["product_count"] = json!(product_count);
+    markets["delivery_point_count"] = json!(delivery_point_count);
+    Ok((ToolProvenance::Calculated, markets))
+}
+
+fn list_len(list: &Value) -> usize {
+    list.as_array().map_or(0, Vec::len)
 }
 
 pub(super) async fn get_market_slice(
