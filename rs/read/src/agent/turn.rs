@@ -1016,6 +1016,11 @@ mod tests {
         "If a date has two readings, such as \"feb 27\" as a day or as February 2027, \
          ask with ask_user with both as options.",
     ];
+    /// The rules for the defects of persona round nine, each as one exact sentence.
+    const ROUND_NINE_RULES: [&str; 1] = [
+        "To compare a price with the market, call get_market_slice with reference_price_usd; \
+         a difference between two prices comes only from a tool field, never from your own arithmetic.",
+    ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
         let catalog = tools::catalog();
@@ -1035,7 +1040,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("Do not say that the buyer has or does not have orders, trades or purchases unless get_my_orders or get_my_trades gave that fact in this turn or in a citable earlier result."));
         assert!(SYSTEM_PROMPT.contains("When the buyer asks if a draft was bought or placed, say only that this draft is not an order and not a purchase; do not add that nothing was bought or placed in general."));
         assert!(SYSTEM_PROMPT.contains("If a tool returns the same error twice in one turn, do not call it again; tell the buyer what is unavailable."));
-        for sentence in QUESTION_TOOL_RULES {
+        for sentence in QUESTION_TOOL_RULES.iter().chain(&ROUND_NINE_RULES) {
             assert!(SYSTEM_PROMPT.contains(sentence), "missing: {sentence}");
         }
         assert!(SYSTEM_PROMPT.contains("json"));
