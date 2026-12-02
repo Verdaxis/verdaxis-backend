@@ -63,6 +63,8 @@ const VOICE_HEARD: &str = "Bid two hundred fifty tonnes of bio methanol in Singa
 const VOICE_SAID: &str = "I saved a draft. Check the card and click Confirm.";
 /// The tool calls that one voice turn can make.
 const VOICE_TURN_CALLS: usize = 6;
+/// The size limit of the serialized arguments of one voice tool call.
+const VOICE_ARGUMENTS_LIMIT_BYTES: usize = 8_192;
 
 struct Fixture {
     app: PgPool,
@@ -591,6 +593,14 @@ impl Fixture {
 
     async fn draft_status(&self, draft: Uuid) -> String {
         sqlx::query_scalar("SELECT status FROM public.order_drafts WHERE id=$1")
+            .bind(draft)
+            .fetch_one(&self.app)
+            .await
+            .unwrap()
+    }
+
+    async fn draft_source_text(&self, draft: Uuid) -> String {
+        sqlx::query_scalar("SELECT source_text FROM public.order_drafts WHERE id=$1")
             .bind(draft)
             .fetch_one(&self.app)
             .await
@@ -2689,4 +2699,67 @@ async fn a_call_turn_names_its_draft_and_reaches_the_next_text_turn() {
         .map(|message| message["mode"].as_str().unwrap())
         .collect();
     assert_eq!(modes, ["call", "call", "text", "text"]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn oversized_voice_tool_arguments_are_refused_before_anything_is_stored() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let messages_before = f.count("messages").await;
+    let audit_rows_before = f.audit_payloads("voice_token_issued").await.len();
+    // A text model cannot write arguments this long; the browser can post them.
+    let oversized_text = "A".repeat(VOICE_ARGUMENTS_LIMIT_BYTES);
+    let call = VoiceCall {
+        conversation,
+        user: f.buyer,
+        session: &session,
+        call_id: "call-oversized",
+        tool: "get_market_slice",
+        arguments: json!({
+            "market_product": oversized_text,
+            "delivery_point": DRAFT_POINT,
+            "availability_window": "SPOT",
+        }),
+    };
+    let (status, _, body) = f.voice_tool_call(call).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "INVALID_AGENT_REQUEST");
+    assert_eq!(f.tool_audit_pairs().await, (0, 0));
+    assert_eq!(f.count("messages").await, messages_before);
+    assert_eq!(f.audit_rows_containing(&oversized_text).await, 0);
+    let audit_rows_after = f.audit_payloads("voice_token_issued").await.len();
+    assert_eq!(audit_rows_after, audit_rows_before);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_voice_turn_leaves_the_source_of_a_confirmed_draft_unchanged() {
+    let f = Fixture::new(json!({}), false).await;
+    let (conversation, session) = f.started_call().await;
+    let call = VoiceCall {
+        conversation,
+        user: f.buyer,
+        session: &session,
+        call_id: "call-draft",
+        tool: "create_draft",
+        arguments: voice_draft_arguments(),
+    };
+    let (status, _, result) = f.voice_tool_call(call).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let draft: Uuid = result["content"]["id"].as_str().unwrap().parse().unwrap();
+    // The draft leaves the `draft` status before the turn ends.
+    let mut tx = f.admin.begin_with("BEGIN READ WRITE").await.unwrap();
+    sqlx::query("UPDATE public.order_drafts SET status='rejected' WHERE id=$1")
+        .bind(draft)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let source_before = f.draft_source_text(draft).await;
+    let (status, _, turn) = f.voice_turn(conversation, &session, &["call-draft"]).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(f.draft_source_text(draft).await, source_before);
+    assert!(!source_before.contains(VOICE_HEARD), "{source_before}");
+    assert_eq!(f.draft_status(draft).await, "rejected");
 }
