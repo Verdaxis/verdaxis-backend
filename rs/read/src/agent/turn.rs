@@ -670,6 +670,7 @@ async fn run_loop(
     let mut completed_calls: Vec<(usize, AgentTool)> = Vec::new();
     let mut tool_calls = 0_usize;
     let mut errors = 0_usize;
+    let mut blank_retried = false;
     loop {
         let request = llm::Request {
             model: deps.model.clone(),
@@ -680,6 +681,14 @@ async fn run_loop(
         else {
             return Ok(progress.stop(StopReason::ModelFailure));
         };
+        // An output of white space only is a provider failure, not a decision:
+        // the same request is sent one more time. A second one is a contract error.
+        let blank = content.trim().is_empty();
+        if blank && !blank_retried {
+            blank_retried = true;
+            continue;
+        }
+        blank_retried = blank;
         let decision = parse_decision(&content, &successful, &history_evidence)
             .map_err(|()| ContractError::InvalidDecision)
             .and_then(|decision| {
