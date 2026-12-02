@@ -637,6 +637,18 @@ mod tests {
     use super::account::{order_values, trade_period_values, trade_values};
     use super::market::add_slice_differences;
     use super::*;
+    /// A reply can state "8 products" only from a field: the length of a list is
+    /// not evidence for the number check of a reply.
+    #[test]
+    fn list_markets_states_its_counts() {
+        let (_, markets) = super::market::list_markets().expect("market list");
+        let products = markets["products"].as_array().expect("products");
+        let points = markets["delivery_points"]
+            .as_array()
+            .expect("delivery points");
+        assert_eq!(markets["product_count"], json!(products.len()));
+        assert_eq!(markets["delivery_point_count"], json!(points.len()));
+    }
     #[test]
     fn trade_values_cover_only_returned_rows_and_survive_compaction() {
         let page = json!({"items":[
