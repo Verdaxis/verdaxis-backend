@@ -7,7 +7,8 @@ use std::collections::HashSet;
 
 /// Each number of a text as written, such as "1,102.50" or "4". Digits that
 /// follow an ASCII letter, a digit or an underscore are part of a name, such as
-/// B100, Q1 or a hexadecimal identifier, and are not numbers. A sign is not part
+/// B100, Q1 or a hexadecimal identifier, and are not numbers. The hour after the
+/// 'T' of a timestamp is a number. A sign is not part
 /// of a number: a reply can say "19 below" for a difference of -19.
 pub(super) fn numbers_in(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
@@ -28,7 +29,20 @@ pub(super) fn numbers_in(text: &str) -> Vec<&str> {
 }
 
 fn follows_a_name(bytes: &[u8], index: usize) -> bool {
-    index > 0 && is_name_byte(bytes[index - 1])
+    index > 0 && is_name_byte(bytes[index - 1]) && !follows_a_date_time_separator(bytes, index)
+}
+
+/// The 'T' that separates the date from the time of an RFC 3339 timestamp, as
+/// in "2026-12-02T09:58:14Z", follows the day "-02". The hour after it is a
+/// number, not part of a name.
+fn follows_a_date_time_separator(bytes: &[u8], index: usize) -> bool {
+    let Some(start) = index.checked_sub(4) else {
+        return false;
+    };
+    match &bytes[start..index] {
+        [b'-', tens, units, b'T'] => tens.is_ascii_digit() && units.is_ascii_digit(),
+        _ => false,
+    }
 }
 
 fn is_name_byte(byte: u8) -> bool {

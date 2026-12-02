@@ -1261,8 +1261,14 @@ mod tests {
     #[test]
     fn reply_may_state_the_time_of_a_cited_timestamp() {
         for (observed_at, reply_text) in [
-            ("2026-12-02T09:58:14Z", "Best ask 1,102.50 USD/mt as of 09:58 UTC."),
-            ("2026-12-02T14:05:00.250Z", "Best ask 1,102.50 USD/mt as of 14:05 UTC."),
+            (
+                "2026-12-02T09:58:14Z",
+                "Best ask 1,102.50 USD/mt as of 09:58 UTC.",
+            ),
+            (
+                "2026-12-02T14:05:00.250Z",
+                "Best ask 1,102.50 USD/mt as of 14:05 UTC.",
+            ),
         ] {
             let slice = json!({"best_ask_usd_per_mt": "1102.50", "observed_at": observed_at});
             let results = CitableResults {
