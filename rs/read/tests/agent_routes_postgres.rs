@@ -1648,8 +1648,11 @@ async fn full_confirm_slots_give_busy_at_once_and_take_no_row_lock() {
     let held = f
         .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
         .await;
+    // A draft of another buyer: the buyer of the held confirms is at the
+    // per-user limit, and a third request of that buyer gets 429.
+    let other_conversation = f.conversation(f.other_buyer).await;
     let free = f
-        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .confirmable_draft(other_conversation, "BID", Some(DRAFT_PRICE))
         .await;
     let mut blocker = f.admin.begin().await.unwrap();
     hold_draft_row(&mut blocker, held).await;
@@ -1657,7 +1660,7 @@ async fn full_confirm_slots_give_busy_at_once_and_take_no_row_lock() {
     let refused_while_full = async {
         f.wait_for_row_lock_waiters(CONFIRM_SLOTS).await;
         let started = std::time::Instant::now();
-        let refused = f.confirm(free, f.buyer).await;
+        let refused = f.confirm(free, f.other_buyer).await;
         let elapsed = started.elapsed();
         let waiters = f.row_lock_waiters().await;
         let free_row = f.draft_row_is_free(free).await;
@@ -1681,6 +1684,72 @@ async fn full_confirm_slots_give_busy_at_once_and_take_no_row_lock() {
     assert_eq!(f.draft_status(free).await, "draft");
     assert_eq!(f.buyer_order_count().await, 1);
     assert_eq!(f.confirm_events().await.len(), 1);
+}
+
+/// The most confirms and discards of one user in flight at the same time.
+const USER_DRAFT_ACTIONS: i64 = 2;
+
+/// A user with `USER_DRAFT_ACTIONS` requests in flight gets 429 at once.
+fn assert_too_many_draft_requests(response: (StatusCode, HeaderMap, Value)) {
+    let (status, _, body) = response;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["detail"]["code"], "DRAFT_TOO_MANY_REQUESTS");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_third_draft_request_of_one_user_gets_429_and_other_users_go_on() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    f.approve_other_buyer_kyc().await;
+    let conversation = f.conversation(f.buyer).await;
+    let held = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let free = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let other_conversation = f.conversation(f.other_buyer).await;
+    let other = f
+        .confirmable_draft(other_conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let mut blocker = f.admin.begin().await.unwrap();
+    hold_draft_row(&mut blocker, held).await;
+    // Two discards of the held draft are the buyer's requests in flight.
+    let during_hold = async {
+        f.wait_for_row_lock_waiters(USER_DRAFT_ACTIONS).await;
+        let started = std::time::Instant::now();
+        let confirm = f.confirm(free, f.buyer).await;
+        let discard = f.discard(free, f.buyer).await;
+        let elapsed = started.elapsed();
+        let free_row = f.draft_row_is_free(free).await;
+        // The other buyer's confirm starts while the buyer's discards are in
+        // flight; the blocker then lets them end.
+        let release = async { blocker.commit().await.unwrap() };
+        let (other_confirm, ()) = tokio::join!(f.confirm(other, f.other_buyer), release);
+        (confirm, discard, elapsed, free_row, other_confirm)
+    };
+    let (first, second, (confirm, discard, elapsed, free_row, other_confirm)) = tokio::join!(
+        f.discard(held, f.buyer),
+        f.discard(held, f.buyer),
+        during_hold
+    );
+    assert_too_many_draft_requests(confirm);
+    assert_too_many_draft_requests(discard);
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(free_row);
+    assert_eq!(other_confirm.0, StatusCode::OK, "{}", other_confirm.2);
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.2);
+    assert_eq!(f.draft_status(held).await, "rejected");
+    assert_eq!(f.discard_event_count().await, 1);
+    assert_eq!(f.draft_status(free).await, "draft");
+    // The held requests have ended, so the buyer can confirm again.
+    let (status, _, body) = f.confirm(free, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.draft_status(free).await, "confirmed");
+    assert_eq!(f.buyer_order_count().await, 2);
+    assert_eq!(f.confirm_events().await.len(), 2);
 }
 
 #[tokio::test]
