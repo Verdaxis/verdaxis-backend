@@ -152,7 +152,7 @@ async fn read_tape(
     policy: &MarketPolicy,
     filters: &TradeEvidenceFilters<'_>,
     market_product: Option<String>,
-    organization_id: Uuid,
+    organization_id: Option<Uuid>,
 ) -> Result<Vec<sqlx::postgres::PgRow>, ApiError> {
     let read_limit = i64::try_from(MAX_TRADES).map_err(|_| ApiError::internal())?;
     let sql = trade_query_sql(MARKET_TRADES_SQL);
