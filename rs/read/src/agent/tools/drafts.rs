@@ -109,6 +109,17 @@ fn amount(text: &str, refusals: AmountRefusals) -> Result<Decimal, ToolError> {
     Ok(value.normalize())
 }
 impl CreateDraftArguments {
+    /// These arguments with the quantity and the price as normalized decimal text.
+    pub(super) fn with_normalized_decimals(&self) -> Self {
+        Self {
+            quantity_mt: super::normalized_decimal_text(&self.quantity_mt),
+            limit_price_usd: self
+                .limit_price_usd
+                .as_deref()
+                .map(super::normalized_decimal_text),
+            ..self.clone()
+        }
+    }
     pub(super) fn validate(
         &self,
         policy: &MarketPolicy,

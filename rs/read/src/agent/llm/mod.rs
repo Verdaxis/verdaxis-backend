@@ -53,7 +53,7 @@ pub enum ResponseCheck {
     ToolCalls,
     /// The message content is not a string.
     ContentType,
-    /// The content holds provider control text (DSML).
+    /// The content holds provider control text (DSML or a thinking marker).
     ControlText,
 }
 
@@ -269,11 +269,23 @@ impl MistralClient {
         {
             return Err(ErrorCode::CredentialEcho);
         }
-        if content.contains("DSML") {
+        if contains_control_text(content) {
             return Err(refuse(receipt, ResponseCheck::ControlText));
         }
         Ok(content.to_owned())
     }
+}
+
+/// Markers of provider control text: DSML tool markup, and the "<｜" tokens of
+/// thinking text, such as "<｜end▁of▁thinking｜>". The client refuses a response
+/// that holds one with the check `control_text`, so the turn sends the request
+/// again one time; the turn also refuses a decision that holds one.
+const CONTROL_TEXT_MARKERS: [&str; 2] = ["DSML", "<｜"];
+
+pub(crate) fn contains_control_text(text: &str) -> bool {
+    CONTROL_TEXT_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 /// The content of a provider response with exactly one finished choice of the

@@ -84,11 +84,14 @@ impl AgentTool {
         }
     }
     /// The call with each omitted optional argument set to the default that its
-    /// execution uses, so that two calls that read the same data are equal.
-    pub fn with_defaults(&self) -> Self {
+    /// execution uses, and each decimal argument as its normalized value, so that
+    /// two calls that read or write the same data are equal: "938.00" is "938".
+    pub fn comparable(&self) -> Self {
         match self {
             Self::FindOffers(args) => Self::FindOffers(args.with_defaults()),
             Self::GetMyTrades(args) => Self::GetMyTrades(args.with_defaults()),
+            Self::GetMarketSlice(args) => Self::GetMarketSlice(args.with_normalized_decimals()),
+            Self::CreateDraft(args) => Self::CreateDraft(args.with_normalized_decimals()),
             other => other.clone(),
         }
     }
@@ -473,6 +476,16 @@ async fn run_private(
     Ok((ToolProvenance::UserData, value))
 }
 
+/// Decimal text as its normalized value, such as "938" for "938.00", for the
+/// comparison of two calls. Text that is not a decimal stays as it is: the
+/// validation of the call refuses it.
+pub(crate) fn normalized_decimal_text(text: &str) -> String {
+    match Decimal::from_str_exact(text) {
+        Ok(value) => value.normalize().to_string(),
+        Err(_) => text.to_owned(),
+    }
+}
+
 // Decimal arithmetic can reduce the scale to fit the result. Construct from
 // checked mantissas instead: an unrepresentable USD amount must not be rounded.
 pub(crate) fn exact_product(left: Decimal, right: Decimal) -> Option<Decimal> {
@@ -560,6 +573,9 @@ pub fn catalog() -> Value {
                 "Read anonymous market and benchmark evidence for one slice: best bid and best ask, ",
                 "bid and ask order counts, ",
                 "bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. ",
+                "best_real_bid_usd_per_mt and best_real_ask_usd_per_mt are the best bid and best ask ",
+                "of real orders, null when there is none; only a real level is executable, ",
+                "and in a MIXED slice the best bid and best ask can be demo. ",
                 "Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. ",
                 "To compare a price with the market, give reference_price_usd ",
                 "and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt ",

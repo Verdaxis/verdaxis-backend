@@ -11,7 +11,7 @@
   },
   {
     "name": "get_market_slice",
-    "description": "Read anonymous market and benchmark evidence for one slice: best bid and best ask, bid and ask order counts, bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. To compare a price with the market, give reference_price_usd and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt and reference_vs_benchmark_usd_per_mt; do not calculate differences.",
+    "description": "Read anonymous market and benchmark evidence for one slice: best bid and best ask, bid and ask order counts, bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. best_real_bid_usd_per_mt and best_real_ask_usd_per_mt are the best bid and best ask of real orders, null when there is none; only a real level is executable, and in a MIXED slice the best bid and best ask can be demo. Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. To compare a price with the market, give reference_price_usd and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt and reference_vs_benchmark_usd_per_mt; do not calculate differences.",
     "input_schema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "title": "GetMarketSliceArguments",
