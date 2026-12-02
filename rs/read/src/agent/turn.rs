@@ -1253,6 +1253,28 @@ mod tests {
         assert_eq!(numbers::numbers_in(text), expected);
     }
     #[test]
+    fn numbers_in_a_timestamp_include_its_hour() {
+        let text = "observed at 2026-12-02T09:58:14Z";
+        let expected = ["2026", "12", "02", "09", "58", "14"];
+        assert_eq!(numbers::numbers_in(text), expected);
+    }
+    #[test]
+    fn reply_may_state_the_time_of_a_cited_timestamp() {
+        for (observed_at, reply_text) in [
+            ("2026-12-02T09:58:14Z", "Best ask 1,102.50 USD/mt as of 09:58 UTC."),
+            ("2026-12-02T14:05:00.250Z", "Best ask 1,102.50 USD/mt as of 14:05 UTC."),
+        ] {
+            let slice = json!({"best_ask_usd_per_mt": "1102.50", "observed_at": observed_at});
+            let results = CitableResults {
+                current: vec![(1, slice)],
+                history: Vec::new(),
+            };
+            let reply = reply_of(reply_text, vec![cite_step(1)]);
+            let checked = check_reply_numbers(&reply, &results, &[]);
+            assert!(checked.is_ok(), "{reply_text}");
+        }
+    }
+    #[test]
     fn reply_numbers_that_no_cited_result_holds_are_refused() {
         let results = CitableResults {
             current: vec![(1, round_nine_slice())],
