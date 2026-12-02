@@ -133,6 +133,8 @@ async fn find_offers_sorts_asks_marks_the_cheapest_and_hides_owners() {
     assert_eq!(
         result.content,
         json!({
+            "market_product": f.product,
+            "availability_window": WINDOW,
             "searched_delivery_points": ["Singapore", "Rotterdam"],
             "region_alias": null,
             "offers": offers,
@@ -219,6 +221,8 @@ async fn find_offers_region_ara_searches_rotterdam() {
     assert_eq!(
         ara.content,
         json!({
+            "market_product": f.product,
+            "availability_window": WINDOW,
             "searched_delivery_points": ["Rotterdam"],
             "region_alias": "ARA",
             "offers": [rotterdam],

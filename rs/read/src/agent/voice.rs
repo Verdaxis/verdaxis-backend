@@ -707,6 +707,12 @@ mod tests {
              and say how many drafts it needs and that limit.",
             "When the buyer asks which prices are real or executable, \
              name each result of this call with its provenance.",
+            // Persona round ten: the new rules of the text assistant that apply to speech.
+            "Use reference_price_usd only with a price that the buyer gave.",
+            "Say the provenance of a result exactly as the tool gives it.",
+            "For a buyer, the best ask is the price to buy now; never say that a buyer pays the best bid.",
+            "Do not offer again a tool that failed in this call, \
+             and do not offer a changed value of the buyer's input, such as 50 for minus 50.",
             "\"Spore\" is Singapore.",
             "B30, B100, UCOME, bio methanol, e-methanol, bio ethanol, synthetic ethanol",
         ];

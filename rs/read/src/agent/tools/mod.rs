@@ -855,6 +855,12 @@ mod tests {
                 .message
                 .contains("do not tell the buyer to try again")
         );
+        // Persona round ten: a later question card offered to try voyage planning again.
+        assert!(
+            refusal
+                .message
+                .contains("do not offer voyage fuel planning as an ask_user option")
+        );
         assert!(!refusal.message.contains("temporarily"));
         let invalid = voyage_refusal(ToolError::validation());
         assert_eq!(invalid.code, "INVALID_ARGUMENTS");
