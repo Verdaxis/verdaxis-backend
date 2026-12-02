@@ -340,25 +340,35 @@ const DRAFT_ORDER_ID: &str = "(SELECT o.id FROM public.orderbook_orders o \
     AND o.organization_id=$3 AND o.owner_user_id=d.user_id \
     AND o.created_by_actor_user_id=d.user_id)";
 
+/// The owner filter of the draft queries: `$1` is the draft, `$2` the user
+/// and `$3` the user's organization.
+const OWNED_DRAFT: &str = "FROM public.order_drafts d \
+    JOIN public.agent_conversations c ON c.id=d.conversation_id \
+    WHERE d.id=$1 AND d.user_id=$2 AND c.user_id=$2 AND c.organization_id IS NOT DISTINCT FROM $3";
+
 /// The draft's `order_id` is the order that the confirm route placed with the
 /// draft's idempotency key, or null. The draft's user owns and created the order.
+///
+/// With `lock`, the draft row is locked first, in a statement of its own. A
+/// statement that waited for a row lock sees the new row, but its other
+/// tables (the order) as they were when it started. The read that follows is
+/// a new statement, so it also sees the order that the lock holder committed.
 pub(super) async fn owned_draft(
     conn: &mut PgConnection,
     actor: &CurrentActor,
     id: Uuid,
     lock: bool,
 ) -> Result<Value, ApiError> {
-    let lock_clause = if lock { "FOR UPDATE OF d" } else { "" };
+    if lock {
+        lock_owned_draft(conn, actor, id).await?;
+    }
     let sql = format!(
         "SELECT jsonb_build_object('id',d.id,'conversation_id',d.conversation_id,'side',d.side,\
         'market_product',d.market_product,'delivery_point',d.delivery_point,\
         'availability_window',d.availability_window,'quantity_mt',d.quantity_mt::text,\
         'limit_price_usd',d.limit_price_usd::text,'expires_at',d.expires_at,'status',{DRAFT_STATUS},\
         'terms_digest',d.terms_digest,'source_text',d.source_text,'created_at',d.created_at,\
-        'updated_at',d.updated_at,'order_id',{DRAFT_ORDER_ID})
-        FROM public.order_drafts d JOIN public.agent_conversations c ON c.id=d.conversation_id
-        WHERE d.id=$1 AND d.user_id=$2 AND c.user_id=$2 \
-        AND c.organization_id IS NOT DISTINCT FROM $3 {lock_clause}"
+        'updated_at',d.updated_at,'order_id',{DRAFT_ORDER_ID}) {OWNED_DRAFT}"
     );
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(id)
@@ -366,17 +376,36 @@ pub(super) async fn owned_draft(
         .bind(actor.organization_id)
         .fetch_optional(conn)
         .await
-        .map_err(draft_query_error)?
-        .ok_or_else(|| {
-            refusal(
-                StatusCode::NOT_FOUND,
-                "DRAFT_NOT_FOUND",
-                "The draft was not found.",
-            )
-        })
+        .map_err(|_| ApiError::database())?
+        .ok_or_else(draft_not_found)
 }
 
-/// Only the locking draft query can wait for a lock.
+/// Lock the row of the user's draft. A lock timeout gives `DRAFT_BUSY`.
+async fn lock_owned_draft(
+    conn: &mut PgConnection,
+    actor: &CurrentActor,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    let sql = format!("SELECT d.id {OWNED_DRAFT} FOR UPDATE OF d");
+    let locked: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(actor.id)
+        .bind(actor.organization_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(draft_query_error)?;
+    locked.map(|_| ()).ok_or_else(draft_not_found)
+}
+
+fn draft_not_found() -> ApiError {
+    refusal(
+        StatusCode::NOT_FOUND,
+        "DRAFT_NOT_FOUND",
+        "The draft was not found.",
+    )
+}
+
+/// Only the locking draft query waits for a lock.
 fn draft_query_error(error: sqlx::Error) -> ApiError {
     if draft_lock::is_lock_timeout(&error) {
         return draft_lock::draft_busy();
