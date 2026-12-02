@@ -109,9 +109,9 @@ pub mod test_contract {
     }
     pub mod transaction {
         pub use super::super::transaction::{
-            BoxFuture, LockedMarketTransaction, MarketAttemptError, MarketCommand, MarketPreview,
-            install_acquisition_abort, protocol_hold_key, protocol_preview, run_market_command,
-            run_paused_market_probe,
+            BoxFuture, CommandPermit, LockedMarketTransaction, MarketAttemptError, MarketCommand,
+            MarketPreview, install_acquisition_abort, protocol_hold_key, protocol_preview,
+            run_market_command, run_market_command_with, run_paused_market_probe,
         };
     }
     pub use super::matching::contract as matching;

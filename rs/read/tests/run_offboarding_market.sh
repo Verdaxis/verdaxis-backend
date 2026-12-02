@@ -26,7 +26,7 @@ targets=(
   "phase4_market_invalidation group_phase4_phase5 26"
   "market_write_pg_matching group_market_write 22"
   "market_write_pg_conservation group_market_write 8"
-  "market_write_pg_locks group_market_write 22"
+  "market_write_pg_locks group_market_write 25"
 )
 
 container=''
