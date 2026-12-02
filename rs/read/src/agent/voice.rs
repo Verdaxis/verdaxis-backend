@@ -136,7 +136,18 @@ const GLOSSARY: &str = concat!(
 /// The system instruction of every call token.
 pub fn voice_instruction() -> String {
     let points = tools::delivery_point_names();
-    format!("{VOICE_RULES}\n{GLOSSARY}\nDelivery points: {points}.")
+    let drafts = drafts_rule();
+    format!("{VOICE_RULES} {drafts}\n{GLOSSARY}\nDelivery points: {points}.")
+}
+
+/// Each draft is one tool call, so the tool call limit of a voice turn is also
+/// the number of drafts that one turn can save.
+fn drafts_rule() -> String {
+    let limit = super::voice_call::TURN_CALL_LIMIT;
+    format!(
+        "A turn can save at most {limit} drafts; if a request needs more, save none, \
+         and say how many drafts it needs and that limit."
+    )
 }
 
 /// The locked Live setup of a call: model, audio answers, instruction, the

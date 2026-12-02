@@ -47,7 +47,7 @@ use crate::{
 };
 
 /// Tool calls between two `voice-turns` posts: the limit of a text turn.
-const TURN_CALL_LIMIT: i64 = 6;
+pub(super) const TURN_CALL_LIMIT: i64 = 6;
 const SESSION_CALL_LIMIT: i64 = 60;
 /// Voice turns in one session. A 15-minute call has far fewer.
 const SESSION_TURN_LIMIT: i64 = 120;
