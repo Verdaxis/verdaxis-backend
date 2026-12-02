@@ -394,3 +394,67 @@ async fn shared_client_runs_delayed_completions_concurrently() {
     );
     server.await.unwrap();
 }
+
+/// Persona round nine (N7): a refused response with HTTP 200 had no reason in its
+/// receipt. The receipt names the failed check with a fixed code, never content.
+#[tokio::test]
+async fn refused_responses_name_the_failed_check_without_content() {
+    let model = models::MODELS[0].id;
+    let message = json!({"content": "{\"reply\":\"private answer\"}"});
+    let choice = json!({"finish_reason": "stop", "message": message});
+    let cases = [
+        (json!({"model": model}), "choices"),
+        (
+            json!({"model": "other-model", "choices": [choice]}),
+            "model",
+        ),
+        (
+            json!({"model": model, "choices": [choice, choice]}),
+            "choice_count",
+        ),
+        (
+            json!({"model": model, "choices": [{"finish_reason": "length", "message": message}]}),
+            "finish_reason",
+        ),
+        (
+            json!({"model": model, "choices": [{"finish_reason": "stop",
+                "message": {"content": "{}", "tool_calls": [{"id": "call"}]}}]}),
+            "tool_calls",
+        ),
+        (
+            json!({"model": model, "choices": [{"finish_reason": "stop", "message": {"content": 7}}]}),
+            "content_type",
+        ),
+        (
+            json!({"model": model, "choices": [{"finish_reason": "stop",
+                "message": {"content": "{\"reply\":\"DSML private\"}"}}]}),
+            "control_text",
+        ),
+    ];
+    let not_json = Reply {
+        status: 200,
+        headers: String::new(),
+        body: "private answer".into(),
+        delay: Duration::ZERO,
+    };
+    let mut replies: Vec<(Reply, &str)> = vec![(not_json, "not_json")];
+    replies.extend(
+        cases
+            .into_iter()
+            .map(|(body, check)| (Reply::json(200, body), check)),
+    );
+    for (reply, check) in replies {
+        let mock = Mock::new(vec![reply]).await;
+        let error = failure(mock.client().complete(&request()).await);
+        assert_eq!(error.code, ErrorCode::InvalidResponse, "{check}");
+        assert_eq!(error.receipts.len(), 1, "{check}");
+        let receipt = serde_json::to_value(&error.receipts[0]).unwrap();
+        assert_eq!(receipt["refused_check"], check);
+        assert!(!receipt.to_string().contains("private"), "{check}");
+    }
+    let mock = Mock::new(vec![success()]).await;
+    let completion = mock.client().complete(&request()).await.unwrap();
+    let receipt = serde_json::to_value(&completion.receipts[0]).unwrap();
+    assert!(receipt.get("refused_check").is_some());
+    assert!(receipt["refused_check"].is_null());
+}
