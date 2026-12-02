@@ -414,3 +414,63 @@ fn invalid_draft_fields_return_fixed_guidance() {
 
 #[path = "agent_question_tools/offers_unit.rs"]
 mod offers_unit;
+// get_market_trades: the periods and the argument checks. The clock is fixed:
+// now() is Wednesday 2026-11-11 12:00 UTC.
+#[test]
+fn market_trade_periods_start_on_monday_or_seven_days_before() {
+    let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(
+        TradePeriod::ThisWeek.start(now()),
+        at("2026-11-09T00:00:00Z")
+    );
+    assert_eq!(
+        TradePeriod::Last7Days.start(now()),
+        at("2026-11-04T12:00:00Z")
+    );
+    let monday_midnight = at("2026-11-09T00:00:00Z");
+    assert_eq!(
+        TradePeriod::ThisWeek.start(monday_midnight),
+        monday_midnight
+    );
+    let last_sunday = at("2026-11-08T23:00:00Z");
+    assert!(last_sunday < TradePeriod::ThisWeek.start(now()));
+    assert!(last_sunday >= TradePeriod::Last7Days.start(now()));
+}
+
+#[test]
+fn market_trade_arguments_use_catalog_names_and_known_periods() {
+    let p = policy();
+    let product = p.products[0].code.clone();
+    let point = p.points[0].name.clone();
+    assert!(valid("get_market_trades", json!({"period":"this_week"})));
+    assert!(valid(
+        "get_market_trades",
+        json!({"period":"last_7_days","market_product":product,"delivery_point":point})
+    ));
+    for (args, expected) in [
+        (
+            json!({"period":"this_week","market_product":"x"}),
+            "Use a market_product code from list_markets.",
+        ),
+        (
+            json!({"period":"this_week","delivery_point":"x"}),
+            "Use a delivery_point name from list_markets.",
+        ),
+    ] {
+        let err = tool("get_market_trades", args)
+            .validate(&policy(), now())
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENTS");
+        assert_eq!(err.message, expected);
+    }
+    for args in [
+        json!({}),
+        json!({"period":"last_week"}),
+        json!({"period":"this_week","organization_id":"x"}),
+    ] {
+        let parsed = serde_json::from_value::<AgentTool>(
+            json!({"tool":"get_market_trades","arguments":args}),
+        );
+        assert!(parsed.is_err());
+    }
+}

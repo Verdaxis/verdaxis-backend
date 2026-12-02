@@ -468,3 +468,229 @@ fn catalog_matches_the_stored_copy() {
 
 #[path = "agent_question_tools/offers_postgres.rs"]
 mod offers_postgres;
+// get_market_trades cases. Each trade is a confirmed copy of the fixture trade, so the
+// product and delivery point snapshots stay valid. The fixture trade itself is pending
+// and is not on the trade tape.
+
+/// The buyer and the seller organizations of one market trade.
+struct Parties {
+    buyer: Uuid,
+    seller: Uuid,
+}
+
+/// The fixture trade has the caller's organization as seller and a second organization
+/// as buyer. This returns those two and a third organization that is not the caller's.
+async fn trade_organizations(f: &Fixture) -> (Parties, Uuid) {
+    let fixture_buyer: Uuid = sqlx::query_scalar(
+        "SELECT buyer_id FROM public.trades WHERE ask_order_id=$1 AND status='PENDING_CONFIRMATION'",
+    )
+    .bind(f.order)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let third = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.organizations(id,name,type,verification_status,provenance) \
+         VALUES($1,'Market trades fixture','FUEL_SUPPLIER','APPROVED','REAL')",
+    )
+    .bind(third)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let caller_sells = Parties {
+        buyer: fixture_buyer,
+        seller: f.organization,
+    };
+    (caller_sells, third)
+}
+
+async fn confirmed_trade(
+    f: &Fixture,
+    parties: &Parties,
+    quantity: &str,
+    price: &str,
+    confirmed_at: chrono::DateTime<chrono::Utc>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.trades(id,ask_order_id,buyer_id,seller_id,buyer_user_id,seller_user_id,\
+         initiator_org_id,initiated_by,quantity_mt,price_per_mt_usd,status,confirmed_at,created_at,\
+         buyer_provenance,seller_provenance,product_id,product_name,fuel_type,fuel_grade,market_product,\
+         delivery_point_id,delivery_point_name,delivery_point_region,availability_window,market_snapshot_version) \
+         SELECT $1,ask_order_id,$2,$3,buyer_user_id,seller_user_id,$2,'BUYER',$4::numeric,$5::numeric,\
+         'CONFIRMED',$6,$6,buyer_provenance,seller_provenance,product_id,product_name,fuel_type,fuel_grade,\
+         market_product,delivery_point_id,delivery_point_name,delivery_point_region,availability_window,1 \
+         FROM public.trades WHERE ask_order_id=$7 AND status='PENDING_CONFIRMATION'",
+    )
+    .bind(id)
+    .bind(parties.buyer)
+    .bind(parties.seller)
+    .bind(quantity)
+    .bind(price)
+    .bind(confirmed_at)
+    .bind(f.order)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    id
+}
+
+fn hours_ago(hours: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::hours(hours)
+}
+
+fn market_trades(period: &str) -> AgentTool {
+    call("get_market_trades", json!({"period": period}))
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_trades_of_last_sunday_are_in_last_7_days_and_not_in_this_week() {
+    let f = Fixture::new().await;
+    let (caller_sells, _) = trade_organizations(&f).await;
+    // A trade one second before this week's Monday 00:00 UTC. It is in the last 7 days
+    // except during the last second of a Sunday.
+    let week_start = TradePeriod::ThisWeek.start(chrono::Utc::now());
+    let last_sunday = week_start - chrono::Duration::seconds(1);
+    confirmed_trade(&f, &caller_sells, "10", "905", last_sunday).await;
+    confirmed_trade(&f, &caller_sells, "20", "910", week_start).await;
+
+    let this_week = execute(&f.context(), market_trades("this_week")).await;
+    assert!(this_week.ok, "{:?}", this_week.content);
+    assert_eq!(this_week.provenance, ToolProvenance::Live);
+    assert_eq!(this_week.content["trade_count"], 1);
+    assert_eq!(this_week.content["trades"][0]["quantity_mt"], "20");
+    assert_eq!(
+        this_week.content["period_start"],
+        week_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+
+    let last_7_days = execute(&f.context(), market_trades("last_7_days")).await;
+    assert!(last_7_days.ok, "{:?}", last_7_days.content);
+    assert_eq!(last_7_days.content["trade_count"], 2);
+    let quantities: Vec<_> = last_7_days.content["trades"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|trade| trade["quantity_mt"].as_str().unwrap())
+        .collect();
+    assert_eq!(quantities, ["20", "10"], "newest first");
+    assert_eq!(last_7_days.content["truncated"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_trades_mark_yours_only_for_the_callers_organization() {
+    let f = Fixture::new().await;
+    let (caller_sells, third) = trade_organizations(&f).await;
+    let caller_buys = Parties {
+        buyer: f.organization,
+        seller: third,
+    };
+    let others = Parties {
+        buyer: caller_sells.buyer,
+        seller: third,
+    };
+    confirmed_trade(&f, &caller_sells, "1", "100", hours_ago(3)).await;
+    confirmed_trade(&f, &caller_buys, "2", "100", hours_ago(2)).await;
+    confirmed_trade(&f, &others, "3", "100", hours_ago(1)).await;
+
+    let result = execute(&f.context(), market_trades("last_7_days")).await;
+    assert!(result.ok, "{:?}", result.content);
+    let yours: Vec<(&str, bool)> = result.content["trades"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|trade| {
+            let quantity = trade["quantity_mt"].as_str().unwrap();
+            (quantity, trade["yours"].as_bool().unwrap())
+        })
+        .collect();
+    assert_eq!(yours, [("3", false), ("2", true), ("1", true)]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_trade_values_and_totals_are_exact_decimal_text() {
+    let f = Fixture::new().await;
+    let (caller_sells, _) = trade_organizations(&f).await;
+    confirmed_trade(&f, &caller_sells, "0.03", "0.07", hours_ago(2)).await;
+    confirmed_trade(&f, &caller_sells, "1000.01", "1102.55", hours_ago(1)).await;
+
+    let args = json!({"period":"last_7_days","market_product":f.product,"delivery_point":f.point});
+    let result = execute(&f.context(), call("get_market_trades", args)).await;
+    assert!(result.ok, "{:?}", result.content);
+    let trades = &result.content["trades"];
+    assert_eq!(trades[0]["price_usd_per_mt"], "1102.55");
+    assert_eq!(trades[0]["value_usd"], "1102561.0255");
+    assert_eq!(trades[0]["market_product"], f.product);
+    assert_eq!(trades[0]["delivery_point"], f.point);
+    assert_eq!(trades[0]["availability_window"], "SPOT");
+    assert_eq!(trades[1]["value_usd"], "0.0021");
+    assert_eq!(
+        result.content["by_product"],
+        json!([{
+            "market_product": f.product,
+            "trade_count": 2,
+            "total_quantity_mt": "1000.04",
+            "total_value_usd": "1102561.0276"
+        }])
+    );
+    assert_eq!(result.content["trade_count"], 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_trades_have_no_party_or_user_identity() {
+    let f = Fixture::new().await;
+    let (caller_sells, third) = trade_organizations(&f).await;
+    let others = Parties {
+        buyer: caller_sells.buyer,
+        seller: third,
+    };
+    let older = confirmed_trade(&f, &caller_sells, "5", "900", hours_ago(2)).await;
+    let newer = confirmed_trade(&f, &others, "6", "900", hours_ago(1)).await;
+
+    let result = execute(&f.context(), market_trades("last_7_days")).await;
+    assert!(result.ok, "{:?}", result.content);
+    assert_eq!(result.content["trade_count"], 2);
+    let text = result.content.to_string();
+    for field in ["buyer_id", "seller_id", "user_id", "organization", "\"id\""] {
+        assert!(!text.contains(field), "{field} in {text}");
+    }
+    let identities = [
+        f.user,
+        f.member,
+        f.foreign_user,
+        f.organization,
+        third,
+        caller_sells.buyer,
+        older,
+        newer,
+    ];
+    for identity in identities {
+        assert!(!text.contains(&identity.to_string()));
+        assert!(!text.contains(&identity.simple().to_string()[..8]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_trades_return_at_most_50_and_say_truncated() {
+    let f = Fixture::new().await;
+    let (caller_sells, _) = trade_organizations(&f).await;
+    let now = chrono::Utc::now();
+    for minutes in 1..=51 {
+        let confirmed_at = now - chrono::Duration::minutes(minutes);
+        confirmed_trade(&f, &caller_sells, "1", "100", confirmed_at).await;
+    }
+
+    let result = execute(&f.context(), market_trades("last_7_days")).await;
+    assert!(result.ok, "{:?}", result.content);
+    assert!(!result.truncated, "the content fits without a summary");
+    assert_eq!(result.content["trades"].as_array().unwrap().len(), 50);
+    assert_eq!(result.content["trade_count"], 50);
+    assert_eq!(result.content["truncated"], true);
+    assert_eq!(result.content["by_product"][0]["trade_count"], 50);
+    assert_eq!(result.content["by_product"][0]["total_value_usd"], "5000");
+}

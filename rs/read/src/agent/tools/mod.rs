@@ -21,11 +21,13 @@ use uuid::Uuid;
 mod account;
 mod drafts;
 mod market;
+mod tape;
 
 pub use account::{GetMyOrdersArguments, GetMyTradesArguments, OrderStatus};
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
 pub use market::{CompareSlicesArguments, FindOffersArguments, REGION_ALIASES};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
+pub use tape::{GetMarketTradesArguments, TradePeriod};
 
 pub const MAX_CONTENT_CHARS: usize = 12_000;
 
@@ -46,6 +48,7 @@ pub enum AgentTool {
     AskUser(AskUserArguments),
     FindOffers(FindOffersArguments),
     CompareSlices(CompareSlicesArguments),
+    GetMarketTrades(GetMarketTradesArguments),
 }
 
 impl AgentTool {
@@ -60,6 +63,7 @@ impl AgentTool {
             Self::AskUser(_) => "ask_user",
             Self::FindOffers(_) => "find_offers",
             Self::CompareSlices(_) => "compare_slices",
+            Self::GetMarketTrades(_) => "get_market_trades",
         }
     }
     /// The provenance of a refusal. A successful result can give a more exact one.
@@ -74,6 +78,7 @@ impl AgentTool {
             Self::AskUser(_) => ToolProvenance::Calculated,
             Self::FindOffers(_) => ToolProvenance::Calculated,
             Self::CompareSlices(_) => ToolProvenance::Benchmark,
+            Self::GetMarketTrades(_) => ToolProvenance::Live,
         }
     }
     pub fn validate(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Result<(), ToolError> {
@@ -87,6 +92,7 @@ impl AgentTool {
             Self::AskUser(args) => args.validate(),
             Self::FindOffers(args) => args.validate(policy, now),
             Self::CompareSlices(args) => args.validate(policy, now),
+            Self::GetMarketTrades(args) => args.validate(policy),
         }
     }
 }
@@ -362,6 +368,7 @@ async fn execute_inner(
         AgentTool::AskUser(args) => drafts::ask_user(args),
         AgentTool::FindOffers(args) => market::find_offers(context, args, now).await,
         AgentTool::CompareSlices(args) => market::compare_slices(context, args, now).await,
+        AgentTool::GetMarketTrades(args) => tape::get_market_trades(context, args, now).await,
     }
 }
 
@@ -476,6 +483,16 @@ pub fn catalog() -> Value {
                 "Compare one product and window at two delivery points. ",
                 "Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; ",
                 "do not calculate differences."
+            )
+        ),
+        entry::<GetMarketTradesArguments>(
+            "get_market_trades",
+            concat!(
+                "Read matched trades of the whole market for this_week or last_7_days, newest first, ",
+                "at most 50, without party names. Omit market_product or delivery_point to read all. ",
+                "yours is true for a trade of the user's organization. ",
+                "Use value_usd for each trade and by_product for totals over the returned trades; ",
+                "do not calculate these values. truncated is true when more trades exist."
             )
         )
     ])
