@@ -80,7 +80,7 @@ Administrator routes use the existing administrator authorization and the shared
 | POST | `/api/agent/voice/transcription-tokens` | BUYER; one short-life dictation token; mounted only while voice is on |
 | POST | `/api/agent/conversations/{id}/voice-sessions` | BUYER; own open conversation; one call session and call token; voice on |
 | POST | `/api/agent/conversations/{id}/voice-tool-calls` | BUYER; one tool call of the voice model through the shared tool layer; voice on |
-| POST | `/api/agent/conversations/{id}/voice-turns` | BUYER; the heard and said transcripts of one call turn; voice on |
+| POST | `/api/agent/conversations/{id}/voice-turns` | BUYER; the heard and said transcripts of one call turn; replayed by `client_turn_id`; voice on |
 | GET | `/api/auth/admin/agent/audit` | ADMIN; filtered stored evidence |
 | GET | `/api/auth/admin/agent/audit/verify` | ADMIN; audit-chain report |
 | GET, PUT | `/api/auth/admin/agent/controls` | ADMIN; list or upsert pause controls |
@@ -157,7 +157,17 @@ the stored result. Six calls in a turn or 60 in a session give 429
 replaces the placeholder, sets the `source_text` of the turn drafts that are
 still in the `draft` status to it, and stores
 the said text in an assistant row of the text outcome's shape; both rows have
-`mode: "call"`. The history route returns `mode` for each message and hides a
+`mode: "call"`. An empty `heard` is accepted only while the session has an
+open placeholder (a turn of only tool calls that ended at hang-up): the new user
+row then keeps the placeholder text and replaces the placeholder, the assistant
+row names the turn's drafts and call IDs, and no draft's `source_text` changes;
+without an open placeholder an empty `heard` gets 422 `INVALID_AGENT_REQUEST`.
+The optional `client_turn_id` (a lowercase hyphenated, non-nil UUID; any other
+form gets 422) is stored in the `voice` JSON of both rows; under the session
+lock, a post whose ID is stored in the same session returns that turn's
+`{user_seq, assistant_seq}` and writes nothing, so a retry after a lost
+response neither adds rows nor counts toward the 120-turn session limit. The
+history route returns `mode` for each message and hides a
 replaced placeholder, the text turn reads the call rows as history, and the
 text message limit counts typed user rows only. Calls and turns of one session
 run under a session advisory lock on a dedicated connection and a turn slot.
