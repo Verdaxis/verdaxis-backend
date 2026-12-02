@@ -1,7 +1,7 @@
 //! The numbers of a reply and the evidence that holds them. A reply may state a
-//! number only when a tool result that it cites, or the buyer's text of this
-//! turn, holds the same number. A difference that the model calculated is in
-//! neither, so the turn refuses it.
+//! number only when a tool result that it cites, or a buyer message or attached
+//! block that the model sees, holds the same number. A difference that the model
+//! calculated is in neither, so the turn refuses it.
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -9,7 +9,8 @@ use std::collections::HashSet;
 /// follow an ASCII letter, a digit or an underscore are part of a name, such as
 /// B100, Q1 or a hexadecimal identifier, and are not numbers. The hour after the
 /// 'T' of a timestamp is a number. A sign is not part
-/// of a number: a reply can say "19 below" for a difference of -19.
+/// of a number: a reply can say "19 below" for a difference of -19. A list label
+/// such as "1)", "2." or "3 -" at the start of a line is not a number.
 pub(super) fn numbers_in(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut numbers = Vec::new();
@@ -21,8 +22,10 @@ pub(super) fn numbers_in(text: &str) -> Vec<&str> {
             continue;
         }
         let end = number_end(bytes, index);
-        // The number starts and ends at ASCII bytes, so both are character boundaries.
-        numbers.push(&text[index..end]);
+        if !is_list_label(bytes, index, end) {
+            // The number starts and ends at ASCII bytes, so both are character boundaries.
+            numbers.push(&text[index..end]);
+        }
         index = end;
     }
     numbers
@@ -43,6 +46,36 @@ fn follows_a_date_time_separator(bytes: &[u8], index: usize) -> bool {
         [b'-', tens, units, b'T'] => tens.is_ascii_digit() && units.is_ascii_digit(),
         _ => false,
     }
+}
+
+/// The most digits of a list label: a reply has fewer than 100 list items.
+const MAX_LABEL_DIGITS: usize = 2;
+
+/// The number from `start` to `end` is a list label: at most two digits at the
+/// start of a line (after spaces or tabs), then ")", "." or " -", then white
+/// space or the end of the text. "2.5" and "3 -50" are numbers, not labels.
+fn is_list_label(bytes: &[u8], start: usize, end: usize) -> bool {
+    end - start <= MAX_LABEL_DIGITS && starts_a_line(bytes, start) && has_label_mark(&bytes[end..])
+}
+
+fn starts_a_line(bytes: &[u8], start: usize) -> bool {
+    let indent = bytes[..start]
+        .iter()
+        .rev()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    let line_start = start - indent;
+    line_start == 0 || bytes[line_start - 1] == b'\n'
+}
+
+/// The text after the digits starts with a label mark and then white space.
+fn has_label_mark(rest: &[u8]) -> bool {
+    let after_mark = match rest {
+        [b')' | b'.', after @ ..] => after,
+        [b' ', b'-', after @ ..] => after,
+        _ => return false,
+    };
+    after_mark.first().is_none_or(u8::is_ascii_whitespace)
 }
 
 fn is_name_byte(byte: u8) -> bool {
@@ -104,12 +137,15 @@ impl NumberEvidence {
         self.numbers.extend(numbers);
     }
 
-    /// Each string and number of a JSON value. Object keys are names, not evidence.
+    /// Each string and number of a JSON value, and the number of entries of each
+    /// array. Object keys are names, not evidence.
     pub(super) fn add_value(&mut self, value: &Value) {
         match value {
             Value::String(text) => self.add_text(text),
             Value::Number(number) => self.add_text(&number.to_string()),
             Value::Array(items) => {
+                // The count of a cited list is exact: "8 products" for 8 entries.
+                self.numbers.insert(items.len().to_string());
                 for item in items {
                     self.add_value(item);
                 }

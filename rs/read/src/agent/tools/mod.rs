@@ -253,7 +253,8 @@ impl ToolError {
     const VOYAGE_UNAVAILABLE: Self = Self {
         code: "UNAVAILABLE",
         message: "Voyage fuel planning could not be completed for this request. \
-                  Tell the buyer that it is not available now; do not tell the buyer to try again.",
+                  Tell the buyer that it is not available now; do not tell the buyer to try again, \
+                  and do not offer voyage fuel planning as an ask_user option in this conversation.",
     };
     const EXPIRY: Self =
         Self::invalid("Use a future RFC3339 timestamp within 90 days for expires_at.");
