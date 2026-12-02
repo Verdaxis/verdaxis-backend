@@ -1639,6 +1639,125 @@ async fn confirm_without_free_pool_connections_gives_busy_at_once_and_takes_no_r
     assert_eq!(f.buyer_order_count().await, 1);
 }
 
+/// Hold all read pool connections but the two that a confirm reserves.
+async fn hold_all_pool_connections_but_two(
+    pool: &PgPool,
+) -> Vec<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+    let mut held = hold_all_pool_connections_but_one(pool).await;
+    held.pop();
+    held
+}
+
+/// A row security probe on the order rows, as the order-command lock tests
+/// use (`transaction::install_acquisition_abort`). The table is empty, so the
+/// first probe call is the order insert's row check, which fails with a
+/// serialization failure, so the order command tries again. The second call
+/// is the insert of that next attempt. Sequences keep the backend of each
+/// call, because a failed transaction keeps no row.
+const ORDER_RETRY_PROBE: &str = "\
+    DROP POLICY IF EXISTS agent_retry_probe ON public.orderbook_orders;
+    DROP FUNCTION IF EXISTS public.agent_retry_probe();
+    DROP SEQUENCE IF EXISTS public.agent_retry_probe_calls;
+    DROP SEQUENCE IF EXISTS public.agent_retry_probe_first_backend;
+    DROP SEQUENCE IF EXISTS public.agent_retry_probe_second_backend;
+    CREATE SEQUENCE public.agent_retry_probe_calls;
+    CREATE SEQUENCE public.agent_retry_probe_first_backend;
+    CREATE SEQUENCE public.agent_retry_probe_second_backend;
+    CREATE FUNCTION public.agent_retry_probe() RETURNS boolean LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    DECLARE
+        call_number bigint := nextval('public.agent_retry_probe_calls');
+    BEGIN
+        IF call_number = 1 THEN
+            PERFORM setval('public.agent_retry_probe_first_backend', pg_backend_pid());
+            RAISE EXCEPTION 'agent retry probe' USING ERRCODE = '40001';
+        END IF;
+        IF call_number = 2 THEN
+            PERFORM setval('public.agent_retry_probe_second_backend', pg_backend_pid());
+        END IF;
+        RETURN true;
+    END $$;
+    ALTER TABLE public.orderbook_orders ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY agent_retry_probe ON public.orderbook_orders USING (public.agent_retry_probe());";
+
+const REMOVE_ORDER_RETRY_PROBE: &str = "\
+    DROP POLICY agent_retry_probe ON public.orderbook_orders;
+    ALTER TABLE public.orderbook_orders DISABLE ROW LEVEL SECURITY;
+    DROP FUNCTION public.agent_retry_probe();
+    DROP SEQUENCE public.agent_retry_probe_calls;
+    DROP SEQUENCE public.agent_retry_probe_first_backend;
+    DROP SEQUENCE public.agent_retry_probe_second_backend;";
+
+/// The probe's call count and the backends of its first and second calls.
+async fn order_retry_probe_result(admin: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT c.last_value, f.last_value, s.last_value \
+         FROM public.agent_retry_probe_calls c, public.agent_retry_probe_first_backend f, \
+         public.agent_retry_probe_second_backend s",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_retries_its_order_on_the_reserved_connection_without_a_free_one() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    sqlx::raw_sql(ORDER_RETRY_PROBE)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    // The confirm reserves the last two connections. No other is free when
+    // the order command's first attempt fails.
+    let held = hold_all_pool_connections_but_two(&f.app).await;
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    let (calls, first_backend, second_backend) = order_retry_probe_result(&f.admin).await;
+    drop(held);
+    sqlx::raw_sql(REMOVE_ORDER_RETRY_PROBE)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(calls >= 2, "{calls}");
+    // The second attempt ran on the connection of the first attempt.
+    assert_eq!(first_backend, second_backend);
+    assert_eq!(f.draft_status(draft).await, "confirmed");
+    assert_eq!(f.buyer_order_count().await, 1);
+    assert_eq!(f.confirm_events().await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn paused_user_gets_the_stored_result_of_a_confirmed_draft_and_423_for_an_open_one() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let confirmed = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let open = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, first) = f.confirm(confirmed, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    f.control("user", Some(f.buyer), true).await;
+    let (status, _, again) = f.confirm(confirmed, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(same_order_ids(&[&first, &again]));
+    assert_eq!(again["draft"]["status"], "confirmed");
+    let (status, _, body) = f.confirm(open, f.buyer).await;
+    assert_eq!(status, StatusCode::LOCKED, "{body}");
+    assert_eq!(f.draft_status(open).await, "draft");
+    assert_eq!(f.buyer_order_count().await, 1);
+    assert_eq!(f.confirm_events().await.len(), 1);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
 async fn full_confirm_slots_give_busy_at_once_and_take_no_row_lock() {
