@@ -3,7 +3,8 @@ use super::market::{delivery_point_schema, market_product_schema};
 use super::{ToolContext, ToolError, ToolProvenance, exact_product, exact_sum};
 use crate::market::visibility::{TradeEvidenceFilters, bind_trade_query, trade_query_sql};
 use crate::{ApiError, MarketPolicy};
-use chrono::{DateTime, Datelike, Duration, NaiveTime, SecondsFormat, Utc};
+use super::account::{PeriodBounds, TradePeriod};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rmcp::schemars::{self, JsonSchema};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -24,8 +25,10 @@ const MARKET_TRADES_SQL: &str = concat!(
     ") AS tape ORDER BY tape.confirmed_at DESC, tape.id DESC"
 );
 
+/// The periods of the market trade tape. The tape shows only the last 7 days, so
+/// a market period never starts earlier; `last_week` is for the user's own trades.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-pub enum TradePeriod {
+pub enum MarketTradePeriod {
     /// From Monday 00:00 UTC of the current week until now.
     #[serde(rename = "this_week")]
     ThisWeek,
@@ -34,17 +37,14 @@ pub enum TradePeriod {
     Last7Days,
 }
 
-impl TradePeriod {
-    /// The first instant of the period that ends at `now`.
-    pub fn start(self, now: DateTime<Utc>) -> DateTime<Utc> {
-        match self {
-            Self::ThisWeek => {
-                let days_since_monday = i64::from(now.weekday().num_days_from_monday());
-                let monday = now.date_naive() - Duration::days(days_since_monday);
-                monday.and_time(NaiveTime::MIN).and_utc()
-            }
-            Self::Last7Days => now - Duration::days(7),
-        }
+impl MarketTradePeriod {
+    /// The range that ends now, computed by the same rules as `get_my_trades` periods.
+    pub fn bounds(self, now: DateTime<Utc>) -> PeriodBounds {
+        let shared = match self {
+            Self::ThisWeek => TradePeriod::ThisWeek,
+            Self::Last7Days => TradePeriod::Last7Days,
+        };
+        shared.bounds(now)
     }
 }
 
@@ -53,7 +53,7 @@ impl TradePeriod {
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetMarketTradesArguments {
-    pub period: TradePeriod,
+    pub period: MarketTradePeriod,
     #[serde(default)]
     #[schemars(schema_with = "market_product_schema")]
     pub market_product: Option<String>,
@@ -102,18 +102,18 @@ pub(super) async fn get_market_trades(
     args: GetMarketTradesArguments,
     now: DateTime<Utc>,
 ) -> Result<(ToolProvenance, Value), ToolError> {
-    let period_start = args.period.start(now);
+    let bounds = args.period.bounds(now);
     let point = match &args.delivery_point {
         Some(name) => Some(point_id(&context.state.policy, name)?),
         None => None,
     };
-    let rows = read_tape(context, period_start, point, args.market_product).await?;
-    trades_content(rows, period_start, now)
+    let rows = read_tape(context, bounds, point, args.market_product).await?;
+    trades_content(rows, bounds)
 }
 
 async fn read_tape(
     context: &ToolContext,
-    period_start: DateTime<Utc>,
+    bounds: PeriodBounds,
     point: Option<Uuid>,
     market_product: Option<String>,
 ) -> Result<Vec<TapeRow>, ToolError> {
@@ -123,7 +123,8 @@ async fn read_tape(
     let rows = crate::run_admitted(&context.state, move |conn| {
         Box::pin(async move {
             let filters = TradeEvidenceFilters {
-                confirmed_since: Some(period_start),
+                confirmed_since: Some(bounds.start),
+                confirmed_before: Some(bounds.end),
                 delivery_point_id: point,
                 ..Default::default()
             };
@@ -180,8 +181,7 @@ struct ProductTotals {
 
 fn trades_content(
     mut rows: Vec<TapeRow>,
-    period_start: DateTime<Utc>,
-    period_end: DateTime<Utc>,
+    bounds: PeriodBounds,
 ) -> Result<(ToolProvenance, Value), ToolError> {
     let truncated = rows.len() > MAX_TRADES;
     rows.truncate(MAX_TRADES);
@@ -220,8 +220,8 @@ fn trades_content(
         })
         .collect();
     let content = json!({
-        "period_start": timestamp(period_start),
-        "period_end": timestamp(period_end),
+        "period_start": timestamp(bounds.start),
+        "period_end": timestamp(bounds.end),
         "trades": trades,
         "by_product": by_product,
         "trade_count": rows.len(),

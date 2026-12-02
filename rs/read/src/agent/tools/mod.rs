@@ -29,7 +29,7 @@ pub use account::{
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
 pub use market::{CompareSlicesArguments, FindOffersArguments, REGION_ALIASES};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
-pub use tape::{GetMarketTradesArguments, TradePeriod};
+pub use tape::{GetMarketTradesArguments, MarketTradePeriod};
 
 pub const MAX_CONTENT_CHARS: usize = 12_000;
 
@@ -462,11 +462,14 @@ pub fn catalog() -> Value {
         ),
         entry::<GetMyTradesArguments>(
             "get_my_trades",
-            "Read the signed-in user's trades, default 20 and maximum 50. \
-             With period, read only trades confirmed in it: this_week starts on Monday 00:00 UTC, \
-             last_week is the full week before it; period_start and period_end give the covered range \
-             (null with no period). Use value_usd for each trade and total_value_usd for the total \
-             over the returned rows (total_trade_count); do not calculate these values."
+            concat!(
+                "Read the signed-in user's own trades, default 20 and maximum 50. ",
+                "Use it for \"what did I trade last week\" with period last_week. ",
+                "With period, read only trades confirmed in it: this_week starts on Monday 00:00 UTC, ",
+                "last_week is the full week before it; period_start and period_end give the covered range ",
+                "(null with no period). Use value_usd for each trade and total_value_usd for the total ",
+                "over the returned rows (total_trade_count); do not calculate these values."
+            )
         ),
         entry::<CreateDraftArguments>(
             "create_draft",
@@ -479,8 +482,11 @@ pub fn catalog() -> Value {
         entry::<FindOffersArguments>(
             "find_offers",
             concat!(
-                "Find open offers (asks) for one product and window at delivery_points, in a region, ",
-                "or at every delivery point of the product, sorted by price then quantity. ",
+                "Use it for \"cheapest\" or a search for offers across places. ",
+                "Find open offers (asks) of the public order book for one product and window ",
+                "at delivery_points, in a region, or at every delivery point of the product, ",
+                "sorted by price then quantity. offer_count is the number of every matching offer; ",
+                "offers holds at most limit of them and truncated is true when more exist. ",
                 "Tell the user the searched_delivery_points; use cheapest for the cheapest offer; ",
                 "do not calculate values."
             )
@@ -488,6 +494,7 @@ pub fn catalog() -> Value {
         entry::<CompareSlicesArguments>(
             "compare_slices",
             concat!(
+                "Use it for a spread or a difference between two delivery points. ",
                 "Compare one product and window at two delivery points. ",
                 "Use difference_b_minus_a_usd_per_mt for each difference and missing for the absent prices; ",
                 "do not calculate differences."
@@ -496,6 +503,8 @@ pub fn catalog() -> Value {
         entry::<GetMarketTradesArguments>(
             "get_market_trades",
             concat!(
+                "Use it for \"what has matched this week\" in the whole market; ",
+                "for the user's own trades use get_my_trades. ",
                 "Read matched trades of the whole market for this_week or last_7_days, newest first, ",
                 "at most 50, without party names. Omit market_product or delivery_point to read all. ",
                 "yours is true for a trade of the user's organization. ",

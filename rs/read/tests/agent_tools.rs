@@ -239,10 +239,13 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         json!({}),
         draft(),
         json!({"question":"Port?"}),
+        json!({"market_product":"x","availability_window":"SPOT"}),
+        json!({"market_product":"x","availability_window":"SPOT","delivery_point_a":"x","delivery_point_b":"y"}),
+        json!({"period":"this_week"}),
     ];
     let catalog = catalog();
     let entries = catalog.as_array().unwrap();
-    assert_eq!(entries.len(), 7);
+    assert_eq!(entries.len(), 10);
     let schema = serde_json::to_value(rmcp::schemars::schema_for!(AgentTool)).unwrap();
     let dispatch_names: std::collections::BTreeSet<_> = schema["oneOf"]
         .as_array()
@@ -268,6 +271,9 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         "get_my_trades",
         "create_draft",
         "ask_user",
+        "find_offers",
+        "compare_slices",
+        "get_market_trades",
     ];
     for ((entry, name), args) in entries.iter().zip(names).zip(args) {
         assert_eq!(entry["name"], name);
@@ -438,29 +444,29 @@ fn invalid_draft_fields_return_fixed_guidance() {
     }
 }
 
-#[path = "agent_question_tools/offers_unit.rs"]
-mod offers_unit;
 // get_market_trades: the periods and the argument checks. The clock is fixed:
 // now() is Wednesday 2026-11-11 12:00 UTC.
 #[test]
 fn market_trade_periods_start_on_monday_or_seven_days_before() {
     let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    let start = |period: MarketTradePeriod, now: DateTime<Utc>| period.bounds(now).start;
     assert_eq!(
-        TradePeriod::ThisWeek.start(now()),
+        start(MarketTradePeriod::ThisWeek, now()),
         at("2026-11-09T00:00:00Z")
     );
     assert_eq!(
-        TradePeriod::Last7Days.start(now()),
+        start(MarketTradePeriod::Last7Days, now()),
         at("2026-11-04T12:00:00Z")
     );
+    assert_eq!(MarketTradePeriod::ThisWeek.bounds(now()).end, now());
     let monday_midnight = at("2026-11-09T00:00:00Z");
     assert_eq!(
-        TradePeriod::ThisWeek.start(monday_midnight),
+        start(MarketTradePeriod::ThisWeek, monday_midnight),
         monday_midnight
     );
     let last_sunday = at("2026-11-08T23:00:00Z");
-    assert!(last_sunday < TradePeriod::ThisWeek.start(now()));
-    assert!(last_sunday >= TradePeriod::Last7Days.start(now()));
+    assert!(last_sunday < start(MarketTradePeriod::ThisWeek, now()));
+    assert!(last_sunday >= start(MarketTradePeriod::Last7Days, now()));
 }
 
 #[test]
@@ -500,3 +506,29 @@ fn market_trade_arguments_use_catalog_names_and_known_periods() {
         assert!(parsed.is_err());
     }
 }
+
+#[test]
+fn catalog_names_the_tool_for_each_question() {
+    let catalog = catalog();
+    let description = |name: &str| {
+        let entry = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        entry["description"].as_str().unwrap().to_owned()
+    };
+    let questions = [
+        ("find_offers", "\"cheapest\""),
+        ("compare_slices", "a spread or a difference"),
+        ("get_market_trades", "\"what has matched this week\""),
+        ("get_my_trades", "\"what did I trade last week\" with period last_week"),
+    ];
+    for (name, question) in questions {
+        assert!(description(name).contains(question), "{name}: {question}");
+    }
+}
+
+#[path = "agent_question_tools/offers_unit.rs"]
+mod offers_unit;

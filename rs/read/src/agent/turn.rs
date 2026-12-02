@@ -989,7 +989,7 @@ mod tests {
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
         let catalog = tools::catalog();
-        assert_eq!(catalog.as_array().expect("catalog array").len(), 7);
+        assert_eq!(catalog.as_array().expect("catalog array").len(), 10);
         let encoded = serde_json::to_string(&contract_feedback(&[], &[])).expect("feedback JSON");
         let decoded: Value = serde_json::from_str(&encoded).expect("feedback object");
         assert!(decoded["contract_error"].is_string());

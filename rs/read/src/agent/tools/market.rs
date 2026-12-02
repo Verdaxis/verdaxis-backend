@@ -184,7 +184,8 @@ const SAME_POINT: ToolError = ToolError::invalid(
 /// The open asks of one product and window, cheapest first. The shared
 /// order book relation applies every visibility rule. Binds after the shared
 /// ones: $14 delivery point ids, $15 certified only, $16 row limit. The tail
-/// continues the WITH list that `order_query_sql` opens.
+/// continues the WITH list that `order_query_sql` opens. `match_count` counts
+/// every matching ask: a window function is computed before the LIMIT.
 const OFFERS_TAIL: &str = ", offers AS NOT MATERIALIZED ( \
      SELECT delivery_point_name, price_per_mt_usd, remaining_quantity_mt, acceptance_ordinal, \
      certification_scheme, provenance, \
@@ -194,7 +195,7 @@ const OFFERS_TAIL: &str = ", offers AS NOT MATERIALIZED ( \
      WHERE delivery_point_id = ANY($14::uuid[])) \
      SELECT delivery_point_name, price_per_mt_usd::text AS price, \
      remaining_quantity_mt::text AS quantity, certification_scheme, certified, \
-     provenance::text AS provenance \
+     provenance::text AS provenance, count(*) OVER () AS match_count \
      FROM offers \
      WHERE certified OR NOT $15::boolean \
      ORDER BY price_per_mt_usd, remaining_quantity_mt, acceptance_ordinal \
@@ -382,21 +383,28 @@ pub(super) async fn find_offers(
     let search = args.search(&context.state.policy, now)?;
     let state = context.state.clone();
     let query_search = search.clone();
-    let offers = crate::run_admitted(&context.state, move |conn| {
+    let page = crate::run_admitted(&context.state, move |conn| {
         Box::pin(async move { select_offers(conn, &state, &query_search, now).await })
     })
     .await?;
-    let provenance = offers_provenance(&offers);
-    let cheapest = offers.first().cloned().unwrap_or(Value::Null);
-    let offer_count = offers.len();
+    let provenance = offers_provenance(&page.offers);
+    let cheapest = page.offers.first().cloned().unwrap_or(Value::Null);
+    let truncated = page.offers.len() < page.match_count;
     let content = json!({
         "searched_delivery_points": search.point_names(),
         "region_alias": search.region_alias,
-        "offers": offers,
+        "offers": page.offers,
         "cheapest": cheapest,
-        "offer_count": offer_count,
+        "offer_count": page.match_count,
+        "truncated": truncated,
     });
     Ok((provenance, content))
+}
+
+/// The returned offers (at most the limit) and the number of every matching ask.
+struct OfferPage {
+    offers: Vec<Value>,
+    match_count: usize,
 }
 
 async fn select_offers(
@@ -404,9 +412,13 @@ async fn select_offers(
     state: &AppState,
     search: &OfferSearch,
     now: DateTime<Utc>,
-) -> Result<Vec<Value>, crate::ApiError> {
+) -> Result<OfferPage, crate::ApiError> {
     if search.points.is_empty() {
-        return Ok(Vec::new());
+        let empty = OfferPage {
+            offers: Vec::new(),
+            match_count: 0,
+        };
+        return Ok(empty);
     }
     let query = order_query_sql(OFFERS_TAIL);
     let filters = PublicOrderFilters {
@@ -424,7 +436,22 @@ async fn select_offers(
         .fetch_all(&mut *conn)
         .await
         .map_err(|_| crate::ApiError::database())?;
-    rows.iter().map(offer_from_row).collect()
+    let match_count = match rows.first() {
+        Some(row) => match_count_of(row)?,
+        None => 0,
+    };
+    let offers = rows.iter().map(offer_from_row).collect::<Result<_, _>>()?;
+    Ok(OfferPage {
+        offers,
+        match_count,
+    })
+}
+
+fn match_count_of(row: &sqlx::postgres::PgRow) -> Result<usize, crate::ApiError> {
+    let count: i64 = row
+        .try_get("match_count")
+        .map_err(|_| crate::ApiError::internal())?;
+    usize::try_from(count).map_err(|_| crate::ApiError::internal())
 }
 
 /// One offer as the model sees it: no organization, no owner and no order ID.

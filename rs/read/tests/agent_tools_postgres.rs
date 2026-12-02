@@ -556,8 +556,6 @@ fn catalog_matches_the_stored_copy() {
     assert_eq!(actual, stored.to_string(), "actual catalog: {actual}");
 }
 
-#[path = "agent_question_tools/offers_postgres.rs"]
-mod offers_postgres;
 // get_market_trades cases. Each trade is a confirmed copy of the fixture trade, so the
 // product and delivery point snapshots stay valid. The fixture trade itself is pending
 // and is not on the trade tape.
@@ -638,9 +636,8 @@ fn market_trades(period: &str) -> AgentTool {
 async fn market_trades_of_last_sunday_are_in_last_7_days_and_not_in_this_week() {
     let f = Fixture::new().await;
     let (caller_sells, _) = trade_organizations(&f).await;
-    // A trade one second before this week's Monday 00:00 UTC. It is in the last 7 days
-    // except during the last second of a Sunday.
-    let week_start = TradePeriod::ThisWeek.start(chrono::Utc::now());
+    // A trade one second before this week's Monday 00:00 UTC. It is in the last 7 days.
+    let week_start = MarketTradePeriod::ThisWeek.bounds(chrono::Utc::now()).start;
     let last_sunday = week_start - chrono::Duration::seconds(1);
     confirmed_trade(&f, &caller_sells, "10", "905", last_sunday).await;
     confirmed_trade(&f, &caller_sells, "20", "910", week_start).await;
@@ -784,3 +781,6 @@ async fn market_trades_return_at_most_50_and_say_truncated() {
     assert_eq!(result.content["by_product"][0]["trade_count"], 50);
     assert_eq!(result.content["by_product"][0]["total_value_usd"], "5000");
 }
+
+#[path = "agent_question_tools/offers_postgres.rs"]
+mod offers_postgres;
