@@ -763,7 +763,7 @@ async fn market_trades_have_no_party_or_user_identity() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL runner"]
-async fn market_trades_return_at_most_50_and_say_truncated() {
+async fn market_trades_return_at_most_50_and_count_every_trade() {
     let f = Fixture::new().await;
     let (caller_sells, _) = trade_organizations(&f).await;
     let now = chrono::Utc::now();
@@ -776,10 +776,12 @@ async fn market_trades_return_at_most_50_and_say_truncated() {
     assert!(result.ok, "{:?}", result.content);
     assert!(!result.truncated, "the content fits without a summary");
     assert_eq!(result.content["trades"].as_array().unwrap().len(), 50);
-    assert_eq!(result.content["trade_count"], 50);
     assert_eq!(result.content["truncated"], true);
-    assert_eq!(result.content["by_product"][0]["trade_count"], 50);
-    assert_eq!(result.content["by_product"][0]["total_value_usd"], "5000");
+    // The count and the totals cover every trade of the period, also the one not shown.
+    assert_eq!(result.content["trade_count"], 51);
+    assert_eq!(result.content["by_product"][0]["trade_count"], 51);
+    assert_eq!(result.content["by_product"][0]["total_quantity_mt"], "51");
+    assert_eq!(result.content["by_product"][0]["total_value_usd"], "5100");
 }
 
 #[path = "agent_question_tools/offers_postgres.rs"]

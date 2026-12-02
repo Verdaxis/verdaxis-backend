@@ -250,3 +250,107 @@ fn provenance(rows: &[TapeRow]) -> ToolProvenance {
         ToolProvenance::Live
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::tools::MAX_CONTENT_CHARS;
+
+    const PRODUCTS: [&str; 8] = [
+        "SYNTHETIC_ETHANOL",
+        "BIO_METHANOL",
+        "UCOME_B100",
+        "UCOME_B30",
+        "HVO_B100",
+        "BIO_LNG",
+        "GREEN_AMMONIA",
+        "E_METHANOL",
+    ];
+
+    fn decimal(text: &str) -> Decimal {
+        exact_decimal(text).unwrap()
+    }
+
+    fn bounds() -> PeriodBounds {
+        let now = "2026-12-03T10:00:00Z".parse().unwrap();
+        MarketTradePeriod::ThisWeek.bounds(now)
+    }
+
+    /// A trade with values as long as real ones: the review measured 50 of these above the limit.
+    fn long_row(index: usize) -> TapeRow {
+        let confirmed_at = bounds().end - chrono::Duration::minutes(i64::try_from(index).unwrap());
+        TapeRow {
+            market_product: PRODUCTS[index % PRODUCTS.len()].to_owned(),
+            delivery_point: "Singapore Eastern Anchorage".to_owned(),
+            availability_window: "2027-Q1".to_owned(),
+            quantity: decimal("5000.5"),
+            price: decimal("1102.55"),
+            confirmed_at,
+            demo: false,
+            yours: false,
+        }
+    }
+
+    fn totals_of(trade_count: i64) -> PeriodTotals {
+        let by_product = PRODUCTS
+            .iter()
+            .map(|product| ProductTotals {
+                market_product: (*product).to_owned(),
+                trade_count,
+                quantity: decimal("400040"),
+                value: decimal("441064102"),
+            })
+            .collect();
+        PeriodTotals {
+            by_product,
+            demo: false,
+        }
+    }
+
+    #[test]
+    fn fifty_long_market_trades_fit_the_display_limit_with_period_and_totals() {
+        let rows: Vec<TapeRow> = (0..=MAX_TRADES).map(long_row).collect();
+        let (_, content) = trades_content(rows, totals_of(10), bounds()).unwrap();
+
+        assert!(content.to_string().chars().count() <= MAX_CONTENT_CHARS);
+        let shown = content["trades"].as_array().unwrap().len();
+        assert!(shown > 0 && shown <= MAX_TRADES, "{shown} trades shown");
+        assert_eq!(content["trade_count"], 80);
+        assert_eq!(content["truncated"], true);
+        assert_eq!(content["by_product"].as_array().unwrap().len(), PRODUCTS.len());
+        assert_eq!(content["period_start"], "2026-11-30T00:00:00Z");
+        assert_eq!(content["period_end"], "2026-12-03T10:00:00Z");
+    }
+
+    #[test]
+    fn market_trade_totals_cover_every_trade_of_the_period() {
+        let rows: Vec<TapeRow> = (0..3).map(long_row).collect();
+        let (_, content) = trades_content(rows, totals_of(10), bounds()).unwrap();
+
+        assert_eq!(content["trades"].as_array().unwrap().len(), 3);
+        assert_eq!(content["trade_count"], 80, "every trade of the period, not the shown ones");
+        assert_eq!(content["truncated"], true);
+        assert_eq!(content["by_product"][0]["trade_count"], 10);
+        assert_eq!(content["by_product"][0]["total_quantity_mt"], "400040");
+    }
+
+    #[test]
+    fn market_trades_are_not_truncated_when_every_trade_is_shown() {
+        let rows: Vec<TapeRow> = (0..PRODUCTS.len()).map(long_row).collect();
+        let (_, content) = trades_content(rows, totals_of(1), bounds()).unwrap();
+
+        assert_eq!(content["trades"].as_array().unwrap().len(), PRODUCTS.len());
+        assert_eq!(content["trade_count"], 8);
+        assert_eq!(content["truncated"], false);
+    }
+
+    #[test]
+    fn market_trades_are_demo_when_any_trade_of_the_period_is_demo() {
+        let mut totals = totals_of(1);
+        totals.demo = true;
+        let rows: Vec<TapeRow> = (0..PRODUCTS.len()).map(long_row).collect();
+        let (provenance, _) = trades_content(rows, totals, bounds()).unwrap();
+
+        assert_eq!(provenance, ToolProvenance::Demo);
+    }
+}
