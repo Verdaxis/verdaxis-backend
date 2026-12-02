@@ -32,7 +32,7 @@ use tokio::{sync::OwnedSemaphorePermit, time::timeout};
 use uuid::Uuid;
 
 use super::{
-    draft_user_limit::DraftActionPlace,
+    draft_user_limit::UserRequestPlace,
     routes::{
         RouteState, api_response, authenticated_as, ensure_available, invalid, open_conversation,
         refusal, turn_error,
@@ -244,7 +244,7 @@ pub(super) async fn record_turn(
 fn take_voice_place(
     state: &RouteState,
     actor: &CurrentActor,
-) -> Result<DraftActionPlace, ApiError> {
+) -> Result<UserRequestPlace, ApiError> {
     state
         .app
         .agent_voice_requests

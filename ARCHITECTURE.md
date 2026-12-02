@@ -45,14 +45,24 @@ without a lock, so a foreign draft gives 404 before any lock. Then it takes one
 of its user's two places for confirms and discards in flight
 (`agent/draft_user_limit.rs`; a third request of the user gets 429
 `DRAFT_TOO_MANY_REQUESTS` at once, so one user cannot fill the slot queue).
-The place ends when the request's work ends. Then it takes one
-draft slot, its read admission permits and its read pool connections (two of
+Then it waits for its user's turn: the confirms and discards of one user run
+one after the other, and a request that waits for the turn holds no slot,
+permit or connection (503 `DRAFT_BUSY` after 3 s). So one user holds at most
+one of the 2 draft slots, and a double click's second confirm takes a slot
+after the first ends and returns the stored result. The place and the turn
+end when the request's work ends. Then it takes one draft slot, its read admission permits and its read pool connections (two of
 each for a confirm, one for a discard; 503 `DRAFT_ACTIONS_BUSY` after 500 ms),
 because agent turns and other pool users hold connections without a permit. It
 locks the row with a 3 s lock timeout (503 `DRAFT_BUSY`). The confirm runs the
-order command with its reserved permit and, for the first attempt, its reserved
-connection while it holds the row lock, then marks the draft and appends
-`draft_confirmed` in the same transaction. A discard of an open draft whose
+order command with its reserved permit and, for every attempt (retries and
+recovery attempts too), its reserved connection while it holds the row lock, so
+it never waits for the pool; an attempt that leaves the connection unusable
+ends the confirm with 503. The order command has a 40 s deadline (no attempt
+starts and no commit is sent after it; 503, the draft stays `draft`), so its
+commit ends before the 60 s `idle_in_transaction_session_timeout` can end the
+locked transaction. Then the confirm marks the draft and appends
+`draft_confirmed` in the same transaction. A confirmed draft returns its stored
+result also to a paused user. A discard of an open draft whose
 order exists gets 409 `DRAFT_HAS_ORDER`; the next confirm marks it. There are
 fewer slots than half of the read admission permits (2 of the default 16).
 Administrator routes use the existing administrator authorization and the shared
@@ -336,15 +346,16 @@ requires seven pool-budget, prompt, history and strict-decision cases.
 production session options, including draft persistence, contract feedback,
 stops, evidence-write failures, stored history summaries, concurrent-turn
 serialization and bounded busy admission without writes or model dispatch.
-`run_agent_routes.sh` requires forty-three HTTP cases with an injected scripted
+`run_agent_routes.sh` requires fifty-five HTTP cases with an injected scripted
 model, a fake voice token issuer and production session options. It covers buyer
 and administrator access, conversation isolation, all pause scopes and resume,
 durable limits, busy responses, safe history, strict body validation,
-transactional control evidence, draft confirm, and the voice token lock, rate
-limit and audit, and voice call sessions, tool calls and turns. `run_agent_llm.sh`
-requires sixteen library transport cases, twelve voice token and instruction
-cases, one runtime case and ten `serve_env_` projection cases. `run_abilities.sh` requires
-nine ability cases.
+transactional control evidence, draft confirms and discards, including an order
+retry on the reserved connection with no free pool connection, the voice token
+lock, rate limit and audit, and voice call sessions, tool calls and turns.
+`run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
+and instruction cases, one runtime case and ten `serve_env_` projection cases.
+`run_abilities.sh` requires nine ability cases.
 `tests/tooling/` and
 `tests/monitor/` cover retained host tools. Disposable test resources and temporary
 logs are not committed.

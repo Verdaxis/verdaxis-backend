@@ -104,12 +104,13 @@ pub struct AppState {
     /// Slots for draft confirms and discards, the only requests that hold or
     /// wait for a draft row lock. See `agent::draft_lock::draft_slot_capacity`.
     pub(crate) agent_draft_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    /// The confirms and discards in flight of each user, taken before a
-    /// request waits for a draft slot. See `agent::draft_user_limit`.
-    pub(crate) agent_draft_actions: std::sync::Arc<agent::draft_user_limit::DraftActionsInFlight>,
+    /// The confirms and discards in flight of each user and the user's turn,
+    /// taken before a request waits for a draft slot, so one user holds at
+    /// most one slot. See `agent::draft_user_limit`.
+    pub(crate) agent_draft_actions: std::sync::Arc<agent::draft_user_limit::UserRequestsInFlight>,
     /// The voice tool calls and voice turns in flight of each user, taken
     /// before a request waits for a turn slot. See `agent::voice_call`.
-    pub(crate) agent_voice_requests: std::sync::Arc<agent::draft_user_limit::DraftActionsInFlight>,
+    pub(crate) agent_voice_requests: std::sync::Arc<agent::draft_user_limit::UserRequestsInFlight>,
     /// One model transport for this process, absent while the assistant is off
     /// or startup credentials cannot be accepted.
     pub(crate) agent_model: Option<std::sync::Arc<dyn agent::turn::ModelClient>>,

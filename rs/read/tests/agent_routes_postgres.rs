@@ -513,6 +513,22 @@ impl Fixture {
         .unwrap();
     }
 
+    /// One more buyer of the organization, with a pending KYC state.
+    async fn add_buyer(&self) -> Uuid {
+        let buyer = Uuid::new_v4();
+        let insert = "INSERT INTO public.users(id,email,password_hash,role,status,\
+            email_verified,organization_id,kyc_status) \
+            VALUES($1,$2,'test-hash','BUYER','APPROVED',true,$3,'PENDING')";
+        sqlx::query(insert)
+            .bind(buyer)
+            .bind(format!("{buyer}@example.test"))
+            .bind(self.organization)
+            .execute(&self.admin)
+            .await
+            .unwrap();
+        buyer
+    }
+
     /// Let the draft's expiry pass. The stored status stays `draft`.
     async fn expire_draft(&self, draft: Uuid) {
         sqlx::query("UPDATE public.order_drafts SET expires_at=now() WHERE id=$1")
@@ -1913,57 +1929,205 @@ async fn confirm_without_free_pool_connections_gives_busy_at_once_and_takes_no_r
     assert_eq!(f.buyer_order_count().await, 1);
 }
 
+/// Hold all read pool connections but the two that a confirm reserves.
+async fn hold_all_pool_connections_but_two(
+    pool: &PgPool,
+) -> Vec<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+    let mut held = hold_all_pool_connections_but_one(pool).await;
+    held.pop();
+    held
+}
+
+/// A row security probe on the order rows, as the order-command lock tests
+/// use (`transaction::install_acquisition_abort`). The table is empty, so the
+/// first probe call is the order insert's row check, which fails with a
+/// serialization failure, so the order command tries again. The second call
+/// is the insert of that next attempt. Sequences keep the backend of each
+/// call, because a failed transaction keeps no row.
+const ORDER_RETRY_PROBE: &str = "\
+    DROP POLICY IF EXISTS agent_retry_probe ON public.orderbook_orders;
+    DROP FUNCTION IF EXISTS public.agent_retry_probe();
+    DROP SEQUENCE IF EXISTS public.agent_retry_probe_calls;
+    DROP SEQUENCE IF EXISTS public.agent_retry_probe_first_backend;
+    DROP SEQUENCE IF EXISTS public.agent_retry_probe_second_backend;
+    CREATE SEQUENCE public.agent_retry_probe_calls;
+    CREATE SEQUENCE public.agent_retry_probe_first_backend;
+    CREATE SEQUENCE public.agent_retry_probe_second_backend;
+    CREATE FUNCTION public.agent_retry_probe() RETURNS boolean LANGUAGE plpgsql VOLATILE
+    SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+    DECLARE
+        call_number bigint := nextval('public.agent_retry_probe_calls');
+    BEGIN
+        IF call_number = 1 THEN
+            PERFORM setval('public.agent_retry_probe_first_backend', pg_backend_pid());
+            RAISE EXCEPTION 'agent retry probe' USING ERRCODE = '40001';
+        END IF;
+        IF call_number = 2 THEN
+            PERFORM setval('public.agent_retry_probe_second_backend', pg_backend_pid());
+        END IF;
+        RETURN true;
+    END $$;
+    ALTER TABLE public.orderbook_orders ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY agent_retry_probe ON public.orderbook_orders USING (public.agent_retry_probe());";
+
+const REMOVE_ORDER_RETRY_PROBE: &str = "\
+    DROP POLICY agent_retry_probe ON public.orderbook_orders;
+    ALTER TABLE public.orderbook_orders DISABLE ROW LEVEL SECURITY;
+    DROP FUNCTION public.agent_retry_probe();
+    DROP SEQUENCE public.agent_retry_probe_calls;
+    DROP SEQUENCE public.agent_retry_probe_first_backend;
+    DROP SEQUENCE public.agent_retry_probe_second_backend;";
+
+/// The probe's call count and the backends of its first and second calls.
+async fn order_retry_probe_result(admin: &PgPool) -> (i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT c.last_value, f.last_value, s.last_value \
+         FROM public.agent_retry_probe_calls c, public.agent_retry_probe_first_backend f, \
+         public.agent_retry_probe_second_backend s",
+    )
+    .fetch_one(admin)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn confirm_retries_its_order_on_the_reserved_connection_without_a_free_one() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    sqlx::raw_sql(ORDER_RETRY_PROBE)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    // The confirm reserves the last two connections. No other is free when
+    // the order command's first attempt fails.
+    let held = hold_all_pool_connections_but_two(&f.app).await;
+    let (status, _, body) = f.confirm(draft, f.buyer).await;
+    let (calls, first_backend, second_backend) = order_retry_probe_result(&f.admin).await;
+    drop(held);
+    sqlx::raw_sql(REMOVE_ORDER_RETRY_PROBE)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(calls >= 2, "{calls}");
+    // The second attempt ran on the connection of the first attempt.
+    assert_eq!(first_backend, second_backend);
+    assert_eq!(f.draft_status(draft).await, "confirmed");
+    assert_eq!(f.buyer_order_count().await, 1);
+    assert_eq!(f.confirm_events().await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn paused_user_gets_the_stored_result_of_a_confirmed_draft_and_423_for_an_open_one() {
+    let f = Fixture::new(json!({}), false).await;
+    f.set_buyer_kyc(true).await;
+    let conversation = f.conversation(f.buyer).await;
+    let confirmed = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let open = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, first) = f.confirm(confirmed, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    f.control("user", Some(f.buyer), true).await;
+    let (status, _, again) = f.confirm(confirmed, f.buyer).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(same_order_ids(&[&first, &again]));
+    assert_eq!(again["draft"]["status"], "confirmed");
+    let (status, _, body) = f.confirm(open, f.buyer).await;
+    assert_eq!(status, StatusCode::LOCKED, "{body}");
+    assert_eq!(f.draft_status(open).await, "draft");
+    assert_eq!(f.buyer_order_count().await, 1);
+    assert_eq!(f.confirm_events().await.len(), 1);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
 async fn full_confirm_slots_give_busy_at_once_and_take_no_row_lock() {
+    let logs = LogCapture::default();
+    full_confirm_slots_test(&logs)
+        .with_subscriber(logs.subscriber())
+        .await;
+}
+
+/// One user holds at most one slot, so two buyers fill the slots: the buyer
+/// with a double click (one confirm at the row lock, one waiting for the
+/// buyer's turn) and the other buyer. A third buyer gets `DRAFT_ACTIONS_BUSY`.
+async fn full_confirm_slots_test(logs: &LogCapture) {
     let f = Fixture::new(json!({}), false).await;
     f.set_buyer_kyc(true).await;
+    f.approve_other_buyer_kyc().await;
     let conversation = f.conversation(f.buyer).await;
     let held = f
         .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
         .await;
-    // A draft of another buyer: the buyer of the held confirms is at the
-    // per-user limit, and a third request of that buyer gets 429.
     let other_conversation = f.conversation(f.other_buyer).await;
-    let free = f
+    let other_held = f
         .confirmable_draft(other_conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let third_buyer = f.add_buyer().await;
+    let third_conversation = f.conversation(third_buyer).await;
+    let free = f
+        .confirmable_draft(third_conversation, "BID", Some(DRAFT_PRICE))
         .await;
     let mut blocker = f.admin.begin().await.unwrap();
     hold_draft_row(&mut blocker, held).await;
-    // Two confirms of the held draft use every slot while they wait for its row.
+    hold_draft_row(&mut blocker, other_held).await;
     let refused_while_full = async {
         f.wait_for_row_lock_waiters(CONFIRM_SLOTS).await;
+        wait_for_log(logs, WAITS_FOR_TURN).await;
         let started = std::time::Instant::now();
-        let refused = f.confirm(free, f.other_buyer).await;
+        let refused = f.confirm(free, third_buyer).await;
         let elapsed = started.elapsed();
         let waiters = f.row_lock_waiters().await;
         let free_row = f.draft_row_is_free(free).await;
         blocker.commit().await.unwrap();
         (refused, elapsed, waiters, free_row)
     };
-    let (first, second, (refused, elapsed, waiters, free_row)) = tokio::join!(
+    let (first, second, other, (refused, elapsed, waiters, free_row)) = tokio::join!(
         f.confirm(held, f.buyer),
         f.confirm(held, f.buyer),
+        f.confirm(other_held, f.other_buyer),
         refused_while_full
     );
     let (status, _, body) = refused;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["detail"]["code"], "DRAFT_ACTIONS_BUSY");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    // The buyer's second confirm waits for the turn, not at the row lock.
     assert_eq!(waiters, CONFIRM_SLOTS);
     assert!(free_row);
     assert_eq!(first.0, StatusCode::OK, "{}", first.2);
     assert_eq!(second.0, StatusCode::OK, "{}", second.2);
     assert!(same_order_ids(&[&first.2, &second.2]));
+    assert_eq!(other.0, StatusCode::OK, "{}", other.2);
     assert_eq!(f.draft_status(free).await, "draft");
-    assert_eq!(f.buyer_order_count().await, 1);
-    assert_eq!(f.confirm_events().await.len(), 1);
+    assert_eq!(f.buyer_order_count().await, 2);
+    assert_eq!(f.confirm_events().await.len(), 2);
 }
 
-/// The most confirms and discards of one user in flight at the same time.
-const USER_DRAFT_ACTIONS: i64 = 2;
+/// The debug log line of a draft action that waits for its user's earlier one.
+const WAITS_FOR_TURN: &str = "a draft action waits for the user's earlier draft action";
 
-/// A user with `USER_DRAFT_ACTIONS` requests in flight gets 429 at once.
+/// Wait up to 5 s until the code under test has logged `line`.
+async fn wait_for_log(logs: &LogCapture, line: &str) {
+    for _ in 0..2_500 {
+        if logs.text().contains(line) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("no log line: {line}");
+}
+
+/// A user with two draft requests in flight gets 429 at once.
 fn assert_too_many_draft_requests(response: (StatusCode, HeaderMap, Value)) {
     let (status, _, body) = response;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
@@ -1973,6 +2137,16 @@ fn assert_too_many_draft_requests(response: (StatusCode, HeaderMap, Value)) {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
 async fn a_third_draft_request_of_one_user_gets_429_and_other_users_go_on() {
+    let logs = LogCapture::default();
+    third_draft_request_test(&logs)
+        .with_subscriber(logs.subscriber())
+        .await;
+}
+
+/// The buyer's first discard holds a slot at a held row lock and the second
+/// waits for the buyer's turn with no slot. A third request gets 429 at once,
+/// and the other buyer's confirm ends while the row lock is still held.
+async fn third_draft_request_test(logs: &LogCapture) {
     let f = Fixture::new(json!({}), false).await;
     f.set_buyer_kyc(true).await;
     f.approve_other_buyer_kyc().await;
@@ -1989,30 +2163,39 @@ async fn a_third_draft_request_of_one_user_gets_429_and_other_users_go_on() {
         .await;
     let mut blocker = f.admin.begin().await.unwrap();
     hold_draft_row(&mut blocker, held).await;
-    // Two discards of the held draft are the buyer's requests in flight.
     let during_hold = async {
-        f.wait_for_row_lock_waiters(USER_DRAFT_ACTIONS).await;
+        f.wait_for_row_lock_waiter().await;
+        wait_for_log(logs, WAITS_FOR_TURN).await;
         let started = std::time::Instant::now();
         let confirm = f.confirm(free, f.buyer).await;
         let discard = f.discard(free, f.buyer).await;
         let elapsed = started.elapsed();
         let free_row = f.draft_row_is_free(free).await;
-        // The other buyer's confirm starts while the buyer's discards are in
-        // flight; the blocker then lets them end.
-        let release = async { blocker.commit().await.unwrap() };
-        let (other_confirm, ()) = tokio::join!(f.confirm(other, f.other_buyer), release);
-        (confirm, discard, elapsed, free_row, other_confirm)
+        let other_started = std::time::Instant::now();
+        let other_confirm = f.confirm(other, f.other_buyer).await;
+        let other_elapsed = other_started.elapsed();
+        let other_status = f.draft_status(other).await;
+        let waiters = f.row_lock_waiters().await;
+        blocker.commit().await.unwrap();
+        let hold = (elapsed, free_row, other_elapsed, other_status, waiters);
+        (confirm, discard, other_confirm, hold)
     };
-    let (first, second, (confirm, discard, elapsed, free_row, other_confirm)) = tokio::join!(
+    let (first, second, (confirm, discard, other_confirm, hold)) = tokio::join!(
         f.discard(held, f.buyer),
         f.discard(held, f.buyer),
         during_hold
     );
+    let (elapsed, free_row, other_elapsed, other_status, waiters) = hold;
     assert_too_many_draft_requests(confirm);
     assert_too_many_draft_requests(discard);
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     assert!(free_row);
+    // The other buyer's confirm ended before the blocker let the buyer's
+    // requests go on, and only the buyer's first discard waited at the row.
     assert_eq!(other_confirm.0, StatusCode::OK, "{}", other_confirm.2);
+    assert!(other_elapsed < Duration::from_secs(2), "{other_elapsed:?}");
+    assert_eq!(other_status, "confirmed");
+    assert_eq!(waiters, 1);
     assert_eq!(first.0, StatusCode::OK, "{}", first.2);
     assert_eq!(second.0, StatusCode::OK, "{}", second.2);
     assert_eq!(f.draft_status(held).await, "rejected");
