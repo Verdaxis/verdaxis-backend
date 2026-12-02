@@ -1486,7 +1486,7 @@ mod tests {
             ("Spread in USD/mt:\n33.", &["33"]),
             ("48) B30 Singapore SPOT", &["48"]),
             ("1) B30 Singapore SPOT", &["1"]),
-            ("1) B30\n2) B100\n4) BIO_LNG", &["1", "2", "4"]),
+            ("1) B30\n2) B100\n4) Houston", &["1", "2", "4"]),
             ("2) B30\n3) B100", &["2", "3"]),
             ("1) B30\n2)\nB100", &["1", "2"]),
         ];
@@ -1528,8 +1528,8 @@ mod tests {
             "Every price, with its provenance:\n\n",
             "1) B30 Singapore SPOT — matched trade at 755.5 USD/mt, 500 mt. Provenance LIVE.\n\n",
             "2) B100 Houston SPOT slice — no prices, with 0 bid orders and 0 ask orders.\n\n",
-            "3) BIO_METHANOL 2027-01, Singapore — REAL_ONLY. Best bid 880.00 USD/mt (1 bid order, 300 mt).\n\n",
-            "4) BIO_METHANOL 2027-01, Shanghai — DEMO_ONLY. Best bid 861.00 USD/mt (1 bid order, 200 mt)."
+            "3) B100 2027-01, Singapore — REAL_ONLY. Best bid 880.00 USD/mt (1 bid order, 300 mt).\n\n",
+            "4) B100 2027-01, Shanghai — DEMO_ONLY. Best bid 861.00 USD/mt (1 bid order, 200 mt)."
         );
         let reply = reply_of(text, citations);
         assert!(check_reply_numbers(&reply, &results, &[]).is_ok());
