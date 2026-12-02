@@ -1017,12 +1017,15 @@ mod tests {
          ask with ask_user with both as options.",
     ];
     /// The rules for the defects of persona round nine, each as one exact sentence.
-    const ROUND_NINE_RULES: [&str; 2] = [
+    const ROUND_NINE_RULES: [&str; 3] = [
         "To compare a price with the market, call get_market_slice with reference_price_usd; \
          a difference between two prices comes only from a tool field, never from your own arithmetic.",
         "Each draft is one tool call, and a turn permits max_tool_calls_per_turn tool calls; \
          if a request needs more drafts than that, save none and ask with ask_user, \
          stating the number of drafts needed and that limit.",
+        "When the buyer asks which prices are real or executable, list each offer and slice \
+         from this conversation's tool results with its provenance or demo_status; \
+         do not leave out a LIVE offer or a REAL_ONLY slice.",
     ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
