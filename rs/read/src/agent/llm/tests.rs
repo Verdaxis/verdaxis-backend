@@ -430,6 +430,12 @@ async fn refused_responses_name_the_failed_check_without_content() {
                 "message": {"content": "{\"reply\":\"DSML private\"}"}}]}),
             "control_text",
         ),
+        // Thinking text with its end marker before the decision.
+        (
+            json!({"model": model, "choices": [{"finish_reason": "stop",
+                "message": {"content": "<｜end▁of▁thinking｜>{\"reply\":\"ok\",\"citations\":[]}"}}]}),
+            "control_text",
+        ),
     ];
     let not_json = Reply {
         status: 200,

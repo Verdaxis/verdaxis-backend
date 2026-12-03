@@ -1289,6 +1289,9 @@ async fn repeated_successful_drafts_stop_without_another_execution() {
     let f = Fixture::new().await;
     let mut repeated = f.draft_arguments();
     repeated["expires_at"] = Value::Null;
+    // "10" and "100" have the values of "10.00" and "100.00".
+    repeated["quantity_mt"] = json!("10");
+    repeated["limit_price_usd"] = json!("100");
     let model = f.model(vec![
         f.draft(),
         decision("create_draft", repeated),
@@ -1314,6 +1317,19 @@ async fn repeated_successful_drafts_stop_without_another_execution() {
     .unwrap();
     assert_eq!(feedback["repeated_tool_call"], 1);
     assert_eq!(feedback["valid_tool_calls"], json!([1]));
+    let rule = feedback["repeated_draft"].as_str().unwrap_or_default();
+    assert!(rule.contains("an equal draft is refused"), "{feedback}");
+    // The stop reply states the saved draft from its stored result.
+    let saved_line = format!(
+        "- BID {} {} SPOT, 10 mt, limit 100 USD/mt",
+        f.product, f.point
+    );
+    assert!(
+        outcome.reply.contains("saved before the stop"),
+        "{}",
+        outcome.reply
+    );
+    assert!(outcome.reply.contains(&saved_line), "{}", outcome.reply);
     f.assert_audit_pairs(3, 1).await;
 }
 

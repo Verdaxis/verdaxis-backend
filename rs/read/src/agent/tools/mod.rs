@@ -84,11 +84,15 @@ impl AgentTool {
         }
     }
     /// The call with each omitted optional argument set to the default that its
-    /// execution uses, so that two calls that read the same data are equal.
-    pub fn with_defaults(&self) -> Self {
+    /// execution uses, each decimal argument as its normalized value, and the
+    /// arguments of create_draft as its canonical terms, so that two calls that read
+    /// or write the same data are equal: "938.00" is "938", "spot" is "SPOT".
+    pub fn comparable(&self, now: DateTime<Utc>) -> Self {
         match self {
             Self::FindOffers(args) => Self::FindOffers(args.with_defaults()),
             Self::GetMyTrades(args) => Self::GetMyTrades(args.with_defaults()),
+            Self::GetMarketSlice(args) => Self::GetMarketSlice(args.with_normalized_decimals()),
+            Self::CreateDraft(args) => Self::CreateDraft(args.comparable(now.date_naive())),
             other => other.clone(),
         }
     }
@@ -473,6 +477,16 @@ async fn run_private(
     Ok((ToolProvenance::UserData, value))
 }
 
+/// Decimal text as its normalized value, such as "938" for "938.00", for the
+/// comparison of two calls. Text that is not a decimal stays as it is: the
+/// validation of the call refuses it.
+pub(crate) fn normalized_decimal_text(text: &str) -> String {
+    match Decimal::from_str_exact(text) {
+        Ok(value) => value.normalize().to_string(),
+        Err(_) => text.to_owned(),
+    }
+}
+
 // Decimal arithmetic can reduce the scale to fit the result. Construct from
 // checked mantissas instead: an unrepresentable USD amount must not be rounded.
 pub(crate) fn exact_product(left: Decimal, right: Decimal) -> Option<Decimal> {
@@ -560,6 +574,9 @@ pub fn catalog() -> Value {
                 "Read anonymous market and benchmark evidence for one slice: best bid and best ask, ",
                 "bid and ask order counts, ",
                 "bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt, and the benchmark. ",
+                "best_real_bid_usd_per_mt and best_real_ask_usd_per_mt are the best bid and best ask ",
+                "of real orders, null when there is none; only a real level is executable, ",
+                "and in a MIXED slice the best bid and best ask can be demo. ",
                 "Use bid_ask_spread_usd_per_mt for the spread between bid and ask at this place. ",
                 "To compare a price with the market, give reference_price_usd ",
                 "and use reference_vs_best_bid_usd_per_mt, reference_vs_best_ask_usd_per_mt ",
@@ -635,7 +652,7 @@ pub fn catalog() -> Value {
 #[cfg(test)]
 mod tests {
     use super::account::{order_values, trade_period_values, trade_values};
-    use super::market::add_slice_differences;
+    use super::market::{add_best_real_levels, add_slice_differences};
     use super::*;
     /// A reply can state "8 products" only from a field: the length of a list is
     /// not evidence for the number check of a reply.
@@ -855,6 +872,65 @@ mod tests {
         add_slice_differences(&mut no_reference, None).unwrap();
         assert!(no_reference["reference_price_usd"].is_null());
         assert!(no_reference["reference_vs_best_ask_usd_per_mt"].is_null());
+    }
+
+    /// Decimal text compares by value. Text that is not an exact decimal stays as it
+    /// is, with no panic: the validation of the call refuses it.
+    #[test]
+    fn normalized_decimal_text_keeps_text_that_is_not_an_exact_decimal() {
+        let normalized = [
+            ("938.00", "938"),
+            ("0938.50", "938.5"),
+            ("-5.0", "-5"),
+            ("0.000", "0"),
+        ];
+        for (text, expected) in normalized {
+            assert_eq!(normalized_decimal_text(text), expected, "{text}");
+        }
+        let too_many_digits = "1".repeat(40);
+        let unchanged = [
+            "1e3",
+            "938,00",
+            "not a price",
+            "",
+            " 938",
+            too_many_digits.as_str(),
+        ];
+        for text in unchanged {
+            assert_eq!(normalized_decimal_text(text), text, "{text}");
+        }
+    }
+
+    /// In a MIXED slice the best ask 938.00 is a demo order. The best real ask is 944.00.
+    #[test]
+    fn best_real_levels_leave_out_demo_orders() {
+        let order = |side: &str, price: &str, provenance: &str| {
+            let mut order = json!({"side": side, "price": price, "quantity": "200"});
+            order["provenance"] = json!(provenance);
+            order
+        };
+        let orders = [
+            order("ASK", "938.00", "DEMO"),
+            order("ASK", "950.00", "REAL"),
+            order("ASK", "944.00", "REAL"),
+            order("BID", "910.00", "DEMO"),
+            order("BID", "890.00", "REAL"),
+            order("BID", "905.00", "REAL"),
+        ];
+        let mut mixed = json!({
+            "best_bid_usd_per_mt": "910.00",
+            "best_ask_usd_per_mt": "938.00",
+            "demo_status": "MIXED"
+        });
+        add_best_real_levels(&mut mixed, &orders).unwrap();
+        assert_eq!(mixed["best_real_ask_usd_per_mt"], "944.00");
+        assert_eq!(mixed["best_real_bid_usd_per_mt"], "905.00");
+        let mut demo_only = json!({"demo_status": "DEMO_ONLY"});
+        let demo_orders = [orders[0].clone(), orders[3].clone()];
+        add_best_real_levels(&mut demo_only, &demo_orders).unwrap();
+        for field in ["best_real_bid_usd_per_mt", "best_real_ask_usd_per_mt"] {
+            assert!(demo_only.get(field).is_some_and(Value::is_null), "{field}");
+        }
     }
 
     /// Persona round nine (N9): after "temporarily unavailable" the model told the

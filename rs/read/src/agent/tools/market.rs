@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +29,16 @@ pub struct PlanVoyageFuelArguments {
 }
 
 impl GetMarketSliceArguments {
+    /// These arguments with the reference price as normalized decimal text.
+    pub(super) fn with_normalized_decimals(&self) -> Self {
+        Self {
+            reference_price_usd: self
+                .reference_price_usd
+                .as_deref()
+                .map(super::normalized_decimal_text),
+            ..self.clone()
+        }
+    }
     pub(super) fn validate(
         &self,
         policy: &MarketPolicy,
@@ -115,16 +126,59 @@ pub(super) async fn get_market_slice(
         .as_deref()
         .map(reference_price)
         .transpose()?;
-    let mut value = crate::mcp::prices::market_slice(
-        &context.state,
-        &args.market_product,
-        &args.delivery_point,
-        &args.availability_window,
-        now,
-    )
-    .await?;
+    let crate::mcp::prices::SliceWithOrders { slice, orders } =
+        crate::mcp::prices::market_slice_with_orders(
+            &context.state,
+            &args.market_product,
+            &args.delivery_point,
+            &args.availability_window,
+            now,
+        )
+        .await?;
+    let mut value = slice;
+    add_best_real_levels(&mut value, &orders)?;
     add_slice_differences(&mut value, reference)?;
     Ok((slice_provenance(&value), value))
+}
+
+/// The best bid and the best ask of the orders of real organizations, next to
+/// the best levels of the slice, which can be demo orders in a MIXED slice. Each
+/// is the price text of the order, or null when the side has no real order.
+pub(super) fn add_best_real_levels(slice: &mut Value, orders: &[Value]) -> Result<(), ToolError> {
+    let best_bid = best_real_price(orders, "BID", Ordering::Greater)?;
+    let best_ask = best_real_price(orders, "ASK", Ordering::Less)?;
+    slice["best_real_bid_usd_per_mt"] = json!(best_bid);
+    slice["best_real_ask_usd_per_mt"] = json!(best_ask);
+    Ok(())
+}
+
+/// The best price of the real orders of one side: the price that compares as
+/// `better` with each other price of the side. A demo order is never executable.
+fn best_real_price(
+    orders: &[Value],
+    side: &str,
+    better: Ordering,
+) -> Result<Option<String>, ToolError> {
+    let real_orders = orders
+        .iter()
+        .filter(|order| order["side"] == side && order["provenance"] != "DEMO");
+    let mut best: Option<&str> = None;
+    for order in real_orders {
+        let price = order["price"].as_str().ok_or_else(ToolError::unavailable)?;
+        let is_better = match best {
+            None => true,
+            Some(current) => compare_prices(price, current)? == better,
+        };
+        if is_better {
+            best = Some(price);
+        }
+    }
+    Ok(best.map(str::to_owned))
+}
+
+fn compare_prices(left: &str, right: &str) -> Result<Ordering, ToolError> {
+    crate::routes::orderbook_map::map_decimal::compare(left, right)
+        .map_err(|_| ToolError::unavailable())
 }
 
 /// Each difference of the reference price: the result field, and the market field

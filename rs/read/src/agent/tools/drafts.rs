@@ -4,7 +4,8 @@ use super::market::{delivery_point_schema, market_product_schema, market_window}
 use super::{ToolContext, ToolError, ToolProvenance};
 use crate::MarketPolicy;
 use crate::agent::audit::{self, AuditEvent, AuditKind};
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use crate::market::windows::normalize_window;
+use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use rmcp::schemars::{self, JsonSchema};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,23 @@ fn amount(text: &str, refusals: AmountRefusals) -> Result<Decimal, ToolError> {
     Ok(value.normalize())
 }
 impl CreateDraftArguments {
+    /// These arguments in the form of their canonical draft terms, for the
+    /// comparison of two calls: the decimals by value, the canonical window and the
+    /// expiry in UTC. A value that does not parse stays as it is: the validation of
+    /// the call refuses it.
+    pub(super) fn comparable(&self, today: NaiveDate) -> Self {
+        let window = &self.availability_window;
+        Self {
+            availability_window: normalize_window(window, today).unwrap_or_else(|_| window.clone()),
+            quantity_mt: super::normalized_decimal_text(&self.quantity_mt),
+            limit_price_usd: self
+                .limit_price_usd
+                .as_deref()
+                .map(super::normalized_decimal_text),
+            expires_at: self.expires_at.as_deref().map(comparable_expiry),
+            ..self.clone()
+        }
+    }
     pub(super) fn validate(
         &self,
         policy: &MarketPolicy,
@@ -161,6 +179,16 @@ impl CreateDraftArguments {
             "expires_at": expires, "source_message_seq": self.source_message_seq}),
         )
     }
+}
+
+/// An RFC 3339 expiry as UTC text to the microsecond, as the draft terms store it.
+fn comparable_expiry(text: &str) -> String {
+    DateTime::parse_from_rfc3339(text)
+        .map(|at| {
+            at.with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::Micros, true)
+        })
+        .unwrap_or_else(|_| text.to_owned())
 }
 
 pub(super) async fn create_draft(
