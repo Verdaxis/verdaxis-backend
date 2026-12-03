@@ -225,9 +225,11 @@ model call. Besides the latest twelve rows, the history keeps rows of earlier
 turns of the same conversation as citable data: each successful `create_draft`
 row with its buyer message, and the latest successful row of each market call
 (same tool and arguments; a call that a recent row repeats keeps no older row),
-at most sixteen tool rows within the history byte budget; drafts fill the limit
-first, old market rows drop first, then draft rows, never the recent rows. A kept
-draft row shows the current status of its draft (confirmed, rejected or expired),
+at most sixteen tool rows within the history byte budget, never at the cost of the
+recent rows. Drafts fill the budget first, then market rows, newest first in each
+group; a draft whose buyer message does not fit is kept alone, and a row that does
+not fit is skipped while older rows that fit are still kept. A draft row, kept or
+recent, shows the current status of its draft (confirmed, rejected or expired),
 and only the tool result of a kept row is evidence, not its stored call.
 `create_draft` refuses a quantity below the product minimum lot, which it reads
 through the same function as the order command. The latest user text is a plain user-role buyer request, not a data

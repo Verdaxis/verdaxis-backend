@@ -1984,3 +1984,41 @@ async fn kept_draft_rows_show_the_current_draft_status() {
     assert!(text.contains("&quot;status&quot;:&quot;expired&quot;"));
     assert!(!text.contains("&quot;status&quot;:&quot;draft&quot;"));
 }
+
+/// A draft row inside the recent rows also shows the current status of its draft:
+/// a draft that the buyer confirmed after the turn that saved it shows confirmed.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn recent_draft_row_shows_the_current_draft_status() {
+    let f = Fixture::new().await;
+    let first_turn = f.model(vec![f.draft(), reply("The draft is saved.", &[])]);
+    let buyer_request = "Please prepare ten tonnes at one hundred dollars.";
+    let outcome = run_turn(&deps(first_turn), f.context(), buyer_request.into(), vec![])
+        .await
+        .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(f.messages().await.len(), 3);
+    sqlx::query("UPDATE public.order_drafts SET status='confirmed' WHERE conversation_id=$1")
+        .bind(f.conversation)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let later_turn = f.model(vec![reply("Here is your draft.", &[])]);
+    let outcome = run_turn(
+        &deps(later_turn.clone()),
+        f.context(),
+        "Which draft did I save?".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    let request = later_turn.request(0);
+    assert_eq!(
+        first_observation(&request)["citable_message_seqs"],
+        json!([2])
+    );
+    let text = request_text(&request);
+    assert!(text.contains("&quot;status&quot;:&quot;confirmed&quot;"));
+    assert!(!text.contains("&quot;status&quot;:&quot;draft&quot;"));
+}

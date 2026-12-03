@@ -1319,11 +1319,7 @@ async fn load_history(
     if summary.messages > 0 {
         history.push(json!({"kind":"history_summary","summary":summary}));
     }
-    let budget = kept_budget(&history, &rows);
-    let kept = match rows.first() {
-        Some(first) => load_kept_rows(conn, context, first.seq, budget).await?,
-        None => Vec::new(),
-    };
+    let kept = load_kept_rows(conn, context, &history, &mut rows).await?;
     history.extend(kept.into_iter().map(|row| json!(row)));
     history.extend(rows.into_iter().map(|row| json!(row)));
     Ok(history)
@@ -1353,14 +1349,19 @@ const KEPT_SOURCE_ROWS: &str = "SELECT m.seq,m.role,m.content FROM public.agent_
     JOIN public.agent_conversations c ON c.id=m.conversation_id \
     WHERE m.conversation_id=$1 AND c.user_id=$2 AND c.organization_id IS NOT DISTINCT FROM $3 \
     AND m.role='user' AND m.seq<$4 AND m.seq=ANY($5)";
-/// The rows of earlier turns that stay in the history in addition to the recent
-/// rows, within `budget` bytes: see [`select_kept_rows`].
+/// The rows of earlier turns that stay in the history in addition to the `recent`
+/// rows, within the bytes that `summary` and the recent rows leave: see
+/// [`select_kept_rows`]. The draft rows of both the kept candidates and the recent
+/// rows get the current status of their draft.
 async fn load_kept_rows(
     conn: &mut PgConnection,
     context: &ToolContext,
-    before_seq: i32,
-    budget: usize,
+    summary: &[Value],
+    recent: &mut [HistoryRow],
 ) -> Result<Vec<HistoryRow>, TurnError> {
+    let Some(before_seq) = recent.first().map(|row| row.seq) else {
+        return Ok(Vec::new());
+    };
     let market_tools: Vec<String> = KEPT_MARKET_TOOLS
         .iter()
         .map(|tool| (*tool).to_owned())
@@ -1375,7 +1376,9 @@ async fn load_kept_rows(
         .bind(market_tools)
         .fetch_all(&mut *conn)
         .await?;
-    set_current_draft_status(conn, context, &mut candidates).await?;
+    let draft_rows: Vec<&mut HistoryRow> = candidates.iter_mut().chain(recent.iter_mut()).collect();
+    set_current_draft_status(conn, context, draft_rows).await?;
+    let budget = kept_budget(summary, recent);
     let source_seqs: Vec<i32> = candidates.iter().filter_map(draft_source_seq).collect();
     let sources: Vec<HistoryRow> = if source_seqs.is_empty() {
         Vec::new()
@@ -1401,13 +1404,13 @@ fn current_draft_status_sql() -> String {
 }
 /// A stored draft row holds the status of the time it was saved. Replace it by the
 /// current status, so a draft that was confirmed, rejected or expired later is not
-/// shown as an open draft.
+/// shown as an open draft. One query reads the status of all the drafts of `rows`.
 async fn set_current_draft_status(
     conn: &mut PgConnection,
     context: &ToolContext,
-    rows: &mut [HistoryRow],
+    rows: Vec<&mut HistoryRow>,
 ) -> Result<(), TurnError> {
-    let ids: Vec<Uuid> = rows.iter().filter_map(draft_id).collect();
+    let ids: Vec<Uuid> = rows.iter().filter_map(|row| draft_id(row)).collect();
     if ids.is_empty() {
         return Ok(());
     }
@@ -1418,7 +1421,7 @@ async fn set_current_draft_status(
             .bind(ids)
             .fetch_all(&mut *conn)
             .await?;
-    for row in rows.iter_mut() {
+    for row in rows {
         let Some(id) = draft_id(row) else {
             continue;
         };
@@ -1474,8 +1477,10 @@ fn draft_source_seq(row: &HistoryRow) -> Option<i32> {
 /// The kept rows, in sequence order. The budget is filled in this order: the draft
 /// rows from the newest, each with its buyer message from `sources` (counted one
 /// time), then the market rows from the newest, at most `MAX_KEPT_ROWS` tool rows.
-/// The first row that does not fit ends the selection. So a full budget drops the
-/// old market rows first, then the newer market rows, then the old draft rows.
+/// A draft whose buyer message does not fit is kept alone if the draft row fits.
+/// A row that does not fit is skipped, and the next rows can still fill the budget.
+/// So the drafts take the budget before the market rows, and newer rows before
+/// older rows.
 fn select_kept_rows(
     candidates: Vec<HistoryRow>,
     sources: Vec<HistoryRow>,
@@ -1487,18 +1492,26 @@ fn select_kept_rows(
     market.sort_by_key(|row| std::cmp::Reverse(row.seq));
     let mut remaining = budget;
     let mut kept: Vec<HistoryRow> = Vec::new();
-    let in_order = drafts.into_iter().chain(market).take(MAX_KEPT_ROWS);
-    for row in in_order {
+    let mut kept_tool_rows: usize = 0;
+    for row in drafts.into_iter().chain(market) {
+        if kept_tool_rows == MAX_KEPT_ROWS {
+            break;
+        }
         let source = draft_source_seq(&row)
             .filter(|seq| !kept.iter().any(|kept_row| kept_row.seq == *seq))
             .and_then(|seq| sources.iter().find(|source| source.seq == seq));
-        let cost = row_bytes(&row) + source.map_or(0, row_bytes);
-        if cost > remaining {
-            break;
+        let row_cost = row_bytes(&row);
+        let source_cost = source.map_or(0, row_bytes);
+        if row_cost > remaining {
+            continue;
         }
-        remaining -= cost;
-        kept.extend(source.cloned());
+        remaining -= row_cost;
+        if source_cost <= remaining {
+            remaining -= source_cost;
+            kept.extend(source.cloned());
+        }
         kept.push(row);
+        kept_tool_rows += 1;
     }
     kept.sort_by_key(|row| row.seq);
     kept
@@ -1629,7 +1642,7 @@ mod tests {
     ];
     /// The rules for earlier results, series of drafts and quantities, each as one
     /// exact sentence.
-    const HISTORY_AND_QUANTITY_RULES: [&str; 4] = [
+    const HISTORY_AND_QUANTITY_RULES: [&str; 5] = [
         "If a result of an earlier turn is not in the supplied history, call its tool again; \
          never say that the result was not read.",
         "If the buyer asks for a number of drafts within the limit, save all of them in this turn \
@@ -1638,6 +1651,10 @@ mod tests {
          and if a product word can mean two products, ask which.",
         "For a quantity that is not valid, give no changed quantity as an option; \
          ask the buyer to write the quantity.",
+        "The status of a draft in an earlier result is its current status: \
+         confirmed means that the buyer confirmed it as an order, \
+         rejected means that the buyer discarded it, \
+         and expired means that it can no longer be confirmed.",
     ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
@@ -1747,7 +1764,7 @@ mod tests {
             .collect()
     }
     /// A full budget drops the old market rows first, then the newer market rows,
-    /// then the old drafts. Each kept draft brings its buyer message.
+    /// then the old drafts. Each kept draft brings its buyer message if it fits.
     #[test]
     fn kept_rows_drop_old_market_rows_before_drafts() {
         let old_market = kept_tool_row(2, "get_market_slice", 300);
@@ -1779,6 +1796,8 @@ mod tests {
         );
         assert_eq!(kept_seqs(&candidates, &sources, drafts), [3, 4, 7, 8]);
         assert_eq!(kept_seqs(&candidates, &sources, new_draft_only), [7, 8]);
+        let old_draft_alone = new_draft_only + row_bytes(&old_draft);
+        assert_eq!(kept_seqs(&candidates, &sources, old_draft_alone), [4, 7, 8]);
         assert_eq!(kept_seqs(&candidates, &sources, 0), Vec::<i32>::new());
     }
     /// Two drafts of one buyer message count that message one time, and a draft
@@ -1792,6 +1811,30 @@ mod tests {
         let candidates = [first.clone(), second.clone(), without_source.clone()];
         let budget = total_bytes(&[&first, &second, &without_source, &sources[0]]);
         assert_eq!(kept_seqs(&candidates, &sources, budget), [3, 4, 5, 9]);
+    }
+    /// A draft whose buyer message is too large for the budget is kept without that
+    /// message, and an older market row that fits is still kept.
+    #[test]
+    fn kept_draft_with_a_large_buyer_message_leaves_room_for_older_rows() {
+        let old_market = kept_tool_row(2, "get_market_slice", 300);
+        let draft = kept_draft_row(4, 3);
+        let mut large_source = buyer_row(3);
+        large_source.content["text"] = json!("x".repeat(20_000));
+        let candidates = [old_market.clone(), draft.clone()];
+        let budget = total_bytes(&[&draft, &old_market]);
+        assert!(budget < row_bytes(&large_source));
+        assert_eq!(kept_seqs(&candidates, &[large_source], budget), [2, 4]);
+    }
+    /// A newer market row that does not fit is skipped, and an older row that fits
+    /// is still kept.
+    #[test]
+    fn kept_rows_skip_a_row_that_does_not_fit() {
+        let old_market = kept_tool_row(2, "get_market_slice", 10);
+        let large_market = kept_tool_row(6, "find_offers", 5_000);
+        let candidates = [old_market.clone(), large_market.clone()];
+        let budget = row_bytes(&old_market);
+        assert!(budget < row_bytes(&large_market));
+        assert_eq!(kept_seqs(&candidates, &[], budget), [2]);
     }
     /// A long conversation keeps at most MAX_KEPT_ROWS tool rows, the newest first.
     #[test]
