@@ -1145,7 +1145,8 @@ async fn record_user_message(
         .execute(&mut *tx)
         .await?;
     lock_context(&mut tx, context).await?;
-    let eligible: bool = sqlx::query_scalar("SELECT role='BUYER' AND status='APPROVED' AND offboarded_at IS NULL AND NOT must_change_password FROM public.users WHERE id=$1")
+    // The roles of `auth::abilities::is_agent_role`, read again under the lock.
+    let eligible: bool = sqlx::query_scalar("SELECT role IN ('BUYER','SUPPLIER') AND status='APPROVED' AND offboarded_at IS NULL AND NOT must_change_password FROM public.users WHERE id=$1")
         .bind(context.user_id).fetch_one(&mut *tx).await?;
     if !eligible {
         return Err(TurnError::ContextUnavailable);
