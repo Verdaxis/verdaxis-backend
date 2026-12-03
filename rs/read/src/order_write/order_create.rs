@@ -849,13 +849,8 @@ impl<'a> CreatePort<'a> {
         command: &CreateCommand,
         input: &CreateInput,
     ) -> Result<(), MarketWriteError> {
-        let minimum: Option<Decimal> =
-            sqlx::query_scalar("SELECT min_lot_size FROM products WHERE id=$1")
-                .bind(input.product)
-                .fetch_one(&mut *self.conn)
-                .await?;
-        let minimum = minimum
-            .filter(|v| *v > Decimal::ZERO)
+        let minimum = product_minimum_lot(&mut *self.conn, input.product)
+            .await?
             .ok_or_else(|| refusal(StatusCode::CONFLICT, "Product minimum lot is unavailable"))?;
         if input.quantity < minimum {
             return Err(bad("Order quantity is below the product minimum lot"));
@@ -1166,6 +1161,21 @@ impl<'a> CreatePort<'a> {
         response["unknown_count"] = json!(u32::from(provenance == "UNKNOWN"));
         Ok(response)
     }
+}
+
+/// The minimum lot of a product: its positive `min_lot_size`, or `None` when the
+/// value is missing or not positive. The order command and the draft tool of the
+/// buyer assistant read the minimum here.
+pub(crate) async fn product_minimum_lot(
+    conn: &mut PgConnection,
+    product: Uuid,
+) -> Result<Option<Decimal>, sqlx::Error> {
+    let minimum: Option<Decimal> =
+        sqlx::query_scalar("SELECT min_lot_size FROM products WHERE id=$1")
+            .bind(product)
+            .fetch_one(conn)
+            .await?;
+    Ok(minimum.filter(|value| *value > Decimal::ZERO))
 }
 
 pub(super) fn derive_metadata(

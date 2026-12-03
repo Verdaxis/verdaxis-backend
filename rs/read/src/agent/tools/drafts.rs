@@ -39,7 +39,7 @@ pub struct CreateDraftArguments {
     pub delivery_point: String,
     /// Use exactly SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL (for example 2026-12 or 2027-Q1). “Prompt”, “spot” and “now” mean SPOT. Convert month names and “next month” using the current date.
     pub availability_window: String,
-    /// Exact decimal text, greater than zero and at most 100000 metric tonnes.
+    /// Exact decimal text that the buyer gave: at least the product minimum lot, at most 100000 metric tonnes.
     pub quantity_mt: String,
     /// Optional exact decimal text, greater than zero and at most 100000 USD.
     pub limit_price_usd: Option<String>,
@@ -84,7 +84,6 @@ pub(super) fn ask_user(args: AskUserArguments) -> Result<(ToolProvenance, Value)
 
 /// The refusals of one draft amount: invalid text, and a value above the limit.
 /// The second states the limit, so the model can tell it to the buyer.
-#[derive(Clone, Copy)]
 struct AmountRefusals {
     invalid: ToolError,
     above_limit: ToolError,
@@ -98,14 +97,14 @@ const PRICE_REFUSALS: AmountRefusals = AmountRefusals {
     above_limit: ToolError::PRICE_ABOVE_LIMIT,
 };
 
-fn amount(text: &str, refusals: AmountRefusals) -> Result<Decimal, ToolError> {
+fn amount(text: &str, refusals: &AmountRefusals) -> Result<Decimal, ToolError> {
     // from_str_exact refuses values that would lose precision in NUMERIC binding.
-    let value = Decimal::from_str_exact(text).map_err(|_| refusals.invalid)?;
+    let value = Decimal::from_str_exact(text).map_err(|_| refusals.invalid.clone())?;
     if value <= Decimal::ZERO {
-        return Err(refusals.invalid);
+        return Err(refusals.invalid.clone());
     }
     if value > MAX_DRAFT_AMOUNT {
-        return Err(refusals.above_limit);
+        return Err(refusals.above_limit.clone());
     }
     Ok(value.normalize())
 }
@@ -152,11 +151,11 @@ impl CreateDraftArguments {
         if self.source_message_seq <= 0 {
             return Err(ToolError::SOURCE);
         }
-        let quantity = amount(&self.quantity_mt, QUANTITY_REFUSALS)?;
+        let quantity = amount(&self.quantity_mt, &QUANTITY_REFUSALS)?;
         let price = self
             .limit_price_usd
             .as_deref()
-            .map(|text| amount(text, PRICE_REFUSALS))
+            .map(|text| amount(text, &PRICE_REFUSALS))
             .transpose()?;
         let expires = self
             .expires_at
@@ -189,6 +188,36 @@ fn comparable_expiry(text: &str) -> String {
                 .to_rfc3339_opts(SecondsFormat::Micros, true)
         })
         .unwrap_or_else(|_| text.to_owned())
+}
+
+/// Refuse a quantity below the minimum lot of the product. The minimum is read
+/// where the order command reads it, so a draft can later become an order.
+pub(super) async fn check_minimum_lot(
+    context: &ToolContext,
+    args: &CreateDraftArguments,
+) -> Result<(), ToolError> {
+    let product = context
+        .state
+        .policy
+        .products
+        .iter()
+        .find(|product| product.code == args.market_product)
+        .ok_or(ToolError::PRODUCT)?;
+    let product_id = product.id;
+    let minimum = crate::run_admitted(&context.state, move |conn| {
+        Box::pin(async move {
+            crate::market_create::product_minimum_lot(conn, product_id)
+                .await
+                .map_err(|_| crate::ApiError::database())
+        })
+    })
+    .await?;
+    let minimum = minimum.ok_or_else(ToolError::unavailable)?;
+    let quantity = amount(&args.quantity_mt, &QUANTITY_REFUSALS)?;
+    if quantity < minimum {
+        return Err(ToolError::below_minimum_lot(minimum));
+    }
+    Ok(())
 }
 
 pub(super) async fn create_draft(
@@ -230,11 +259,11 @@ pub(super) async fn create_draft(
         other => other.to_string(),
     };
     let id = Uuid::new_v4();
-    let quantity = amount(&args.quantity_mt, QUANTITY_REFUSALS)?;
+    let quantity = amount(&args.quantity_mt, &QUANTITY_REFUSALS)?;
     let price = args
         .limit_price_usd
         .as_deref()
-        .map(|text| amount(text, PRICE_REFUSALS))
+        .map(|text| amount(text, &PRICE_REFUSALS))
         .transpose()?;
     let expiry = terms["expires_at"]
         .as_str()

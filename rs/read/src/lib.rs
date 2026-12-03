@@ -524,7 +524,7 @@ pub(crate) mod market_create {
     #[cfg(feature = "contract-tests")]
     pub(crate) use crate::order_write::idempotency_lock_key as contract_key;
     pub(crate) use crate::order_write::order_create::{
-        CreateRequest, dispatch, dispatch_with_permit,
+        CreateRequest, dispatch, dispatch_with_permit, product_minimum_lot,
     };
     pub(crate) use crate::order_write::{
         Canonical, MarketErrorCode, MarketWriteError, OrderQuantity, Price, command_request_hash,
