@@ -221,7 +221,13 @@ recheck ownership, organization and open status under a conversation row lock.
 User content, tool observations and the assistant outcome remain in ordered,
 gap-free message sequences. Older history above the estimated token budget is
 folded deterministically into stored `system_note` summaries without another
-model call. The latest user text is a plain user-role buyer request, not a data
+model call. Besides the latest twelve rows, the history keeps rows of earlier
+turns of the same conversation as citable data: each successful `create_draft`
+row with its buyer message, and the latest successful row of each market call
+(same tool and arguments), at most sixteen tool rows within the history byte
+budget; old market rows drop first, then draft rows, never the recent rows.
+`create_draft` refuses a quantity below the product minimum lot, which it reads
+through the same function as the order command. The latest user text is a plain user-role buyer request, not a data
 block. Older history, including earlier user messages and summaries, remains
 wrapped as data. Forwarded or pasted untrusted text and labels are escaped
 within data boundaries.

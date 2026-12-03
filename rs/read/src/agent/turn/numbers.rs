@@ -402,6 +402,24 @@ fn names_a_counted_thing(word: &str, counted: &HashSet<String>) -> bool {
     counted.contains(singular)
 }
 
+/// The number alone is in parentheses directly after the noun that names what the
+/// count counts: "Delivery points (8)". A unit or other text in the parentheses,
+/// as in "(8 mt)", does not match.
+fn counted_noun_is_before_parentheses(
+    reply: &str,
+    span: &Range<usize>,
+    counted: &HashSet<String>,
+) -> bool {
+    let Some(before) = reply[..span.start].strip_suffix('(') else {
+        return false;
+    };
+    if !reply[span.end..].starts_with(')') {
+        return false;
+    }
+    let noun = trailing_ascii_word(before.trim_end());
+    names_a_counted_thing(&noun, counted)
+}
+
 /// A Chinese measure word of a count is directly after the number: "买盘 1 笔".
 fn chinese_measure_word_is_after(after: &str) -> bool {
     let after = after.trim_start();
@@ -418,6 +436,9 @@ fn chinese_measure_word_is_after(after: &str) -> bool {
 /// no unit is next to it, and the word "count", a counted noun or a Chinese measure
 /// word is next to it in its clause.
 fn is_stated_as_count(reply: &str, span: &Range<usize>, counted: &HashSet<String>) -> bool {
+    if counted_noun_is_before_parentheses(reply, span, counted) {
+        return true;
+    }
     let before = clause_before(reply, span.start);
     let after = clause_after(reply, span.end);
     if has_unit_next_to(before, after) {

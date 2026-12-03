@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use uuid::Uuid;
@@ -229,10 +230,10 @@ fn summarize_content(content: &Value, original_chars: usize) -> Value {
     summary
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ToolError {
     pub code: &'static str,
-    pub message: &'static str,
+    pub message: Cow<'static, str>,
 }
 impl ToolError {
     const WINDOW: Self =
@@ -256,9 +257,11 @@ impl ToolError {
     /// A voyage plan that failed for a reason other than its arguments.
     const VOYAGE_UNAVAILABLE: Self = Self {
         code: "UNAVAILABLE",
-        message: "Voyage fuel planning could not be completed for this request. \
-                  Tell the buyer that it is not available now; do not tell the buyer to try again, \
-                  and do not offer voyage fuel planning as an ask_user option in this conversation.",
+        message: Cow::Borrowed(
+            "Voyage fuel planning could not be completed for this request. \
+             Tell the buyer that it is not available now; do not tell the buyer to try again, \
+             and do not offer voyage fuel planning as an ask_user option in this conversation.",
+        ),
     };
     const EXPIRY: Self =
         Self::invalid("Use a future RFC3339 timestamp within 90 days for expires_at.");
@@ -267,38 +270,53 @@ impl ToolError {
     const fn invalid(message: &'static str) -> Self {
         Self {
             code: "INVALID_ARGUMENTS",
-            message,
+            message: Cow::Borrowed(message),
+        }
+    }
+    /// A draft quantity below the minimum lot of its product. The message states
+    /// the minimum, so the model can ask the buyer for a valid quantity.
+    fn below_minimum_lot(minimum: Decimal) -> Self {
+        let minimum = minimum.normalize();
+        let message = format!(
+            "quantity_mt is below the minimum lot of this product: the minimum lot is {minimum} metric tonnes. \
+             Ask the buyer for a quantity of at least {minimum} metric tonnes."
+        );
+        Self {
+            code: "INVALID_ARGUMENTS",
+            message: Cow::Owned(message),
         }
     }
     fn validation() -> Self {
         Self {
             code: "INVALID_ARGUMENTS",
-            message: "Tool arguments are outside the permitted range.",
+            message: Cow::Borrowed("Tool arguments are outside the permitted range."),
         }
     }
     fn unavailable() -> Self {
         Self {
             code: "UNAVAILABLE",
-            message: "The requested data is temporarily unavailable.",
+            message: Cow::Borrowed("The requested data is temporarily unavailable."),
         }
     }
     fn context() -> Self {
         Self {
             code: "CONTEXT_UNAVAILABLE",
-            message: "The signed-in conversation is not available.",
+            message: Cow::Borrowed("The signed-in conversation is not available."),
         }
     }
     fn audit() -> Self {
         Self {
             code: "AUDIT_UNAVAILABLE",
-            message: "Tool evidence could not be recorded. Do not assume the operation failed or retry a draft without checking it.",
+            message: Cow::Borrowed(
+                "Tool evidence could not be recorded. Do not assume the operation failed or retry a draft without checking it.",
+            ),
         }
     }
 }
 impl From<ApiError> for ToolError {
     fn from(error: ApiError) -> Self {
         if error.status.as_u16() == 422 {
-            if error.detail.as_str() == Some(Self::SOURCE.message) {
+            if error.detail.as_str() == Some(Self::SOURCE.message.as_ref()) {
                 Self::SOURCE
             } else {
                 Self::validation()
@@ -426,6 +444,7 @@ async fn execute_inner(
             .await
         }
         AgentTool::CreateDraft(args) => {
+            drafts::check_minimum_lot(context, &args).await?;
             run_private(context, move |conn, scope| {
                 Box::pin(drafts::create_draft(conn, scope, args, now))
             })
