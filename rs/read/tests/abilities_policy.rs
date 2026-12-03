@@ -318,8 +318,27 @@ fn agent_voice_is_disabled_until_mounted_then_follows_use_agent() {
     );
     let mut supplier = Facts::approved_buyer();
     supplier.role = Some("SUPPLIER".into());
+    assert_eq!(agent_reason(&supplier, voice_on, "use_agent_voice"), None);
+    assert_eq!(agent_reason(&supplier, voice_on, "use_agent"), None);
     assert_eq!(
-        agent_reason(&supplier, voice_on, "use_agent_voice").as_deref(),
-        Some("BUYER_REQUIRED")
+        agent_reason(&supplier, paused, "use_agent").as_deref(),
+        Some("AGENT_PAUSED")
+    );
+    for role in ["ADMIN", "UNKNOWN"] {
+        let mut other = Facts::approved_buyer();
+        other.role = Some(role.into());
+        for action in ["use_agent", "use_agent_voice"] {
+            assert_eq!(
+                agent_reason(&other, voice_on, action).as_deref(),
+                Some("TRADER_REQUIRED"),
+                "{role} {action}"
+            );
+        }
+    }
+    let mut no_role = Facts::approved_buyer();
+    no_role.role = None;
+    assert_eq!(
+        agent_reason(&no_role, voice_on, "use_agent").as_deref(),
+        Some("TRADER_REQUIRED")
     );
 }

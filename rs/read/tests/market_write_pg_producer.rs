@@ -110,12 +110,12 @@ impl Fixture {
         assert_ne!(runtime_url.username(), admin_url.username());
         let mut admin = PgConnection::connect(&database.admin_url).await.unwrap();
         let revision: String = sqlx::query_scalar(
-            "SELECT 'sqlx_3'::text FROM _sqlx_migrations WHERE version=3 AND success",
+            "SELECT 'sqlx_4'::text FROM _sqlx_migrations WHERE version=4 AND success",
         )
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        assert_eq!(revision, "sqlx_3");
+        assert_eq!(revision, "sqlx_4");
         for fixture in [
             include_str!("fixtures/phase8_effects.sql"),
             include_str!("fixtures/phase8_producer.sql"),

@@ -507,10 +507,15 @@ impl Fixture {
 
     /// Give the other buyer of the organization an approved KYC state.
     async fn approve_other_buyer_kyc(&self) {
+        self.approve_kyc(self.other_buyer).await;
+    }
+
+    /// Give a user of the organization an approved KYC state.
+    async fn approve_kyc(&self, user: Uuid) {
         sqlx::query(
             "UPDATE public.users SET kyc_status='APPROVED',kyc_organization_id=$2 WHERE id=$1",
         )
-        .bind(self.other_buyer)
+        .bind(user)
         .bind(self.organization)
         .execute(&self.admin)
         .await
@@ -951,11 +956,11 @@ async fn send(
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
-async fn authentication_and_buyer_role_are_required() {
+async fn authentication_and_trader_role_are_required() {
     let f = Fixture::new(json!({}), false).await;
     for (user, expected) in [
         (None, StatusCode::UNAUTHORIZED),
-        (Some(f.supplier), StatusCode::FORBIDDEN),
+        (Some(f.administrator), StatusCode::FORBIDDEN),
     ] {
         let (status, _, body) = f
             .send(Method::POST, CONVERSATIONS, user, Some(json!({})))
@@ -966,7 +971,8 @@ async fn authentication_and_buyer_role_are_required() {
     let path = format!("{CONVERSATIONS}/{conversation}");
     for (user, expected) in [
         (None, StatusCode::UNAUTHORIZED),
-        (Some(f.supplier), StatusCode::FORBIDDEN),
+        (Some(f.administrator), StatusCode::FORBIDDEN),
+        (Some(f.supplier), StatusCode::NOT_FOUND),
     ] {
         for (method, suffix, body) in [
             (Method::GET, "", None),
@@ -1447,12 +1453,17 @@ async fn draft_read_and_discard_enforce_scope_and_audit_once() {
         (Method::GET, &path),
         (Method::POST, &discard),
     ] {
-        let (status, _, error) = f.send(method.clone(), url, Some(f.supplier), None).await;
+        let (status, _, error) = f
+            .send(method.clone(), url, Some(f.administrator), None)
+            .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(error["detail"]["code"], "BUYER_REQUIRED");
-        if url != CONVERSATIONS {
+        assert_eq!(error["detail"]["code"], "TRADER_REQUIRED");
+        if url == CONVERSATIONS {
+            continue;
+        }
+        for outsider in [f.other_buyer, f.supplier] {
             assert_eq!(
-                f.send(method, url, Some(f.other_buyer), None).await.0,
+                f.send(method.clone(), url, Some(outsider), None).await.0,
                 StatusCode::NOT_FOUND
             );
         }
@@ -2385,7 +2396,7 @@ async fn confirm_passes_order_refusal() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
-async fn confirm_is_owner_only_and_buyer_only() {
+async fn confirm_is_owner_only_and_trader_only() {
     let f = Fixture::new(json!({}), false).await;
     f.set_buyer_kyc(true).await;
     let conversation = f.conversation(f.buyer).await;
@@ -2398,11 +2409,71 @@ async fn confirm_is_owner_only_and_buyer_only() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["detail"]["code"], "DRAFT_NOT_FOUND");
     let (status, _, body) = f.confirm(draft, f.supplier).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["detail"]["code"], "DRAFT_NOT_FOUND");
+    let (status, _, body) = f.confirm(draft, f.administrator).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["detail"]["code"], "BUYER_REQUIRED");
+    assert_eq!(body["detail"]["code"], "TRADER_REQUIRED");
     f.control("user", Some(f.buyer), true).await;
     let (status, _, body) = f.confirm(draft, f.buyer).await;
     assert_eq!(status, StatusCode::LOCKED, "{body}");
+    assert_eq!(f.draft_status(draft).await, "draft");
+    assert_eq!(f.buyer_order_count().await, 0);
+    assert!(f.confirm_events().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_supplier_uses_the_assistant_and_an_administrator_is_refused() {
+    let f = Fixture::new(json!({}), false).await;
+    let conversation = f.conversation(f.supplier).await;
+    let (status, _, body) = f
+        .send(Method::GET, CONVERSATIONS, Some(f.supplier), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversations"][0]["id"], conversation.to_string());
+    let messages = format!("{CONVERSATIONS}/{conversation}/messages");
+    let text = json!({"text":"Help me review the market."});
+    let (status, _, body) = f
+        .send(Method::POST, &messages, Some(f.supplier), Some(text))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reply"], SAFE_REPLY);
+    assert_eq!(f.model.calls.load(Ordering::SeqCst), 1);
+    let (status, _, body) = f
+        .send(
+            Method::POST,
+            CONVERSATIONS,
+            Some(f.administrator),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"]["code"], "TRADER_REQUIRED");
+    assert_eq!(
+        body["detail"]["message"],
+        "Buyer or supplier access is required."
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
+async fn a_supplier_bid_draft_gets_the_order_command_role_refusal() {
+    let f = Fixture::new(json!({}), false).await;
+    f.approve_kyc(f.supplier).await;
+    let conversation = f.conversation(f.supplier).await;
+    let draft = f
+        .confirmable_draft(conversation, "BID", Some(DRAFT_PRICE))
+        .await;
+    let (status, _, body) = f.confirm(draft, f.supplier).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"]["code"], "ORDER_REFUSED");
+    let order_error = &body["detail"]["order_error"];
+    assert_eq!(order_error["code"], "VALIDATION_FAILED");
+    assert_eq!(
+        order_error["message"],
+        "The account role cannot place this order side"
+    );
     assert_eq!(f.draft_status(draft).await, "draft");
     assert_eq!(f.buyer_order_count().await, 0);
     assert!(f.confirm_events().await.is_empty());
@@ -2504,22 +2575,23 @@ async fn the_twenty_first_transcription_token_is_rate_limited() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_agent_routes.sh"]
-async fn transcription_token_is_buyer_only_and_follows_the_pause() {
+async fn transcription_token_is_for_traders_and_follows_the_pause() {
     let f = Fixture::new(json!({}), false).await;
     let (status, _, body) = f.send(Method::POST, TRANSCRIPTION_TOKENS, None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    // Suppliers get the assistant in task D5.1; until then voice is buyer-only.
-    for user in [f.supplier, f.administrator] {
-        let (status, _, body) = f.transcription_token(user).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["detail"]["code"], "BUYER_REQUIRED");
-    }
+    let (status, _, body) = f.transcription_token(f.administrator).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"]["code"], "TRADER_REQUIRED");
     f.control("user", Some(f.buyer), true).await;
     let (status, _, body) = f.transcription_token(f.buyer).await;
     assert_eq!(status, StatusCode::LOCKED, "{body}");
     assert!(f.voice.bodies().is_empty());
     assert!(f.voice_requests().await.is_empty());
     assert!(f.voice_events().await.is_empty());
+    // A supplier dictates as a buyer does.
+    let (status, _, body) = f.transcription_token(f.supplier).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(f.voice.bodies().len(), 1);
 }
 
 #[tokio::test]
@@ -2717,7 +2789,10 @@ async fn call_routes_refuse_another_buyers_conversation_and_session() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["detail"]["code"], "VOICE_SESSION_NOT_FOUND");
     let (status, _, body) = f.voice_session(own, f.supplier).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = f.voice_session(own, f.administrator).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"]["code"], "TRADER_REQUIRED");
     f.control("user", Some(f.buyer), true).await;
     let (status, _, body) = f.voice_session(own, f.buyer).await;
     assert_eq!(status, StatusCode::LOCKED, "{body}");

@@ -35,7 +35,7 @@ async fn agent_upgrade_and_fresh_catalogs_match() {
         .expect("apply agent storage to the prior schema");
     let after = fingerprint(&mut connection).await.expect("agent catalog");
     assert_ne!(before, after);
-    let fresh = migrated_database("agent_fresh").await;
+    let fresh = database_at("agent_fresh", 3).await;
     assert_eq!(
         after,
         fingerprint(&mut as_migrator(&fresh).await)
@@ -94,6 +94,107 @@ async fn agent_upgrade_and_fresh_catalogs_match() {
     drop(connection);
     drop_database(&upgraded).await;
     drop_database(&fresh).await;
+}
+
+/// Rows that a `sqlx_3` host holds before the ladder migration: a user, a
+/// conversation and one open draft.
+const SQLX_3_DRAFT_ROWS: &str = "INSERT INTO public.users (id, email, password_hash) VALUES \
+     ('00000000-0000-0000-0000-000000000011', 'ladder@example.invalid', 'unused'); \
+     INSERT INTO public.agent_conversations (id, user_id) VALUES \
+     ('00000000-0000-0000-0000-000000000012', '00000000-0000-0000-0000-000000000011'); \
+     INSERT INTO public.order_drafts (id, conversation_id, user_id, side, market_product, \
+     delivery_point, availability_window, quantity_mt, limit_price_usd, terms_digest, source_text) VALUES \
+     ('00000000-0000-0000-0000-000000000014', '00000000-0000-0000-0000-000000000012', \
+     '00000000-0000-0000-0000-000000000011', 'BID', 'fuel', 'port', 'SPOT', \
+     10.5, 905.25, 'digest', 'source');";
+
+const OLD_DRAFT_READ: &str = "SELECT side, quantity_mt::text, limit_price_usd::text, status, \
+     ladder_id IS NULL AND template_order_id IS NULL \
+     FROM public.order_drafts WHERE id = '00000000-0000-0000-0000-000000000014'";
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn ladder_migration_moves_sqlx_3_to_sqlx_4_and_keeps_old_drafts_readable() {
+    use verdaxis_read::cli::migrate::fingerprint;
+
+    let upgraded = database_at("ladder_upgrade", 3).await;
+    let mut connection = as_migrator(&upgraded).await;
+    sqlx::raw_sql(SQLX_3_DRAFT_ROWS)
+        .execute(&mut connection)
+        .await
+        .expect("insert sqlx_3 rows");
+    let outcome = run_transition(
+        &mut connection,
+        &MIGRATOR,
+        &TransitionPolicy::compiled(),
+        "sqlx_3",
+        "sqlx_4",
+        true,
+    )
+    .await;
+    assert_eq!(outcome, Ok(RunOutcome::Applied(vec![4])));
+    let report = status_with(&mut connect(&upgraded).await, &MIGRATOR)
+        .await
+        .expect("status");
+    assert_eq!(report.revision(), Some("sqlx_4".into()));
+    let old: (String, String, String, String, bool) = sqlx::query_as(OLD_DRAFT_READ)
+        .fetch_one(&mut connection)
+        .await
+        .expect("read the sqlx_3 draft");
+    let expected = ("BID", "10.5", "905.25", "draft", true);
+    assert_eq!(
+        (
+            old.0.as_str(),
+            old.1.as_str(),
+            old.2.as_str(),
+            old.3.as_str(),
+            old.4
+        ),
+        expected
+    );
+    assert_ladder_columns(&mut connection).await;
+    let fresh = migrated_database("ladder_fresh").await;
+    assert_eq!(
+        fingerprint(&mut connection)
+            .await
+            .expect("upgraded catalog"),
+        fingerprint(&mut as_migrator(&fresh).await)
+            .await
+            .expect("fresh catalog")
+    );
+    drop(connection);
+    drop_database(&upgraded).await;
+    drop_database(&fresh).await;
+}
+
+/// A ladder groups drafts by a free identifier; a template must be an order.
+async fn assert_ladder_columns(connection: &mut PgConnection) {
+    sqlx::raw_sql("UPDATE public.order_drafts SET ladder_id = gen_random_uuid()")
+        .execute(&mut *connection)
+        .await
+        .expect("a draft joins a ladder");
+    let error =
+        sqlx::raw_sql("UPDATE public.order_drafts SET template_order_id = gen_random_uuid()")
+            .execute(&mut *connection)
+            .await
+            .expect_err("an unknown template order must be refused");
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("23503")
+    );
+    let (definition, valid): (String, bool) = sqlx::query_as(
+        "SELECT pg_get_indexdef(i.indexrelid), i.indisvalid FROM pg_index i \
+         WHERE i.indexrelid = to_regclass('public.order_drafts_ladder_id_idx')",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .expect("ladder index");
+    assert_eq!(
+        definition,
+        "CREATE INDEX order_drafts_ladder_id_idx ON public.order_drafts USING btree (ladder_id) \
+         WHERE (ladder_id IS NOT NULL)"
+    );
+    assert!(valid);
 }
 
 #[tokio::test]
@@ -268,7 +369,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
     let report = status_with(&mut connect(&database).await, &MIGRATOR)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_3".into()));
+    assert_eq!(report.revision(), Some("sqlx_4".into()));
     assert!(report.pending.is_empty());
     assert!(report.foreign.is_empty());
     drop_database(&database).await;
@@ -280,7 +381,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         .await
         .expect("status");
     assert_eq!(report.revision(), None);
-    assert_eq!(report.pending, vec![1, 2, 3]);
+    assert_eq!(report.pending, vec![1, 2, 3, 4]);
     assert!(report.foreign.is_empty());
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
@@ -335,6 +436,16 @@ async fn probe_exists(database: &str) -> bool {
         .fetch_one(&mut connection)
         .await
         .expect("probe lookup")
+}
+
+/// A database at the embedded migration `version` and every one before it.
+async fn database_at(label: &str, version: i64) -> String {
+    let database = empty_database(label).await;
+    MIGRATOR
+        .run_to(version, &mut as_migrator(&database).await)
+        .await
+        .expect("apply the embedded migrations up to the version");
+    database
 }
 
 /// A database at the newest embedded migration.
@@ -591,11 +702,14 @@ async fn alembic_literals_are_refused_everywhere() {
 fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     let compiled = TransitionPolicy::compiled();
     // Historical transition rows remain available; this release adds the
-    // move from sqlx_2 and the sqlx_3 self-transition.
+    // move from sqlx_3 and the sqlx_4 self-transition.
     assert!(compiled.allows("sqlx_1", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_3"));
     assert!(compiled.allows("sqlx_3", "sqlx_3"));
+    assert!(compiled.allows("sqlx_3", "sqlx_4"));
+    assert!(compiled.allows("sqlx_4", "sqlx_4"));
+    assert!(!compiled.allows("sqlx_2", "sqlx_4"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));
