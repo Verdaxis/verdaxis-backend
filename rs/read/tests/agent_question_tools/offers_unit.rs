@@ -2,10 +2,19 @@
 //! Loaded from agent_tools.rs, so run_agent_tools_unit.sh selects these cases.
 use super::{now, policy, tool};
 use serde_json::{Value, json};
-use verdaxis_read::agent::tools::{AgentTool, REGION_ALIASES, catalog};
+use std::borrow::Cow;
+use verdaxis_read::agent::tools::{AgentTool, REGION_ALIASES, ToolError, catalog};
 
 fn product() -> String {
     policy().products[0].code.clone()
+}
+
+/// The text of a fixed refusal. These argument checks never build their message.
+fn fixed_message(error: ToolError) -> &'static str {
+    match error.message {
+        Cow::Borrowed(message) => message,
+        Cow::Owned(message) => panic!("expected a fixed refusal, got: {message}"),
+    }
 }
 
 /// The fixed refusal message of a find_offers call, or Ok.
@@ -16,7 +25,7 @@ fn check_offers(changes: Value) -> Result<(), &'static str> {
     }
     tool("find_offers", arguments)
         .validate(&policy(), now())
-        .map_err(|error| error.message)
+        .map_err(fixed_message)
 }
 
 /// The fixed refusal message of a compare_slices call, or Ok.
@@ -29,7 +38,7 @@ fn check_compare(point_a: &str, point_b: &str) -> Result<(), &'static str> {
     });
     tool("compare_slices", arguments)
         .validate(&policy(), now())
-        .map_err(|error| error.message)
+        .map_err(fixed_message)
 }
 
 #[test]
