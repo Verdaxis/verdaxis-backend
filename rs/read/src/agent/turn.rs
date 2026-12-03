@@ -1415,6 +1415,18 @@ mod tests {
          and best_real_ask_usd_per_mt as the executable levels, \
          and state a best bid or best ask that is not a real level as demo.",
     ];
+    /// The rules for earlier results, series of drafts and quantities, each as one
+    /// exact sentence.
+    const HISTORY_AND_QUANTITY_RULES: [&str; 4] = [
+        "If a result of an earlier turn is not in the supplied history, call its tool again; \
+         never say that the result was not read.",
+        "If the buyer asks for a number of drafts within the limit, save all of them in this turn \
+         before you reply; if you save fewer, give the reason.",
+        "Never use 1 or another placeholder for a quantity that the buyer did not give; ask with ask_user, \
+         and if a product word can mean two products, ask which.",
+        "For a quantity that is not valid, give no changed quantity as an option; \
+         ask the buyer to write the quantity.",
+    ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
         let catalog = tools::catalog();
@@ -1438,7 +1450,8 @@ mod tests {
             .iter()
             .chain(&ROUND_NINE_RULES)
             .chain(&ROUND_TEN_RULES)
-            .chain(&CITATION_AND_REAL_LEVEL_RULES);
+            .chain(&CITATION_AND_REAL_LEVEL_RULES)
+            .chain(&HISTORY_AND_QUANTITY_RULES);
         for sentence in rules {
             assert!(SYSTEM_PROMPT.contains(sentence), "missing: {sentence}");
         }
@@ -1799,6 +1812,42 @@ mod tests {
             history: Vec::new(),
         };
         assert!(check_reply_numbers(&counts, &results_without_counts, &[], None).is_err());
+    }
+    /// A count in parentheses directly after its counted noun, as in "Delivery
+    /// points (8)", is that count. Another noun, another value, a unit or other
+    /// text in the parentheses is not.
+    #[test]
+    fn count_in_parentheses_after_its_noun_is_that_count() {
+        let markets = json!({"delivery_point_count": 8, "product_count": 7});
+        let results = CitableResults {
+            current: vec![(1, markets)],
+            history: Vec::new(),
+        };
+        let accepted = [
+            "Delivery points (8): see the list.",
+            "Products (7) and delivery points (8).",
+        ];
+        for text in accepted {
+            let reply = reply_of(text, vec![cite_step(1)]);
+            assert!(
+                check_reply_numbers(&reply, &results, &[], None).is_ok(),
+                "{text}"
+            );
+        }
+        let refused = [
+            "Delivery points (9).",
+            "Spread (8).",
+            "Delivery points (8 mt).",
+            "Delivery points (about 8).",
+            "Products (8).",
+        ];
+        for text in refused {
+            let reply = reply_of(text, vec![cite_step(1)]);
+            assert!(
+                check_reply_numbers(&reply, &results, &[], None).is_err(),
+                "{text}"
+            );
+        }
     }
     /// A reply with two numbered lists, or with a nested list, starts its labels
     /// again at 1. These labels are not numbers either.

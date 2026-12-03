@@ -723,6 +723,15 @@ mod tests {
             // The new rule of the text assistant that applies to speech.
             "Only a level of a real order is executable; \
              say a best bid or best ask that is not a real level as demo.",
+            // The new rules of the text assistant for quantities, series of drafts and
+            // earlier results, as they apply to speech.
+            "Never use 1 or another placeholder for a quantity that the buyer did not say; ask for it, \
+             and if a product word can mean two products, ask which.",
+            "For a quantity that is not valid, offer no changed quantity; ask the buyer to say the quantity.",
+            "If the buyer asks for a number of drafts within the limit, save all of them in this turn \
+             before you answer; if you save fewer, say why.",
+            "If you do not have the result of an earlier lookup, call the tool again; \
+             never say that it was not read.",
             "\"Spore\" is Singapore.",
             "B30, B100, UCOME, bio methanol, e-methanol, bio ethanol, synthetic ethanol",
         ];

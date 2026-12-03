@@ -179,7 +179,7 @@
           "type": "string"
         },
         "quantity_mt": {
-          "description": "Exact decimal text, greater than zero and at most 100000 metric tonnes.",
+          "description": "Exact decimal text that the buyer gave: at least the product minimum lot, at most 100000 metric tonnes.",
           "type": "string"
         },
         "limit_price_usd": {

@@ -98,6 +98,12 @@ impl Fixture {
             .execute(&admin)
             .await
             .unwrap();
+        // The fixture drafts hold 10 mt; the minimum lot case sets its own minimum.
+        sqlx::query("UPDATE public.products SET min_lot_size=1 WHERE id=$1")
+            .bind(product.id)
+            .execute(&admin)
+            .await
+            .unwrap();
         let product_code = product.code.clone();
         let point_name = point.name.clone();
         let conversation = Uuid::new_v4();
@@ -883,4 +889,44 @@ async fn market_slice_gives_the_spread_and_the_differences_to_a_reference_price(
             "Use exact decimal text greater than zero and at most 100000 for reference_price_usd."
         );
     }
+}
+
+/// create_draft reads the minimum lot of the product where the order command reads
+/// it, and refuses a smaller quantity with a message that states the minimum.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn create_draft_refuses_a_quantity_below_the_minimum_lot() {
+    let f = Fixture::new().await;
+    let product = f
+        .state
+        .policy
+        .products
+        .iter()
+        .find(|product| product.code == f.product)
+        .unwrap();
+    sqlx::query("UPDATE public.products SET min_lot_size=200.00 WHERE id=$1")
+        .bind(product.id)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let refused = execute(&f.context(), f.draft(1)).await;
+    assert!(!refused.ok, "{:?}", refused.content);
+    assert_eq!(refused.content["error_code"], "INVALID_ARGUMENTS");
+    assert_eq!(
+        refused.content["message"],
+        "quantity_mt is below the minimum lot of this product: the minimum lot is 200 metric tonnes. \
+         Ask the buyer for a quantity of at least 200 metric tonnes."
+    );
+    assert_eq!(f.count("drafts").await, 0);
+    let at_minimum = call(
+        "create_draft",
+        json!({
+            "side": "BID", "market_product": f.product, "delivery_point": f.point,
+            "availability_window": "SPOT", "quantity_mt": "200", "limit_price_usd": "100.00",
+            "source_message_seq": 1
+        }),
+    );
+    let saved = execute(&f.context(), at_minimum).await;
+    assert!(saved.ok, "{:?}", saved.content);
+    assert_eq!(f.count("drafts").await, 1);
 }
