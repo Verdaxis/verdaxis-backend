@@ -32,8 +32,9 @@ Local mock HTTP tests do not contact the provider.
 
 ## Agent routes and configuration
 
-`agent/routes.rs` owns signed-in buyer routes and administrator evidence and
-controls. Other trading roles cannot use the assistant. Conversation reads and
+`agent/routes.rs` owns signed-in buyer and supplier routes and administrator
+evidence and controls. Every other role gets 403 `TRADER_REQUIRED`, and the
+`use_agent` ability reports the same code. Conversation reads and
 turns enforce user ownership; missing and foreign identifiers both return 404.
 History exposes user text and safe assistant outcome fields, not tool observations
 or contract feedback. The model cannot place orders. Only the buyer's confirm
@@ -70,17 +71,17 @@ Administrator routes use the existing administrator authorization and the shared
 
 | Method | Route | Access |
 | --- | --- | --- |
-| GET | `/api/agent/conversations` | BUYER; lists own conversations, newest update first |
-| GET | `/api/agent/drafts/{id}` | BUYER; own draft, including effective expiry |
-| POST | `/api/agent/drafts/{id}/discard` | BUYER; rejects an open draft and appends one audit event atomically |
-| POST | `/api/agent/drafts/{id}/confirm` | BUYER; places one order for an open bid draft and appends one audit event |
-| POST | `/api/agent/conversations` | BUYER; creates an open conversation |
-| GET | `/api/agent/conversations/{id}` | BUYER; own history and drafts |
-| POST | `/api/agent/conversations/{id}/messages` | BUYER; own conversation turn |
-| POST | `/api/agent/voice/transcription-tokens` | BUYER; one short-life dictation token; mounted only while voice is on |
-| POST | `/api/agent/conversations/{id}/voice-sessions` | BUYER; own open conversation; one call session and call token; voice on |
-| POST | `/api/agent/conversations/{id}/voice-tool-calls` | BUYER; one tool call of the voice model through the shared tool layer; voice on |
-| POST | `/api/agent/conversations/{id}/voice-turns` | BUYER; the heard and said transcripts of one call turn; replayed by `client_turn_id`; voice on |
+| GET | `/api/agent/conversations` | BUYER or SUPPLIER; lists own conversations, newest update first |
+| GET | `/api/agent/drafts/{id}` | BUYER or SUPPLIER; own draft, including effective expiry |
+| POST | `/api/agent/drafts/{id}/discard` | BUYER or SUPPLIER; rejects an open draft and appends one audit event atomically |
+| POST | `/api/agent/drafts/{id}/confirm` | BUYER or SUPPLIER; places one order for an open bid draft and appends one audit event |
+| POST | `/api/agent/conversations` | BUYER or SUPPLIER; creates an open conversation |
+| GET | `/api/agent/conversations/{id}` | BUYER or SUPPLIER; own history and drafts |
+| POST | `/api/agent/conversations/{id}/messages` | BUYER or SUPPLIER; own conversation turn |
+| POST | `/api/agent/voice/transcription-tokens` | BUYER or SUPPLIER; one short-life dictation token; mounted only while voice is on |
+| POST | `/api/agent/conversations/{id}/voice-sessions` | BUYER or SUPPLIER; own open conversation; one call session and call token; voice on |
+| POST | `/api/agent/conversations/{id}/voice-tool-calls` | BUYER or SUPPLIER; one tool call of the voice model through the shared tool layer; voice on |
+| POST | `/api/agent/conversations/{id}/voice-turns` | BUYER or SUPPLIER; the heard and said transcripts of one call turn; replayed by `client_turn_id`; voice on |
 | GET | `/api/auth/admin/agent/audit` | ADMIN; filtered stored evidence |
 | GET | `/api/auth/admin/agent/audit/verify` | ADMIN; audit-chain report |
 | GET, PUT | `/api/auth/admin/agent/controls` | ADMIN; list or upsert pause controls |
@@ -275,8 +276,10 @@ drafts are USER_DATA. The catalog schemas are generated from argument types.
 
 `rs/read/migrations/1_baseline.sql` is the native migration baseline.
 Migration `2` removes the retired history table. Migration `3` adds agent
-conversations, messages, order drafts, audit events and scoped controls. Runtime
-admission accepts only `sqlx_3` and binds the environment, full source SHA and
+conversations, messages, order drafts, audit events and scoped controls.
+Migration `4` adds the nullable draft columns `ladder_id` (a ladder group, with a
+partial index) and `template_order_id` (a reference to the supply template, an
+existing ask order). Runtime admission accepts only `sqlx_4` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.

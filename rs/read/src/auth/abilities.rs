@@ -88,6 +88,7 @@ fn message(code: &str) -> &'static str {
         "AGENT_PAUSED" => "The assistant is paused.",
         "AGENT_VOICE_DISABLED" => "Voice input is not enabled.",
         "BUYER_REQUIRED" | "BUYER_ROLE_REQUIRED" => "Only buyer accounts can do this.",
+        "TRADER_REQUIRED" => "Only buyer and supplier accounts can do this.",
         "SUPPLIER_ROLE_REQUIRED" => "Only supplier accounts can do this.",
         "ADMIN_ROLE_REQUIRED" => "Only administrator accounts can do this.",
         "ORGANIZATION_PROVENANCE_UNVERIFIED" => {
@@ -105,13 +106,18 @@ fn message(code: &str) -> &'static str {
     }
 }
 
+/// The roles that may use the assistant: the trading roles, not administrators.
+pub fn is_agent_role(role: Option<&str>) -> bool {
+    matches!(role, Some("BUYER" | "SUPPLIER"))
+}
+
 /// `use_agent`: the first assistant denial, in route order.
 fn agent_denial(f: &Facts, agent: AgentHints) -> Option<&'static str> {
     if !agent.mounted {
         return Some("AGENT_DISABLED");
     }
-    if f.role.as_deref() != Some("BUYER") {
-        return Some("BUYER_REQUIRED");
+    if !is_agent_role(f.role.as_deref()) {
+        return Some("TRADER_REQUIRED");
     }
     agent.paused.then_some("AGENT_PAUSED")
 }
@@ -258,7 +264,7 @@ async fn read(State(state): State<AppState>, request: Request) -> Response {
                 facts.listings = capabilities.contains(&crate::market_support::Capability::Listings);
                 facts.authorizations = capabilities.contains(&crate::market_support::Capability::Authorizations);
             }
-            let agent_paused = agent_mounted && facts.role.as_deref() == Some("BUYER")
+            let agent_paused = agent_mounted && is_agent_role(facts.role.as_deref())
                 && crate::agent::turn::paused_reason(transaction.connection(), user, organization)
                     .await.map_err(|_| ApiError::database())?.is_some();
             let agent = AgentHints {

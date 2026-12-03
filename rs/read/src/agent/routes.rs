@@ -32,7 +32,8 @@ use crate::{
     ApiError, ApiErrorKind, AppState,
     auth::{
         AuthenticatedError, AuthenticatedRequest, AuthenticatedTransaction, CurrentActor,
-        VerifiedAccess, request::RequestError, run_authenticated, verify_authorization,
+        VerifiedAccess, abilities::is_agent_role, request::RequestError, run_authenticated,
+        verify_authorization,
     },
     business::membership::require_admin,
 };
@@ -215,7 +216,7 @@ async fn authenticated<T: Send + 'static>(
 }
 
 /// Run `work` in one READ WRITE transaction for the account of `access`,
-/// after the role check (administrator or buyer) and the release switch.
+/// after the role check (administrator, or buyer or supplier) and the release switch.
 pub(super) async fn authenticated_as<T: Send + 'static>(
     state: &RouteState,
     access: VerifiedAccess,
@@ -238,11 +239,11 @@ pub(super) async fn authenticated_as<T: Send + 'static>(
                 if admin {
                     require_admin(tx.actor())?;
                 } else {
-                    if tx.actor().role.as_deref() != Some("BUYER") {
+                    if !is_agent_role(tx.actor().role.as_deref()) {
                         return Err(refusal(
                             StatusCode::FORBIDDEN,
-                            "BUYER_REQUIRED",
-                            "Buyer access is required.",
+                            "TRADER_REQUIRED",
+                            "Buyer or supplier access is required.",
                         ));
                     }
                     if !enabled {
