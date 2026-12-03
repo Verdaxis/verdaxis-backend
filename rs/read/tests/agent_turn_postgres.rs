@@ -1289,7 +1289,7 @@ async fn repeated_successful_drafts_stop_without_another_execution() {
     let f = Fixture::new().await;
     let mut repeated = f.draft_arguments();
     repeated["expires_at"] = Value::Null;
-    // Persona round eleven (N13): "10" and "100" have the values of "10.00" and "100.00".
+    // "10" and "100" have the values of "10.00" and "100.00".
     repeated["quantity_mt"] = json!("10");
     repeated["limit_price_usd"] = json!("100");
     let model = f.model(vec![

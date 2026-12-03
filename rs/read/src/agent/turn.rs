@@ -418,7 +418,7 @@ fn check_decision(
 ) -> Result<Decision, ContractError> {
     match &decision {
         Decision::Tool(tool) => {
-            if let Some(step) = repeated_step(tool, completed_calls) {
+            if let Some(step) = repeated_step(tool, completed_calls, uncited.now) {
                 let tool = tool.name();
                 return Err(ContractError::RepeatedCall { step, tool });
             }
@@ -430,14 +430,18 @@ fn check_decision(
     Ok(decision)
 }
 /// The step of a successful call of this turn that reads or writes the same data.
-/// The arguments are compared after their defaults are applied and by the value
-/// of each decimal: find_offers with limit 10 repeats find_offers without a limit,
-/// and a draft at "938" repeats a draft at "938.00".
-fn repeated_step(tool: &AgentTool, completed_calls: &[(usize, AgentTool)]) -> Option<usize> {
-    let tool = tool.comparable();
+/// The arguments are compared after their defaults are applied, by the value of
+/// each decimal and, for a draft, as its canonical terms: find_offers with limit 10
+/// repeats find_offers without a limit, and a draft at "938" repeats a draft at "938.00".
+fn repeated_step(
+    tool: &AgentTool,
+    completed_calls: &[(usize, AgentTool)],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<usize> {
+    let tool = tool.comparable(now);
     completed_calls
         .iter()
-        .find(|(_, completed)| completed.comparable() == tool)
+        .find(|(_, completed)| completed.comparable(now) == tool)
         .map(|(step, _)| *step)
 }
 /// The successful tool rows of the history, by sequence number, with their content.
@@ -501,8 +505,15 @@ struct TurnProgress {
     drafts: Vec<DraftSummary>,
     active_model: Option<audit::IntentHandle>,
     pending_receipt: Option<Value>,
-    active_tool: Option<usize>,
+    active_tool: Option<ActiveTool>,
     model_step: usize,
+}
+/// The tool call that runs now: its step, its tool name, and whether its execution
+/// has returned a result.
+struct ActiveTool {
+    step: usize,
+    name: &'static str,
+    returned: bool,
 }
 impl TurnProgress {
     fn outcome(
@@ -524,22 +535,44 @@ impl TurnProgress {
     /// The outcome of a turn that stopped. Its reply states each draft that this
     /// turn saved before the stop, from the stored results, never from model text.
     fn stop(&self, reason: StopReason) -> TurnOutcome {
-        let reply = stop_reply(&self.drafts);
+        let reply = stop_reply(&self.drafts, self.draft_may_be_saved());
         self.outcome(reply, Vec::new(), None, Some(reason))
     }
+    /// A create_draft call ran at the stop and had not returned: its draft can be
+    /// saved and still not be in `drafts`.
+    fn draft_may_be_saved(&self) -> bool {
+        self.active_tool
+            .as_ref()
+            .is_some_and(|tool| tool.name == "create_draft" && !tool.returned)
+    }
 }
-const SAVED_BEFORE_STOP: &str = "I stopped before the request was complete. \
-    These drafts of this turn were saved before the stop:";
+const STOPPED: &str = "I stopped before the request was complete.";
+const SAVED_BEFORE_STOP: &str = "These drafts of this turn were saved before the stop:";
+const DRAFT_MAY_BE_SAVED: &str = "The draft that I was saving at the stop may also be saved; \
+    check your saved drafts before you ask again.";
 const REST_NOT_DONE: &str = "A draft is not an order. The rest of the request was not done.";
-fn stop_reply(drafts: &[DraftSummary]) -> String {
-    if drafts.is_empty() {
+/// The reply of a stopped turn: each saved draft, and a warning when a draft was
+/// being saved at the stop.
+fn stop_reply(drafts: &[DraftSummary], draft_may_be_saved: bool) -> String {
+    if drafts.is_empty() && !draft_may_be_saved {
         return SAFE_STOP_REPLY.to_owned();
     }
-    let lines: Vec<String> = drafts
-        .iter()
-        .map(|draft| saved_draft_line(&draft.content["terms"]))
-        .collect();
-    format!("{SAVED_BEFORE_STOP}\n{}\n{REST_NOT_DONE}", lines.join("\n"))
+    let mut lines = Vec::new();
+    if drafts.is_empty() {
+        lines.push(STOPPED.to_owned());
+    } else {
+        lines.push(format!("{STOPPED} {SAVED_BEFORE_STOP}"));
+        lines.extend(
+            drafts
+                .iter()
+                .map(|draft| saved_draft_line(&draft.content["terms"])),
+        );
+    }
+    if draft_may_be_saved {
+        lines.push(DRAFT_MAY_BE_SAVED.to_owned());
+    }
+    lines.push(REST_NOT_DONE.to_owned());
+    lines.join("\n")
 }
 /// One saved draft from the terms of its create_draft result, such as
 /// "- BID B30 Singapore SPOT, 500 mt, limit 750 USD/mt".
@@ -740,7 +773,7 @@ async fn run_locked(
                 };
                 let _ = timeout(CLEANUP_TIMEOUT, audit::record_receipt(handle, receipt)).await;
             }
-            if let Some(step) = progress.active_tool {
+            if let Some(&ActiveTool { step, .. }) = progress.active_tool.as_ref() {
                 let _ = timeout(CLEANUP_TIMEOUT, persist(conn, context, "tool", json!({"tool_result":{"step":step,"ok":false,"provenance":null,"content":{"error_code":"TIMEOUT","message":"The operation did not finish in time; check saved drafts before retrying."}}}))).await;
             }
             progress.stop(StopReason::Timeout)
@@ -900,8 +933,15 @@ async fn run_loop(
                     _ => None,
                 };
                 tool_calls += 1;
-                progress.active_tool = Some(tool_calls);
+                progress.active_tool = Some(ActiveTool {
+                    step: tool_calls,
+                    name,
+                    returned: false,
+                });
                 let result = tools::execute(context, tool.clone()).await;
+                if let Some(active) = progress.active_tool.as_mut() {
+                    active.returned = true;
+                }
                 // Keep successful drafts before any subsequent cancellable I/O.
                 if result.ok && name == "create_draft" {
                     let id = result
@@ -1367,8 +1407,8 @@ mod tests {
          and never offer a changed value of the buyer's input, such as 50 for -50.",
         "Give an example window as a format only, such as YYYY-Qn, not as a window with a year.",
     ];
-    /// The new and changed rules of persona round eleven, each as one exact sentence.
-    const ROUND_ELEVEN_RULES: [&str; 2] = [
+    /// The new and changed rules of the prompt, each as one exact sentence.
+    const CITATION_AND_REAL_LEVEL_RULES: [&str; 2] = [
         "A reply that states a number requires at least one valid citation; \
          the digits of a name, such as B100 or Q1, are not a number.",
         "Only a level of a real order is executable: give best_real_bid_usd_per_mt \
@@ -1398,7 +1438,7 @@ mod tests {
             .iter()
             .chain(&ROUND_NINE_RULES)
             .chain(&ROUND_TEN_RULES)
-            .chain(&ROUND_ELEVEN_RULES);
+            .chain(&CITATION_AND_REAL_LEVEL_RULES);
         for sentence in rules {
             assert!(SYSTEM_PROMPT.contains(sentence), "missing: {sentence}");
         }
@@ -1516,12 +1556,16 @@ mod tests {
         for ((first_tool, first), (second_tool, second)) in pairs {
             let completed = [(1, tool_call(first_tool, first))];
             let next = tool_call(second_tool, second);
-            assert_eq!(repeated_step(&next, &completed), None, "{next:?}");
+            assert_eq!(
+                repeated_step(&next, &completed, turn_time()),
+                None,
+                "{next:?}"
+            );
         }
         let completed = [(1, tool_call("find_offers", uncertified))];
         let defaults = json!({"market_product": "B100", "availability_window": "SPOT"});
         let next = tool_call("find_offers", defaults);
-        assert_eq!(repeated_step(&next, &completed), Some(1));
+        assert_eq!(repeated_step(&next, &completed, turn_time()), Some(1));
     }
     #[test]
     fn numbers_in_a_timestamp_include_its_hour() {
@@ -1834,15 +1878,49 @@ mod tests {
             );
         }
     }
-    /// Persona round eleven (N10 a): each reply states a count field of the cited
-    /// result, not as a measure or a difference. The number check refused each one.
+    /// Differences that a reply states with no unit next to the number and no
+    /// comparison word near it. A count field of the same value does not hold them:
+    /// it holds only a number that the reply states as that count.
     #[test]
-    fn round_eleven_count_replies_are_accepted() {
+    fn count_field_is_not_evidence_of_a_difference_in_any_word_order() {
+        for count in [1, 2] {
+            let cap = 748 + count;
+            let buyer = format!("My cap is {cap} USD/mt for B30 in ARA in February.");
+            let differences = [
+                format!("The cheapest offer is 748 USD/mt, under your cap of {cap} by {count}."),
+                format!("The cheapest offer is cheaper than your cap by {count}."),
+                format!("748 is under your cap by {count}."),
+                format!("It beats your cap by {count}."),
+                format!("That leaves a gap of {count}."),
+                format!("You save {count} per tonne."),
+                format!("{count} short of your cap."),
+                format!("{count} USD/mt under your cap of {cap}"),
+                format!("{count} dollar cheaper"),
+                format!("cheaper by {count}"),
+                format!("{count} lower"),
+                format!("比你的上限省 {count}"),
+                format!("748 比 {cap} 小 {count}"),
+                format!("比上限 低 了 {count}"),
+                format!("便宜 {count} 美元"),
+                format!("低 {count}"),
+                format!("The offer arrives in {count} days."),
+                format!("最便宜的报价在 {count} 个月后交货。"),
+            ];
+            for text in differences {
+                let unsupported = unsupported_for(february_offers(count), &buyer, &text);
+                assert_eq!(unsupported, [count.to_string()], "{text}");
+            }
+        }
+        let markets = json!({"product_count": 8, "delivery_point_count": 3});
+        assert_eq!(unsupported_for(markets, "", "Delivery in 8 weeks."), ["8"]);
+    }
+    /// Each reply states a count field of the cited result as that count, with the
+    /// word "count" before the number or a counted noun after it.
+    #[test]
+    fn count_replies_are_accepted() {
         let offer_replies = [
-            // Haiku sceptic, turn 6, and Sonnet sceptic, turn 2.
             "Provenance is LIVE, and offer_count is 1 with truncated false.",
             "The search returned an offer count of 1 with no truncation.",
-            // Sonnet trader, turns 1 and 4.
             "Searched delivery points: Rotterdam; offer_count is 1 and the list is not truncated.",
             "That was the only matching offer: Rotterdam (ARA alias), offer count 1, not truncated.",
             "The cheapest certified B30 offer for 2027-02 is at Rotterdam: 1 offer, 500 mt at 748 USD/mt.",
@@ -1853,7 +1931,7 @@ mod tests {
                 "{text}"
             );
         }
-        // Haiku trader, turn 8: the count word is before the number.
+        // The count word is before the number.
         let slice = json!({
             "best_bid_usd_per_mt": "880.00", "bid_order_count": 1, "bid_quantity_mt": "300",
             "ask_order_count": 1, "ask_quantity_mt": "400"
@@ -1861,15 +1939,17 @@ mod tests {
         let order_counts =
             "Best bid 880.00 USD/mt, bid order count 1 with 300 mt, ask order count 1 with 400 mt.";
         assert!(unsupported_for(slice, "", order_counts).is_empty());
-        // Sonnet newcomer, turn 1: "fuels" is not a word of the field name.
+        // "fuels" is another name of the products that product_count counts.
         let markets = json!({"product_count": 8, "delivery_point_count": 8});
         let fuels = "This venue lists 8 fuels and 8 delivery points.";
         assert!(unsupported_for(markets, "", fuels).is_empty());
+        // A filter word after the counted noun does not make the count a difference.
+        let below = "There is 1 offer below your cap, at 748 USD/mt.";
+        assert!(unsupported_for(february_offers(1), "", below).is_empty());
     }
-    /// Persona round eleven (N10 a), Haiku chaos, turns 10 and 12: order counts with
-    /// a Chinese count word.
+    /// Order counts with a Chinese measure word directly after the number.
     #[test]
-    fn round_eleven_chinese_count_replies_are_accepted() {
+    fn chinese_count_replies_are_accepted() {
         let slice = json!({
             "best_bid_usd_per_mt": "742.00", "best_ask_usd_per_mt": "761.00",
             "bid_order_count": 1, "ask_order_count": 2,
@@ -1881,6 +1961,8 @@ mod tests {
             "- 最佳买价：742.00 USD/mt，共 1 档挂单，买方向数量 1000 mt\n- 最佳卖价：761.00 USD/mt，共 2 档挂单",
             "最优买价 742.00 USD/mt（1 笔挂单，1000 mt），最优卖价 761.00 USD/mt（2 笔挂单，1400 mt）",
             "最优买价：742.00 USD/mt，对应 1 档买单，合计 1000 mt",
+            "最低卖价对应 2 笔挂单",
+            "以下 2 笔挂单：761.00 USD/mt。",
         ];
         for text in replies {
             assert!(
@@ -1889,7 +1971,7 @@ mod tests {
             );
         }
     }
-    /// The current time of the first observation of the turns of persona round eleven.
+    /// The current time of the first observation of a turn.
     fn turn_time() -> chrono::DateTime<chrono::Utc> {
         "2026-12-02T14:30:00Z".parse().expect("turn time")
     }
@@ -1903,7 +1985,7 @@ mod tests {
             Err(_) => panic!("only the number check can refuse: {text}"),
         }
     }
-    /// Persona round eleven (N10 b): the date and the time of current_time_utc, and
+    /// The date and the time of current_time_utc, and
     /// the month after the current month, are evidence. Other years and months are not.
     #[test]
     fn the_current_date_and_the_next_month_are_evidence() {
@@ -1929,7 +2011,7 @@ mod tests {
             assert_eq!(unsupported_at_turn_time(text), expected, "{text}");
         }
     }
-    /// Persona round eleven (N13), Sonnet newcomer, turn 7: "938.00" and "938" are
+    /// "938.00" and "938" are
     /// the same price, so the second draft repeats the first.
     #[test]
     fn decimal_arguments_compare_by_value() {
@@ -1942,8 +2024,14 @@ mod tests {
             tool_call("create_draft", arguments)
         };
         let completed = [(1, draft("200", "938.00"))];
-        assert_eq!(repeated_step(&draft("200.0", "938"), &completed), Some(1));
-        assert_eq!(repeated_step(&draft("200", "944"), &completed), None);
+        assert_eq!(
+            repeated_step(&draft("200.0", "938"), &completed, turn_time()),
+            Some(1)
+        );
+        assert_eq!(
+            repeated_step(&draft("200", "944"), &completed, turn_time()),
+            None
+        );
         let slice = |reference: &str| {
             let arguments = json!({
                 "market_product": "B30", "delivery_point": "Rotterdam",
@@ -1952,9 +2040,50 @@ mod tests {
             tool_call("get_market_slice", arguments)
         };
         let completed = [(1, slice("1098.50"))];
-        assert_eq!(repeated_step(&slice("1098.5"), &completed), Some(1));
+        assert_eq!(
+            repeated_step(&slice("1098.5"), &completed, turn_time()),
+            Some(1)
+        );
     }
-    /// Persona round eleven (N13), Haiku chaos, turn 3: the refusal of an equal draft
+    /// Two drafts with the same canonical terms are equal: the window "spot" is
+    /// "SPOT", and an expiry with an offset is the same time in UTC.
+    #[test]
+    fn draft_arguments_compare_as_canonical_terms() {
+        let draft = |window: &str, expires_at: &str| {
+            let arguments = json!({
+                "side": "BID", "market_product": "B30", "delivery_point": "Rotterdam",
+                "availability_window": window, "quantity_mt": "200", "limit_price_usd": "938",
+                "expires_at": expires_at, "source_message_seq": 3
+            });
+            tool_call("create_draft", arguments)
+        };
+        let completed = [(1, draft("SPOT", "2026-12-10T00:00:00Z"))];
+        let equal = [
+            draft("spot", "2026-12-10T00:00:00Z"),
+            draft(" SPOT ", "2026-12-10T00:00:00Z"),
+            draft("SPOT", "2026-12-10T08:00:00+08:00"),
+            draft("SPOT", "2026-12-10T00:00:00.000Z"),
+        ];
+        for next in equal {
+            assert_eq!(
+                repeated_step(&next, &completed, turn_time()),
+                Some(1),
+                "{next:?}"
+            );
+        }
+        let other = [
+            draft("2027-01", "2026-12-10T00:00:00Z"),
+            draft("SPOT", "2026-12-10T01:00:00Z"),
+        ];
+        for next in other {
+            assert_eq!(
+                repeated_step(&next, &completed, turn_time()),
+                None,
+                "{next:?}"
+            );
+        }
+    }
+    /// The refusal of an equal draft
     /// tells the model that it is refused and that the buyer must be told.
     #[test]
     fn repeated_draft_feedback_says_that_an_equal_draft_is_refused() {
@@ -1975,7 +2104,7 @@ mod tests {
         };
         assert!(read.feedback(&[1], &[]).get("repeated_draft").is_none());
     }
-    /// Persona round eleven (N13), Haiku chaos, turn 3: the turn stopped after one
+    /// The turn stopped after one
     /// saved draft. The stop reply states it from the stored result.
     #[test]
     fn stop_reply_states_the_drafts_saved_before_the_stop() {
@@ -2011,7 +2140,77 @@ mod tests {
         let nothing_saved = TurnProgress::default().stop(StopReason::Timeout);
         assert_eq!(nothing_saved.reply, SAFE_STOP_REPLY);
     }
-    /// Persona round eleven (N14), Sonnet email, turn 6: the digits of the name B100
+    /// A create_draft call that had not returned at a timeout can have saved its
+    /// draft. The stop reply says so and does not claim that only the listed
+    /// drafts were saved.
+    #[test]
+    fn stop_reply_warns_of_a_draft_that_was_being_saved() {
+        let terms = json!({
+            "side": "BID", "market_product": "B30", "delivery_point": "Singapore",
+            "availability_window": "SPOT", "quantity_mt": "500", "limit_price_usd": "750",
+            "expires_at": null, "source_message_seq": 7
+        });
+        let saving = |name: &'static str, returned: bool| ActiveTool {
+            step: 2,
+            name,
+            returned,
+        };
+        let progress = TurnProgress {
+            drafts: vec![DraftSummary {
+                id: Uuid::nil(),
+                content: json!({"id": Uuid::nil(), "status": "draft", "terms": terms}),
+            }],
+            active_tool: Some(saving("create_draft", false)),
+            ..TurnProgress::default()
+        };
+        let expected = concat!(
+            "I stopped before the request was complete. ",
+            "These drafts of this turn were saved before the stop:\n",
+            "- BID B30 Singapore SPOT, 500 mt, limit 750 USD/mt\n",
+            "The draft that I was saving at the stop may also be saved; ",
+            "check your saved drafts before you ask again.\n",
+            "A draft is not an order. The rest of the request was not done."
+        );
+        assert_eq!(progress.stop(StopReason::Timeout).reply, expected);
+        let first_draft = TurnProgress {
+            active_tool: Some(saving("create_draft", false)),
+            ..TurnProgress::default()
+        };
+        let expected_first = concat!(
+            "I stopped before the request was complete.\n",
+            "The draft that I was saving at the stop may also be saved; ",
+            "check your saved drafts before you ask again.\n",
+            "A draft is not an order. The rest of the request was not done."
+        );
+        assert_eq!(first_draft.stop(StopReason::Timeout).reply, expected_first);
+        for active in [
+            saving("create_draft", true),
+            saving("get_market_slice", false),
+        ] {
+            let progress = TurnProgress {
+                active_tool: Some(active),
+                ..TurnProgress::default()
+            };
+            assert_eq!(progress.stop(StopReason::Timeout).reply, SAFE_STOP_REPLY);
+        }
+    }
+    /// Digits directly after a currency code are an amount, not part of a name: the
+    /// reply needs a citation, and the number check reads them.
+    #[test]
+    fn digits_after_a_currency_code_are_numbers() {
+        let text =
+            r#"{"reply":"The cheapest offer is USD747, USD1 under your cap.","citations":[]}"#;
+        let fault = parse_decision(text, &[], &[]).err();
+        assert_eq!(fault, Some(DecisionFault::NumberWithoutCitation));
+        let buyer = "My cap is 749 USD/mt.";
+        let reply = "The cheapest offer is USD748, USD1 under your cap.";
+        assert_eq!(unsupported_for(february_offers(1), buyer, reply), ["1"]);
+        assert_eq!(
+            numbers::numbers_in("usd5 RMB6 cny7 B100 BUSD8"),
+            ["5", "6", "7"]
+        );
+    }
+    /// The digits of the name B100
     /// and the labels of a numbered list are not numbers, so no citation is needed.
     #[test]
     fn digits_of_a_name_need_no_citation() {
@@ -2030,8 +2229,7 @@ mod tests {
             assert_eq!(fault, Some(DecisionFault::NumberWithoutCitation), "{text}");
         }
     }
-    /// Persona round eleven (N14), Sonnet email, turn 6, and Haiku newcomer, turn 7:
-    /// a reply with no citations key. The feedback names the rule that failed.
+    /// A reply with no citations key. The feedback names the rule that failed.
     #[test]
     fn a_reply_without_the_citations_key_gets_the_named_rule() {
         let replies = [

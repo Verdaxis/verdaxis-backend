@@ -11,7 +11,8 @@ use std::{
 
 /// Each number of a text as written, such as "1,102.50" or "4". Digits that
 /// follow an ASCII letter, a digit or an underscore are part of a name, such as
-/// B100, Q1 or a hexadecimal identifier, and are not numbers. The hour after the
+/// B100, Q1 or a hexadecimal identifier, and are not numbers. Digits directly
+/// after a currency code, as in "USD747", are a number. The hour after the
 /// 'T' of a timestamp is a number. A sign is not part
 /// of a number: a reply can say "19 below" for a difference of -19.
 #[cfg(test)]
@@ -63,7 +64,26 @@ fn number_spans(bytes: &[u8]) -> Vec<Range<usize>> {
 }
 
 fn follows_a_name(bytes: &[u8], index: usize) -> bool {
-    index > 0 && is_name_byte(bytes[index - 1]) && !follows_a_date_time_separator(bytes, index)
+    index > 0
+        && is_name_byte(bytes[index - 1])
+        && !follows_a_date_time_separator(bytes, index)
+        && !follows_a_currency_code(bytes, index)
+}
+
+/// Currency codes that a reply can write with no space before an amount.
+const CURRENCY_CODES: [&str; 4] = ["usd", "us", "rmb", "cny"];
+
+/// The letters directly before `index` are a currency code, as in "USD747": the
+/// digits after it are an amount, not part of a name.
+fn follows_a_currency_code(bytes: &[u8], index: usize) -> bool {
+    let letters_start = bytes[..index]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_alphabetic())
+        .map_or(0, |position| position + 1);
+    let letters = &bytes[letters_start..index];
+    CURRENCY_CODES
+        .iter()
+        .any(|code| letters.eq_ignore_ascii_case(code.as_bytes()))
 }
 
 /// The 'T' that separates the date from the time of an RFC 3339 timestamp, as
@@ -240,14 +260,30 @@ fn is_year(number: &str) -> bool {
     number.len() == YEAR_DIGITS && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// A field whose name ends in "_count", such as offer_count, holds a count.
-fn is_count_key(key: &str) -> bool {
-    key.ends_with("_count")
+/// The words of a count field's name that name what it counts: "bid_order_count"
+/// counts bid orders. A field that does not end in "_count" is not a count.
+fn counted_words(key: &str) -> Option<Vec<String>> {
+    let name = key.strip_suffix("_count")?;
+    let mut words: Vec<String> = name
+        .split('_')
+        .filter(|word| !word.is_empty() && *word != "total")
+        .map(str::to_owned)
+        .collect();
+    for (word, other_name) in COUNTED_WORD_OTHER_NAMES {
+        if words.iter().any(|counted| counted == word) {
+            words.push(other_name.to_owned());
+        }
+    }
+    Some(words)
 }
 
-// The words and signs that make a number of a reply a measure or a difference.
-// The value of a count field holds a number of a reply unless the reply uses the
-// number in one of these ways. The same lists serve each language of the replies.
+/// Other names of a counted thing, as a reply writes them: "8 fuels" for product_count 8.
+const COUNTED_WORD_OTHER_NAMES: [(&str, &str); 1] = [("product", "fuel")];
+
+// The value of a count field holds a number of a reply only where the reply
+// states the number as that count: "offer_count is 1", "an offer count of 1",
+// "1 offer", "2 matching offers" or "买盘 1 笔". A number in any other place, such
+// as "under your cap by 1", can be a difference that the model calculated.
 
 /// Signs of a unit or a currency, compared without case. One of them directly
 /// before or after a number makes it a measure: "$1", "1%", "1/mt", "1 美元", "1 吨".
@@ -259,36 +295,19 @@ const UNIT_WORDS: [&str; 8] = [
     "usd", "mt", "tonne", "tonnes", "ton", "tons", "dollar", "dollars",
 ];
 
-/// Comparison words, compared as whole words without case. One of them in the
-/// same clause and at most `COMPARISON_WORD_WINDOW` words before or after a number
-/// makes it a difference: "1 below", "the spread is 1", "a difference of 1".
-const COMPARISON_WORDS: [&str; 13] = [
-    "below",
-    "above",
-    "under",
-    "over",
-    "cheaper",
-    "higher",
-    "lower",
-    "more",
-    "less",
-    "difference",
-    "spread",
-    "premium",
-    "discount",
-];
+/// The words that can join the word "count" to its number: "offer count is 1".
+const COUNT_LINKING_WORDS: [&str; 4] = ["is", "of", "was", "are"];
 
-/// The most words between a number and a comparison word of its clause.
-const COMPARISON_WORD_WINDOW: usize = 2;
+/// The most words after a number that can name what a count field counts, as in
+/// "2 matching offers".
+const COUNTED_NOUN_WINDOW: usize = 2;
 
-/// Chinese comparison words. Chinese text has no spaces between words, so one of
-/// them in the run of Chinese characters directly before or after a number makes
-/// it a difference: "低 1" (1 lower), "价差为 1" (the spread is 1), "便宜 1" (1 cheaper).
-/// 低 also holds 低于 and 更低, 差 holds 价差, 差价, 差额 and 相差.
-const CHINESE_COMPARISON_WORDS: [&str; 14] = [
-    "低", "高", "便宜", "贵", "多", "少", "差", "溢价", "折价", "折扣", "贴水", "升水", "以上",
-    "以下",
-];
+/// Chinese measure words of a count, directly after the number: "1 笔", "2 档",
+/// "3 家", "8 种", "8 个".
+const CHINESE_MEASURE_WORDS: [&str; 5] = ["笔", "档", "家", "种", "个"];
+
+/// A time after 个 makes the number a time, not a count: "2 个月" (2 months).
+const CHINESE_TIMES_AFTER_GE: [&str; 4] = ["个月", "个小时", "个星期", "个工作日"];
 
 /// The characters that end a clause, in English and in Chinese text.
 const CLAUSE_ENDS: [char; 17] = [
@@ -313,9 +332,9 @@ fn clause_after(reply: &str, end: usize) -> &str {
     &after[..clause_end]
 }
 
-/// The words of ASCII letters and underscores of a text, in lower case.
+/// The words of ASCII letters of a text, in lower case.
 fn ascii_words(text: &str) -> Vec<String> {
-    text.split(|character: char| !(character.is_ascii_alphabetic() || character == '_'))
+    text.split(|character: char| !character.is_ascii_alphabetic())
         .filter(|word| !word.is_empty())
         .map(str::to_ascii_lowercase)
         .collect()
@@ -340,31 +359,6 @@ fn trailing_ascii_word(text: &str) -> String {
     text[start..].to_ascii_lowercase()
 }
 
-/// Chinese characters (letters that are not ASCII), as a run with no space.
-fn is_chinese_letter(character: char) -> bool {
-    !character.is_ascii() && character.is_alphanumeric()
-}
-
-/// The run of Chinese characters at the start of a text.
-fn leading_chinese_run(text: &str) -> &str {
-    let end = text
-        .char_indices()
-        .find(|(_, character)| !is_chinese_letter(*character))
-        .map_or(text.len(), |(index, _)| index);
-    &text[..end]
-}
-
-/// The run of Chinese characters at the end of a text.
-fn trailing_chinese_run(text: &str) -> &str {
-    let start = text
-        .char_indices()
-        .rev()
-        .take_while(|(_, character)| is_chinese_letter(*character))
-        .last()
-        .map_or(text.len(), |(index, _)| index);
-    &text[start..]
-}
-
 /// A unit or a currency is written directly before or after the number.
 fn has_unit_next_to(before: &str, after: &str) -> bool {
     let before = before.trim_end().to_lowercase();
@@ -376,33 +370,62 @@ fn has_unit_next_to(before: &str, after: &str) -> bool {
     sign_before || sign_after || word_before || word_after
 }
 
-/// A comparison word is next to the number in the same clause.
-fn has_comparison_near(before: &str, after: &str) -> bool {
-    let words_before = ascii_words(before);
-    let near_before = words_before.iter().rev().take(COMPARISON_WORD_WINDOW);
-    let words_after = ascii_words(after);
-    let near_after = words_after.iter().take(COMPARISON_WORD_WINDOW);
-    let english = near_before
-        .chain(near_after)
-        .any(|word| COMPARISON_WORDS.contains(&word.as_str()));
-    let chinese_runs = [
-        trailing_chinese_run(before.trim_end()),
-        leading_chinese_run(after.trim_start()),
-    ];
-    let chinese = chinese_runs.iter().any(|run| {
-        CHINESE_COMPARISON_WORDS
-            .iter()
-            .any(|word| run.contains(word))
-    });
-    english || chinese
+/// The word "count" is directly before the number, with at most a colon, an equals
+/// sign or one linking word between: "offer_count is 1", "an offer count of 1",
+/// "bid order count 1".
+fn count_word_is_before(before: &str) -> bool {
+    let text = before.trim_end().trim_end_matches([':', '=']).trim_end();
+    let last_word = trailing_ascii_word(text);
+    let text = if COUNT_LINKING_WORDS.contains(&last_word.as_str()) {
+        text[..text.len() - last_word.len()].trim_end()
+    } else {
+        text
+    };
+    trailing_ascii_word(text) == "count"
 }
 
-/// The reply uses the number in `span` as a measure or a difference: a unit is
-/// next to it, or a comparison word is near it in its clause.
-fn is_measure_or_difference(reply: &str, span: &Range<usize>) -> bool {
+/// One of the first words after the number names what the count counts, also in
+/// the plural: "1 offer", "2 matching offers", "8 delivery points".
+fn counted_noun_is_after(after: &str, counted: &HashSet<String>) -> bool {
+    ascii_words(after)
+        .iter()
+        .take(COUNTED_NOUN_WINDOW)
+        .any(|word| names_a_counted_thing(word, counted))
+}
+
+fn names_a_counted_thing(word: &str, counted: &HashSet<String>) -> bool {
+    let singular = word
+        .strip_suffix("es")
+        .filter(|stem| counted.contains(*stem))
+        .or_else(|| word.strip_suffix('s'))
+        .unwrap_or(word);
+    counted.contains(singular)
+}
+
+/// A Chinese measure word of a count is directly after the number: "买盘 1 笔".
+fn chinese_measure_word_is_after(after: &str) -> bool {
+    let after = after.trim_start();
+    let is_time = CHINESE_TIMES_AFTER_GE
+        .iter()
+        .any(|time| after.starts_with(time));
+    let is_measure = CHINESE_MEASURE_WORDS
+        .iter()
+        .any(|word| after.starts_with(word));
+    is_measure && !is_time
+}
+
+/// The reply states the number in `span` as a count of one of the `counted` things:
+/// no unit is next to it, and the word "count", a counted noun or a Chinese measure
+/// word is next to it in its clause.
+fn is_stated_as_count(reply: &str, span: &Range<usize>, counted: &HashSet<String>) -> bool {
     let before = clause_before(reply, span.start);
     let after = clause_after(reply, span.end);
-    has_unit_next_to(before, after) || has_comparison_near(before, after)
+    if has_unit_next_to(before, after) {
+        return false;
+    }
+    count_word_is_before(before)
+        || counted_noun_is_after(after, counted)
+        || chinese_measure_word_is_after(after)
 }
 
 /// The English month names, in full and in short, from January.
@@ -476,7 +499,7 @@ impl NextMonth {
 /// The numbers that a set of tool results, buyer texts and the current time hold.
 /// A value holds each number that has the same value. A small part of a date or a
 /// time holds only the same part of a date or a time, and a count field holds only
-/// a number that the reply does not use as a measure or a difference. So the month
+/// a number that the reply states as that count. So the month
 /// 2 of "2027-02" or an offer_count of 1 does not hold a difference of 2 or 1 USD/mt
 /// that the model calculated.
 #[derive(Default)]
@@ -484,8 +507,8 @@ pub(super) struct NumberEvidence {
     values: HashSet<String>,
     /// As written, such as "02" or "58".
     date_time_parts: HashSet<String>,
-    /// The values of count fields, in comparable form.
-    counts: HashSet<String>,
+    /// The words that name what is counted, for each count value.
+    counts: HashMap<String, HashSet<String>>,
     /// The month after the month of the current time, when the time is known.
     next_month: Option<NextMonth>,
 }
@@ -526,12 +549,15 @@ impl NumberEvidence {
     }
 
     fn add_field(&mut self, key: &str, field: &Value) {
-        match field {
-            Value::Number(count) if is_count_key(key) => {
-                self.counts.insert(comparable(&count.to_string()));
-            }
+        match (counted_words(key), field) {
+            (Some(words), Value::Number(count)) => self.add_count(&count.to_string(), words),
             _ => self.add_value(field),
         }
+    }
+
+    fn add_count(&mut self, count: &str, words: Vec<String>) {
+        let counted = self.counts.entry(comparable(count)).or_default();
+        counted.extend(words);
     }
 
     /// The current time of the turn, as its first observation states it in
@@ -569,7 +595,9 @@ impl NumberEvidence {
     }
 
     fn holds_as_count(&self, reply: &str, span: &Range<usize>, value: &str) -> bool {
-        self.counts.contains(value) && !is_measure_or_difference(reply, span)
+        self.counts
+            .get(value)
+            .is_some_and(|counted| is_stated_as_count(reply, span, counted))
     }
 
     fn holds_as_next_month(&self, reply: &str, span: &Range<usize>) -> bool {

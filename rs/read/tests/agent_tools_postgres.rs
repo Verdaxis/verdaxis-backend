@@ -797,6 +797,34 @@ fn expected_difference(a: &Value, b: &Value) -> Value {
     json!((b - a).normalize().to_string())
 }
 
+/// The MCP slice keeps its fields: each one has the value of the agent tool slice,
+/// and the fields that only the agent tool adds are not in it. The observed time
+/// is the time of each read.
+async fn assert_mcp_slice_is_unchanged(f: &Fixture, tool_slice: &Value) {
+    let mcp_slice = verdaxis_read::mcp::prices::market_slice(
+        &f.state,
+        &f.product,
+        &f.point,
+        "SPOT",
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fields = mcp_slice.as_object().unwrap();
+    for (key, value) in fields {
+        if key != "observed_at" {
+            assert_eq!(&tool_slice[key], value, "{key}");
+        }
+    }
+    for agent_only in [
+        "best_real_bid_usd_per_mt",
+        "best_real_ask_usd_per_mt",
+        "bid_ask_spread_usd_per_mt",
+    ] {
+        assert!(!fields.contains_key(agent_only), "{agent_only}");
+    }
+}
+
 /// Persona round nine (N1): the model must not calculate the difference between a
 /// price that the buyer gave and the market. get_market_slice gives it.
 #[tokio::test]
@@ -816,10 +844,18 @@ async fn market_slice_gives_the_spread_and_the_differences_to_a_reference_price(
         &content["best_ask_usd_per_mt"],
     );
     assert_eq!(content["bid_ask_spread_usd_per_mt"], spread);
-    // Persona round eleven (N15): the best levels of real orders, next to the best levels.
-    for field in ["best_real_bid_usd_per_mt", "best_real_ask_usd_per_mt"] {
-        assert!(content.get(field).is_some(), "{field}");
-    }
+    // The fixture slice holds one real ask and no bid: the best real levels are the
+    // best levels.
+    assert_eq!(content["demo_status"], "REAL_ONLY");
+    assert!(content["best_ask_usd_per_mt"].is_string());
+    assert_eq!(
+        content["best_real_ask_usd_per_mt"],
+        content["best_ask_usd_per_mt"]
+    );
+    assert!(content["best_bid_usd_per_mt"].is_null());
+    assert!(content["best_real_bid_usd_per_mt"].is_null());
+    assert!(content.get("best_real_bid_usd_per_mt").is_some());
+    assert_mcp_slice_is_unchanged(&f, content).await;
     let reference = json!("1098.5");
     for (field, market) in [
         ("reference_vs_best_bid_usd_per_mt", "best_bid_usd_per_mt"),

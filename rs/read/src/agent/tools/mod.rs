@@ -84,14 +84,15 @@ impl AgentTool {
         }
     }
     /// The call with each omitted optional argument set to the default that its
-    /// execution uses, and each decimal argument as its normalized value, so that
-    /// two calls that read or write the same data are equal: "938.00" is "938".
-    pub fn comparable(&self) -> Self {
+    /// execution uses, each decimal argument as its normalized value, and the
+    /// arguments of create_draft as its canonical terms, so that two calls that read
+    /// or write the same data are equal: "938.00" is "938", "spot" is "SPOT".
+    pub fn comparable(&self, now: DateTime<Utc>) -> Self {
         match self {
             Self::FindOffers(args) => Self::FindOffers(args.with_defaults()),
             Self::GetMyTrades(args) => Self::GetMyTrades(args.with_defaults()),
             Self::GetMarketSlice(args) => Self::GetMarketSlice(args.with_normalized_decimals()),
-            Self::CreateDraft(args) => Self::CreateDraft(args.with_normalized_decimals()),
+            Self::CreateDraft(args) => Self::CreateDraft(args.comparable(now.date_naive())),
             other => other.clone(),
         }
     }
@@ -873,8 +874,34 @@ mod tests {
         assert!(no_reference["reference_vs_best_ask_usd_per_mt"].is_null());
     }
 
-    /// Persona round eleven (N15), Haiku newcomer, turn 8: in a MIXED slice the best
-    /// ask 938.00 is a demo order. The best real ask is 944.00.
+    /// Decimal text compares by value. Text that is not an exact decimal stays as it
+    /// is, with no panic: the validation of the call refuses it.
+    #[test]
+    fn normalized_decimal_text_keeps_text_that_is_not_an_exact_decimal() {
+        let normalized = [
+            ("938.00", "938"),
+            ("0938.50", "938.5"),
+            ("-5.0", "-5"),
+            ("0.000", "0"),
+        ];
+        for (text, expected) in normalized {
+            assert_eq!(normalized_decimal_text(text), expected, "{text}");
+        }
+        let too_many_digits = "1".repeat(40);
+        let unchanged = [
+            "1e3",
+            "938,00",
+            "not a price",
+            "",
+            " 938",
+            too_many_digits.as_str(),
+        ];
+        for text in unchanged {
+            assert_eq!(normalized_decimal_text(text), text, "{text}");
+        }
+    }
+
+    /// In a MIXED slice the best ask 938.00 is a demo order. The best real ask is 944.00.
     #[test]
     fn best_real_levels_leave_out_demo_orders() {
         let order = |side: &str, price: &str, provenance: &str| {
