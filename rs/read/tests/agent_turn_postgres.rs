@@ -1666,18 +1666,43 @@ async fn insert_plain_rows(f: &Fixture, conversation: Uuid, seqs: std::ops::Rang
         } else {
             ("assistant", json!({"reply":"Nothing new.","citations":[]}))
         };
-        sqlx::query(
-            "INSERT INTO public.agent_messages(id,conversation_id,seq,role,content) VALUES($1,$2,$3,$4,$5)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(conversation)
-        .bind(seq)
-        .bind(role)
-        .bind(content)
-        .execute(&f.admin)
-        .await
-        .unwrap();
+        insert_row(f, conversation, seq, role, content).await;
     }
+}
+
+/// Inserts one stored message row into `conversation`.
+async fn insert_row(f: &Fixture, conversation: Uuid, seq: i32, role: &str, content: Value) {
+    sqlx::query(
+        "INSERT INTO public.agent_messages(id,conversation_id,seq,role,content) VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(conversation)
+    .bind(seq)
+    .bind(role)
+    .bind(content)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+}
+
+/// A stored successful row of a text-turn `tool` call with `arguments`.
+fn stored_tool_row(tool: &str, arguments: Value, content: Value) -> Value {
+    json!({
+        "tool_result": {"step":1,"ok":true,"provenance":"BENCHMARK","content":content},
+        "call": {"tool":tool,"arguments":arguments}
+    })
+}
+
+/// A stored get_market_slice row for `window` with the best ask `best_ask`.
+fn stored_slice_row(f: &Fixture, window: &str, best_ask: &str) -> Value {
+    let arguments = json!({
+        "market_product":f.product, "delivery_point":f.point, "availability_window":window
+    });
+    stored_tool_row(
+        "get_market_slice",
+        arguments,
+        json!({"best_ask_usd_per_mt":best_ask}),
+    )
 }
 
 /// The first observation of a model request: the citable rows and the source.
@@ -1786,17 +1811,7 @@ async fn kept_rows_never_come_from_another_conversation_or_user() {
             "call": {"tool":"create_draft","arguments":{"source_message_seq":1}}
         });
         for (seq, role, content) in [(1, "user", user), (2, "tool", draft)] {
-            sqlx::query(
-                "INSERT INTO public.agent_messages(id,conversation_id,seq,role,content) VALUES($1,$2,$3,$4,$5)",
-            )
-            .bind(Uuid::new_v4())
-            .bind(conversation)
-            .bind(seq)
-            .bind(role)
-            .bind(content)
-            .execute(&f.admin)
-            .await
-            .unwrap();
+            insert_row(&f, conversation, seq, role, content).await;
         }
     }
     insert_plain_rows(&f, f.conversation, 1..=16).await;
@@ -1818,4 +1833,154 @@ async fn kept_rows_never_come_from_another_conversation_or_user() {
     let text = request_text(&request);
     assert!(!text.contains("777"));
     assert!(!text.contains("Other conversation request"));
+}
+
+/// A draft stays kept when more distinct market calls than the kept-row limit come
+/// after it: the drafts fill the limit first, then the newest market rows.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn draft_stays_kept_after_more_market_calls_than_the_limit() {
+    let f = Fixture::new().await;
+    let buyer = json!({"text":"Save a bid of 640 mt.","untrusted":[]});
+    insert_row(&f, f.conversation, 1, "user", buyer).await;
+    let terms = json!({"quantity_mt":"640","source_message_seq":1});
+    let draft = stored_tool_row(
+        "create_draft",
+        json!({"source_message_seq":1}),
+        json!({"id":Uuid::new_v4(),"status":"draft","terms":terms}),
+    );
+    insert_row(&f, f.conversation, 2, "tool", draft).await;
+    for seq in 3..=18 {
+        let window = format!("2027-{:02}", seq - 2);
+        let slice = stored_slice_row(&f, &window, "900");
+        insert_row(&f, f.conversation, seq, "tool", slice).await;
+    }
+    insert_plain_rows(&f, f.conversation, 19..=30).await;
+    let model = f.model(vec![reply("Here is your draft.", &[])]);
+    let outcome = run_turn(
+        &deps(model.clone()),
+        f.context(),
+        "Which draft did I save?".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    let observation = first_observation(&model.request(0));
+    let mut expected = vec![2];
+    expected.extend(4..=18);
+    assert_eq!(observation["citable_message_seqs"], json!(expected));
+}
+
+/// A market call that a recent row repeats keeps no older row: only the latest
+/// result of each call is citable.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn market_call_repeated_in_the_recent_rows_keeps_no_older_row() {
+    let f = Fixture::new().await;
+    let buyer = json!({"text":"Show the spot market.","untrusted":[]});
+    insert_row(&f, f.conversation, 1, "user", buyer).await;
+    insert_row(
+        &f,
+        f.conversation,
+        2,
+        "tool",
+        stored_slice_row(&f, "SPOT", "940"),
+    )
+    .await;
+    insert_row(
+        &f,
+        f.conversation,
+        3,
+        "tool",
+        stored_slice_row(&f, "2027-Q1", "930"),
+    )
+    .await;
+    insert_plain_rows(&f, f.conversation, 4..=13).await;
+    insert_row(
+        &f,
+        f.conversation,
+        14,
+        "tool",
+        stored_slice_row(&f, "SPOT", "950"),
+    )
+    .await;
+    insert_plain_rows(&f, f.conversation, 15..=20).await;
+    let model = f.model(vec![reply("The spot slice is in the history.", &[])]);
+    let outcome = run_turn(
+        &deps(model.clone()),
+        f.context(),
+        "What is the spot price?".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    let request = model.request(0);
+    assert_eq!(
+        first_observation(&request)["citable_message_seqs"],
+        json!([3, 14])
+    );
+    let text = request_text(&request);
+    let best_ask = |price: &str| format!("&quot;best_ask_usd_per_mt&quot;:&quot;{price}&quot;");
+    assert!(text.contains(&best_ask("950")));
+    assert!(text.contains(&best_ask("930")));
+    assert!(
+        !text.contains(&best_ask("940")),
+        "the older result of the same call"
+    );
+}
+
+/// A kept draft row shows the current status of its draft: a draft that the buyer
+/// confirmed later shows confirmed, and a draft past its expiry shows expired.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn kept_draft_rows_show_the_current_draft_status() {
+    let f = Fixture::new().await;
+    let mut second = f.draft_arguments();
+    second["quantity_mt"] = json!("20.00");
+    let first_turn = f.model(vec![
+        f.draft(),
+        decision("create_draft", second),
+        reply("Both drafts are saved.", &[]),
+    ]);
+    let buyer_request = "Please prepare ten and twenty tonnes at one hundred dollars.";
+    let outcome = run_turn(&deps(first_turn), f.context(), buyer_request.into(), vec![])
+        .await
+        .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(f.messages().await.len(), 4);
+    sqlx::query("UPDATE public.order_drafts SET status='confirmed' WHERE conversation_id=$1 AND quantity_mt=10")
+        .bind(f.conversation)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE public.order_drafts SET expires_at=now()-interval '1 minute' \
+         WHERE conversation_id=$1 AND quantity_mt=20",
+    )
+    .bind(f.conversation)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    insert_plain_rows(&f, f.conversation, 5..=18).await;
+    let later_turn = f.model(vec![reply("Here are your drafts.", &[])]);
+    let outcome = run_turn(
+        &deps(later_turn.clone()),
+        f.context(),
+        "Which drafts did I save?".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    let request = later_turn.request(0);
+    assert_eq!(
+        first_observation(&request)["citable_message_seqs"],
+        json!([2, 3])
+    );
+    let text = request_text(&request);
+    assert!(text.contains("&quot;status&quot;:&quot;confirmed&quot;"));
+    assert!(text.contains("&quot;status&quot;:&quot;expired&quot;"));
+    assert!(!text.contains("&quot;status&quot;:&quot;draft&quot;"));
 }

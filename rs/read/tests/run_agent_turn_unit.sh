@@ -6,7 +6,7 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --lib agent::turn::tests:: -- --test-threads=1 2>&1 | tee "$log"
-if ! grep -Eq '^test result: ok\. 40 passed; 0 failed; 0 ignored;' "$log"; then
-  printf 'agent turn unit test count mismatch: expected 40 passing cases\n' >&2
+if ! grep -Eq '^test result: ok\. 41 passed; 0 failed; 0 ignored;' "$log"; then
+  printf 'agent turn unit test count mismatch: expected 41 passing cases\n' >&2
   exit 1
 fi

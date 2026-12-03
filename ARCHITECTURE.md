@@ -224,8 +224,11 @@ folded deterministically into stored `system_note` summaries without another
 model call. Besides the latest twelve rows, the history keeps rows of earlier
 turns of the same conversation as citable data: each successful `create_draft`
 row with its buyer message, and the latest successful row of each market call
-(same tool and arguments), at most sixteen tool rows within the history byte
-budget; old market rows drop first, then draft rows, never the recent rows.
+(same tool and arguments; a call that a recent row repeats keeps no older row),
+at most sixteen tool rows within the history byte budget; drafts fill the limit
+first, old market rows drop first, then draft rows, never the recent rows. A kept
+draft row shows the current status of its draft (confirmed, rejected or expired),
+and only the tool result of a kept row is evidence, not its stored call.
 `create_draft` refuses a quantity below the product minimum lot, which it reads
 through the same function as the order command. The latest user text is a plain user-role buyer request, not a data
 block. Older history, including earlier user messages and summaries, remains

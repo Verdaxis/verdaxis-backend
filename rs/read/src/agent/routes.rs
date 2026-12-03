@@ -361,7 +361,8 @@ async fn list_conversations(
     })).await)
 }
 
-const DRAFT_STATUS: &str =
+/// The status of a draft `d`: a draft past its expiry is `expired`.
+pub(super) const DRAFT_STATUS: &str =
     "CASE WHEN d.status='draft' AND d.expires_at<=now() THEN 'expired' ELSE d.status END";
 /// `$3` is the actor's organization. The key is `confirm::order_key`. The
 /// draft's user must own and have created the order, as the confirm's replay

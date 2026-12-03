@@ -1,4 +1,5 @@
 //! Bounded buyer-assistant turns. Tools can save drafts, never place orders.
+use super::routes::DRAFT_STATUS;
 use super::{audit, llm, tools};
 use audit::{AuditActor, IntentKind};
 use numbers::NumberEvidence;
@@ -21,7 +22,8 @@ Report a draft as saved only if create_draft succeeded for it in this turn; coun
 If the buyer asks for a number of drafts within the limit, save all of them in this turn before you reply; if you save fewer, give the reason.
 Never use 1 or another placeholder for a quantity that the buyer did not give; ask with ask_user, and if a product word can mean two products, ask which.
 Do not say that the buyer has or does not have orders, trades or purchases unless get_my_orders or get_my_trades gave that fact in this turn or in a citable earlier result.
-When the buyer asks if a draft was bought or placed, say only that this draft is not an order and not a purchase; do not add that nothing was bought or placed in general.
+When the buyer asks if a draft with status draft was bought or placed, say only that this draft is not an order and not a purchase; do not add that nothing was bought or placed in general.
+The status of a draft in an earlier result is its current status: confirmed means that the buyer confirmed it as an order, rejected means that the buyer discarded it, and expired means that it can no longer be confirmed.
 Before saying that a price, a benchmark or liquidity is missing, call get_market_slice in this turn for the exact product, delivery point and window requested; never substitute another product, and ask with ask_user if the product is unclear.
 Use find_offers for the cheapest offer or a search across places, and say which places were searched.
 Use compare_slices for a spread or a difference between two delivery points, and get_market_slice for the spread between bid and ask at one place; never calculate a spread or a difference yourself.
@@ -47,7 +49,8 @@ const HISTORY_COUNT: i64 = 12;
 /// The most tool rows of earlier turns that the history keeps in addition to the
 /// recent rows. Each kept draft can also bring its buyer message.
 const MAX_KEPT_ROWS: usize = 16;
-/// The most successful tool rows before the recent rows that the kept-row query reads.
+/// The most successful tool rows of the conversation, newest first, that the
+/// kept-row query reads.
 const KEPT_SCAN_ROWS: i64 = 200;
 /// The tools whose successful rows the history keeps: each draft, and the latest
 /// row of each market call (by its tool and arguments).
@@ -463,7 +466,8 @@ fn repeated_step(
         .find(|(_, completed)| completed.comparable(now) == tool)
         .map(|(step, _)| *step)
 }
-/// The successful tool rows of the history, by sequence number, with their content.
+/// The successful tool rows of the history, by sequence number, with their tool
+/// result. The stored call is left out: its arguments are the model's, not evidence.
 fn citable_history(history: &[Value]) -> Result<Vec<(i32, Value)>, TurnError> {
     history
         .iter()
@@ -473,7 +477,7 @@ fn citable_history(history: &[Value]) -> Result<Vec<(i32, Value)>, TurnError> {
                 .as_i64()
                 .and_then(|n| i32::try_from(n).ok())
                 .ok_or(TurnError::StorageUnavailable)?;
-            Ok((seq, row["content"].clone()))
+            Ok((seq, row["content"]["tool_result"].clone()))
         })
         .collect()
 }
@@ -1326,13 +1330,16 @@ async fn load_history(
 }
 /// The successful tool rows before the recent rows that the history can keep: each
 /// draft and the latest row of each market call (the same tool with the same
-/// arguments), newest first. A text turn stores the call in `call`, a voice call in
-/// `voice.call`. Only rows of the signed-in user's own conversation are read.
+/// arguments), newest first. The latest row of a call is found over all rows, so a
+/// call that a recent row repeats keeps no older row. The count limit is applied by
+/// [`select_kept_rows`], after the drafts. A text turn stores the call in `call`, a
+/// voice call in `voice.call`. Only rows of the signed-in user's own conversation
+/// are read.
 const KEPT_TOOL_ROWS: &str = "WITH candidate AS (\
         SELECT m.seq,m.role,m.content,COALESCE(m.content->'call',m.content->'voice'->'call') AS call \
         FROM public.agent_messages m JOIN public.agent_conversations c ON c.id=m.conversation_id \
         WHERE m.conversation_id=$1 AND c.user_id=$2 AND c.organization_id IS NOT DISTINCT FROM $3 \
-        AND m.role='tool' AND m.seq<$4 AND m.content->'tool_result'->>'ok'='true' \
+        AND m.role='tool' AND m.content->'tool_result'->>'ok'='true' \
         ORDER BY m.seq DESC LIMIT $5), \
     keyed AS (\
         SELECT seq,role,content,\
@@ -1340,7 +1347,7 @@ const KEPT_TOOL_ROWS: &str = "WITH candidate AS (\
         FROM candidate WHERE call->>'tool'=$6 OR call->>'tool'=ANY($7)), \
     latest AS (\
         SELECT DISTINCT ON (kept_key) seq,role,content FROM keyed ORDER BY kept_key,seq DESC) \
-    SELECT seq,role,content FROM latest ORDER BY seq DESC LIMIT $8";
+    SELECT seq,role,content FROM latest WHERE seq<$4 ORDER BY seq DESC";
 /// The buyer messages of the kept drafts, in the same conversation scope.
 const KEPT_SOURCE_ROWS: &str = "SELECT m.seq,m.role,m.content FROM public.agent_messages m \
     JOIN public.agent_conversations c ON c.id=m.conversation_id \
@@ -1358,8 +1365,7 @@ async fn load_kept_rows(
         .iter()
         .map(|tool| (*tool).to_owned())
         .collect();
-    let max_rows = i64::try_from(MAX_KEPT_ROWS).map_err(|_| TurnError::InvalidConfiguration)?;
-    let candidates: Vec<HistoryRow> = sqlx::query_as(KEPT_TOOL_ROWS)
+    let mut candidates: Vec<HistoryRow> = sqlx::query_as(KEPT_TOOL_ROWS)
         .bind(context.conversation_id)
         .bind(context.user_id)
         .bind(context.organization_id)
@@ -1367,9 +1373,9 @@ async fn load_kept_rows(
         .bind(KEPT_SCAN_ROWS)
         .bind(DRAFT_TOOL)
         .bind(market_tools)
-        .bind(max_rows)
         .fetch_all(&mut *conn)
         .await?;
+    set_current_draft_status(conn, context, &mut candidates).await?;
     let source_seqs: Vec<i32> = candidates.iter().filter_map(draft_source_seq).collect();
     let sources: Vec<HistoryRow> = if source_seqs.is_empty() {
         Vec::new()
@@ -1385,6 +1391,51 @@ async fn load_kept_rows(
             .await?
     };
     Ok(select_kept_rows(candidates, sources, budget))
+}
+/// The current status of the drafts of this conversation, as the draft list gives it.
+fn current_draft_status_sql() -> String {
+    format!(
+        "SELECT d.id,{DRAFT_STATUS} FROM public.order_drafts d \
+        WHERE d.conversation_id=$1 AND d.user_id=$2 AND d.id=ANY($3)"
+    )
+}
+/// A stored draft row holds the status of the time it was saved. Replace it by the
+/// current status, so a draft that was confirmed, rejected or expired later is not
+/// shown as an open draft.
+async fn set_current_draft_status(
+    conn: &mut PgConnection,
+    context: &ToolContext,
+    rows: &mut [HistoryRow],
+) -> Result<(), TurnError> {
+    let ids: Vec<Uuid> = rows.iter().filter_map(draft_id).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let statuses: Vec<(Uuid, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(current_draft_status_sql()))
+            .bind(context.conversation_id)
+            .bind(context.user_id)
+            .bind(ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    for row in rows.iter_mut() {
+        let Some(id) = draft_id(row) else {
+            continue;
+        };
+        let current = statuses.iter().find(|(draft, _)| *draft == id);
+        if let Some((_, status)) = current {
+            row.content["tool_result"]["content"]["status"] = json!(status);
+        }
+    }
+    Ok(())
+}
+/// The id of the saved draft of a draft row.
+fn draft_id(row: &HistoryRow) -> Option<Uuid> {
+    if !is_draft_row(row) {
+        return None;
+    }
+    let id = row.content["tool_result"]["content"]["id"].as_str()?;
+    Uuid::parse_str(id).ok()
 }
 /// The bytes of `CONTEXT_BYTES` that the summary and the recent rows leave for
 /// the kept rows. The recent rows are never dropped for the kept rows.
@@ -1605,7 +1656,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains("Report a draft as saved only if create_draft succeeded for it in this turn; count the saved drafts from those results and say which requested drafts were not saved."));
         assert!(SYSTEM_PROMPT.contains("Before saying that a price, a benchmark or liquidity is missing, call get_market_slice in this turn for the exact product, delivery point and window requested; never substitute another product, and ask with ask_user if the product is unclear."));
         assert!(SYSTEM_PROMPT.contains("Do not say that the buyer has or does not have orders, trades or purchases unless get_my_orders or get_my_trades gave that fact in this turn or in a citable earlier result."));
-        assert!(SYSTEM_PROMPT.contains("When the buyer asks if a draft was bought or placed, say only that this draft is not an order and not a purchase; do not add that nothing was bought or placed in general."));
+        assert!(SYSTEM_PROMPT.contains("When the buyer asks if a draft with status draft was bought or placed, say only that this draft is not an order and not a purchase; do not add that nothing was bought or placed in general."));
         assert!(SYSTEM_PROMPT.contains("If a tool returns the same error twice in one turn, do not call it again; tell the buyer what is unavailable."));
         let rules = QUESTION_TOOL_RULES
             .iter()
@@ -1753,6 +1804,41 @@ mod tests {
         let first_kept = i32::try_from(40 - MAX_KEPT_ROWS + 1).expect("sequence");
         assert_eq!(kept.first(), Some(&first_kept));
         assert_eq!(kept.last(), Some(&40));
+    }
+    /// The evidence of a history row is its tool result. The stored call of a text
+    /// row or of a voice row holds arguments that the model chose: they are not evidence.
+    #[test]
+    fn history_evidence_leaves_out_the_stored_call() {
+        let result = json!({"step": 1, "ok": true, "content": {"best_ask_usd_per_mt": "938"}});
+        let text_row = json!({
+            "tool_result": result,
+            "call": {"tool": "find_offers", "arguments": {"limit": 15}}
+        });
+        let voice_row = json!({
+            "tool_result": result,
+            "voice": {"call": {"tool": "find_offers", "arguments": {"limit": 16}}}
+        });
+        let history = [
+            json!({"seq": 4, "role": "tool", "content": text_row}),
+            json!({"seq": 6, "role": "tool", "content": voice_row}),
+        ];
+        let results = CitableResults {
+            current: Vec::new(),
+            history: citable_history(&history).expect("citable history"),
+        };
+        for (message_seq, limit) in [(4, "15"), (6, "16")] {
+            let citation = Citation::History {
+                message_seq,
+                field: "best_ask_usd_per_mt".to_owned(),
+            };
+            let call_number = reply_of(&format!("The limit is {limit}."), vec![citation.clone()]);
+            assert!(
+                check_reply_numbers(&call_number, &results, &[], None).is_err(),
+                "{limit}"
+            );
+            let result_number = reply_of("The best ask is 938 USD/mt.", vec![citation]);
+            assert!(check_reply_numbers(&result_number, &results, &[], None).is_ok());
+        }
     }
     /// The market slice of persona round nine, Haiku email, turn 4.
     fn round_nine_slice() -> Value {
