@@ -33,6 +33,9 @@ pub struct ToolContext {
     pub voice: bool,
     /// How the user gave this turn; the audit chain records it.
     pub mode: ActorMode,
+    /// True when the turn carries forwarded text. Such a turn cannot write
+    /// memory: forwarded text must never become a remembered fact.
+    pub untrusted_input: bool,
     pub now: DateTime<Utc>,
 }
 
@@ -209,16 +212,27 @@ impl ToolName {
         }
     }
 
-    fn available(self, role: DeskRole, voice: bool) -> bool {
-        self.allowed_for(role) && (!voice || self.is_voice_safe())
+    fn available(self, role: DeskRole, voice: bool, untrusted_input: bool) -> bool {
+        let memory_blocked = untrusted_input && self == Self::SaveMemory;
+        self.allowed_for(role) && (!voice || self.is_voice_safe()) && !memory_blocked
     }
 }
 
 /// The tools of one role. A voice session gets only the voice-safe tools.
 pub fn tool_specs(role: DeskRole, voice: bool) -> Vec<ToolSpec> {
+    tools_for(role, voice, false)
+}
+
+/// The tools of one turn: also without `save_memory` when the turn carries
+/// forwarded text.
+pub fn tool_specs_for(context: &ToolContext) -> Vec<ToolSpec> {
+    tools_for(context.actor.role, context.voice, context.untrusted_input)
+}
+
+fn tools_for(role: DeskRole, voice: bool, untrusted_input: bool) -> Vec<ToolSpec> {
     ToolName::ALL
         .into_iter()
-        .filter(|tool| tool.available(role, voice))
+        .filter(|tool| tool.available(role, voice, untrusted_input))
         .map(ToolName::spec)
         .collect()
 }
@@ -345,6 +359,12 @@ mod tests {
             .collect();
         assert!(supplier_voice.contains(&"list_supply_profiles"));
         assert!(!supplier_voice.contains(&"create_ladder_proposal"));
+        let forwarded: Vec<&str> = tools_for(DeskRole::Buyer, false, true)
+            .iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert!(!forwarded.contains(&"save_memory"));
+        assert!(forwarded.contains(&"find_offers"));
     }
 
     #[test]

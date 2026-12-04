@@ -23,8 +23,8 @@ use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::llm::{ChatMessage, ChatRequest, DeskModel, ModelError, ToolCall, Usage};
 use super::tools::{self, ToolContext, proposals};
 use super::{
-    DeskActor, DeskRole, audit_unavailable, invalid_request, is_bounded_text, not_found, profile,
-    refusal,
+    DeskActor, DeskRole, audit_unavailable, conflict, invalid_request, is_bounded_text, not_found,
+    profile, refusal,
 };
 use crate::{ApiError, AppState};
 
@@ -265,6 +265,7 @@ pub async fn run_turn(
         source_text: body.text.clone(),
         voice: false,
         mode: body.mode.actor_mode(),
+        untrusted_input: body.attached_untrusted_text.is_some(),
         now: Utc::now(),
     };
     let messages = initial_messages(actor.role, &context, &body, tool_context.now);
@@ -274,27 +275,24 @@ pub async fn run_turn(
         tool_loop(runtime.model.as_ref(), &model_id, messages, &tool_context),
     )
     .await;
-    let outcome = match looped {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => {
-            return Err(model_failure(&runtime.app, actor, thread_id, &body, error).await);
+    let failure = match looped {
+        Ok(Ok(outcome)) => {
+            return finish_turn(
+                &runtime.app,
+                actor,
+                thread_id,
+                &body,
+                user_event,
+                outcome,
+                &model_id,
+            )
+            .await;
         }
-        Err(_) => {
-            return Err(
-                model_failure(&runtime.app, actor, thread_id, &body, ModelError::Timeout).await,
-            );
-        }
+        Ok(Err(error)) => error,
+        Err(_) => ModelError::Timeout,
     };
-    finish_turn(
-        &runtime.app,
-        actor,
-        thread_id,
-        &body,
-        user_event,
-        outcome,
-        &model_id,
-    )
-    .await
+    let mode = body.mode.actor_mode();
+    Err(model_failure(&runtime.app, actor, thread_id, user_event_id, mode, failure).await)
 }
 
 /// Store the user's event, or find the stored turn of a repeated client turn id.
@@ -320,12 +318,22 @@ async fn start_turn(
             if let Some(turn_id) = client_turn_id
                 && let Some(existing) = stored_user_event(&mut tx, thread_id, turn_id).await?
             {
-                let replay = stored_turn(&mut tx, &actor, &existing).await?;
+                if let Some(stored) = stored_turn(&mut tx, &actor, &existing).await? {
+                    tx.commit().await.map_err(|_| ApiError::database())?;
+                    return Ok(TurnStart::Replay(stored));
+                }
+                // A repeat may answer the stored user event again only after
+                // the earlier attempt recorded its failure; otherwise that
+                // attempt may still be running.
+                if !failed_before(&mut tx, thread_id, &existing).await? {
+                    return Err(conflict(
+                        "TURN_IN_PROGRESS",
+                        "This turn is still running. Try again shortly.",
+                    ));
+                }
+                profile::ensure_budget(&mut tx, &actor).await?;
                 tx.commit().await.map_err(|_| ApiError::database())?;
-                return Ok(match replay {
-                    Some(stored) => TurnStart::Replay(stored),
-                    None => TurnStart::Answer(existing),
-                });
+                return Ok(TurnStart::Answer(existing));
             }
             profile::ensure_budget(&mut tx, &actor).await?;
             let event = NewEvent {
@@ -342,6 +350,23 @@ async fn start_turn(
         })
     })
     .await
+}
+
+/// True when an earlier attempt to answer `user_event` recorded its failure.
+async fn failed_before(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    user_event: &Value,
+) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.desk_audit_events WHERE kind = 'turn_failed' \
+         AND thread_id = $1 AND payload->>'user_event_id' = $2->>'id')",
+    )
+    .bind(thread_id)
+    .bind(user_event)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())
 }
 
 async fn stored_user_event(
@@ -533,7 +558,7 @@ async fn tool_loop(
     mut messages: Vec<ChatMessage>,
     context: &ToolContext,
 ) -> Result<LoopOutcome, ModelError> {
-    let tools = tools::tool_specs(context.actor.role, context.voice);
+    let tools = tools::tool_specs_for(context);
     let mut outcome = LoopOutcome {
         reply: String::new(),
         artifacts: Vec::new(),
@@ -602,10 +627,10 @@ async fn model_failure(
     app: &AppState,
     actor: DeskActor,
     thread_id: Uuid,
-    body: &TurnBody,
+    user_event_id: Uuid,
+    mode: ActorMode,
     error: ModelError,
 ) -> ApiError {
-    let mode = body.mode.actor_mode();
     let recorded = crate::run_admitted(app, move |conn| {
         Box::pin(async move {
             let mut tx = conn
@@ -618,7 +643,7 @@ async fn model_failure(
                 user_id: Some(actor.user_id),
                 organization_id: Some(actor.organization_id),
                 thread_id: Some(thread_id),
-                payload: json!({"error": error.as_str()}),
+                payload: json!({"error": error.as_str(), "user_event_id": user_event_id}),
             };
             audit::append(&mut tx, event)
                 .await
