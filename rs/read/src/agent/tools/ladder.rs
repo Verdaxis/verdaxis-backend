@@ -19,7 +19,7 @@ use super::{ToolContext, ToolError, exact_product, exact_sum};
 use crate::MarketPolicy;
 use crate::agent::audit::{self, AuditEvent, AuditKind};
 use crate::market::windows::normalize_window;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::schemars::{self, JsonSchema};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -134,6 +134,27 @@ pub(crate) struct LadderPlan {
 }
 
 impl CreateDraftLadderArguments {
+    /// These arguments for the comparison of two calls: the decimals by value, the
+    /// canonical windows and the template id in its canonical form. A value that
+    /// does not parse stays as it is: the validation of the call refuses it.
+    pub(super) fn comparable(&self, today: NaiveDate) -> Self {
+        let window = |text: &String| normalize_window(text, today).unwrap_or_else(|_| text.clone());
+        let template = |text: &String| {
+            Uuid::parse_str(text)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|_| text.clone())
+        };
+        Self {
+            first_window: window(&self.first_window),
+            last_window: window(&self.last_window),
+            first_price_usd: super::normalized_decimal_text(&self.first_price_usd),
+            price_step_usd: super::normalized_decimal_text(&self.price_step_usd),
+            quantity_mt: super::normalized_decimal_text(&self.quantity_mt),
+            template_order_id: self.template_order_id.as_ref().map(template),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn validate(
         &self,
         policy: &MarketPolicy,

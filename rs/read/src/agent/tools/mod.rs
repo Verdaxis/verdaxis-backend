@@ -107,6 +107,9 @@ impl AgentTool {
             Self::GetMyTrades(args) => Self::GetMyTrades(args.with_defaults()),
             Self::GetMarketSlice(args) => Self::GetMarketSlice(args.with_normalized_decimals()),
             Self::CreateDraft(args) => Self::CreateDraft(args.comparable(now.date_naive())),
+            Self::CreateDraftLadder(args) => {
+                Self::CreateDraftLadder(args.comparable(now.date_naive()))
+            }
             other => other.clone(),
         }
     }

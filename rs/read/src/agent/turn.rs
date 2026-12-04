@@ -375,6 +375,20 @@ const REPEATED_DRAFT_RULE: &str = "create_draft was refused: this draft has the 
     as the draft of step repeated_tool_call, and an equal draft is refused in a turn, \
     also when the buyer asked for it. Do not call it again; tell the buyer which drafts \
     were saved and that the equal draft was not saved.";
+/// The refusal of a create_draft_ladder call with the terms of a ladder that this
+/// turn saved.
+const REPEATED_LADDER_RULE: &str = "create_draft_ladder was refused: this ladder has the same terms \
+    as the ladder of step repeated_tool_call, and an equal ladder is refused in a turn, \
+    also when the user asked for it. Do not call it again; tell the user which drafts \
+    were saved and that the equal ladder was not saved.";
+/// The refusal rule of a repeated call of a draft tool. Other tools have none.
+fn repeated_draft_rule(tool: &str) -> Option<&'static str> {
+    match tool {
+        DRAFT_TOOL => Some(REPEATED_DRAFT_RULE),
+        LADDER_TOOL => Some(REPEATED_LADDER_RULE),
+        _ => None,
+    }
+}
 /// Why the turn refused a model output. Each one adds to the contract feedback.
 enum ContractError {
     InvalidDecision(DecisionFault),
@@ -396,8 +410,8 @@ impl ContractError {
             }
             Self::RepeatedCall { step, tool } => {
                 feedback["repeated_tool_call"] = json!(step);
-                if DRAFT_TOOLS.contains(tool) {
-                    feedback["repeated_draft"] = json!(REPEATED_DRAFT_RULE);
+                if let Some(rule) = repeated_draft_rule(tool) {
+                    feedback["repeated_draft"] = json!(rule);
                 }
             }
             Self::UnsupportedNumbers(numbers) => feedback["unsupported_numbers"] = json!(numbers),
@@ -2596,6 +2610,67 @@ mod tests {
             );
         }
     }
+    /// A ladder call with the same terms as a saved ladder of this turn repeats it:
+    /// the decimals compare by value, the windows as canonical windows and the
+    /// template id without case.
+    #[test]
+    fn ladder_arguments_compare_as_canonical_terms() {
+        let template = "6f1c2a4e-8b3d-4c5a-9e7f-0a1b2c3d4e5f";
+        let ladder = |first_window: &str, first_price: &str, quantity: &str, template: &str| {
+            let arguments = json!({
+                "side": "ASK", "market_product": "B30", "delivery_point": "Rotterdam",
+                "first_window": first_window, "last_window": "2031-Q3",
+                "first_price_usd": first_price, "price_step_usd": "100", "quantity_mt": quantity,
+                "template_order_id": template, "source_message_seq": 3
+            });
+            tool_call("create_draft_ladder", arguments)
+        };
+        let completed = [(1, ladder("2028-Q1", "1000", "500", template))];
+        let upper_template = template.to_uppercase();
+        let equal = [
+            ladder("2028-Q1", "1000.00", "500", template),
+            ladder("2028-Q1", "1000", "500.0", template),
+            ladder(" 2028-Q1", "1000", "500", template),
+            ladder("2028-Q1", "1000", "500", &upper_template),
+        ];
+        for next in equal {
+            assert_eq!(
+                repeated_step(&next, &completed, turn_time()),
+                Some(1),
+                "{next:?}"
+            );
+        }
+        let other = [
+            ladder("2028-Q2", "1000", "500", template),
+            ladder("2028-Q1", "1100", "500", template),
+            ladder("2028-Q1", "1000", "600", template),
+        ];
+        for next in other {
+            assert_eq!(
+                repeated_step(&next, &completed, turn_time()),
+                None,
+                "{next:?}"
+            );
+        }
+    }
+    /// The refusal of an equal ladder names the ladder tool, not create_draft.
+    #[test]
+    fn repeated_ladder_feedback_names_the_ladder_tool() {
+        let ladder = ContractError::RepeatedCall {
+            step: 1,
+            tool: "create_draft_ladder",
+        };
+        let feedback = ladder.feedback(&[1], &[]);
+        let rule = feedback["repeated_draft"]
+            .as_str()
+            .expect("repeated ladder rule");
+        assert!(
+            rule.starts_with("create_draft_ladder was refused"),
+            "{rule}"
+        );
+        assert!(rule.contains("an equal ladder is refused"), "{rule}");
+        assert!(rule.contains("the equal ladder was not saved"), "{rule}");
+    }
     /// The refusal of an equal draft
     /// tells the model that it is refused and that the buyer must be told.
     #[test]
@@ -2868,7 +2943,8 @@ mod tests {
     }
 
     /// A create_draft_ladder result of 15 quarters, 2028-Q1 to 2031-Q3, from 1000
-    /// to 2400 USD, 500 mt each. The draft ids hold no digits.
+    /// to 2400 USD, 500 mt each, from the buyer message 13. Each id is a UUID with
+    /// the digit group 999.
     fn ladder_result() -> Value {
         let rows: Vec<Value> = (0..15u8)
             .map(|index| {
@@ -2876,7 +2952,7 @@ mod tests {
                 let quarter = index % 4 + 1;
                 let price = 1000 + 100 * u32::from(index);
                 json!({
-                    "draft_id": format!("draft-{}", char::from(b'a' + index)),
+                    "draft_id": format!("0000000a-999a-4000-8000-{:012x}", 0xa0 + u32::from(index)),
                     "availability_window": format!("{year}-Q{quarter}"),
                     "limit_price_usd": price.to_string(),
                     "quantity_mt": "500",
@@ -2886,8 +2962,9 @@ mod tests {
             })
             .collect();
         json!({
-            "ladder_id": "ladder", "side": "BID", "market_product": "P", "delivery_point": "Busan",
-            "template_order_id": null, "source_message_seq": 3, "draft_count": 15, "rows": rows,
+            "ladder_id": "0000000b-999b-4000-8000-0000000000bb", "side": "BID", "market_product": "P",
+            "delivery_point": "Busan", "template_order_id": null, "source_message_seq": 13,
+            "draft_count": 15, "rows": rows,
             "total_quantity_mt": "7500", "total_value_usd": "12750000"
         })
     }
@@ -2933,6 +3010,8 @@ mod tests {
                 vec!["2,500"],
             ),
             ("I saved 15 drafts at a step of 150 USD/mt.", vec!["150"]),
+            ("I saved 13 drafts from 2028-Q1 to 2031-Q3.", vec!["13"]),
+            ("I saved 15 drafts at 999 USD/mt.", vec!["999"]),
         ];
         for (text, expected) in refused {
             let reply = reply_of(text, vec![cite_step(1)]);

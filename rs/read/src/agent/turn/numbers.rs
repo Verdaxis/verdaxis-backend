@@ -517,6 +517,15 @@ impl NextMonth {
     }
 }
 
+/// The fields of a tool result whose number refers to a message, not a fact that a
+/// reply states: a draft count must not match the sequence number of its message.
+const REFERENCE_FIELDS: [&str; 1] = ["source_message_seq"];
+
+/// A UUID, such as a draft id. Its digit groups are not numbers of a reply.
+fn is_identifier(text: &str) -> bool {
+    uuid::Uuid::parse_str(text).is_ok()
+}
+
 /// The numbers that a set of tool results, buyer texts and the current time hold.
 /// A value holds each number that has the same value. A small part of a date or a
 /// time holds only the same part of a date or a time, and a count field holds only
@@ -553,6 +562,7 @@ impl NumberEvidence {
     /// needs as a field, such as product_count.
     pub(super) fn add_value(&mut self, value: &Value) {
         match value {
+            Value::String(text) if is_identifier(text) => {}
             Value::String(text) => self.add_text(text),
             Value::Number(number) => self.add_text(&number.to_string()),
             Value::Array(items) => {
@@ -570,6 +580,9 @@ impl NumberEvidence {
     }
 
     fn add_field(&mut self, key: &str, field: &Value) {
+        if REFERENCE_FIELDS.contains(&key) {
+            return;
+        }
         match (counted_words(key), field) {
             (Some(words), Value::Number(count)) => self.add_count(&count.to_string(), words),
             _ => self.add_value(field),
