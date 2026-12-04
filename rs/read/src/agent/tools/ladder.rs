@@ -55,7 +55,7 @@ const STEP_PRICE_OUT_OF_RANGE: ToolError = ToolError::invalid(
 );
 const TEMPLATE_FIRST: ToolError =
     ToolError::invalid("Choose a supply template first: call list_my_supply_templates.");
-const UNKNOWN_TEMPLATE: ToolError = ToolError::invalid(
+pub(super) const UNKNOWN_TEMPLATE: ToolError = ToolError::invalid(
     "Use a template_order_id from list_my_supply_templates for this market_product.",
 );
 const BID_TEMPLATE: ToolError = ToolError::invalid("Use template_order_id only for an ASK ladder.");

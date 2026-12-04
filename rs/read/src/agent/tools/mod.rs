@@ -334,11 +334,12 @@ impl ToolError {
 impl From<ApiError> for ToolError {
     fn from(error: ApiError) -> Self {
         if error.status.as_u16() == 422 {
-            if error.detail.as_str() == Some(Self::SOURCE.message.as_ref()) {
-                Self::SOURCE
-            } else {
-                Self::validation()
-            }
+            // The refusals that a private operation returns keep their message.
+            let detail = error.detail.as_str();
+            [Self::SOURCE, ladder::UNKNOWN_TEMPLATE]
+                .into_iter()
+                .find(|refusal| Some(refusal.message.as_ref()) == detail)
+                .unwrap_or_else(Self::validation)
         } else {
             Self::unavailable()
         }

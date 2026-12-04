@@ -413,5 +413,99 @@
         }
       }
     }
+  },
+  {
+    "name": "list_my_supply_templates",
+    "description": "Use it before a supply (ASK) ladder. List the user's own ask orders that have the full supplier data, newest first, at most 20, optionally for one market_product. Each template gives template_order_id, market_product, delivery_point, certification_scheme, specification_standard, feedstock, origin and created_at; template_count is the number of templates returned.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "ListMySupplyTemplatesArguments",
+      "type": "object",
+      "properties": {
+        "market_product": {
+          "description": "Optional market_product code from list_markets; omit it to list the templates of every product.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "create_draft_ladder",
+    "description": "Use it for drafts of one side, product, delivery point and quantity in a series of windows. Save one draft for each month or quarter from first_window to last_window, at most 24, in one call and without creating an order: all drafts are saved or none. The price of the first draft is first_price_usd, and each next draft adds price_step_usd. An ASK ladder needs a template_order_id from list_my_supply_templates. draft_count is the number of saved drafts; rows give each draft_id, availability_window, limit_price_usd, quantity_mt and value_usd; use total_quantity_mt and total_value_usd for the totals; do not calculate these values.",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "CreateDraftLadderArguments",
+      "type": "object",
+      "properties": {
+        "side": {
+          "$ref": "#/$defs/DraftSide"
+        },
+        "market_product": {
+          "description": "Product code from list_markets. Use the code of the product the buyer named; bio methanol and e-methanol are different products. Choices: B30 (B30), B100 (B100), BIO_LNG (Bio-LNG), UCOME_B100 (UCOME B100), BIO_METHANOL (Bio Methanol), E_METHANOL (e-Methanol), BIO_ETHANOL (Bio Ethanol), SYNTHETIC_ETHANOL (Synthetic Ethanol)",
+          "type": "string"
+        },
+        "delivery_point": {
+          "description": "Delivery point name from list_markets. Choices: Dalian, Busan, Shanghai, Singapore, Rotterdam, Houston, Los Angeles, Santos",
+          "type": "string"
+        },
+        "first_window": {
+          "description": "The window of the first draft: YYYY-MM or YYYY-Qn (for example 2028-Q1).",
+          "type": "string"
+        },
+        "last_window": {
+          "description": "The window of the last draft, of the same kind as first_window and not before it. At most 24 windows in all.",
+          "type": "string"
+        },
+        "first_price_usd": {
+          "description": "Exact decimal text: the limit price of the first draft, greater than zero and at most 100000 USD.",
+          "type": "string"
+        },
+        "price_step_usd": {
+          "description": "Exact decimal text added to the price at each next window; it can be negative or zero.",
+          "type": "string"
+        },
+        "quantity_mt": {
+          "description": "Exact decimal text that the user gave for each draft: at least the minimum lot, at most 100000 metric tonnes.",
+          "type": "string"
+        },
+        "template_order_id": {
+          "description": "For an ASK ladder: a template_order_id from list_my_supply_templates of this market_product; omit it for a BID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_message_seq": {
+          "type": "integer",
+          "format": "int32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "side",
+        "market_product",
+        "delivery_point",
+        "first_window",
+        "last_window",
+        "first_price_usd",
+        "price_step_usd",
+        "quantity_mt",
+        "source_message_seq"
+      ],
+      "$defs": {
+        "DraftSide": {
+          "type": "string",
+          "enum": [
+            "BID",
+            "ASK"
+          ]
+        }
+      }
+    }
   }
 ]
