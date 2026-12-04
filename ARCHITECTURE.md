@@ -137,7 +137,9 @@ session ID and a token locked to `models/gemini-3.8-live`, audio answers, the
 voice instruction (`voice::voice_instruction`: the speech rules of design
 section 6, a glossary and the catalog's delivery points), the function
 declarations of the text catalog (`tools::live_function_declarations`, with
-`source_message_seq` removed from `create_draft`) and input and output
+`source_message_seq` removed from `create_draft`, and without the text-only
+supplier tools `list_my_supply_templates` and `create_draft_ladder`, which a
+voice call that names them gets as a refused tool) and input and output
 transcription. The token starts within 60 seconds and expires 60 + 900 seconds
 after it is made; Google closes the call at that expiry. Call tokens share the
 per-user token limit, and the `voice_token_issued` event of a call (conversation,
@@ -224,14 +226,14 @@ gap-free message sequences. Older history above the estimated token budget is
 folded deterministically into stored `system_note` summaries without another
 model call. Besides the latest twelve rows, the history keeps rows of earlier
 turns of the same conversation as citable data: each successful `create_draft`
-row with its buyer message, and the latest successful row of each market call
+or `create_draft_ladder` row with its buyer message, and the latest successful row of each market call
 (same tool and arguments; a call that a recent row repeats keeps no older row),
 at most sixteen tool rows within the history byte budget, never at the cost of the
 recent rows. Drafts fill the budget first, then market rows, newest first in each
 group; a draft whose buyer message does not fit is kept alone, and a row that does
 not fit is skipped while older rows that fit are still kept. A draft row, kept or
-recent, shows the current status of its draft (confirmed, rejected or expired),
-and only the tool result of a kept row is evidence, not its stored call.
+recent, shows the current status of its draft (confirmed, rejected or expired;
+for a ladder row, of each of its drafts), and only the tool result of a kept row is evidence, not its stored call.
 `create_draft` refuses a quantity below the product minimum lot, which it reads
 through the same function as the order command. The latest user text is a plain user-role buyer request, not a data
 block. Older history, including earlier user messages and summaries, remains
@@ -244,9 +246,10 @@ does not prove that a draft was not saved.
 
 ## Agent tool boundary
 
-`rs/read/src/agent/tools.rs` owns seven typed operations: market catalog,
-market slice, voyage planning, private orders, private trades, draft creation
-and user questions. Unknown tools and unknown argument fields are refused.
+`rs/read/src/agent/tools/` owns twelve typed operations: market catalog,
+market slice, voyage planning, private orders, private trades, draft creation,
+user questions, offer search, slice comparison, market trades, supply templates
+and draft ladders. Unknown tools and unknown argument fields are refused.
 There is no order execution or order mutation operation. Market operations
 reuse MCP catalog, validation and query functions. Private reads reuse the
 HTTP owner query and projection functions in `order_write/orders.rs` and
@@ -261,6 +264,19 @@ The draft terms digest covers all eight argument fields: side, product, point,
 canonical window, exact normalized quantity and optional price, optional UTC
 microsecond expiry, and source message sequence. Missing optional values are
 explicit nulls. The source message content is retained separately as text.
+
+`tools/ladder.rs` owns the supply templates and the draft ladder.
+`list_my_supply_templates` reads the caller's own ask orders (same organization
+and owner) that have the full supplier data, newest first, at most 20; an order
+without an owner, such as a generated demo order that the demo prune can delete,
+is never a template. `create_draft_ladder` calculates one draft for each month or
+quarter from the first window to the last (at most 24), each price from the first
+price and the step with exact decimals, and saves all drafts with one `ladder_id`
+and their `draft_created` events in one transaction, or none. An ASK ladder needs
+a template of the caller of the same product, stored as `template_order_id`; a
+BID ladder has none. Each draft has the terms digest of the same draft saved by
+`create_draft`. The result states `draft_count`, each row and the totals, so a
+reply can cite them.
 
 Each execution commits a tool intent before work and records a receipt even
 for a refused operation. Receipts contain only success, safe error code,
