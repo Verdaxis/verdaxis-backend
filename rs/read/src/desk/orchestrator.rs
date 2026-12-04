@@ -1231,16 +1231,26 @@ impl PriceFigure {
 }
 
 /// Currency words and signs in lowercase text, with the currency that they
-/// name. `us$` comes before `$`, so the longer token is found first.
-const CURRENCY_TOKENS: [(&str, Currency); 8] = [
+/// name. A token must not join a longer word, so spelled-out names are
+/// tokens too, and a longer token comes before a token that it ends with.
+const CURRENCY_TOKENS: [(&str, Currency); 17] = [
+    ("us dollars", Currency::Usd),
+    ("us dollar", Currency::Usd),
+    ("dollars", Currency::Usd),
+    ("dollar", Currency::Usd),
     ("us$", Currency::Usd),
     ("usd", Currency::Usd),
     ("$", Currency::Usd),
+    ("euros", Currency::Eur),
+    ("euro", Currency::Eur),
     ("eur", Currency::Eur),
     ("€", Currency::Eur),
+    ("renminbi", Currency::Cny),
+    ("yuan", Currency::Cny),
     ("rmb", Currency::Cny),
     ("cny", Currency::Cny),
     ("¥", Currency::Cny),
+    ("元", Currency::Cny),
 ];
 /// Per-tonne units after a number or after its currency, in lowercase text.
 /// A longer token comes before a shorter token that it starts with.
@@ -1322,12 +1332,17 @@ fn is_marker_gap(character: char) -> bool {
     character.is_whitespace() || matches!(character, '(' | ')' | ':' | '*')
 }
 
+/// A letter or digit of a Latin word. CJK text has no spaces between words,
+/// so `元` before `每吨` still names a currency.
+fn is_word_char(character: char) -> bool {
+    character.is_ascii_alphanumeric()
+}
+
 /// `text` without `token` at its start, when the token is not the start of
 /// a longer word: `eur` is a currency in `760 eur/mt`, not in `760 europe`.
 fn strip_leading_token<'a>(text: &'a str, token: &str) -> Option<&'a str> {
     let rest = text.strip_prefix(token)?;
-    let joins_a_word =
-        token.ends_with(char::is_alphanumeric) && rest.starts_with(char::is_alphanumeric);
+    let joins_a_word = token.ends_with(is_word_char) && rest.starts_with(is_word_char);
     (!joins_a_word).then_some(rest)
 }
 
@@ -1335,8 +1350,7 @@ fn strip_leading_token<'a>(text: &'a str, token: &str) -> Option<&'a str> {
 /// longer word.
 fn strip_trailing_token<'a>(text: &'a str, token: &str) -> Option<&'a str> {
     let rest = text.strip_suffix(token)?;
-    let joins_a_word =
-        token.starts_with(char::is_alphanumeric) && rest.ends_with(char::is_alphanumeric);
+    let joins_a_word = token.starts_with(is_word_char) && rest.ends_with(is_word_char);
     (!joins_a_word).then_some(rest)
 }
 
@@ -1801,11 +1815,25 @@ mod tests {
         assert!(guard_reply("Allowances add 70 USD/MT.", &evidence, "").replaced);
         assert!(!guard_reply("Allowances add EUR 70 per tonne.", &evidence, "").replaced);
         assert!(!guard_reply("Allowances add 70 per tonne.", &evidence, "").replaced);
-        // A dollar field never verifies a renminbi figure.
+        // A dollar field never verifies a renminbi or euro figure, also
+        // when the currency is spelled out.
         let dollars = vec![json!({"limit_price_usd": "760.00"})];
-        assert!(guard_reply("That is 760 RMB/MT.", &dollars, "").replaced);
-        assert!(guard_reply("That is CNY 760 per mt.", &dollars, "").replaced);
+        for reply in [
+            "That is 760 RMB/MT.",
+            "That is CNY 760 per mt.",
+            "That is 760 yuan per tonne.",
+            "That is 760 euros per tonne.",
+        ] {
+            let caught = guard_reply(reply, &dollars, "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+        }
         assert!(!guard_reply("That is US$760/mt.", &dollars, "").replaced);
+        assert!(!guard_reply("That is 760 dollars/mt.", &dollars, "").replaced);
+        // A spelled-out figure without evidence is checked, never skipped.
+        assert!(guard_reply("They offer 731 dollars per tonne.", &dollars, "").replaced);
+        assert!(guard_reply("That is 760元每吨.", &dollars, "").replaced);
+        let user = typed_input("Bid at 760 euros per tonne.");
+        assert!(guard_reply("Your limit is 760 USD/MT.", &[], user.trusted_text()).replaced);
     }
 
     #[test]
