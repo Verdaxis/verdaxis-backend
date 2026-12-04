@@ -271,7 +271,7 @@ async fn trigger_kinds_and_configs_are_checked_and_limited_per_user() {
         .send(Method::POST, &triggers, Some(f.buyer), Some(brief.clone()))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{limited}");
-    assert_eq!(limited["code"], "TRIGGER_LIMIT");
+    assert_eq!(limited["detail"]["code"], "TRIGGER_LIMIT");
     let (status, _) = f
         .send(Method::POST, &triggers, Some(f.other_buyer), Some(brief))
         .await;
@@ -511,11 +511,11 @@ async fn the_stream_refuses_bad_credentials_other_roles_and_other_organizations(
     let f = DeskFixture::new().await;
     let (status, body) = refusal(open_stream(&f, stream_request(None, None)).await).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["code"], "STREAM_TOKEN_REQUIRED");
+    assert_eq!(body["detail"]["code"], "STREAM_TOKEN_REQUIRED");
     let (status, body) =
         refusal(open_stream(&f, stream_request(Some("not-a-token"), None)).await).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["code"], "STREAM_TOKEN_INVALID");
+    assert_eq!(body["detail"]["code"], "STREAM_TOKEN_INVALID");
     let foreign = stream_token(f.buyer, f.supplier_organization, 60);
     let (status, _) = refusal(open_stream(&f, stream_request(Some(&foreign), None)).await).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -523,7 +523,7 @@ async fn the_stream_refuses_bad_credentials_other_roles_and_other_organizations(
     let (status, body) =
         refusal(open_stream(&f, stream_request(Some(&administrator), None)).await).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "TRADER_REQUIRED");
+    assert_eq!(body["detail"]["code"], "TRADER_REQUIRED");
     let (status, _) =
         refusal(open_stream(&f, stream_request(None, Some(f.administrator))).await).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -542,8 +542,8 @@ async fn a_paused_desk_refuses_the_feed_and_the_stream_with_423() {
     let token = stream_token(f.buyer, f.buyer_organization, 60);
     let (status, body) = refusal(open_stream(&f, stream_request(Some(&token), None)).await).await;
     assert_eq!(status, StatusCode::LOCKED);
-    assert_eq!(body["code"], "DESK_PAUSED");
-    assert_eq!(body["reason"], "Operator maintenance");
+    assert_eq!(body["detail"]["code"], "DESK_PAUSED");
+    assert_eq!(body["detail"]["reason"], "Operator maintenance");
     let (status, _) = f
         .send(
             Method::GET,
@@ -565,7 +565,7 @@ async fn the_stream_is_refused_while_the_proactive_switch_is_off() {
     let token = stream_token(f.buyer, f.buyer_organization, 60);
     let (status, body) = refusal(open_stream(&f, stream_request(Some(&token), None)).await).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "DESK_PROACTIVE_OFF");
+    assert_eq!(body["detail"]["code"], "DESK_PROACTIVE_OFF");
     let (status, page) = f
         .send(Method::GET, &format!("{DESK}/feed"), Some(f.buyer), None)
         .await;
