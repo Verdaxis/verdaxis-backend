@@ -272,6 +272,38 @@ labelled DEMO, real-only slices LIVE, and empty slices BENCHMARK. Static
 catalogs, questions and voyage estimates are CALCULATED; private data and
 drafts are USER_DATA. The catalog schemas are generated from argument types.
 
+## Desk v2
+
+`rs/read/src/desk/` is a separate desk for buyers and suppliers. It does not
+import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
+`DESK_V2_VOICE_ENABLED`, `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`,
+`DESK_VOICE_MODEL`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
+default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
+`MISTRAL_API_KEY` is accepted and the Phase 2 token settings exist. The deploy
+runtime projection does not copy the `DESK_*` keys yet, so hosts keep the desk
+off.
+
+| Module | Owns |
+|---|---|
+| `artifacts.rs` | Typed cards; numbers are exact decimal text with a provenance tag |
+| `amounts.rs` | Exact decimal parsing and money text |
+| `audit.rs` | Append-only SHA-256 chain over `desk_audit_events` |
+| `profile.rs` | Desk profiles, supply compliance profiles, memory, controls, daily budget |
+| `tools/` | Market, account, advisor and proposal tools; no tool places an order |
+| `policy.rs` | Execution gate and the proposal terms digest |
+| `confirm.rs` | Row-locked confirm, ladder confirm-all and discard |
+| `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
+| `orchestrator.rs` | Role-scoped prompts, tool loop, price guard, event persistence |
+| `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
+
+A confirm authenticates in its own transaction, reserves one desk confirm slot,
+two read permits and two pool connections, locks the proposal row, checks its
+status, expiry, pause, terms digest and execution gate, and places the order
+through `market_create::dispatch_with_permit` with the key
+`desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
+the proposal's immutable compliance snapshot. The model has no order tool.
+Voice, proactive, mandate, push and passkey routes are later releases.
+
 ## Schema and runtime identity
 
 `rs/read/migrations/1_baseline.sql` is the native migration baseline.
@@ -279,7 +311,11 @@ Migration `2` removes the retired history table. Migration `3` adds agent
 conversations, messages, order drafts, audit events and scoped controls.
 Migration `4` adds the nullable draft columns `ladder_id` (a ladder group, with a
 partial index) and `template_order_id` (a reference to the supply template, an
-existing ask order). Runtime admission accepts only `sqlx_4` and binds the environment, full source SHA and
+existing ask order). Migration `5` (`sqlx_5`) adds the Desk v2 tables: desk
+profiles, supply compliance profiles, threads, events, memory, mandates,
+proposals, proactive triggers, push subscriptions, WebAuthn credentials and
+challenges, the desk audit chain and desk controls. Runtime admission accepts
+only `sqlx_5` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.
@@ -377,6 +413,10 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
+`run_desk_unit.sh` requires fifty-six desk library cases, three desk settings
+cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
+requires seventeen desk HTTP cases with a scripted model on a migrated database
+with deployed ACLs, including order placement through the real order command.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
 and instruction cases, one runtime case and ten `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.

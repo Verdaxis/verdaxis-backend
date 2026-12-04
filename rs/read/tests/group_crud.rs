@@ -57,3 +57,5 @@ pub mod agent_tools;
 pub mod agent_tools_postgres;
 #[path = "agent_turn_postgres.rs"]
 pub mod agent_turn_postgres;
+#[path = "desk_routes_postgres.rs"]
+pub mod desk_routes_postgres;

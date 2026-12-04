@@ -254,8 +254,8 @@ fn parse_arguments<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolError
 
 /// Run one tool call. Every failure becomes content that the model can read.
 pub async fn dispatch(context: &ToolContext, name: &str, arguments: &str) -> ToolOutput {
-    let tool =
-        ToolName::parse(name).filter(|tool| tool.available(context.actor.role, context.voice));
+    let tool = ToolName::parse(name)
+        .filter(|tool| tool.available(context.actor.role, context.voice, context.untrusted_input));
     let Some(tool) = tool else {
         return ToolOutput::error(&ToolError::forbidden("This tool is not available."));
     };
