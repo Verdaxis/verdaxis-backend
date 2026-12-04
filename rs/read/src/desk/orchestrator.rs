@@ -1439,6 +1439,14 @@ fn strip_minus(before: &str) -> Option<&str> {
     is_sign.then_some(rest)
 }
 
+/// Whether `before` ends with a minus sign, and `before` without the sign.
+fn split_minus(before: &str) -> (bool, &str) {
+    match strip_minus(before) {
+        Some(rest) => (true, rest),
+        None => (false, before),
+    }
+}
+
 /// A figure in text, or `Err` with the written number when its amount
 /// times its scale word has no exact decimal value. The guard never verifies
 /// such a reply figure.
@@ -1454,15 +1462,18 @@ type TextFigure = Result<PriceFigure, Decimal>;
 fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<TextFigure> {
     let (scale, after) = scale_after(&text[end..]);
     let after = after.trim_start_matches(is_marker_gap);
-    let prefix = currency_before(text[..start].trim_end_matches(is_marker_gap));
     let suffix = currency_after(after);
-    // The text before the currency or the number, for the sign and `@`, and
-    // the text after the number and its currency, for the unit.
-    let before = prefix.map_or(&text[..start], |(_, rest)| rest);
-    let (negative, before) = match strip_minus(before) {
-        Some(rest) => (true, rest),
+    // A sign may come right before the number (`$-760`) or before its
+    // currency (`-$760`).
+    let (signed_number, before) = split_minus(&text[..start]);
+    let prefix = currency_before(before.trim_end_matches(is_marker_gap));
+    let (signed_currency, before) = match prefix {
+        Some((_, rest)) => split_minus(rest),
         None => (false, before),
     };
+    let negative = signed_number || signed_currency;
+    // The text before the sign, the currency and the number, for `@`, and
+    // the text after the number and its currency, for the unit.
     let before = before.trim_end_matches(is_marker_gap);
     let after = suffix.map_or(after, |(_, rest)| rest.trim_start_matches(is_marker_gap));
     let currency = prefix.or(suffix).map(|(currency, _)| currency);
@@ -2026,11 +2037,28 @@ mod tests {
             "Your limit is − US$760/mt.",
             "Your limit is -USD 760 per tonne.",
             "Your limit is −760 USD/MT.",
+            "Your limit is $-760/mt.",
+            "Your limit is USD −760 per tonne.",
         ] {
             let caught = guard_reply(reply, &[], user.trusted_text());
             assert!(caught.replaced, "{reply}: {caught:?}");
             assert_eq!(caught.unverified, ["-760"]);
         }
+        // A sign between the currency and the number is kept as well.
+        let totals = vec![json!({
+            "total_value_usd": "1200000.00",
+            "ets_price_eur_per_tonne": "760.00",
+        })];
+        for reply in [
+            "The bid totals USD -1,200,000.",
+            "The bid totals $-1.2 million.",
+            "Allowances add €-760/t.",
+        ] {
+            let caught = guard_reply(reply, &totals, "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+        }
+        assert!(!guard_reply("The bid totals USD 1,200,000.", &totals, "").replaced);
+        assert!(!guard_reply("Allowances add €760/t.", &totals, "").replaced);
         // A negative tool figure verifies the same negative figure.
         let delta = vec![json!({"fueleu_delta_usd_per_mt": "-12.50"})];
         assert!(!guard_reply("FuelEU saves −$12.50/mt.", &delta, "").replaced);
