@@ -811,7 +811,7 @@ mod tests {
     fn supply_input() -> SupplyProfileInput {
         SupplyProfileInput {
             label: "Singapore UCO methanol".to_owned(),
-            market_product: "BIO_METHANOL".to_owned(),
+            market_product: "B100".to_owned(),
             default_delivery_point: Some("Singapore".to_owned()),
             certification_declared: true,
             certification_scheme: "ISCC EU".to_owned(),
@@ -828,7 +828,8 @@ mod tests {
         let checked = supply_input().check(&policy()).unwrap();
         assert_eq!(checked.carbon_intensity, Decimal::new(1840, 2));
         let wrong_point = SupplyProfileInput {
-            market_product: "BIO_LNG".to_owned(),
+            // A product that is traded only away from the default point.
+            market_product: crate::desk::test_support::product_code("LNG", "Bio"),
             ..supply_input()
         };
         assert!(wrong_point.check(&policy()).is_err());

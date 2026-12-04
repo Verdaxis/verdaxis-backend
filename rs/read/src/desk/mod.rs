@@ -140,28 +140,52 @@ pub fn is_bounded_text(text: &str, max_chars: usize) -> bool {
     (1..=max_chars).contains(&length) && !text.chars().any(char::is_control)
 }
 
+/// Test helpers. Product identities stay out of the sources: a test finds a
+/// product code in the release catalog by its fuel type and grade.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) fn product_code(fuel_type: &str, fuel_grade: &str) -> String {
+        let policy: crate::MarketPolicy =
+            serde_json::from_str(include_str!("../../../../deploy/rust/market-policy.json"))
+                .expect("release market policy");
+        policy
+            .products
+            .iter()
+            .find(|product| product.fuel_type == fuel_type && product.fuel_grade == fuel_grade)
+            .map(|product| product.code.clone())
+            .expect("a catalog product of this fuel type and grade")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_trading_roles_with_an_organization_are_desk_actors() {
-        let mut actor = CurrentActor {
+        let supplier = CurrentActor {
             id: Uuid::nil(),
             organization_id: Some(Uuid::nil()),
             role: Some("SUPPLIER".to_owned()),
             email_verified: true,
         };
-        let desk = DeskActor::from_current(&actor).unwrap();
+        let desk = DeskActor::from_current(&supplier).unwrap();
         assert_eq!(desk.role, DeskRole::Supplier);
         assert_eq!(desk.role.proposal_side(), artifacts::Side::Ask);
-        actor.role = Some("ADMIN".to_owned());
-        let refused = DeskActor::from_current(&actor).unwrap_err();
+        let administrator = CurrentActor {
+            role: Some("ADMIN".to_owned()),
+            ..supplier.clone()
+        };
+        let refused = DeskActor::from_current(&administrator).unwrap_err();
         assert_eq!(refused.status, StatusCode::FORBIDDEN);
         assert_eq!(refused.detail["code"], "TRADER_REQUIRED");
-        actor.role = Some("BUYER".to_owned());
-        actor.organization_id = None;
-        let refused = DeskActor::from_current(&actor).unwrap_err();
+        let buyer_without_organization = CurrentActor {
+            id: Uuid::nil(),
+            organization_id: None,
+            role: Some("BUYER".to_owned()),
+            email_verified: true,
+        };
+        let refused = DeskActor::from_current(&buyer_without_organization).unwrap_err();
         assert_eq!(refused.detail["code"], "ORGANIZATION_REQUIRED");
     }
 

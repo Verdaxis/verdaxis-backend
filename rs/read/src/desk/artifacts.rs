@@ -352,7 +352,7 @@ mod tests {
             artifact_id: Uuid::nil(),
             order_id: Uuid::nil(),
             side: Side::Ask,
-            market_product: "BIO_METHANOL".to_owned(),
+            market_product: "B100".to_owned(),
             delivery_point: "Singapore".to_owned(),
             availability_window: "SPOT".to_owned(),
             quantity_mt: "250".to_owned(),

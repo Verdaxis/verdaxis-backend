@@ -794,7 +794,7 @@ mod tests {
                 user_id: Uuid::from_u128(1),
                 organization_id: Uuid::from_u128(2),
                 side,
-                market_product: "BIO_METHANOL".to_owned(),
+                market_product: "B100".to_owned(),
                 delivery_point: "Singapore".to_owned(),
                 availability_window: "SPOT".to_owned(),
                 quantity_mt: Decimal::new(2505, 1),

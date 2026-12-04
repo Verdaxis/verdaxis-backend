@@ -923,7 +923,7 @@ mod tests {
 
     #[test]
     fn a_missing_supply_profile_asks_a_question() {
-        let output = profile_clarification("BIO_METHANOL", &[]);
+        let output = profile_clarification("B100", &[]);
         assert_eq!(output.content["needs_clarification"], true);
         assert!(matches!(
             output.artifacts[0],

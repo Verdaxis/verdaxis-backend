@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn own_trades_keep_only_safe_fields_and_exact_values() {
         let item = json!({
-            "market_product": "BIO_METHANOL",
+            "market_product": "B100",
             "delivery_point_name": "Singapore",
             "availability_window": "SPOT",
             "quantity_mt": "250.5",

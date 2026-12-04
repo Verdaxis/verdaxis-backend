@@ -459,6 +459,10 @@ mod tests {
         Decimal::from_str_exact(text).unwrap()
     }
 
+    fn methanol_code() -> String {
+        crate::desk::test_support::product_code("Methanol", "Bio")
+    }
+
     fn assumptions(eu_share: Decimal) -> Assumptions {
         Assumptions {
             reporting_year: 2026,
@@ -482,7 +486,7 @@ mod tests {
 
     #[test]
     fn reviewed_fuel_properties_and_eu_shares_come_from_the_voyage_data() {
-        let methanol = fuel_properties("BIO_METHANOL").unwrap();
+        let methanol = fuel_properties(&methanol_code()).unwrap();
         assert_eq!(methanol.lcv_mj_per_kg, decimal("19.9"));
         assert_eq!(methanol.default_intensity_gco2_mj, Some(decimal("31.00")));
         assert!(fuel_properties("B30").is_none());
@@ -493,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_non_eu_voyage_costs_only_the_fuel() {
-        let fuel = fuel_properties("BIO_METHANOL").unwrap();
+        let fuel = fuel_properties(&methanol_code()).unwrap();
         let option = price_candidate(
             &candidate("Singapore", "905.25", None),
             &fuel,
@@ -508,7 +512,7 @@ mod tests {
 
     #[test]
     fn fueleu_surplus_lowers_the_cost_and_the_formula_is_exact() {
-        let fuel = fuel_properties("BIO_METHANOL").unwrap();
+        let fuel = fuel_properties(&methanol_code()).unwrap();
         let option = price_candidate(
             &candidate("Rotterdam", "1000", Some("31")),
             &fuel,
@@ -536,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_deficit_uses_the_actual_intensity_and_raises_the_cost() {
-        let fuel = fuel_properties("BIO_METHANOL").unwrap();
+        let fuel = fuel_properties(&methanol_code()).unwrap();
         let rules = assumptions(Decimal::ONE);
         let option = price_candidate(
             &candidate("Rotterdam", "700", Some("95")),
@@ -558,7 +562,7 @@ mod tests {
 
     #[test]
     fn ranking_uses_total_cost_then_price_then_point() {
-        let fuel = fuel_properties("BIO_METHANOL").unwrap();
+        let fuel = fuel_properties(&methanol_code()).unwrap();
         let rules = assumptions(Decimal::ONE);
         let cheap_dirty = price_candidate(
             &candidate("A", "900", Some("80")),
@@ -581,7 +585,8 @@ mod tests {
 
     #[test]
     fn a_candidate_without_any_intensity_is_not_priced() {
-        let ethanol = fuel_properties("BIO_ETHANOL").unwrap();
+        let ethanol =
+            fuel_properties(&crate::desk::test_support::product_code("Ethanol", "Bio")).unwrap();
         assert_eq!(ethanol.default_intensity_gco2_mj, None);
         let priced = price_candidate(
             &candidate("Rotterdam", "800", None),

@@ -145,21 +145,25 @@ fn auth_failure(error: AuthenticatedError) -> Response {
     }
 }
 
-/// Check the bearer token. The account is checked in the transaction.
-fn verify_access(runtime: &DeskRuntime, headers: &HeaderMap) -> Result<VerifiedAccess, Response> {
+/// Check the bearer token. The account is checked in the transaction. The
+/// refusal is boxed because a `Response` is large.
+fn verify_access(
+    runtime: &DeskRuntime,
+    headers: &HeaderMap,
+) -> Result<VerifiedAccess, Box<Response>> {
     let Some(settings) = runtime.app.phase2.as_ref() else {
         let unavailable = refusal(
             StatusCode::SERVICE_UNAVAILABLE,
             "DESK_UNAVAILABLE",
             "The desk is unavailable.",
         );
-        return Err(unavailable.into_response());
+        return Err(Box::new(unavailable.into_response()));
     };
     let header = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok());
     verify_authorization(header, &settings.verification, Utc::now())
-        .map_err(|error| RequestError::Authentication(error).into_response())
+        .map_err(|error| Box::new(RequestError::Authentication(error).into_response()))
 }
 
 /// Who may use a route.
@@ -230,7 +234,7 @@ where
         + Send
         + 'static,
 {
-    let access = verify_access(runtime, headers)?;
+    let access = verify_access(runtime, headers).map_err(|refused| *refused)?;
     authenticated_as(runtime, access, method, path, gate, work).await
 }
 
@@ -776,7 +780,7 @@ async fn admit_click(
     path: &str,
 ) -> Result<ConfirmRequest, Response> {
     let now = Utc::now();
-    let access = verify_access(runtime, headers)?;
+    let access = verify_access(runtime, headers).map_err(|refused| *refused)?;
     let order_access = confirm::copy_access(&access);
     let actor = authenticated_as(runtime, access, "POST", path, Gate::ActiveTrader, |tx| {
         Box::pin(trader_actor_in(tx))
