@@ -3145,13 +3145,25 @@ async fn a_sign_out_that_commits_after_the_ticket_grant_refuses_the_ticket() {
     let buyer = f.buyer;
     let race = async move {
         wait_for_lock_waiters(&mut monitor, 1).await;
-        // The sign-out waits for the grant's account row lock, so it
-        // commits only after the grant committed.
-        let revoke = sqlx::query(
-            "UPDATE public.users SET authentication_revoked_at = clock_timestamp() WHERE id = $1",
-        )
-        .bind(buyer)
-        .execute(&mut sign_out);
+        // The sign-out locks the account row first, as every cutoff writer
+        // does, so it waits for the grant's row lock. It reads the clock only
+        // after it holds the lock: a clock read inside the locking statement
+        // could be taken before the wait.
+        let revoke = async {
+            let mut tx = sign_out.begin().await?;
+            sqlx::query("SELECT id FROM public.users WHERE id = $1 FOR UPDATE")
+                .bind(buyer)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE public.users SET authentication_revoked_at = clock_timestamp() \
+                 WHERE id = $1",
+            )
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        };
         let release = async {
             wait_for_lock_waiters(&mut monitor, 2).await;
             threads.commit().await.unwrap();
