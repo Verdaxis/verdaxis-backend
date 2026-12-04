@@ -243,7 +243,7 @@ fn registration_invalid() -> ApiError {
 /// Why a ceremony failed. The client gets one refusal code; the variants
 /// tell the tests which check failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CeremonyError {
+pub enum CeremonyError {
     Encoding,
     Cbor,
     ClientData,
@@ -272,8 +272,9 @@ fn decode_field(text: &str) -> Result<Vec<u8>, CeremonyError> {
         .map_err(|_| CeremonyError::Encoding)
 }
 
-/// The lowercase hex SHA-256 digest of a step-up target text.
-fn target_digest(target_id: &str) -> String {
+/// The lowercase hex SHA-256 digest of a step-up target text, as
+/// `desk_webauthn_challenges.target_digest` stores it.
+pub fn target_digest(target_id: &str) -> String {
     Sha256::digest(target_id.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -658,6 +659,41 @@ fn verify_assertion(
         return Err(CeremonyError::Counter);
     }
     Ok(new_count)
+}
+
+/// The checks of a registration ceremony without the database: the same
+/// checks that `register/finish` runs after it consumes its challenge. The
+/// fields are base64url as the client sends them. The stored COSE key and
+/// the authenticator's counter.
+pub fn check_registration(
+    settings: &WebAuthnSettings,
+    challenge: &[u8],
+    credential_id: &str,
+    client_data_json: &str,
+    attestation_object: &str,
+) -> Result<(Vec<u8>, u32), CeremonyError> {
+    let key = verify_registration(
+        settings,
+        challenge,
+        &decode_field(credential_id)?,
+        &decode_field(client_data_json)?,
+        &decode_field(attestation_object)?,
+    )?;
+    Ok((key.public_key_cose, key.sign_count))
+}
+
+/// The checks of a step-up assertion without the database: the same checks
+/// that [`require_step_up`] runs after it consumes the challenge and locks
+/// the credential. The new counter.
+pub fn check_assertion(
+    settings: &WebAuthnSettings,
+    challenge: &[u8],
+    public_key_cose: &[u8],
+    stored_count: i64,
+    assertion: &WebAuthnAssertion,
+) -> Result<i64, CeremonyError> {
+    let decoded = DecodedAssertion::decode(assertion)?;
+    verify_assertion(settings, challenge, public_key_cose, stored_count, &decoded)
 }
 
 // ---- storage ---------------------------------------------------------------------

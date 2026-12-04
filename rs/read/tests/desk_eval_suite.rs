@@ -1,0 +1,1239 @@
+//! The deterministic offline evaluation of the proactive desk: 50 scenarios.
+//!
+//! Each scenario runs the production decision functions on fixed inputs and
+//! checks the exact result: no database, no network, no clock and no model.
+//! The groups are buyer and supplier flows (s01-s08), compliance math
+//! (s09-s14), the price guard (s15-s21), refusals (s22-s27), mandates and
+//! quote rules (s28-s37), passkeys (s38-s42), the proactive reactor
+//! (s43-s46), Web Push (s47-s49) and voice tool safety (s50). Run by
+//! `run_desk_unit.sh`, which requires exactly 50 passing cases.
+
+#[path = "support/passkey_authenticator.rs"]
+mod passkey_authenticator;
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use uuid::Uuid;
+use verdaxis_read::{
+    MarketPolicy,
+    compliance::scoring::ets_phase_in,
+    desk::{
+        DeskActor, DeskRole,
+        artifacts::{MandateKind, MandateStatus, Provenance, Side},
+        mandates::{self, MandateInput, StoredMandate},
+        orchestrator::guard_reply,
+        policy::{
+            EngineGates, ExecutionPath, GateRefusal, MandateDecision, MandateUsage, MarketSnapshot,
+            Opportunity, ProposalKind, ProposalTerms, SkipReason, cancel_ratio_tripped,
+            check_execution, decide_mandate,
+        },
+        proactive::{push, reactor},
+        profile::EffectiveLimits,
+        tools::{
+            ToolName, VOICE_SAFE_TOOLS,
+            advisor::{
+                Assumptions, Candidate, FuelProperties, eu_share, fuel_properties, price_candidate,
+                rank,
+            },
+            voice_safe_tools,
+        },
+        triggers::{self, TriggerKind},
+        webauthn::{
+            CeremonyError, StepUpPurpose, WebAuthnAssertion, WebAuthnSettings, check_assertion,
+            check_registration, target_digest,
+        },
+    },
+    market::fueleu::fueleu_target,
+};
+
+use passkey_authenticator::PasskeyAuthenticator;
+
+const PRODUCT: &str = "BIO_METHANOL";
+const POINT: &str = "Singapore";
+const RP_ID: &str = "app.example.test";
+const ORIGIN: &str = "https://app.example.test";
+
+fn policy() -> MarketPolicy {
+    serde_json::from_str(include_str!("../../../deploy/rust/market-policy.json")).unwrap()
+}
+
+/// The fixed clock of every scenario.
+fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 4, 8, 0, 0).unwrap()
+}
+
+fn dec(text: &str) -> Decimal {
+    Decimal::from_str_exact(text).unwrap()
+}
+
+fn actor(role: DeskRole) -> DeskActor {
+    DeskActor {
+        user_id: Uuid::from_u128(1),
+        organization_id: Uuid::from_u128(2),
+        role,
+    }
+}
+
+fn terms(side: Side, snapshot: Option<Value>) -> ProposalTerms {
+    ProposalTerms {
+        kind: ProposalKind::SingleOrder,
+        user_id: Uuid::from_u128(1),
+        organization_id: Uuid::from_u128(2),
+        side,
+        market_product: PRODUCT.to_owned(),
+        delivery_point: POINT.to_owned(),
+        availability_window: "SPOT".to_owned(),
+        quantity_mt: dec("250.5"),
+        limit_price_usd: dec("905.25"),
+        expires_at: None,
+        ladder_group_id: None,
+        ladder_row_index: None,
+        compliance_snapshot: snapshot,
+    }
+}
+
+/// An active mandate of `kind` on the fixture market: 500 t per order, 800 t
+/// a day, a 910 USD/t cap for a buyer and an index spread of -2.50 for a
+/// supplier.
+fn mandate(kind: MandateKind) -> StoredMandate {
+    let buyer = kind == MandateKind::BuyerMandate;
+    StoredMandate {
+        id: Uuid::from_u128(5),
+        user_id: Uuid::from_u128(1),
+        organization_id: Uuid::from_u128(2),
+        kind,
+        label: "Evaluation".to_owned(),
+        rules: json!({"market_product": PRODUCT, "delivery_point": POINT}),
+        max_order_qty: dec("500"),
+        max_daily_qty: dec("800"),
+        max_price: buyer.then_some(dec("910")),
+        spread_over_index: (!buyer).then_some(dec("-2.50")),
+        last_look_threshold: None,
+        expires_at: now() + Duration::days(1),
+        stored_status: MandateStatus::Active,
+        past_expiry: false,
+        terms_digest: String::new(),
+        created_at: now(),
+        updated_at: now(),
+    }
+}
+
+fn opportunity(price: &str, quantity: &str) -> Opportunity {
+    Opportunity {
+        market_product: PRODUCT.to_owned(),
+        delivery_point: POINT.to_owned(),
+        availability_window: "SPOT".to_owned(),
+        price: dec(price),
+        quantity: dec(quantity),
+        index_price: Some(dec("900")),
+        minimum_lot: dec("200"),
+    }
+}
+
+fn gates() -> EngineGates {
+    EngineGates {
+        proactive_enabled: true,
+        paused: false,
+        kyc_gate_enabled: true,
+        kyc_approved: true,
+    }
+}
+
+fn decide(
+    role: DeskRole,
+    mandate: &StoredMandate,
+    opportunity: &Opportunity,
+    usage: &MandateUsage,
+    gates: &EngineGates,
+) -> MandateDecision {
+    decide_mandate(
+        role,
+        mandate,
+        opportunity,
+        usage,
+        &EffectiveLimits::default(),
+        gates,
+        now(),
+    )
+}
+
+fn execute(quantity: &str, price: &str) -> MandateDecision {
+    MandateDecision::Execute {
+        quantity: dec(quantity),
+        price: dec(price),
+    }
+}
+
+fn skip(reason: SkipReason) -> MandateDecision {
+    MandateDecision::Skip(reason)
+}
+
+/// A market of the fixture product with these `{side, price, quantity,
+/// provenance}` rows.
+fn market(orders: Value, index: Option<&str>) -> MarketSnapshot {
+    MarketSnapshot {
+        market_product: PRODUCT.to_owned(),
+        delivery_point: POINT.to_owned(),
+        availability_window: "SPOT".to_owned(),
+        orders: orders.as_array().unwrap().clone(),
+        index_price: index.map(dec),
+        minimum_lot: dec("200"),
+    }
+}
+
+fn book() -> MarketSnapshot {
+    market(
+        json!([
+            {"side": "ASK", "price": "905.25", "quantity": "300", "provenance": "REAL"},
+            {"side": "ASK", "price": "905.25", "quantity": "200", "provenance": "REAL"},
+            {"side": "ASK", "price": "880.00", "quantity": "900", "provenance": "DEMO"},
+            {"side": "ASK", "price": "910.00", "quantity": "100", "provenance": "REAL"},
+            {"side": "BID", "price": "899.50", "quantity": "400", "provenance": "REAL"},
+            {"side": "BID", "price": "901.00", "quantity": "250", "provenance": "REAL"},
+            {"side": "BID", "price": "950.00", "quantity": "1000", "provenance": "DEMO"}
+        ]),
+        Some("915.75"),
+    )
+}
+
+fn mandate_input() -> MandateInput {
+    serde_json::from_value(json!({
+        "kind": "buyer_mandate",
+        "label": "Singapore bio methanol",
+        "rules": {"market_product": PRODUCT, "delivery_point": POINT},
+        "max_order_qty_mt": "500",
+        "max_daily_qty_mt": "800",
+        "max_price_usd": "910.00",
+        "spread_over_index_usd": null,
+        "last_look_threshold_mt": null,
+        "expires_at": "2027-01-04T08:00:00.000Z",
+        "client_request_id": Uuid::from_u128(7),
+    }))
+    .unwrap()
+}
+
+fn settings() -> WebAuthnSettings {
+    WebAuthnSettings {
+        rp_id: RP_ID.to_owned(),
+        origin: ORIGIN.to_owned(),
+    }
+}
+
+fn encode(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode(text: &str) -> Vec<u8> {
+    URL_SAFE_NO_PAD.decode(text).unwrap()
+}
+
+/// The `register/start` and `step-up/start` answers for a challenge.
+fn creation_start(challenge: &[u8]) -> Value {
+    json!({"challenge_id": Uuid::from_u128(9), "options": {
+        "challenge": encode(challenge), "rp": {"id": RP_ID, "name": "Verdaxis"}}})
+}
+
+fn request_start(challenge: &[u8]) -> Value {
+    json!({"challenge_id": Uuid::from_u128(10), "options": {
+        "challenge": encode(challenge), "rpId": RP_ID}})
+}
+
+/// A registered software passkey and its stored COSE key.
+fn registered_passkey() -> (PasskeyAuthenticator, Vec<u8>) {
+    let passkey = PasskeyAuthenticator::new(ORIGIN);
+    let challenge = [3_u8; 32];
+    let finish = passkey.register(&creation_start(&challenge), "Evaluation phone");
+    let credential = &finish["credential"];
+    let (cose, count) = check_registration(
+        &settings(),
+        &challenge,
+        credential["credential_id"].as_str().unwrap(),
+        credential["client_data_json"].as_str().unwrap(),
+        credential["attestation_object"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(count, 0);
+    (passkey, cose)
+}
+
+fn assertion(value: Value) -> WebAuthnAssertion {
+    serde_json::from_value(value).unwrap()
+}
+
+// ---- buyer and supplier flows -------------------------------------------------
+
+#[test]
+fn s01_buyers_have_mandates_and_suppliers_have_quote_rules() {
+    assert_eq!(
+        mandates::kind_for_role(DeskRole::Buyer),
+        MandateKind::BuyerMandate
+    );
+    assert_eq!(
+        mandates::kind_for_role(DeskRole::Supplier),
+        MandateKind::SupplierQuoteRule
+    );
+    assert_eq!(DeskRole::Buyer.proposal_side(), Side::Bid);
+    assert_eq!(DeskRole::Supplier.proposal_side(), Side::Ask);
+}
+
+#[test]
+fn s02_a_buyer_mandate_buys_from_the_lowest_live_offer() {
+    let found = book().opportunity(MandateKind::BuyerMandate).unwrap();
+    // The demo offer at 880.00 never counts; both live rows at 905.25 do.
+    assert_eq!(found.price, dec("905.25"));
+    assert_eq!(found.quantity, dec("500"));
+    assert_eq!(found.index_price, Some(dec("915.75")));
+}
+
+#[test]
+fn s03_a_quote_rule_sells_into_the_highest_live_bid() {
+    let found = book().opportunity(MandateKind::SupplierQuoteRule).unwrap();
+    assert_eq!(found.price, dec("901.00"));
+    assert_eq!(found.quantity, dec("250"));
+}
+
+#[test]
+fn s04_the_order_is_the_smallest_of_the_offer_the_order_cap_and_the_daily_rest() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let usage = MandateUsage::default();
+    let large = opportunity("905.25", "1234.5");
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &large, &usage, &gates()),
+        execute("500", "905.25")
+    );
+    let used = MandateUsage {
+        reserved_today_mt: dec("500.5"),
+        ..usage
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &large, &used, &gates()),
+        execute("299.5", "905.25")
+    );
+    let small = opportunity("905.25", "250.5");
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &small, &usage, &gates()),
+        execute("250.5", "905.25")
+    );
+}
+
+#[test]
+fn s05_an_order_quantity_rounds_down_to_two_decimals() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let offer = opportunity("905.25", "300.567");
+    assert_eq!(
+        decide(
+            DeskRole::Buyer,
+            &buyer,
+            &offer,
+            &MandateUsage::default(),
+            &gates()
+        ),
+        execute("300.56", "905.25")
+    );
+}
+
+#[test]
+fn s06_an_offer_needs_the_compliance_snapshot_of_a_supply_profile() {
+    let supplier = actor(DeskRole::Supplier);
+    assert_eq!(
+        check_execution(&supplier, &terms(Side::Ask, None), ExecutionPath::Mandate),
+        Err(GateRefusal::MissingComplianceSnapshot)
+    );
+    let snapshot = json!({"certification_scheme": "ISCC EU", "feedstock": "Biogas"});
+    assert_eq!(
+        check_execution(
+            &supplier,
+            &terms(Side::Ask, Some(snapshot)),
+            ExecutionPath::Mandate
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn s07_the_catalog_lists_fame_ucome_bio_lng_and_bio_methanol() {
+    let policy = policy();
+    let product = |code: &str| {
+        policy
+            .products
+            .iter()
+            .find(|product| product.code == code)
+            .map(|product| (product.fuel_type.clone(), product.fuel_grade.clone()))
+    };
+    assert_eq!(
+        product("UCOME_B100"),
+        Some(("FAME".to_owned(), "UCOME".to_owned()))
+    );
+    assert_eq!(
+        product("BIO_LNG"),
+        Some(("LNG".to_owned(), "Bio".to_owned()))
+    );
+    assert_eq!(
+        product("BIO_METHANOL"),
+        Some(("Methanol".to_owned(), "Bio".to_owned()))
+    );
+    assert!(policy.points.iter().any(|point| point.name == POINT));
+}
+
+#[test]
+fn s08_reviewed_fuel_properties_are_exact_and_absent_ones_are_none() {
+    let ucome = fuel_properties("UCOME_B100").unwrap();
+    assert_eq!(ucome.lcv_mj_per_kg, dec("37.2"));
+    assert_eq!(ucome.ets_co2_t_per_t, dec("0"));
+    assert_eq!(ucome.default_intensity_gco2_mj, Some(dec("35.00")));
+    let methanol = fuel_properties("BIO_METHANOL").unwrap();
+    assert_eq!(methanol.lcv_mj_per_kg, dec("19.9"));
+    assert_eq!(methanol.default_intensity_gco2_mj, Some(dec("31.00")));
+    // Bio-LNG has no reviewed voyage properties, so it is not ranked.
+    assert!(fuel_properties("BIO_LNG").is_none());
+}
+
+// ---- compliance math ----------------------------------------------------------
+
+#[test]
+fn s09_fueleu_targets_follow_the_reduction_schedule_exactly() {
+    assert_eq!(fueleu_target(2025).unwrap(), dec("89.3368"));
+    assert_eq!(fueleu_target(2029).unwrap(), dec("89.3368"));
+    assert_eq!(fueleu_target(2030).unwrap(), dec("85.6904"));
+    assert_eq!(fueleu_target(2035).unwrap(), dec("77.9418"));
+    assert!(fueleu_target(2024).is_err());
+}
+
+#[test]
+fn s10_ets_phases_in_and_covers_half_of_a_voyage_that_leaves_the_eu() {
+    assert_eq!(ets_phase_in(2024), dec("40"));
+    assert_eq!(ets_phase_in(2025), dec("70"));
+    assert_eq!(ets_phase_in(2026), dec("100"));
+    assert_eq!(eu_share("Rotterdam", "Rotterdam"), Decimal::ONE);
+    assert_eq!(eu_share("Rotterdam", "Singapore"), dec("0.5"));
+    assert_eq!(eu_share("Singapore", "Houston"), Decimal::ZERO);
+}
+
+fn assumptions() -> Assumptions {
+    Assumptions {
+        reporting_year: 2026,
+        ets_price_eur: dec("100"),
+        eur_to_usd: dec("1.10"),
+        fueleu_target: dec("89.3368"),
+        ets_phase_in_pct: dec("100"),
+        eu_share: Decimal::ONE,
+    }
+}
+
+fn candidate(point: &str, price: &str, intensity: &str) -> Candidate {
+    Candidate {
+        delivery_point: point.to_owned(),
+        price_usd_per_mt: dec(price),
+        carbon_intensity_gco2_mj: Some(dec(intensity)),
+        energy_density_mj_kg: None,
+        provenance: Provenance::Live,
+    }
+}
+
+fn fuel() -> FuelProperties {
+    FuelProperties {
+        lcv_mj_per_kg: dec("40"),
+        ets_co2_t_per_t: dec("3"),
+        default_intensity_gco2_mj: None,
+    }
+}
+
+#[test]
+fn s11_the_total_compliant_cost_is_exact_decimal_arithmetic() {
+    // At the target intensity the FuelEU delta is zero; ETS is
+    // 3 t x 100 EUR x 100 % x 1.10 = 330 USD per tonne.
+    let priced = price_candidate(
+        &candidate("Rotterdam", "700", "89.3368"),
+        &fuel(),
+        &assumptions(),
+        dec("500"),
+    )
+    .unwrap();
+    assert_eq!(priced.ets_usd_per_mt, dec("330"));
+    assert_eq!(priced.fueleu_delta_usd_per_mt, Decimal::ZERO);
+    assert_eq!(priced.total_usd_per_mt, dec("1030"));
+    assert_eq!(priced.total_voyage_usd, dec("515000"));
+}
+
+#[test]
+fn s12_a_fuel_below_the_target_lowers_the_total() {
+    let priced = price_candidate(
+        &candidate("Rotterdam", "700", "31.00"),
+        &fuel(),
+        &assumptions(),
+        dec("500"),
+    )
+    .unwrap();
+    assert!(priced.fueleu_delta_usd_per_mt < Decimal::ZERO);
+    let expected = dec("700") + priced.ets_usd_per_mt + priced.fueleu_delta_usd_per_mt;
+    assert_eq!(priced.total_usd_per_mt, expected);
+    assert!(priced.intensity_declared);
+}
+
+#[test]
+fn s13_options_rank_by_total_then_price_then_point() {
+    let priced = |point: &str, price: &str, intensity: &str| {
+        price_candidate(
+            &candidate(point, price, intensity),
+            &fuel(),
+            &assumptions(),
+            dec("500"),
+        )
+        .unwrap()
+    };
+    let ranked = rank(vec![
+        priced("Singapore", "720", "89.3368"),
+        priced("Rotterdam", "700", "89.3368"),
+        priced("Busan", "700", "89.3368"),
+    ]);
+    let points: Vec<&str> = ranked
+        .iter()
+        .map(|option| option.candidate.delivery_point.as_str())
+        .collect();
+    assert_eq!(points, ["Busan", "Rotterdam", "Singapore"]);
+}
+
+#[test]
+fn s14_the_same_inputs_always_give_the_same_cost() {
+    let first = price_candidate(
+        &candidate("Rotterdam", "748.00", "31.00"),
+        &fuel(),
+        &assumptions(),
+        dec("2500"),
+    );
+    let second = price_candidate(
+        &candidate("Rotterdam", "748.00", "31.00"),
+        &fuel(),
+        &assumptions(),
+        dec("2500"),
+    );
+    assert_eq!(first, second);
+    assert!(first.is_some());
+}
+
+// ---- the price guard ----------------------------------------------------------
+
+#[test]
+fn s15_an_approximation_word_names_no_price() {
+    let request = "Can you offer about two alternatives?";
+    assert!(!guard_reply(request, &[], "").replaced);
+    let caught = guard_reply("The best ask is 2.", &[], request);
+    assert!(caught.replaced, "{caught:?}");
+}
+
+#[test]
+fn s16_a_spoken_minus_before_a_currency_code_keeps_its_sign() {
+    let positive = vec![json!({"spread_usd_per_mt": "700.00"})];
+    let negative = vec![json!({"spread_usd_per_mt": "-700.00"})];
+    assert!(guard_reply("Minus USD 700 per tonne.", &positive, "").replaced);
+    assert!(!guard_reply("Minus USD 700 per tonne.", &negative, "").replaced);
+}
+
+#[test]
+fn s17_total_volume_does_not_make_a_price_a_total() {
+    let reply = "The best ask is $700 and total volume is 500 MT.";
+    let total_only = vec![json!({"total_value_usd": "700.00"})];
+    let unit_price = vec![json!({"best_ask_usd_per_mt": "700.00"})];
+    assert!(guard_reply(reply, &total_only, "").replaced);
+    assert!(!guard_reply(reply, &unit_price, "").replaced);
+}
+
+#[test]
+fn s18_a_range_takes_the_currency_of_either_endpoint() {
+    let reply = "The bid is 700 to 900 EUR.";
+    let mixed = vec![
+        json!({"best_bid_usd_per_mt": "700.00"}),
+        json!({"price_eur_per_mt": "900.00"}),
+    ];
+    let euros = vec![
+        json!({"price_eur_per_mt": "700.00"}),
+        json!({"price_eur_per_mt": "900.00"}),
+    ];
+    assert!(guard_reply(reply, &mixed, "").replaced);
+    assert!(!guard_reply(reply, &euros, "").replaced);
+}
+
+#[test]
+fn s19_both_endpoints_of_a_spoken_between_range_need_evidence() {
+    let reply = "The bid is between seven hundred and nine hundred.";
+    assert!(guard_reply(reply, &[], "").replaced);
+    let lower = vec![json!({"best_bid_usd_per_mt": "700.00"})];
+    assert!(guard_reply(reply, &lower, "").replaced);
+    let both = vec![
+        json!({"best_bid_usd_per_mt": "700.00"}),
+        json!({"best_bid_usd_per_mt": "900.00"}),
+    ];
+    assert!(!guard_reply(reply, &both, "").replaced);
+}
+
+#[test]
+fn s20_an_invented_price_is_replaced() {
+    let caught = guard_reply("The best ask is 742.10 USD/t.", &[], "");
+    assert!(caught.replaced, "{caught:?}");
+    assert!(!caught.unverified.is_empty());
+    assert!(!caught.reply.contains("742.10"));
+}
+
+#[test]
+fn s21_a_price_from_a_card_passes_unchanged() {
+    let reply = "The best ask is 742.10 USD/t.";
+    let card = vec![json!({"best_ask_usd_per_mt": "742.10"})];
+    let passed = guard_reply(reply, &card, "");
+    assert!(!passed.replaced, "{passed:?}");
+    assert_eq!(passed.reply, reply);
+}
+
+// ---- refusals -----------------------------------------------------------------
+
+#[test]
+fn s22_another_organization_or_the_wrong_side_is_refused() {
+    let stranger = DeskActor {
+        organization_id: Uuid::from_u128(99),
+        ..actor(DeskRole::Buyer)
+    };
+    let bid = terms(Side::Bid, None);
+    assert_eq!(
+        check_execution(&stranger, &bid, ExecutionPath::HumanConfirm),
+        Err(GateRefusal::NotOwner)
+    );
+    assert_eq!(
+        check_execution(
+            &actor(DeskRole::Buyer),
+            &terms(Side::Ask, None),
+            ExecutionPath::HumanConfirm
+        ),
+        Err(GateRefusal::WrongSide)
+    );
+    assert_eq!(GateRefusal::NotOwner.code(), "PROPOSAL_NOT_FOUND");
+}
+
+#[test]
+fn s23_a_paused_desk_or_the_proactive_switch_off_holds_every_mandate() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let offer = opportunity("905.25", "300");
+    let usage = MandateUsage::default();
+    let paused = EngineGates {
+        paused: true,
+        ..gates()
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &usage, &paused),
+        skip(SkipReason::Paused)
+    );
+    let off = EngineGates {
+        proactive_enabled: false,
+        ..gates()
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &usage, &off),
+        skip(SkipReason::ProactiveOff)
+    );
+}
+
+#[test]
+fn s24_the_kyc_gate_holds_an_unapproved_user() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let offer = opportunity("905.25", "300");
+    let usage = MandateUsage::default();
+    let unapproved = EngineGates {
+        kyc_approved: false,
+        ..gates()
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &usage, &unapproved),
+        skip(SkipReason::KycRequired)
+    );
+    let gate_off = EngineGates {
+        kyc_gate_enabled: false,
+        ..unapproved
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &usage, &gate_off),
+        execute("300", "905.25")
+    );
+}
+
+#[test]
+fn s25_a_demo_only_market_offers_nothing_to_execute() {
+    let demo = market(
+        json!([
+            {"side": "ASK", "price": "880.00", "quantity": "900", "provenance": "DEMO"},
+            {"side": "BID", "price": "950.00", "quantity": "900", "provenance": "DEMO"}
+        ]),
+        Some("900"),
+    );
+    assert!(demo.opportunity(MandateKind::BuyerMandate).is_none());
+    assert!(demo.opportunity(MandateKind::SupplierQuoteRule).is_none());
+    assert_eq!(demo.real_quantity(Side::Bid), Some(Decimal::ZERO));
+}
+
+#[test]
+fn s26_a_mandate_of_another_kind_or_market_does_not_act() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let usage = MandateUsage::default();
+    let offer = opportunity("905.25", "300");
+    assert_eq!(
+        decide(DeskRole::Supplier, &buyer, &offer, &usage, &gates()),
+        skip(SkipReason::WrongKind)
+    );
+    let elsewhere = Opportunity {
+        delivery_point: "Rotterdam".to_owned(),
+        ..offer
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &elsewhere, &usage, &gates()),
+        skip(SkipReason::OtherMarket)
+    );
+}
+
+#[test]
+fn s27_a_paused_revoked_or_expired_mandate_does_not_act() {
+    let offer = opportunity("905.25", "300");
+    let usage = MandateUsage::default();
+    for status in [MandateStatus::Paused, MandateStatus::Revoked] {
+        let held = StoredMandate {
+            stored_status: status,
+            ..mandate(MandateKind::BuyerMandate)
+        };
+        assert_eq!(
+            decide(DeskRole::Buyer, &held, &offer, &usage, &gates()),
+            skip(SkipReason::NotActive)
+        );
+    }
+    let expired = StoredMandate {
+        expires_at: now(),
+        ..mandate(MandateKind::BuyerMandate)
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &expired, &offer, &usage, &gates()),
+        skip(SkipReason::Expired)
+    );
+    let past = StoredMandate {
+        past_expiry: true,
+        ..mandate(MandateKind::BuyerMandate)
+    };
+    assert_eq!(past.status(), MandateStatus::Expired);
+}
+
+// ---- mandates and supplier quote rules ----------------------------------------
+
+#[test]
+fn s28_a_buyer_never_pays_above_its_cap() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let usage = MandateUsage::default();
+    assert_eq!(
+        decide(
+            DeskRole::Buyer,
+            &buyer,
+            &opportunity("910.00", "300"),
+            &usage,
+            &gates()
+        ),
+        execute("300", "910.00")
+    );
+    assert_eq!(
+        decide(
+            DeskRole::Buyer,
+            &buyer,
+            &opportunity("910.01", "300"),
+            &usage,
+            &gates()
+        ),
+        skip(SkipReason::PriceOutOfBounds)
+    );
+}
+
+#[test]
+fn s29_a_buyer_spread_over_the_index_is_a_second_cap() {
+    let capped = StoredMandate {
+        spread_over_index: Some(dec("5")),
+        ..mandate(MandateKind::BuyerMandate)
+    };
+    let usage = MandateUsage::default();
+    // The index is 900, so the second cap is 905.
+    assert_eq!(
+        decide(
+            DeskRole::Buyer,
+            &capped,
+            &opportunity("905.00", "300"),
+            &usage,
+            &gates()
+        ),
+        execute("300", "905.00")
+    );
+    assert_eq!(
+        decide(
+            DeskRole::Buyer,
+            &capped,
+            &opportunity("905.25", "300"),
+            &usage,
+            &gates()
+        ),
+        skip(SkipReason::PriceOutOfBounds)
+    );
+    let no_index = Opportunity {
+        index_price: None,
+        ..opportunity("900.00", "300")
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &capped, &no_index, &usage, &gates()),
+        skip(SkipReason::NoIndex)
+    );
+}
+
+#[test]
+fn s30_a_quote_rule_sells_at_no_less_than_the_index_plus_its_spread() {
+    let rule = mandate(MandateKind::SupplierQuoteRule);
+    let usage = MandateUsage::default();
+    // The floor is 900 - 2.50 = 897.50.
+    assert_eq!(
+        decide(
+            DeskRole::Supplier,
+            &rule,
+            &opportunity("897.50", "300"),
+            &usage,
+            &gates()
+        ),
+        execute("300", "897.50")
+    );
+    assert_eq!(
+        decide(
+            DeskRole::Supplier,
+            &rule,
+            &opportunity("897.49", "300"),
+            &usage,
+            &gates()
+        ),
+        skip(SkipReason::PriceOutOfBounds)
+    );
+}
+
+#[test]
+fn s31_the_daily_limit_and_the_minimum_lot_bound_the_size() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let offer = opportunity("905.25", "300");
+    let full = MandateUsage {
+        reserved_today_mt: dec("800"),
+        ..MandateUsage::default()
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &full, &gates()),
+        skip(SkipReason::DailyLimit)
+    );
+    let nearly_full = MandateUsage {
+        reserved_today_mt: dec("650"),
+        ..MandateUsage::default()
+    };
+    // 150 t are left, below the 200 t minimum lot.
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &nearly_full, &gates()),
+        skip(SkipReason::BelowMinimumLot)
+    );
+}
+
+#[test]
+fn s32_an_order_at_the_last_look_size_waits_for_the_user() {
+    let rule = StoredMandate {
+        last_look_threshold: Some(dec("300")),
+        ..mandate(MandateKind::SupplierQuoteRule)
+    };
+    let usage = MandateUsage::default();
+    assert_eq!(
+        decide(
+            DeskRole::Supplier,
+            &rule,
+            &opportunity("901.00", "300"),
+            &usage,
+            &gates()
+        ),
+        MandateDecision::LastLook {
+            quantity: dec("300"),
+            price: dec("901.00")
+        }
+    );
+    assert_eq!(
+        decide(
+            DeskRole::Supplier,
+            &rule,
+            &opportunity("901.00", "299.99"),
+            &usage,
+            &gates()
+        ),
+        execute("299.99", "901.00")
+    );
+}
+
+#[test]
+fn s33_the_hourly_breaker_and_open_work_hold_the_engine() {
+    let buyer = mandate(MandateKind::BuyerMandate);
+    let offer = opportunity("905.25", "300");
+    let busy = MandateUsage {
+        orders_last_hour: 10,
+        ..MandateUsage::default()
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &busy, &gates()),
+        skip(SkipReason::HourlyLimit)
+    );
+    let open = MandateUsage {
+        open_work: true,
+        ..MandateUsage::default()
+    };
+    assert_eq!(
+        decide(DeskRole::Buyer, &buyer, &offer, &open, &gates()),
+        skip(SkipReason::OpenWork)
+    );
+}
+
+#[test]
+fn s34_the_cancel_ratio_breaker_trips_only_above_its_limit() {
+    let limit = EffectiveLimits::default().max_cancel_ratio;
+    assert_eq!(limit, dec("0.50"));
+    let usage = |orders: i64, cancelled: i64| MandateUsage {
+        orders_last_day: orders,
+        cancelled_last_day: cancelled,
+        ..MandateUsage::default()
+    };
+    assert!(!cancel_ratio_tripped(&usage(0, 0), limit));
+    assert!(!cancel_ratio_tripped(&usage(4, 2), limit));
+    assert!(cancel_ratio_tripped(&usage(4, 3), limit));
+    assert_eq!(
+        decide(
+            DeskRole::Buyer,
+            &mandate(MandateKind::BuyerMandate),
+            &opportunity("905.25", "300"),
+            &usage(4, 3),
+            &gates()
+        ),
+        skip(SkipReason::CancelRatio)
+    );
+}
+
+#[test]
+fn s35_one_request_id_names_one_mandate() {
+    let user = Uuid::from_u128(1);
+    let request = Uuid::from_u128(7);
+    let id = mandates::mandate_id_for(user, request);
+    assert_eq!(id, mandates::mandate_id_for(user, request));
+    assert_ne!(id, mandates::mandate_id_for(Uuid::from_u128(2), request));
+    assert_ne!(id, mandates::mandate_id_for(user, Uuid::from_u128(8)));
+}
+
+#[test]
+fn s36_the_create_digest_is_the_client_canonical_json_without_the_request_id() {
+    let input = mandate_input();
+    let canonical = format!(
+        "{{\"expires_at\":\"2027-01-04T08:00:00.000Z\",\"kind\":\"buyer_mandate\",\
+         \"label\":\"Singapore bio methanol\",\"last_look_threshold_mt\":null,\
+         \"max_daily_qty_mt\":\"800\",\"max_order_qty_mt\":\"500\",\
+         \"max_price_usd\":\"910.00\",\"rules\":{{\"delivery_point\":\"{POINT}\",\
+         \"market_product\":\"{PRODUCT}\"}},\"spread_over_index_usd\":null}}"
+    );
+    let expected = target_digest(&canonical);
+    assert_eq!(input.terms_digest().unwrap(), expected);
+    let retry = MandateInput {
+        client_request_id: Uuid::from_u128(8),
+        ..mandate_input()
+    };
+    assert_eq!(retry.terms_digest().unwrap(), expected);
+    assert_eq!(
+        mandates::create_target(&expected),
+        format!("create-mandate:{expected}")
+    );
+}
+
+#[test]
+fn s37_mandate_terms_are_checked_before_they_are_stored() {
+    let policy = policy();
+    assert!(
+        mandate_input()
+            .validate(DeskRole::Buyer, &policy, now())
+            .is_ok()
+    );
+    let cases = [
+        MandateInput {
+            max_order_qty_mt: "900".to_owned(),
+            ..mandate_input()
+        },
+        MandateInput {
+            max_price_usd: None,
+            ..mandate_input()
+        },
+        MandateInput {
+            rules: json!({"market_product": PRODUCT, "delivery_point": POINT, "window": "SPOT"}),
+            ..mandate_input()
+        },
+        MandateInput {
+            expires_at: "2026-12-04T07:00:00Z".to_owned(),
+            ..mandate_input()
+        },
+    ];
+    for case in cases {
+        assert!(
+            case.validate(DeskRole::Buyer, &policy, now()).is_err(),
+            "{case:?}"
+        );
+    }
+    let quote_rule = MandateInput {
+        kind: MandateKind::SupplierQuoteRule,
+        max_price_usd: None,
+        ..mandate_input()
+    };
+    // A quote rule needs a spread over the index.
+    assert!(
+        quote_rule
+            .validate(DeskRole::Supplier, &policy, now())
+            .is_err()
+    );
+}
+
+// ---- passkeys -----------------------------------------------------------------
+
+#[test]
+fn s38_a_passkey_registers_and_signs_a_step_up() {
+    let (mut passkey, cose) = registered_passkey();
+    let challenge = [5_u8; 32];
+    let signed = assertion(passkey.assert(&request_start(&challenge)));
+    assert_eq!(
+        check_assertion(&settings(), &challenge, &cose, 0, &signed),
+        Ok(1)
+    );
+}
+
+#[test]
+fn s39_a_repeated_or_lower_counter_is_refused() {
+    let (passkey, cose) = registered_passkey();
+    let challenge = [6_u8; 32];
+    let start = request_start(&challenge);
+    let replayed = assertion(passkey.assert_with_counter(&start, 4));
+    assert_eq!(
+        check_assertion(&settings(), &challenge, &cose, 4, &replayed),
+        Err(CeremonyError::Counter)
+    );
+    let rolled_back = assertion(passkey.assert_with_counter(&start, 3));
+    assert_eq!(
+        check_assertion(&settings(), &challenge, &cose, 4, &rolled_back),
+        Err(CeremonyError::Counter)
+    );
+}
+
+#[test]
+fn s40_another_challenge_or_origin_is_refused() {
+    let (mut passkey, cose) = registered_passkey();
+    let signed = assertion(passkey.assert(&request_start(&[7_u8; 32])));
+    assert_eq!(
+        check_assertion(&settings(), &[8_u8; 32], &cose, 0, &signed),
+        Err(CeremonyError::Challenge)
+    );
+    let elsewhere = WebAuthnSettings {
+        origin: "https://other.example.test".to_owned(),
+        ..settings()
+    };
+    assert_eq!(
+        check_assertion(&elsewhere, &[7_u8; 32], &cose, 0, &signed),
+        Err(CeremonyError::Origin)
+    );
+}
+
+#[test]
+fn s41_a_signature_of_another_passkey_is_refused() {
+    let (_, cose) = registered_passkey();
+    let mut other = PasskeyAuthenticator::new(ORIGIN);
+    let challenge = [9_u8; 32];
+    let signed = assertion(other.assert(&request_start(&challenge)));
+    assert_eq!(
+        check_assertion(&settings(), &challenge, &cose, 0, &signed),
+        Err(CeremonyError::Signature)
+    );
+}
+
+#[test]
+fn s42_each_purpose_and_target_has_its_own_challenge_digest() {
+    let proposal = Uuid::from_u128(11);
+    let targets = [
+        proposal.to_string(),
+        format!("resume-mandate:{proposal}"),
+        format!("revoke-mandate:{proposal}"),
+        format!("revoke-credential:{proposal}"),
+        "add-credential".to_owned(),
+    ];
+    let digests: std::collections::HashSet<String> =
+        targets.iter().map(|target| target_digest(target)).collect();
+    assert_eq!(digests.len(), targets.len());
+    assert_eq!(target_digest(&targets[0]).len(), 64);
+    for purpose in StepUpPurpose::ALL {
+        assert_eq!(StepUpPurpose::parse(purpose.as_str()), Some(purpose));
+    }
+    assert_eq!(StepUpPurpose::parse("place_order"), None);
+}
+
+// ---- the proactive reactor ----------------------------------------------------
+
+#[test]
+fn s43_a_trigger_waits_for_its_cooldown_and_checks_its_config() {
+    assert!(triggers::cooldown_elapsed(None, 1800, now()));
+    let fired = now() - Duration::seconds(1799);
+    assert!(!triggers::cooldown_elapsed(Some(fired), 1800, now()));
+    assert!(triggers::cooldown_elapsed(
+        Some(now() - Duration::seconds(1800)),
+        1800,
+        now()
+    ));
+    let policy = policy();
+    let config = json!({"market_product": PRODUCT, "delivery_point": POINT,
+        "threshold_usd_per_mt": "905.50"});
+    assert!(triggers::validate_config(TriggerKind::PriceBelow, &config, &policy).is_ok());
+    let unknown_key = json!({"market_product": PRODUCT, "delivery_point": POINT,
+        "threshold_usd_per_mt": "905.50", "note": "x"});
+    assert!(triggers::validate_config(TriggerKind::PriceBelow, &unknown_key, &policy).is_err());
+    let too_high = json!({"market_product": PRODUCT, "delivery_point": POINT,
+        "threshold_usd_per_mt": "100000.01"});
+    assert!(triggers::validate_config(TriggerKind::PriceBelow, &too_high, &policy).is_err());
+    assert!(triggers::validate_config(TriggerKind::MorningBrief, &json!({}), &policy).is_ok());
+}
+
+#[test]
+fn s44_quiet_hours_wrap_past_midnight() {
+    let night = json!({"enabled": true, "start_hour_utc": 22, "end_hour_utc": 6});
+    let at = |hour: u32| Utc.with_ymd_and_hms(2026, 12, 4, hour, 0, 0).unwrap();
+    assert!(reactor::in_quiet_hours(&night, at(23)));
+    assert!(reactor::in_quiet_hours(&night, at(5)));
+    assert!(!reactor::in_quiet_hours(&night, at(6)));
+    assert!(!reactor::in_quiet_hours(&night, at(12)));
+    let off = json!({"enabled": false, "start_hour_utc": 0, "end_hour_utc": 23});
+    assert!(!reactor::in_quiet_hours(&off, at(5)));
+}
+
+#[test]
+fn s45_a_morning_brief_is_due_once_in_its_window() {
+    let schedule = json!({"enabled": true, "hour_utc": 7, "minute_utc": 30});
+    let at = |hour: u32, minute: u32| Utc.with_ymd_and_hms(2026, 12, 4, hour, minute, 0).unwrap();
+    assert!(!reactor::brief_due(&schedule, None, at(7, 29)));
+    assert!(reactor::brief_due(&schedule, None, at(7, 30)));
+    assert!(!reactor::brief_due(&schedule, Some(at(7, 31)), at(8, 0)));
+    assert!(!reactor::brief_due(&schedule, None, at(9, 30)));
+    assert!(reactor::brief_due(
+        &schedule,
+        Some(at(7, 29) - Duration::days(1)),
+        at(9, 0)
+    ));
+}
+
+#[test]
+fn s46_price_and_demand_cards_use_live_orders_and_exact_text() {
+    let book = book();
+    let below = reactor::price_card(TriggerKind::PriceBelow, &book, dec("906")).unwrap();
+    assert!(
+        below.summary.contains("905.25 USD/t for 500 t"),
+        "{below:?}"
+    );
+    assert!(reactor::price_card(TriggerKind::PriceBelow, &book, dec("905")).is_none());
+    let above = reactor::price_card(TriggerKind::PriceAbove, &book, dec("901")).unwrap();
+    assert!(above.headline.contains("901.00"), "{above:?}");
+    let demand = reactor::price_card(TriggerKind::BidDemand, &book, dec("650")).unwrap();
+    assert!(demand.headline.contains("650 t"), "{demand:?}");
+    assert_eq!(reactor::saving_below_index(&book), Some(dec("10.50")));
+}
+
+// ---- Web Push -----------------------------------------------------------------
+
+// RFC 8291 appendix A.
+const AS_PUBLIC: &str =
+    "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
+const AS_PRIVATE: &str = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw";
+const UA_PUBLIC: &str =
+    "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+const UA_PRIVATE: &str = "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94";
+const SALT: &str = "DGv6ra1nlYgDCS1FRnbzlw";
+const AUTH_SECRET: &str = "BTBZMqHH6r4Tts7J_aSIgg";
+const PLAINTEXT: &str = "When I grow up, I want to be a watermelon";
+const HEADER: &str = "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
+const CIPHERTEXT: &str =
+    "8pfeW0KbunFT06SuDKoJH9Ql87S1QUrdirN6GcG7sFz1y1sqLgVi1VhjVkHsUoEsbI_0LpXMuGvnzQ";
+
+#[test]
+fn s47_the_rfc_8291_payload_is_encrypted_exactly_and_never_in_clear() {
+    let salt: [u8; 16] = decode(SALT).try_into().unwrap();
+    let message = push::encrypt_with(
+        &decode(UA_PUBLIC),
+        &decode(AUTH_SECRET),
+        PLAINTEXT.as_bytes(),
+        &decode(AS_PRIVATE),
+        salt,
+    )
+    .unwrap();
+    let mut expected = decode(HEADER);
+    expected.extend_from_slice(&decode(CIPHERTEXT));
+    assert_eq!(message, expected);
+    assert!(
+        !message
+            .windows(PLAINTEXT.len())
+            .any(|window| window == PLAINTEXT.as_bytes())
+    );
+    let opened = push::decrypt(&decode(UA_PRIVATE), &decode(AUTH_SECRET), &message).unwrap();
+    assert_eq!(opened, PLAINTEXT.as_bytes());
+}
+
+#[test]
+fn s48_the_vapid_token_names_the_push_origin_expiry_and_subject() {
+    let keys = push::VapidKeys::from_base64url(AS_PUBLIC, AS_PRIVATE).unwrap();
+    let endpoint = url::Url::parse("https://fcm.googleapis.com/fcm/send/abc").unwrap();
+    let header = push::vapid_authorization(&keys, &endpoint, now()).unwrap();
+    let (token, key) = header
+        .strip_prefix("vapid t=")
+        .and_then(|rest| rest.split_once(", k="))
+        .unwrap();
+    assert_eq!(key, AS_PUBLIC);
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let jose: Value = serde_json::from_slice(&decode(parts[0])).unwrap();
+    assert_eq!(jose["alg"], "ES256");
+    assert_eq!(jose["typ"], "JWT");
+    let claims: Value = serde_json::from_slice(&decode(parts[1])).unwrap();
+    assert_eq!(claims["aud"], "https://fcm.googleapis.com");
+    assert_eq!(claims["sub"], push::VAPID_SUBJECT);
+    assert_eq!(claims["exp"], json!(now().timestamp() + 12 * 3600));
+    let signed = format!("{}.{}", parts[0], parts[1]);
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, decode(AS_PUBLIC))
+        .verify(signed.as_bytes(), &decode(parts[2]))
+        .unwrap();
+}
+
+#[test]
+fn s49_only_public_https_push_endpoints_are_accepted() {
+    assert!(push::validate_endpoint("https://fcm.googleapis.com/fcm/send/abc").is_ok());
+    for refused in [
+        "http://fcm.googleapis.com/fcm/send/abc",
+        "https://localhost/push",
+        "https://127.0.0.1/push",
+        "https://[::1]/push",
+        "https://10.0.0.8/push",
+        "https://169.254.169.254/latest/meta-data",
+        "https://metadata.google.internal/push",
+        "https://push.example.com:8443/push",
+        "https://user@push.example.com/push",
+    ] {
+        assert!(push::validate_endpoint(refused).is_err(), "{refused}");
+    }
+}
+
+// ---- voice tool safety --------------------------------------------------------
+
+#[test]
+fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
+    assert!(!VOICE_SAFE_TOOLS.contains(&ToolName::CreateLadderProposal));
+    assert!(ToolName::CreateLadderProposal.writes());
+    for name in voice_safe_tools() {
+        for action in ["ladder", "mandate", "place", "confirm", "amend", "cancel"] {
+            assert!(!name.contains(action), "{name}");
+        }
+    }
+    assert!(
+        ToolName::ALL
+            .into_iter()
+            .all(|tool| tool.as_str() != "place_order")
+    );
+}

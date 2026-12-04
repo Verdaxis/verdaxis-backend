@@ -353,7 +353,9 @@ pub async fn read_market(
 pub struct MandateUsage {
     /// The quantity of the mandate's orders and open cards of this UTC day.
     pub reserved_today_mt: Decimal,
-    /// The engine orders and cards of all of the user's mandates in the last hour.
+    /// The engine proposals of all of the user's mandates in the last hour,
+    /// in any status: a refused order also counts, so a mandate whose orders
+    /// keep failing stops at the hourly limit.
     pub orders_last_hour: i64,
     /// The engine orders of the user in the last 24 hours, and how many of
     /// them are cancelled now.
@@ -617,7 +619,10 @@ pub async fn run_mandates(app: &AppState, now: DateTime<Utc>) -> Result<EngineRe
             continue;
         };
         match act_on_mandate(app, actor, &mandate, opportunity, now).await {
-            Ok(Reserved::Skipped(_)) => report.skipped += 1,
+            Ok(Reserved::Skipped(reason)) => {
+                report.skipped += 1;
+                tracing::debug!(reason = reason.as_str(), "desk mandate held");
+            }
             Ok(Reserved::LastLook { .. }) => report.last_look += 1,
             Ok(Reserved::Execute { .. }) => report.executed += 1,
             Err(_) => report.failed += 1,
@@ -910,8 +915,7 @@ async fn read_usage(
            AND (p.status IN ('auto_executed', 'confirmed') \
              OR (p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4)))), 0)::text \
            AS reserved_today, \
-         count(*) FILTER (WHERE p.created_at > $4 - interval '1 hour' \
-           AND p.status IN ('auto_executed', 'confirmed', 'pending')) AS last_hour, \
+         count(*) FILTER (WHERE p.created_at > $4 - interval '1 hour') AS last_hour, \
          count(*) FILTER (WHERE p.executed_by_mandate_id = $3 AND p.status = 'pending' \
            AND (p.expires_at IS NULL OR p.expires_at > $4)) AS open_cards \
          FROM public.desk_proposals p \
