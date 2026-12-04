@@ -208,8 +208,9 @@ pub enum DeskArtifact {
         window_a: String,
         point_b: String,
         window_b: String,
-        slice_a: SliceLevelSummary,
-        slice_b: SliceLevelSummary,
+        // Boxed: two inline summaries would make every artifact much larger.
+        slice_a: Box<SliceLevelSummary>,
+        slice_b: Box<SliceLevelSummary>,
         best_bid_diff_usd: Option<String>,
         best_ask_diff_usd: Option<String>,
         benchmark_diff_usd: Option<String>,
