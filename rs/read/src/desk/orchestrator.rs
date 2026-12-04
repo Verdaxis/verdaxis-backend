@@ -584,7 +584,8 @@ async fn withdraw_failed_proposals(
     };
     audit::append(conn, event)
         .await
-        .map_err(|_| audit_unavailable())
+        .map_err(|_| audit_unavailable())?;
+    Ok(())
 }
 
 async fn stored_user_event(
