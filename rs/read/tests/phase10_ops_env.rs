@@ -34,8 +34,15 @@ const WEBZ_TOKEN: &str = "WEBZ-SENTINEL";
 const ADMIN_PASSWORD: &str = "ADMIN-SENTINEL";
 const TELEGRAM_TOKEN: &str = "TELEGRAM-SENTINEL";
 const MONITOR_TOKEN: &str = "MONITOR-SENTINEL token";
-/// Serve receives these two rows only while `AGENT_VOICE_ENABLED` is true.
+const VAPID_PRIVATE_KEY: &str = "VAPID-PRIVATE-SENTINEL";
+/// The full fixture does not set `AGENT_VOICE_ENABLED` and leaves the desk
+/// voice switch off, so serve receives neither row. `GEMINI_API_KEY` reaches
+/// serve only while `AGENT_VOICE_ENABLED` is true, or while `DESK_V2_ENABLED`
+/// and `DESK_V2_VOICE_ENABLED` are both true.
 const VOICE_KEYS: [&str; 2] = ["AGENT_VOICE_ENABLED", "GEMINI_API_KEY"];
+/// Serve receives this row only while `DESK_V2_ENABLED` and
+/// `DESK_V2_PROACTIVE_ENABLED` are both true; the full fixture leaves them off.
+const PROACTIVE_KEY: &str = "DESK_VAPID_PRIVATE_KEY";
 
 // ---- harness ------------------------------------------------------------------------
 
@@ -143,6 +150,15 @@ impl EnvFile {
             "AGENT_RATE_LIMIT_MESSAGES=20",
             "AGENT_RATE_LIMIT_WINDOW_SECONDS=600",
             "AGENT_DAILY_TOKEN_BUDGET=200000",
+            "DESK_V2_ENABLED=off",
+            "DESK_V2_VOICE_ENABLED=No",
+            "DESK_V2_PROACTIVE_ENABLED=0",
+            "DESK_MODEL=deepseek-v4-1-flash-1017",
+            "DESK_VOICE_MODEL=gemini-4-live",
+            "DESK_VAPID_PUBLIC_KEY=fixture-vapid-public-key",
+            &format!("DESK_VAPID_PRIVATE_KEY={VAPID_PRIVATE_KEY}"),
+            "DESK_WEBAUTHN_RP_ID=staging.verdaxis.exchange",
+            "DESK_WEBAUTHN_ORIGIN=https://staging.verdaxis.exchange",
             "UMAMI_BASE_URL=https://umami.example",
             "UMAMI_WEBSITE_ID=site-from-env",
             &format!("GEMINI_API_KEY={GEMINI_KEY}"),
@@ -335,16 +351,31 @@ fn write_analytics_credentials(scratch: &Scratch) {
     .unwrap();
 }
 
-/// Prepare a full staging projection and return the scratch area and the
-/// output directory.
-fn prepared_staging_full() -> (Scratch, PathBuf) {
+/// Prepare a staging projection of `fixture` with the analytics file, and
+/// return the scratch area and the output directory.
+fn prepared_staging(fixture: &EnvFile) -> (Scratch, PathBuf) {
     let scratch = Scratch::new();
-    let environment_file = EnvFile::staging_full().write(&scratch.path("be"));
+    let environment_file = fixture.write(&scratch.path("be"));
     write_analytics_credentials(&scratch);
     let output = scratch.path("be/.runtime-rust");
     let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
     assert_ok(&result, "rust prepare-runtime");
     (scratch, output)
+}
+
+/// Prepare a full staging projection and return the scratch area and the
+/// output directory.
+fn prepared_staging_full() -> (Scratch, PathBuf) {
+    prepared_staging(&EnvFile::staging_full())
+}
+
+/// The full fixture with the agent voice route off and the given desk switches.
+fn desk_fixture(desk: &str, voice: &str, proactive: &str) -> EnvFile {
+    EnvFile::staging_full()
+        .set("AGENT_VOICE_ENABLED", "false")
+        .set("DESK_V2_ENABLED", desk)
+        .set("DESK_V2_VOICE_ENABLED", voice)
+        .set("DESK_V2_PROACTIVE_ENABLED", proactive)
 }
 
 // ---- serve ---------------------------------------------------------------------------
@@ -448,10 +479,14 @@ fn serve_env_contains_only_reviewed_http_credentials() {
     let (_scratch, output) = prepared_staging_full();
     let projected = read_environment_file(&output.join("runtime.env"));
     let keys: BTreeSet<String> = projected.keys().cloned().collect();
-    // The full fixture leaves voice off, so the two voice rows are not projected.
+    // The full fixture leaves voice and proactive desk messages off, so the
+    // two voice rows and the private push key are not projected.
     let mut expected = policy_keys("runtime.env");
-    for voice_key in VOICE_KEYS {
-        assert!(expected.remove(voice_key), "{voice_key} is a policy row");
+    for switched_key in VOICE_KEYS.into_iter().chain([PROACTIVE_KEY]) {
+        assert!(
+            expected.remove(switched_key),
+            "{switched_key} is a policy row"
+        );
     }
     assert_eq!(keys, expected, "serve keys are the reviewed policy rows");
     // The KYC key ring is a systemd credential, never an environment key.
@@ -551,7 +586,7 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     let environment_file = EnvFile::staging_full()
         .with(&["AGENT_VOICE_ENABLED=yes"])
         .write(&scratch.path("be"));
-    // Every serve row is then present, so the key set is the whole policy.
+    // Every serve row except the private push key is then present.
     write_analytics_credentials(&scratch);
     let output = scratch.path("be/.runtime-rust");
     let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
@@ -560,8 +595,13 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     assert!(!contains(&result.stderr, GEMINI_KEY));
     let projected = read_environment_file(&output.join("runtime.env"));
     let keys: BTreeSet<String> = projected.keys().cloned().collect();
-    assert_eq!(keys, policy_keys("runtime.env"));
+    let mut expected = policy_keys("runtime.env");
+    assert!(expected.remove(PROACTIVE_KEY));
+    assert_eq!(keys, expected);
     assert_eq!(projected["AGENT_VOICE_ENABLED"], "true");
+    // The legacy agent voice route alone still gives serve the key.
+    assert_eq!(projected["DESK_V2_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_VOICE_ENABLED"], "false");
     assert_eq!(projected["GEMINI_API_KEY"], GEMINI_KEY);
     let news = read_environment_file(&output.join("jobs/news.env"));
     assert_eq!(news["GEMINI_API_KEY"], GEMINI_KEY);
@@ -580,6 +620,82 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
             !contains(&bytes, "GEMINI_API_KEY"),
             "voice switch {switch:?}"
         );
+    }
+}
+
+/// The desk voice socket reads `GEMINI_API_KEY` from the serve file. Serve
+/// gets it while `DESK_V2_ENABLED` and `DESK_V2_VOICE_ENABLED` are both true,
+/// also while the agent voice route is off.
+#[test]
+fn serve_env_carries_the_gemini_key_while_the_desk_voice_socket_is_on() {
+    let (_scratch, output) = prepared_staging(&desk_fixture("true", "true", "false"));
+    let projected = read_environment_file(&output.join("runtime.env"));
+    assert_eq!(projected["AGENT_VOICE_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_ENABLED"], "true");
+    assert_eq!(projected["DESK_V2_VOICE_ENABLED"], "true");
+    assert_eq!(projected["GEMINI_API_KEY"], GEMINI_KEY);
+    let news = read_environment_file(&output.join("jobs/news.env"));
+    assert_eq!(news["GEMINI_API_KEY"], GEMINI_KEY);
+    for (desk, voice) in [("true", "false"), ("false", "true"), ("false", "false")] {
+        let (_scratch, output) = prepared_staging(&desk_fixture(desk, voice, "false"));
+        let bytes = std::fs::read(output.join("runtime.env")).unwrap();
+        assert!(!contains(&bytes, GEMINI_KEY), "desk {desk}, voice {voice}");
+        assert!(
+            !contains(&bytes, "GEMINI_API_KEY"),
+            "desk {desk}, voice {voice}"
+        );
+    }
+}
+
+/// The private push key reaches serve only while `DESK_V2_ENABLED` and
+/// `DESK_V2_PROACTIVE_ENABLED` are both true, and never reaches a job.
+#[test]
+fn serve_env_carries_the_push_private_key_only_while_proactive_desk_is_on() {
+    for (desk, proactive, expected) in [
+        ("true", "true", Some(VAPID_PRIVATE_KEY)),
+        ("true", "false", None),
+        ("false", "true", None),
+        ("false", "false", None),
+    ] {
+        let (_scratch, output) = prepared_staging(&desk_fixture(desk, "false", proactive));
+        let projected = read_environment_file(&output.join("runtime.env"));
+        assert_eq!(
+            projected.get(PROACTIVE_KEY).map(String::as_str),
+            expected,
+            "desk {desk}, proactive {proactive}"
+        );
+        assert_eq!(
+            projected["DESK_VAPID_PUBLIC_KEY"], "fixture-vapid-public-key",
+            "the public key does not depend on the switches"
+        );
+        for job in std::fs::read_dir(output.join("jobs")).unwrap() {
+            let bytes = std::fs::read(job.unwrap().path()).unwrap();
+            assert!(!contains(&bytes, VAPID_PRIVATE_KEY));
+        }
+    }
+}
+
+#[test]
+fn serve_env_refuses_invalid_desk_settings_without_logging_values() {
+    for (key, value) in [
+        ("DESK_V2_ENABLED", "enabled"),
+        ("DESK_V2_VOICE_ENABLED", "enabled"),
+        ("DESK_V2_PROACTIVE_ENABLED", "enabled"),
+        ("DESK_MODEL", "unlisted-desk-model"),
+        ("DESK_WEBAUTHN_ORIGIN", "http://staging.verdaxis.exchange"),
+        ("DESK_VAPID_PUBLIC_KEY", "\"fixture\\tprivate\""),
+    ] {
+        let scratch = Scratch::new();
+        let environment_file = EnvFile::staging()
+            .set(key, value)
+            .write(&scratch.path("be"));
+        let output = scratch.path("be/.runtime-rust");
+        let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
+        assert_eq!(result.status.code(), Some(PRECONDITION), "{key}");
+        assert!(!output.join("runtime.env").exists(), "{key}");
+        assert!(!contains(&result.stdout, value), "{key}");
+        assert!(!contains(&result.stderr, value), "{key}");
+        assert!(!contains(&result.stderr, "private"), "{key}");
     }
 }
 

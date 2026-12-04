@@ -48,8 +48,13 @@ const SEND_DEADLINE: Duration = Duration::from_secs(10);
 const MAX_UPSTREAM_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// The microphone format that the gateway forwards.
 const INPUT_AUDIO_MIME: &str = "audio/pcm;rate=16000";
-/// The prefix of the model's audio format, 24 kHz PCM.
-const OUTPUT_AUDIO_MIME_PREFIX: &str = "audio/pcm";
+/// The media type of the model's audio. The gateway relays only 24 kHz
+/// 16-bit signed little-endian mono PCM, the format of the browser player.
+const OUTPUT_AUDIO_TYPE: &str = "audio/pcm";
+/// The sample rate of the model's audio, as its `rate` parameter writes it.
+const OUTPUT_SAMPLE_RATE: &str = "24000";
+/// One 16-bit sample has two bytes.
+const BYTES_PER_SAMPLE: usize = 2;
 
 /// Why the startup credential was not accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,14 +318,22 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
             .get("mimeType")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !mime.starts_with(OUTPUT_AUDIO_MIME_PREFIX) {
+        if !is_audio(mime) {
+            // Not speech, for example an image: nothing to relay.
             continue;
+        }
+        // Audio in another format would play as noise: refuse it.
+        if !is_output_pcm(mime) {
+            return Err(UpstreamError::Protocol);
         }
         let data = inline
             .get("data")
             .and_then(Value::as_str)
             .ok_or(UpstreamError::Protocol)?;
         let audio = STANDARD.decode(data).map_err(|_| UpstreamError::Protocol)?;
+        if !audio.len().is_multiple_of(BYTES_PER_SAMPLE) {
+            return Err(UpstreamError::Protocol);
+        }
         if !audio.is_empty() {
             events.push(UpstreamEvent::Audio(Bytes::from(audio)));
         }
@@ -338,6 +351,38 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
         events.push(UpstreamEvent::TurnComplete);
     }
     Ok(())
+}
+
+/// True when `mime` is any audio media type.
+fn is_audio(mime: &str) -> bool {
+    media_type(mime)
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("audio/"))
+}
+
+/// The media type of `mime`, without its parameters.
+fn media_type(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or_default().trim()
+}
+
+/// True when `mime` names the relayed format: `audio/pcm` with no parameter,
+/// or with only `rate=24000` and `channels=1`. Another media type, sample
+/// rate, channel count or any other parameter is refused.
+fn is_output_pcm(mime: &str) -> bool {
+    if !media_type(mime).eq_ignore_ascii_case(OUTPUT_AUDIO_TYPE) {
+        return false;
+    }
+    mime.split(';').skip(1).all(|parameter| {
+        let Some((name, value)) = parameter.split_once('=') else {
+            return false;
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rate" => value == OUTPUT_SAMPLE_RATE,
+            "channels" => value == "1",
+            _ => false,
+        }
+    })
 }
 
 fn tool_calls(calls: &Value) -> Result<Vec<ToolInvocation>, UpstreamError> {
@@ -559,6 +604,57 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn only_24_khz_mono_pcm_is_relayed() {
+        for accepted in [
+            "audio/pcm",
+            "audio/pcm;rate=24000",
+            "Audio/PCM; rate=24000; channels=1",
+        ] {
+            assert!(is_output_pcm(accepted), "{accepted}");
+        }
+        for refused in [
+            "audio/pcm;rate=16000",
+            "audio/pcm;rate=48000",
+            "audio/pcm;rate=24000;channels=2",
+            "audio/pcm;rate",
+            "audio/pcm;codec=opus",
+            "audio/pcmx",
+            "audio/ogg;rate=24000",
+            "audio/wav",
+            "",
+        ] {
+            assert!(!is_output_pcm(refused), "{refused}");
+        }
+        let speech = |mime: &str, bytes: &[u8]| {
+            json!({"serverContent": {"modelTurn": {"parts": [
+                {"inlineData": {"mimeType": mime, "data": STANDARD.encode(bytes)}}
+            ]}}})
+            .to_string()
+        };
+        assert_eq!(
+            parse_server_message(&speech("audio/pcm;rate=24000", &[1, 0])).unwrap(),
+            ServerMessage::Events(vec![UpstreamEvent::Audio(Bytes::from_static(&[1, 0]))])
+        );
+        for invalid in [
+            speech("audio/pcm;rate=16000", &[1, 0]),
+            speech("audio/opus", &[1, 0]),
+            // An odd byte count is not 16-bit audio.
+            speech("audio/pcm;rate=24000", &[1, 0, 2]),
+        ] {
+            assert_eq!(
+                parse_server_message(&invalid),
+                Err(UpstreamError::Protocol),
+                "{invalid}"
+            );
+        }
+        // Inline data that is not audio is skipped.
+        assert_eq!(
+            parse_server_message(&speech("image/png", &[1])).unwrap(),
+            ServerMessage::Events(Vec::new())
+        );
     }
 
     #[test]

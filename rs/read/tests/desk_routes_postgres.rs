@@ -259,6 +259,8 @@ fn token(user: Uuid) -> String {
 struct Fixture {
     app: PgPool,
     admin: PgPool,
+    /// The application state, for a second process and the shutdown.
+    state: AppState,
     router: Router,
     model: Arc<ScriptedModel>,
     /// The live voice model of the voice socket.
@@ -367,7 +369,7 @@ impl Fixture {
         let model = Arc::new(ScriptedModel::default());
         let voice = ScriptedVoice::new();
         let runtime = DeskRuntime {
-            app: state,
+            app: state.clone(),
             model: model.clone(),
             voice: Some(VoiceRuntime::new(Arc::new(voice.clone()))),
         };
@@ -375,6 +377,7 @@ impl Fixture {
         Self {
             app,
             admin,
+            state,
             router,
             model,
             voice,
@@ -563,11 +566,60 @@ impl Fixture {
 
     /// Serve the desk routers on a loopback port, for the voice socket.
     async fn serve(&self) -> SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let router = self.router.clone();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        address
+        serve_router(self.router.clone()).await
+    }
+
+    /// Serve the desk user routes as a second process would: the same
+    /// database, but its own voice session slots and consumed tickets.
+    async fn serve_another_process(&self) -> SocketAddr {
+        let runtime = DeskRuntime {
+            app: self.state.clone(),
+            model: self.model.clone(),
+            voice: Some(VoiceRuntime::new(Arc::new(self.voice.clone()))),
+        };
+        serve_router(user_routes(runtime)).await
+    }
+
+    /// `POST /api/desk/voice/ticket` as `user`.
+    async fn mint_voice_ticket(&self, user: Uuid, thread: Uuid, mode: &str) -> (StatusCode, Value) {
+        let body = json!({"thread_id": thread, "mode": mode});
+        self.send(
+            Method::POST,
+            &format!("{DESK}/voice/ticket"),
+            Some(user),
+            Some(body),
+        )
+        .await
+    }
+
+    /// A voice ticket of `user` for `thread` and `mode`.
+    async fn voice_ticket(&self, user: Uuid, thread: Uuid, mode: &str) -> String {
+        let (status, body) = self.mint_voice_ticket(user, thread, mode).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let expires_at = body["expires_at"].as_str().expect("an expiry");
+        let expires_at: chrono::DateTime<Utc> = expires_at.parse().unwrap();
+        assert!(expires_at > Utc::now());
+        assert!(expires_at <= Utc::now() + chrono::Duration::seconds(61));
+        body["ticket"].as_str().expect("a ticket").to_owned()
+    }
+
+    /// The socket URL of a new voice ticket of `user`.
+    async fn voice_url_for(
+        &self,
+        address: SocketAddr,
+        user: Uuid,
+        thread: Uuid,
+        mode: &str,
+    ) -> String {
+        let ticket = self.voice_ticket(user, thread, mode).await;
+        voice_url(address, thread, mode, Some(&ticket))
+    }
+
+    /// One voice turn on a thread: the user's speech, and the model's
+    /// answer, run with `steps` after the user's `end_turn`.
+    fn script_turn(&self, steps: Vec<Step>) {
+        self.voice
+            .push(vec![ScriptedTurn::new(Trigger::AudioEnd, steps)]);
     }
 
     /// Wait until `sql` counts `expected` rows; a session writes its end
@@ -583,8 +635,15 @@ impl Fixture {
     }
 }
 
+async fn serve_router(router: Router) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    address
+}
+
 /// A stream token of `user` for `organization`, as `/api/auth/stream-token`
-/// issues it.
+/// issues it. It never opens voice.
 fn stream_token(user: Uuid, organization: Uuid) -> String {
     let now = Utc::now().timestamp();
     jsonwebtoken::encode(
@@ -601,12 +660,28 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// How long a socket test waits for one message.
 const SOCKET_WAIT: Duration = Duration::from_secs(20);
 
-fn voice_url(address: SocketAddr, thread: Uuid, mode: &str, token: Option<&str>) -> String {
+fn voice_url(address: SocketAddr, thread: Uuid, mode: &str, ticket: Option<&str>) -> String {
     let mut url = format!("ws://{address}{DESK}/voice/ws?thread_id={thread}&mode={mode}");
-    if let Some(token) = token {
-        url.push_str(&format!("&stream_token={token}"));
+    if let Some(ticket) = ticket {
+        url.push_str(&format!("&ticket={ticket}"));
     }
     url
+}
+
+/// A socket request with the bearer header of `user`, as a native client or
+/// a test sends it.
+fn bearer_voice(
+    address: SocketAddr,
+    thread: Uuid,
+    mode: &str,
+    user: Uuid,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = voice_url(address, thread, mode, None)
+        .into_client_request()
+        .unwrap();
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", token(user))).unwrap();
+    request.headers_mut().insert("authorization", bearer);
+    request
 }
 
 async fn open_voice(request: impl IntoClientRequest + Unpin) -> Socket {
@@ -2050,70 +2125,75 @@ async fn a_blank_attachment_is_not_stored_and_keeps_the_thread_trusted() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn voice_admission_needs_a_stream_token_a_trader_and_an_owned_open_thread() {
+async fn voice_admission_needs_a_ticket_a_trader_and_an_owned_open_thread() {
     let f = Fixture::new().await;
     let address = f.serve().await;
     let thread = f.thread(f.buyer).await;
-    let own = stream_token(f.buyer, f.buyer_organization);
+    let other_thread = f.thread(f.buyer).await;
+    // Only the owner of an open thread gets a ticket for it.
+    let refused_mints = [
+        (f.other_buyer, "call", 404, "THREAD_NOT_FOUND"),
+        (f.administrator, "call", 403, "TRADER_REQUIRED"),
+        (f.buyer, "shout", 422, "INVALID_DESK_REQUEST"),
+    ];
+    for (user, mode, status, code) in refused_mints {
+        let (refused, body) = f.mint_voice_ticket(user, thread, mode).await;
+        assert_eq!(refused.as_u16(), status, "{body}");
+        assert_eq!(body["detail"]["code"], code, "{body}");
+    }
+    let ticket = f.voice_ticket(f.buyer, thread, "call").await;
+    let stream = stream_token(f.buyer, f.buyer_organization);
     let refusals = [
         (
             voice_url(address, thread, "call", None),
             401,
-            "STREAM_TOKEN_REQUIRED",
+            "VOICE_TICKET_REQUIRED",
         ),
         (
-            voice_url(address, thread, "call", Some("not-a-token")),
+            voice_url(address, thread, "call", Some("not-a-ticket")),
             401,
-            "STREAM_TOKEN_INVALID",
+            "VOICE_TICKET_INVALID",
         ),
-        // An access token is not a stream token.
+        // An access token is not a ticket.
         (
             voice_url(address, thread, "call", Some(&token(f.buyer))),
             401,
-            "STREAM_TOKEN_INVALID",
+            "VOICE_TICKET_INVALID",
         ),
-        // A token for another organization than the user's.
+        // A trades stream token is not a ticket, in either parameter.
         (
-            voice_url(
-                address,
-                thread,
-                "call",
-                Some(&stream_token(f.buyer, f.supplier_organization)),
-            ),
+            voice_url(address, thread, "call", Some(&stream)),
             401,
-            "STREAM_TOKEN_INVALID",
+            "VOICE_TICKET_INVALID",
         ),
-        // Another buyer of the same organization cannot open the thread.
         (
-            voice_url(
-                address,
-                thread,
-                "call",
-                Some(&stream_token(f.other_buyer, f.buyer_organization)),
+            format!(
+                "{}&stream_token={stream}",
+                voice_url(address, thread, "call", None)
             ),
-            404,
-            "THREAD_NOT_FOUND",
+            400,
+            "VOICE_STREAM_TOKEN_REFUSED",
         ),
-        // An administrator has no desk role.
+        // A ticket opens only its own thread and mode.
         (
-            voice_url(
-                address,
-                thread,
-                "call",
-                Some(&stream_token(f.administrator, f.buyer_organization)),
-            ),
-            403,
-            "TRADER_REQUIRED",
+            voice_url(address, other_thread, "call", Some(&ticket)),
+            401,
+            "VOICE_TICKET_INVALID",
         ),
         (
-            voice_url(address, thread, "shout", Some(&own)),
+            voice_url(address, thread, "dictate", Some(&ticket)),
+            401,
+            "VOICE_TICKET_INVALID",
+        ),
+        (
+            voice_url(address, thread, "shout", Some(&ticket)),
             422,
             "INVALID_DESK_REQUEST",
         ),
         (
-            voice_url(address, Uuid::new_v4(), "call", Some(&own)),
-            404,
-            "THREAD_NOT_FOUND",
+            voice_url(address, Uuid::new_v4(), "call", Some(&ticket)),
+            401,
+            "VOICE_TICKET_INVALID",
         ),
     ];
     for (url, status, code) in refusals {
@@ -2122,7 +2202,7 @@ async fn voice_admission_needs_a_stream_token_a_trader_and_an_owned_open_thread(
         assert_eq!(body["detail"]["code"], code, "{url}: {body}");
     }
     // A page of another site cannot open the socket.
-    let mut foreign = voice_url(address, thread, "call", Some(&own))
+    let mut foreign = voice_url(address, thread, "call", Some(&ticket))
         .into_client_request()
         .unwrap();
     foreign
@@ -2131,7 +2211,7 @@ async fn voice_admission_needs_a_stream_token_a_trader_and_an_owned_open_thread(
     let (status, _) = refused_voice(foreign).await;
     assert_eq!(status, 403);
     // One credential only.
-    let mut both = voice_url(address, thread, "call", Some(&own))
+    let mut both = voice_url(address, thread, "call", Some(&ticket))
         .into_client_request()
         .unwrap();
     let bearer = HeaderValue::from_str(&format!("Bearer {}", token(f.buyer))).unwrap();
@@ -2139,14 +2219,16 @@ async fn voice_admission_needs_a_stream_token_a_trader_and_an_owned_open_thread(
     let (status, body) = refused_voice(both).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["detail"]["code"], "VOICE_AUTH_CONFLICT");
-    // The owner opens the socket from the trusted browser origin.
-    let mut trusted = voice_url(address, thread, "dictate", Some(&own))
-        .into_client_request()
-        .unwrap();
-    trusted
-        .headers_mut()
-        .insert("origin", HeaderValue::from_static("https://test"));
-    let mut socket = open_voice(trusted).await;
+    // The owner opens the socket once from the trusted browser origin. None
+    // of the refusals above used the ticket.
+    let trusted = |url: String| {
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", HeaderValue::from_static("https://test"));
+        request
+    };
+    let mut socket = open_voice(trusted(voice_url(address, thread, "call", Some(&ticket)))).await;
     let mut audio = 0;
     assert_eq!(
         next_frame(&mut socket, &mut audio).await,
@@ -2156,39 +2238,66 @@ async fn voice_admission_needs_a_stream_token_a_trader_and_an_owned_open_thread(
         next_frame(&mut socket, &mut audio).await,
         state_frame("listening")
     );
+    // The ticket cannot open a second socket, while the first is open or
+    // after it closed.
+    let replay = voice_url(address, thread, "call", Some(&ticket));
+    let (status, body) = refused_voice(replay.as_str()).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_TICKET_USED");
     send_json(&mut socket, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
+    let (status, body) = refused_voice(replay.as_str()).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_TICKET_USED");
+    // A sign-out after the ticket was issued revokes it.
+    let revoked = f.voice_url_for(address, f.buyer, thread, "dictate").await;
+    sqlx::query(
+        "UPDATE public.users SET authentication_revoked_at = clock_timestamp() WHERE id = $1",
+    )
+    .bind(f.buyer)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let (status, body) = refused_voice(revoked.as_str()).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_ACCESS_REVOKED");
     // A refused or silent session stores no event.
     let events = f.count("SELECT count(*) FROM public.desk_events").await;
     assert_eq!(events, 0);
     f.wait_for_count(
         "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_ended' \
-         AND actor_mode = 'dictate' AND payload->>'ending' = 'hangup'",
+         AND actor_mode = 'call' AND payload->>'ending' = 'hangup'",
         1,
     )
     .await;
+    let started = f
+        .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_started'")
+        .await;
+    assert_eq!(started, 1);
     f.assert_chain_valid().await;
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn a_paused_desk_refuses_voice_with_423() {
+async fn a_paused_desk_refuses_voice_tickets_and_sockets_with_423() {
     let f = Fixture::new().await;
     let address = f.serve().await;
     let thread = f.thread(f.buyer).await;
     let (status, _) = f.control(true).await;
     assert_eq!(status, StatusCode::OK);
-    let own = stream_token(f.buyer, f.buyer_organization);
     for mode in ["call", "dictate"] {
-        let (status, body) =
-            refused_voice(voice_url(address, thread, mode, Some(&own)).as_str()).await;
+        let (status, body) = f.mint_voice_ticket(f.buyer, thread, mode).await;
+        assert_eq!(status.as_u16(), 423, "{body}");
+        assert_eq!(body["detail"]["code"], "DESK_PAUSED");
+        let (status, body) = refused_voice(bearer_voice(address, thread, mode, f.buyer)).await;
         assert_eq!(status, 423, "{body}");
         assert_eq!(body["detail"]["code"], "DESK_PAUSED");
     }
     assert!(f.voice.setups().is_empty());
     let (status, _) = f.control(false).await;
     assert_eq!(status, StatusCode::OK);
-    let mut socket = open_voice(voice_url(address, thread, "dictate", Some(&own)).as_str()).await;
+    let url = f.voice_url_for(address, f.buyer, thread, "dictate").await;
+    let mut socket = open_voice(url.as_str()).await;
     let mut audio = 0;
     assert_eq!(
         next_frame(&mut socket, &mut audio).await,
@@ -2198,37 +2307,77 @@ async fn a_paused_desk_refuses_voice_with_423() {
     assert_eq!(close_code(&mut socket).await, Some(1000));
 }
 
+/// Twenty-three session starts today, as the audit chain records them. The
+/// rows stand in for real sessions; a case that adds them does not check the
+/// chain.
+async fn record_session_starts(f: &Fixture, count: i32) {
+    sqlx::query(
+        "INSERT INTO public.desk_audit_events (user_id, organization_id, kind, actor_mode, \
+         payload, prev_hash, hash) SELECT $1, $2, 'voice_session_started', 'dictate', '{}', \
+         'fixture', 'fixture' FROM generate_series(1, $3)",
+    )
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .bind(count)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_user_who_started_the_daily_voice_sessions_is_refused_a_new_one() {
     let f = Fixture::new().await;
     let address = f.serve().await;
     let thread = f.thread(f.buyer).await;
-    // Twenty-four session starts today, as the audit chain records them. The
-    // rows stand in for real sessions; this case does not check the chain.
-    sqlx::query(
-        "INSERT INTO public.desk_audit_events (user_id, organization_id, kind, actor_mode, \
-         payload, prev_hash, hash) SELECT $1, $2, 'voice_session_started', 'dictate', '{}', \
-         'fixture', 'fixture' FROM generate_series(1, 24)",
-    )
-    .bind(f.buyer)
-    .bind(f.buyer_organization)
-    .execute(&f.admin)
-    .await
-    .unwrap();
-    let own = stream_token(f.buyer, f.buyer_organization);
-    let (status, body) =
-        refused_voice(voice_url(address, thread, "dictate", Some(&own)).as_str()).await;
+    record_session_starts(&f, 24).await;
+    let url = f.voice_url_for(address, f.buyer, thread, "dictate").await;
+    let (status, body) = refused_voice(url.as_str()).await;
     assert_eq!(status, 429, "{body}");
     assert_eq!(body["detail"]["code"], "VOICE_DAILY_LIMIT");
     assert!(f.voice.setups().is_empty());
     // Another user of the organization keeps a session.
     let other_thread = f.thread(f.other_buyer).await;
-    let other = stream_token(f.other_buyer, f.buyer_organization);
-    let mut socket =
-        open_voice(voice_url(address, other_thread, "dictate", Some(&other)).as_str()).await;
+    let url = f
+        .voice_url_for(address, f.other_buyer, other_thread, "dictate")
+        .await;
+    let mut socket = open_voice(url.as_str()).await;
     send_json(&mut socket, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn parallel_admissions_in_two_processes_cannot_pass_the_daily_session_cap() {
+    let f = Fixture::new().await;
+    // Two processes: each has its own session slots, so only the database
+    // lock can keep the last session start to one of them.
+    let first = f.serve().await;
+    let second = f.serve_another_process().await;
+    let thread = f.thread(f.buyer).await;
+    record_session_starts(&f, 23).await;
+    let (one, two) = tokio::join!(
+        tokio_tungstenite::connect_async(bearer_voice(first, thread, "dictate", f.buyer)),
+        tokio_tungstenite::connect_async(bearer_voice(second, thread, "dictate", f.buyer)),
+    );
+    let mut opened = Vec::new();
+    let mut refused = Vec::new();
+    for outcome in [one, two] {
+        match outcome {
+            Ok((socket, _)) => opened.push(socket),
+            Err(SocketError::Http(response)) => refused.push(response.status().as_u16()),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(opened.len(), 1, "refused: {refused:?}");
+    assert_eq!(refused, [429]);
+    let mut socket = opened.pop().unwrap();
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    let started = f
+        .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_started'")
+        .await;
+    assert_eq!(started, 24);
 }
 
 #[tokio::test]
@@ -2237,13 +2386,8 @@ async fn one_user_holds_one_voice_session_until_it_ends() {
     let f = Fixture::new().await;
     let address = f.serve().await;
     let thread = f.thread(f.buyer).await;
-    // A native client may use its bearer header instead of a stream token.
-    let mut request = voice_url(address, thread, "call", None)
-        .into_client_request()
-        .unwrap();
-    let bearer = HeaderValue::from_str(&format!("Bearer {}", token(f.buyer))).unwrap();
-    request.headers_mut().insert("authorization", bearer);
-    let mut first = open_voice(request).await;
+    // A native client may use its bearer header instead of a ticket.
+    let mut first = open_voice(bearer_voice(address, thread, "call", f.buyer)).await;
     let mut audio = 0;
     assert_eq!(
         next_frame(&mut first, &mut audio).await,
@@ -2254,17 +2398,18 @@ async fn one_user_holds_one_voice_session_until_it_ends() {
         state_frame("listening")
     );
     // A second tab of the same user is refused, so the call is not paid twice.
-    let own = stream_token(f.buyer, f.buyer_organization);
-    let second = voice_url(address, thread, "dictate", Some(&own));
+    let second = f.voice_url_for(address, f.buyer, thread, "dictate").await;
     let (status, body) = refused_voice(second.as_str()).await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["detail"]["code"], "VOICE_SESSION_ACTIVE");
     send_json(&mut first, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut first).await, Some(1000));
-    // The slot is free once the first session ended.
+    // The slot is free once the first session ended. Each try uses a new
+    // ticket: a refused try used its ticket.
     let mut reopened = None;
     for _ in 0..100 {
-        match tokio_tungstenite::connect_async(second.as_str()).await {
+        let url = f.voice_url_for(address, f.buyer, thread, "dictate").await;
+        match tokio_tungstenite::connect_async(url.as_str()).await {
             Ok((socket, _)) => {
                 reopened = Some(socket);
                 break;
@@ -2314,35 +2459,34 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
             arguments: proposal_arguments(),
         },
     ];
-    f.voice.push(vec![ScriptedTurn::new(
-        Trigger::AudioEnd,
-        vec![
-            Step::Event(UpstreamEvent::InputTranscript {
-                text: "Prepare a bid for bio methanol.".to_owned(),
-                finished: true,
-            }),
-            Step::Event(UpstreamEvent::ToolCalls(calls)),
-            Step::AwaitToolResults,
-            Step::Event(UpstreamEvent::OutputTranscript {
-                text: "I prepared the bid card.".to_owned(),
-            }),
-            Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
-            Step::Event(UpstreamEvent::TurnComplete),
-        ],
-    )]);
-    let own = stream_token(f.buyer, f.buyer_organization);
-    let mut socket = open_voice(voice_url(address, thread, "call", Some(&own)).as_str()).await;
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: "Prepare a bid for bio methanol.".to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(calls)),
+        Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: "I prepared the bid card.".to_owned(),
+        }),
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
     send_silence(&mut socket).await;
     send_json(&mut socket, json!({"type": "end_turn"})).await;
     let (frames, audio) = frames_until(&mut socket, |frame| {
         frame["type"] == "transcript_out" && frame["final"] == true
     })
     .await;
-    assert_eq!(audio, 1);
+    // The answer's words come before its speech, and only after the check.
+    assert_eq!(audio, 0);
     assert!(frames.contains(&json!({
         "type": "transcript_in", "text": "Prepare a bid for bio methanol.", "final": true
     })));
     assert!(frames.contains(&state_frame("thinking")));
+    assert!(frames.contains(&state_frame("speaking")));
     // The card reached the client during the call, before the answer.
     let cards: Vec<&Value> = frames
         .iter()
@@ -2355,11 +2499,12 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
     assert_eq!(card["limit_price_usd"], PRICE);
     let proposal: Uuid = card["proposal_id"].as_str().unwrap().parse().unwrap();
     let mut audio = 0;
-    // The turn is stored before the session listens again.
+    // The speech follows; the turn was stored before it was released.
     assert_eq!(
         next_frame(&mut socket, &mut audio).await,
         state_frame("listening")
     );
+    assert_eq!(audio, 1);
     send_json(&mut socket, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
     // The model got a refusal for the ladder and the proposal for the bid.
@@ -2446,6 +2591,339 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
     f.assert_chain_valid().await;
 }
 
+/// The JSON frames and the audio frames of one voice turn: everything from
+/// the user's `end_turn` until the session listens again.
+async fn voice_turn(socket: &mut Socket) -> (Vec<Value>, usize) {
+    send_silence(socket).await;
+    send_json(socket, json!({"type": "end_turn"})).await;
+    frames_until(socket, |frame| frame == &state_frame("listening")).await
+}
+
+fn spoken_reply(frames: &[Value]) -> Vec<&str> {
+    frames
+        .iter()
+        .filter(|frame| frame["type"] == "transcript_out")
+        .filter_map(|frame| frame["text"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_call_releases_speech_only_for_a_checked_answer() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    let speech = || Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0])));
+    let said = |text: &str| {
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: text.to_owned(),
+        })
+    };
+    let heard = |text: &str| {
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: text.to_owned(),
+            finished: false,
+        })
+    };
+    // An invented price.
+    f.script_turn(vec![
+        heard("What is the best ask?"),
+        said("The best ask is 731.20 USD/mt."),
+        speech(),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    // Speech without a transcript.
+    f.script_turn(vec![
+        heard("And the best bid?"),
+        speech(),
+        speech(),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    // A price that the proposal tool returned. The user's speech ends after
+    // the tool call, so the stored user event keeps the first words only.
+    f.script_turn(vec![
+        heard("Prepare a bid"),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "bid".to_owned(),
+            name: "create_proposal".to_owned(),
+            arguments: proposal_arguments(),
+        }])),
+        Step::AwaitToolResults,
+        heard(" for bio methanol."),
+        said(&format!("I prepared a bid at {PRICE} USD/MT.")),
+        speech(),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    let (invented, audio) = voice_turn(&mut socket).await;
+    assert_eq!(audio, 0, "{invented:?}");
+    assert_eq!(spoken_reply(&invented).len(), 1);
+    assert!(!spoken_reply(&invented)[0].contains("731"));
+    assert!(!invented.contains(&state_frame("speaking")));
+    let (untranscribed, audio) = voice_turn(&mut socket).await;
+    assert_eq!(audio, 0, "{untranscribed:?}");
+    assert_eq!(spoken_reply(&untranscribed).len(), 1);
+    let (grounded, audio) = voice_turn(&mut socket).await;
+    assert_eq!(audio, 1, "{grounded:?}");
+    assert_eq!(
+        spoken_reply(&grounded),
+        [format!("I prepared a bid at {PRICE} USD/MT.")]
+    );
+    assert!(grounded.contains(&state_frame("speaking")));
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    let replies: Vec<(Value, Value)> = sqlx::query_as(
+        "SELECT content->'reply', content->'guard'->'replaced' FROM public.desk_events \
+         WHERE thread_id = $1 AND kind = 'assistant_turn' ORDER BY seq",
+    )
+    .bind(thread)
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0].1, json!(true));
+    assert_eq!(replies[1].1, json!(true));
+    assert_eq!(
+        replies[2],
+        (
+            json!(format!("I prepared a bid at {PRICE} USD/MT.")),
+            json!(false)
+        )
+    );
+    // Every turn claimed one attempt, also the turns without tools.
+    let attempts = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts WHERE status = 'completed'")
+        .await;
+    assert_eq!(attempts, 3);
+    // A later typed turn reads the whole utterance of the call turn.
+    let body = json!({"text": "Thanks.", "mode": "type"});
+    let (status, turn) = f
+        .turn(f.buyer, thread, body, vec![text_reply("You are welcome.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(
+        f.model
+            .last_messages()
+            .contains("Prepare a bid for bio methanol."),
+        "{}",
+        f.model.last_messages()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_spent_budget_stops_the_call_before_the_second_answer() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    // One turn of budget left: each turn costs two cents.
+    f.set_daily_budget(f.buyer, 2).await;
+    for (heard, said) in [("Hello", "Hello."), ("Again", "Hello again.")] {
+        f.script_turn(vec![
+            Step::Event(UpstreamEvent::InputTranscript {
+                text: heard.to_owned(),
+                finished: true,
+            }),
+            Step::Event(UpstreamEvent::OutputTranscript {
+                text: said.to_owned(),
+            }),
+            Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+            Step::Event(UpstreamEvent::TurnComplete),
+        ]);
+    }
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    let (first, audio) = voice_turn(&mut socket).await;
+    assert_eq!(audio, 1);
+    assert_eq!(spoken_reply(&first), ["Hello."]);
+    send_silence(&mut socket).await;
+    send_json(&mut socket, json!({"type": "end_turn"})).await;
+    let (second, audio) = frames_until(&mut socket, |frame| frame["type"] == "error").await;
+    assert_eq!(audio, 0, "{second:?}");
+    assert!(spoken_reply(&second).is_empty(), "{second:?}");
+    assert_eq!(second.last().unwrap()["code"], "DESK_DAILY_BUDGET_EXCEEDED");
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    f.wait_for_count(
+        "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_ended' \
+         AND payload->>'ending' = 'DESK_DAILY_BUDGET_EXCEEDED'",
+        1,
+    )
+    .await;
+    let attempts = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts")
+        .await;
+    assert_eq!(attempts, 1);
+    let answers = f
+        .count("SELECT count(*) FROM public.desk_events WHERE kind = 'assistant_turn'")
+        .await;
+    assert_eq!(answers, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_proposal_write_that_waits_past_its_limit_rolls_back_and_says_try_again() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: "Prepare a bid for bio methanol.".to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "bid".to_owned(),
+            name: "create_proposal".to_owned(),
+            arguments: proposal_arguments(),
+        }])),
+        Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: "The desk is busy. Please ask again.".to_owned(),
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    // A conflicting lock on the proposals, held until after the tool answered.
+    let mut lock = f.admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE public.desk_proposals IN EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut socket = open_voice(url.as_str()).await;
+    let started = std::time::Instant::now();
+    send_silence(&mut socket).await;
+    send_json(&mut socket, json!({"type": "end_turn"})).await;
+    let (frames, _) = frames_until(&mut socket, |frame| {
+        frame["type"] == "transcript_out" && frame["final"] == true
+    })
+    .await;
+    // The write gave up within its limit, before the lock was released.
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(!frames.iter().any(|frame| frame["type"] == "artifact"));
+    let results = f.voice.tool_results();
+    assert_eq!(results.len(), 1);
+    let refused = &results[0].response["error"];
+    assert_eq!(refused["code"], "unavailable", "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("Try again"),
+        "{refused}"
+    );
+    lock.commit().await.unwrap();
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    // The write rolled back: nothing appears after the lock is gone.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let proposals = f.count("SELECT count(*) FROM public.desk_proposals").await;
+    assert_eq!(proposals, 0);
+    let created = f
+        .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_created'")
+        .await;
+    assert_eq!(created, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_client_that_leaves_during_the_tool_call_keeps_the_proposal_on_the_stored_answer() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: "Prepare a bid for bio methanol.".to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "bid".to_owned(),
+            name: "create_proposal".to_owned(),
+            arguments: proposal_arguments(),
+        }])),
+        Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: "I prepared the bid card.".to_owned(),
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    send_silence(&mut socket).await;
+    send_json(&mut socket, json!({"type": "end_turn"})).await;
+    frames_until(&mut socket, |frame| frame == &state_frame("thinking")).await;
+    // The client is gone before its card can be sent.
+    drop(socket);
+    f.wait_for_count(
+        "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_ended'",
+        1,
+    )
+    .await;
+    let proposal: Uuid = sqlx::query_scalar("SELECT id FROM public.desk_proposals")
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+    let (assistant_id, linked): (Uuid, Value) = sqlx::query_as(
+        "SELECT id, content->'proposal_ids' FROM public.desk_events \
+         WHERE thread_id = $1 AND kind = 'assistant_turn'",
+    )
+    .bind(thread)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(linked, json!([proposal]));
+    let event_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT event_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(event_id, Some(assistant_id));
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_server_shutdown_ends_open_calls_and_stores_their_partial_turns() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    f.script_turn(vec![Step::Event(UpstreamEvent::InputTranscript {
+        text: "Prepare a bid".to_owned(),
+        finished: false,
+    })]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    send_silence(&mut socket).await;
+    send_json(&mut socket, json!({"type": "end_turn"})).await;
+    frames_until(&mut socket, |frame| frame["type"] == "transcript_in").await;
+    f.state.shutdown.begin();
+    let (frames, _) = frames_until(&mut socket, |frame| frame["type"] == "error").await;
+    assert_eq!(frames.last().unwrap()["code"], "VOICE_SERVER_SHUTDOWN");
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    // The session ended its work, so the process can stop.
+    assert!(f.state.shutdown.drained(Duration::from_secs(10)).await);
+    f.wait_for_count(
+        "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_ended' \
+         AND payload->>'ending' = 'VOICE_SERVER_SHUTDOWN'",
+        1,
+    )
+    .await;
+    let stopped: Value = sqlx::query_scalar(
+        "SELECT content->'stopped' FROM public.desk_events \
+         WHERE thread_id = $1 AND kind = 'assistant_turn'",
+    )
+    .bind(thread)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(stopped, json!("VOICE_SERVER_SHUTDOWN"));
+    // A stopping server opens no new session.
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let (status, body) = refused_voice(url.as_str()).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_UNAVAILABLE");
+    f.assert_chain_valid().await;
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_dictation_returns_its_transcript_and_closes_normally_without_a_turn() {
@@ -2458,16 +2936,13 @@ async fn a_dictation_returns_its_transcript_and_closes_normally_without_a_turn()
             finished: false,
         })
     };
-    f.voice.push(vec![ScriptedTurn::new(
-        Trigger::AudioEnd,
-        vec![
-            phrase("Bid 500 tonnes"),
-            phrase(" at 905.25"),
-            Step::Event(UpstreamEvent::TurnComplete),
-        ],
-    )]);
-    let own = stream_token(f.buyer, f.buyer_organization);
-    let mut socket = open_voice(voice_url(address, thread, "dictate", Some(&own)).as_str()).await;
+    f.script_turn(vec![
+        phrase("Bid 500 tonnes"),
+        phrase(" at 905.25"),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "dictate").await;
+    let mut socket = open_voice(url.as_str()).await;
     send_silence(&mut socket).await;
     send_json(&mut socket, json!({"type": "end_turn"})).await;
     let (frames, audio) = frames_until(&mut socket, |frame| frame == &state_frame("ended")).await;

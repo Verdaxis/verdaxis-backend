@@ -19,7 +19,7 @@ use sqlx::{Connection, PgConnection, Row};
 use uuid::Uuid;
 
 use super::market::{canonical_window, read_slice};
-use super::{ToolContext, ToolError, ToolOutput};
+use super::{ToolContext, ToolError, ToolOutput, WriteDeadline};
 use crate::desk::artifacts::{DemoStatus, DeskArtifact, LadderRow, ProposalStatus, Side};
 use crate::desk::audit::{self, AuditEvent, AuditKind};
 use crate::desk::policy::{ProposalKind, ProposalTerms};
@@ -822,20 +822,26 @@ async fn insert_proposals(
     };
     let mode = context.mode;
     let source = source_text(context);
+    let deadline = WriteDeadline::for_tool(context);
     let stored = crate::run_admitted(&context.app, move |conn| {
         Box::pin(async move {
             let mut tx = conn
                 .begin_with(BEGIN_READ_WRITE)
                 .await
                 .map_err(|_| ApiError::database())?;
+            // Each step waits at most for the time left: a lock held past
+            // the deadline fails the write, which then rolls back.
+            deadline.bound(&mut tx).await?;
             // The thread lock orders this write with attempt claims and
             // completions, which take the same lock first.
             crate::desk::orchestrator::lock_open_thread(&mut tx, &actor, thread_id).await?;
+            deadline.bound(&mut tx).await?;
             if !holds_live_attempt(&mut tx, &actor, turn).await? {
                 return Ok(None);
             }
             let mut created: Vec<&NewProposal> = Vec::with_capacity(rows.len());
             for row in &rows {
+                deadline.bound(&mut tx).await?;
                 if insert_one(&mut tx, row, thread_id, turn, &source).await? {
                     created.push(row);
                 }
@@ -864,11 +870,12 @@ async fn insert_proposals(
                         "attempt_id": turn.attempt_id,
                     }),
                 };
+                deadline.bound(&mut tx).await?;
                 audit::append(&mut tx, event)
                     .await
                     .map_err(|_| crate::desk::audit_unavailable())?;
             }
-            tx.commit().await.map_err(|_| ApiError::database())?;
+            deadline.commit(tx).await?;
             Ok(Some(stored))
         })
     })
@@ -1054,18 +1061,21 @@ pub async fn save_memory(context: &ToolContext, fact: MemoryFact) -> Result<Tool
         context.thread_id,
         context.mode,
         fact,
+        WriteDeadline::for_tool(context),
     )
     .await?;
     Ok(ToolOutput::content(json!({"saved": saved})))
 }
 
-/// Store one fact and its `memory_saved` event in one READ WRITE transaction.
-pub async fn save_memory_fact(
+/// Store one fact and its `memory_saved` event in one READ WRITE transaction
+/// that commits before `deadline` or rolls back.
+pub(crate) async fn save_memory_fact(
     app: &AppState,
     actor: DeskActor,
     thread_id: Uuid,
     mode: audit::ActorMode,
     fact: MemoryFact,
+    deadline: WriteDeadline,
 ) -> Result<Value, ApiError> {
     crate::run_admitted(app, move |conn| {
         Box::pin(async move {
@@ -1073,6 +1083,7 @@ pub async fn save_memory_fact(
                 .begin_with(BEGIN_READ_WRITE)
                 .await
                 .map_err(|_| ApiError::database())?;
+            deadline.bound(&mut tx).await?;
             let saved = profile::save_memory(&mut tx, &actor, &fact, None).await?;
             let event = AuditEvent {
                 kind: AuditKind::MemorySaved,
@@ -1082,10 +1093,11 @@ pub async fn save_memory_fact(
                 thread_id: Some(thread_id),
                 payload: json!({"memory_id": saved["id"], "category": fact.category.as_str()}),
             };
+            deadline.bound(&mut tx).await?;
             audit::append(&mut tx, event)
                 .await
                 .map_err(|_| crate::desk::audit_unavailable())?;
-            tx.commit().await.map_err(|_| ApiError::database())?;
+            deadline.commit(tx).await?;
             Ok(saved)
         })
     })

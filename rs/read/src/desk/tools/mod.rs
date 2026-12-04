@@ -10,9 +10,14 @@ pub mod advisor;
 pub mod market;
 pub mod proposals;
 
+use std::time::Duration;
+
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sqlx::PgConnection;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{DeskActor, DeskRole, artifacts::DeskArtifact, audit::ActorMode, llm::ToolSpec};
@@ -43,6 +48,93 @@ pub struct ToolContext {
     /// must never become a remembered fact.
     pub untrusted_input: bool,
     pub now: DateTime<Utc>,
+    /// The latest end of a write of this call, for example a voice call's
+    /// tool deadline. `None` keeps the default [`WRITE_TIMEOUT`].
+    pub write_deadline: Option<Instant>,
+}
+
+/// The longest run of one tool write transaction.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait for one lock in a tool write: the lock timeout of the
+/// shared database pool policy.
+const WRITE_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// The end of one tool write transaction.
+///
+/// The write runs in the `run_admitted` owner task, so a caller that stops
+/// waiting cannot stop it. Instead the transaction bounds itself: every
+/// statement gets `SET LOCAL statement_timeout` and `SET LOCAL lock_timeout`
+/// from the time left, and the commit is refused after the deadline. So the
+/// write commits before its deadline or rolls back, and the caller gets its
+/// outcome only after the commit or the rollback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteDeadline(Instant);
+
+impl WriteDeadline {
+    /// The deadline of a write that starts now for `context`: at most
+    /// [`WRITE_TIMEOUT`] from now.
+    pub(crate) fn for_tool(context: &ToolContext) -> Self {
+        let longest = Instant::now() + WRITE_TIMEOUT;
+        Self(
+            context
+                .write_deadline
+                .map_or(longest, |end| end.min(longest)),
+        )
+    }
+
+    /// The time left, or the retryable refusal when none is left.
+    fn left(self) -> Result<Duration, ApiError> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(write_timeout());
+        }
+        Ok(left)
+    }
+
+    /// Limit the next statements of the caller's transaction to the time
+    /// left. `set_config(.., true)` is `SET LOCAL`: the pooled session keeps
+    /// its own limits after the transaction.
+    pub(crate) async fn bound(self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        let left = self.left()?;
+        let lock_wait = left.min(WRITE_LOCK_WAIT);
+        sqlx::query(
+            "SELECT set_config('statement_timeout', $1, true), \
+             set_config('lock_timeout', $2, true)",
+        )
+        .bind(postgres_milliseconds(left))
+        .bind(postgres_milliseconds(lock_wait))
+        .execute(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+        Ok(())
+    }
+
+    /// Commit `tx` only before the deadline; after it, roll back and refuse.
+    pub(crate) async fn commit(
+        self,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), ApiError> {
+        if let Err(late) = self.left() {
+            tx.rollback().await.map_err(|_| ApiError::database())?;
+            return Err(late);
+        }
+        tx.commit().await.map_err(|_| ApiError::database())
+    }
+}
+
+/// A duration as a PostgreSQL time setting of at least one millisecond:
+/// `0` would turn the limit off.
+fn postgres_milliseconds(duration: Duration) -> String {
+    format!("{}ms", duration.as_millis().max(1))
+}
+
+/// The retryable refusal of a write that ran out of time. Nothing is stored.
+pub(crate) fn write_timeout() -> ApiError {
+    super::refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "DESK_WRITE_TIMEOUT",
+        "The desk is busy, so nothing was stored. Try again.",
+    )
 }
 
 /// The result of one tool call.
@@ -122,6 +214,7 @@ impl ToolError {
 
 impl From<ApiError> for ToolError {
     /// An expected refusal keeps its message; a fault becomes `unavailable`.
+    /// An expected 503 is a retryable refusal, so it is `unavailable` too.
     fn from(error: ApiError) -> Self {
         if error.kind != ApiErrorKind::Expected {
             return Self::unavailable();
@@ -130,6 +223,12 @@ impl From<ApiError> for ToolError {
             .as_str()
             .or_else(|| error.detail.as_str())
             .unwrap_or("The request was refused.");
+        if error.status == StatusCode::SERVICE_UNAVAILABLE {
+            return Self {
+                code: "unavailable",
+                message: message.to_owned(),
+            };
+        }
         Self::invalid(message)
     }
 }
@@ -210,6 +309,15 @@ impl ToolName {
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|tool| tool.as_str() == name)
+    }
+
+    /// True for a tool that stores something: its write must never be cut
+    /// off from outside, see [`WriteDeadline`].
+    pub fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::CreateProposal | Self::CreateLadderProposal | Self::SaveMemory
+        )
     }
 
     /// True for a tool in [`VOICE_SAFE_TOOLS`].
@@ -417,5 +525,23 @@ mod tests {
         assert_eq!(ToolError::from(refused).message, "Use a known product.");
         let fault = ToolError::from(ApiError::database());
         assert_eq!(fault, ToolError::unavailable());
+        let late = ToolError::from(write_timeout());
+        assert_eq!(late.code, "unavailable");
+        assert!(late.message.contains("Try again"), "{late:?}");
+    }
+
+    #[test]
+    fn only_storing_tools_are_writes() {
+        let writes: Vec<&str> = ToolName::ALL
+            .into_iter()
+            .filter(|tool| tool.writes())
+            .map(ToolName::as_str)
+            .collect();
+        assert_eq!(
+            writes,
+            ["create_proposal", "create_ladder_proposal", "save_memory"]
+        );
+        assert_eq!(postgres_milliseconds(Duration::ZERO), "1ms");
+        assert_eq!(postgres_milliseconds(Duration::from_secs(3)), "3000ms");
     }
 }

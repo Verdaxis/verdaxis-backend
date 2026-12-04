@@ -129,6 +129,9 @@ pub struct AppState {
     /// Slots for desk confirms, the only desk requests that hold a proposal
     /// row lock. See `desk::confirm::confirm_slot_capacity`.
     pub(crate) desk_confirm_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The graceful shutdown of work that outlives its request, such as an
+    /// open desk voice socket. `serve` starts it and waits for the holds.
+    pub shutdown: runtime::shutdown::Shutdown,
     pub reference_cache:
         std::sync::Arc<runtime::cache::ReferenceCache<runtime::cache::ReferenceKey>>,
     /// Verified Phase 2 settings; `None` means this composition does not mount
@@ -231,6 +234,7 @@ impl AppState {
             desk_voice,
             desk_turn_slots,
             desk_confirm_slots,
+            shutdown: runtime::shutdown::Shutdown::new(),
             reference_cache,
             phase2,
             streams: None,

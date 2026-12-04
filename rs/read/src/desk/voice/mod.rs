@@ -1,6 +1,7 @@
 //! Desk voice: a server-side gateway between the browser and a live model.
 //!
-//! The browser opens `GET /api/desk/voice/ws` and sends microphone audio. The
+//! The browser gets a single-use ticket from `POST /api/desk/voice/ticket`,
+//! opens `GET /api/desk/voice/ws` with it and sends microphone audio. The
 //! server holds the model connection and the model key; the browser never sees
 //! either. The model's tool calls run in this process through the desk tools,
 //! limited to [`VOICE_SAFE_TOOLS`], and every card that a tool makes goes to the
@@ -13,6 +14,7 @@
 //!   ([`VoiceSessionFactory`] and [`LiveVoiceSession`]) and the per-user
 //!   session slots;
 //! * [`gateway`]: admission, the session loop and turn persistence;
+//! * [`ticket`]: the single-use admission tickets;
 //! * [`gemini`]: the Gemini Live upstream;
 //! * `scripted`: a deterministic upstream for tests.
 //!
@@ -27,6 +29,7 @@ pub mod gateway;
 pub mod gemini;
 #[cfg(any(test, feature = "contract-tests"))]
 pub mod scripted;
+pub mod ticket;
 
 use std::{
     collections::HashSet,
@@ -40,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use self::ticket::{ConsumedTickets, TicketRefusal, VoiceTicket};
 use super::artifacts::DeskArtifact;
 use super::llm::ToolSpec;
 
@@ -319,10 +323,12 @@ pub enum SlotRefusal {
     Full,
 }
 
-/// The users with an open voice session in this process.
+/// The users with an open voice session in this process, and the tickets
+/// that admitted a session here.
 pub struct VoiceSessions {
     capacity: usize,
     users: Mutex<HashSet<Uuid>>,
+    tickets: ConsumedTickets,
 }
 
 impl VoiceSessions {
@@ -330,7 +336,17 @@ impl VoiceSessions {
         Self {
             capacity,
             users: Mutex::new(HashSet::new()),
+            tickets: ConsumedTickets::default(),
         }
+    }
+
+    /// Consume an admission ticket: a ticket admits one socket.
+    pub fn consume_ticket(
+        &self,
+        ticket: &VoiceTicket,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), TicketRefusal> {
+        self.tickets.consume(ticket, now)
     }
 
     /// Take the user's one session slot. The slot is released when the

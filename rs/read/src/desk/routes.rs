@@ -4,7 +4,8 @@
 //! transaction that locks the user's row, requires the BUYER or SUPPLIER role
 //! (403 `TRADER_REQUIRED`) and, except for capabilities, refuses a paused desk
 //! (423 `DESK_PAUSED`). Admin routes require the administrator role. The
-//! voice socket (`voice::gateway`) is mounted only while voice is on. The
+//! voice ticket route and the voice socket (`voice::gateway`) are mounted
+//! only while voice is on. The
 //! mandate, trigger, feed, push and passkey routes belong to later releases
 //! and are not mounted here.
 use std::{
@@ -57,7 +58,7 @@ pub const PROPOSALS: &str = "/api/desk/proposals";
 pub const PROPOSAL_CONFIRM: &str = "/api/desk/proposals/{proposal_id}/confirm";
 pub const PROPOSAL_DISCARD: &str = "/api/desk/proposals/{proposal_id}/discard";
 pub const LADDER_CONFIRM_ALL: &str = "/api/desk/ladders/{ladder_group_id}/confirm-all";
-pub use super::voice::gateway::VOICE_WS;
+pub use super::voice::gateway::{VOICE_TICKET, VOICE_WS};
 pub const ADMIN_CONTROLS: &str = "/api/auth/admin/desk/controls";
 pub const ADMIN_AUDIT: &str = "/api/auth/admin/desk/audit";
 pub const ADMIN_AUDIT_VERIFY: &str = "/api/auth/admin/desk/audit/verify";
@@ -89,7 +90,9 @@ pub fn user_routes(runtime: DeskRuntime) -> Router {
         .route(PROPOSAL_DISCARD, post(discard_proposal))
         .route(LADDER_CONFIRM_ALL, post(confirm_ladder));
     let routes = if runtime.voice.is_some() {
-        routes.route(VOICE_WS, get(super::voice::gateway::voice_socket))
+        routes
+            .route(VOICE_TICKET, post(super::voice::gateway::voice_ticket))
+            .route(VOICE_WS, get(super::voice::gateway::voice_socket))
     } else {
         routes
     };
@@ -225,7 +228,7 @@ where
     .map_err(auth_failure)
 }
 
-async fn authenticated<T, F>(
+pub(super) async fn authenticated<T, F>(
     runtime: &DeskRuntime,
     headers: &HeaderMap,
     method: &str,
@@ -251,7 +254,7 @@ fn desk_actor(tx: &AuthenticatedTransaction<'_>) -> Result<DeskActor, ApiError> 
 }
 
 /// A JSON request body of type `T`, at most `BODY_BYTES` long.
-async fn body<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
+pub(super) async fn body<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
     let is_json = request
         .headers()
         .get("content-type")

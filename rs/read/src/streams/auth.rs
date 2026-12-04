@@ -164,8 +164,13 @@ pub fn admit_account(
     principal: &StreamPrincipal,
     account: &AccountState,
 ) -> Result<(), StreamError> {
+    admit_issuance(principal.issuance, account)
+}
+
+/// [`admit_account`] for the issuance time of any verified credential.
+fn admit_issuance(issuance: TokenIssuance, account: &AccountState) -> Result<(), StreamError> {
     let admitted = account.exists
-        && cutoff_refusal(principal.issuance, account).is_none()
+        && cutoff_refusal(issuance, account).is_none()
         && account.status == APPROVED
         && !account.must_change_password;
     if admitted {
@@ -226,17 +231,35 @@ pub async fn revalidate(
     db: &mut PgConnection,
     principal: &StreamPrincipal,
 ) -> Result<(), StreamError> {
-    let state = read_admission_state(db, principal)
+    revalidate_identity(
+        db,
+        principal.user_id,
+        principal.organization_id,
+        principal.issuance,
+    )
+    .await
+}
+
+/// [`revalidate`] for an identity that another verified credential carries,
+/// for example a desk voice ticket: the same account, cutoff and
+/// organization rules against the credential's own issuance time.
+pub async fn revalidate_identity(
+    db: &mut PgConnection,
+    user_id: Uuid,
+    organization_id: Uuid,
+    issuance: TokenIssuance,
+) -> Result<(), StreamError> {
+    let state = read_admission_state(db, user_id, organization_id)
         .await
         .map_err(|_| StreamError::AuthorizationUnavailable)?;
     let Some(state) = state else {
         return Err(StreamError::TokenInvalid);
     };
-    if state.organization_id != Some(principal.organization_id) {
+    if state.organization_id != Some(organization_id) {
         return Err(StreamError::TokenInvalid);
     }
-    admit_account(
-        principal,
+    admit_issuance(
+        issuance,
         &AccountState {
             exists: true,
             status: state.status,
@@ -265,11 +288,27 @@ pub async fn revalidate_from_pool(
     revalidate(&mut connection, principal).await
 }
 
+/// [`revalidate_identity`] on a connection from `pool` that is held for this
+/// read only, with the same acquire deadline as [`revalidate_from_pool`].
+pub async fn revalidate_identity_from_pool(
+    pool: &PgPool,
+    user_id: Uuid,
+    organization_id: Uuid,
+    issuance: TokenIssuance,
+) -> Result<(), StreamError> {
+    let mut connection = tokio::time::timeout(DB_ACQUIRE_DEADLINE, pool.acquire())
+        .await
+        .map_err(|_| StreamError::AuthorizationUnavailable)?
+        .map_err(|_| StreamError::AuthorizationUnavailable)?;
+    revalidate_identity(&mut connection, user_id, organization_id, issuance).await
+}
+
 /// One read-only transaction: set the bounds, read the admission state and
 /// commit. An error drops the transaction, which rolls it back.
 async fn read_admission_state(
     db: &mut PgConnection,
-    principal: &StreamPrincipal,
+    user_id: Uuid,
+    organization_id: Uuid,
 ) -> Result<Option<AdmissionState>, sqlx::Error> {
     let mut transaction = db.begin_with("BEGIN READ ONLY").await?;
     sqlx::query(SET_READ_BOUNDS)
@@ -278,8 +317,8 @@ async fn read_admission_state(
         .execute(&mut *transaction)
         .await?;
     let state: Option<AdmissionState> = sqlx::query_as(ADMISSION_STATE)
-        .bind(principal.user_id)
-        .bind(principal.organization_id)
+        .bind(user_id)
+        .bind(organization_id)
         .fetch_optional(&mut *transaction)
         .await?;
     transaction.commit().await?;

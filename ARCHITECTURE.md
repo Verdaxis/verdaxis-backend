@@ -94,7 +94,7 @@ Administrator routes use the existing administrator authorization and the shared
 | `AGENT_RATE_LIMIT_WINDOW_SECONDS` | 600 | 1–86400 |
 | `AGENT_DAILY_TOKEN_BUDGET` | 200000 | 1–1000000000 |
 | `AGENT_VOICE_ENABLED` | false | Deployed boolean spellings |
-| `GEMINI_API_KEY` | absent | Serve receives it only while `AGENT_VOICE_ENABLED` is true |
+| `GEMINI_API_KEY` | absent | Serve receives it only while `AGENT_VOICE_ENABLED` is true, or while `DESK_V2_ENABLED` and `DESK_V2_VOICE_ENABLED` are both true |
 
 The settings are optional serve rows projected by `ops prepare-runtime`; runtime
 parsing applies the same bounds. Global, organization and user pause controls
@@ -280,8 +280,10 @@ import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
 `DESK_VOICE_MODEL`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
 default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
 `MISTRAL_API_KEY` is accepted and the Phase 2 token settings exist. The deploy
-runtime projection does not copy the `DESK_*` keys yet, so hosts keep the desk
-off.
+runtime projection (`ops prepare-runtime`) copies the `DESK_*` keys into the
+serve file as optional rows and checks them as serve does at startup; an absent
+switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
+`DESK_V2_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` are both true.
 
 | Module | Owns |
 |---|---|
@@ -295,7 +297,7 @@ off.
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
 | `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
-| `voice/` | Voice socket gateway, Gemini Live upstream and a scripted upstream for tests |
+| `voice/` | Voice tickets, voice socket gateway, Gemini Live upstream and a scripted upstream for tests |
 
 A turn stores its user event and claims one row of `desk_turn_attempts` in one
 transaction under the thread lock. A running attempt has a 240 s lease; a
@@ -345,39 +347,68 @@ returns 423 `DESK_PAUSED`. `GET /api/desk/proposals` also takes
 
 ### Desk voice
 
-`GET /api/desk/voice/ws?thread_id=..&mode=call|dictate` is mounted, and
-capabilities report `voice_enabled: true`, only while the desk is mounted,
+`POST /api/desk/voice/ticket` and
+`GET /api/desk/voice/ws?thread_id=..&mode=call|dictate&ticket=..` are mounted,
+and capabilities report `voice_enabled: true`, only while the desk is mounted,
 `DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
 (`runtime/desk.rs::voice_mounts`). The server holds the live model
 connection (`DESK_VOICE_MODEL`, default `gemini-4-live`); the key travels only
-in the `x-goog-api-key` handshake header. Admission runs before the upgrade:
-a `stream_token` query value (or a bearer header, never both) verified and
-revalidated as for the trades stream, a trusted browser `Origin` when one is
-sent, the buyer or supplier role, no pause, an open thread of the caller,
-daily budget left and fewer than 24 voice sessions started that UTC day (429
-`VOICE_DAILY_LIMIT`). One user holds one session per process (409
-`VOICE_SESSION_ACTIVE`). A session lasts at most 15 minutes and checks the
-account, role, pause, thread and daily budget every minute; a bearer session
-also ends with its access token. A stream token lives one minute, so it only
-admits the session, and the minute check reads the account and its
-revocation cutoffs again. The browser sends 16 kHz PCM
-(at most one second per frame and twice real time) and `end_turn`, `hangup`
-and `set_mode`; the server sends 24 kHz PCM in a call, `state`,
-`transcript_in`, `transcript_out`, `artifact`, `barge_in` and `error` frames
+in the `x-goog-api-key` handshake header. A browser gets a ticket with its
+bearer token (`{thread_id, mode}`, an open thread of the caller, the buyer or
+supplier role, no pause): an HS256 token of its own type `desk.voice` with the
+JWT secret, bound to the user, organization, thread, mode and a random `jti`,
+valid 60 seconds and accepted by one socket only (`voice/ticket.rs`; the
+process keeps consumed `jti` values until they expire, in a set bounded per
+user and in total). An
+access or trades stream token is never a ticket, and `?stream_token=` is
+refused (400 `VOICE_STREAM_TOKEN_REFUSED`). Admission runs before the upgrade:
+a ticket for this thread and mode (or a bearer header, never both), the account
+and its revocation cutoffs read again against the ticket's issuance time, a
+trusted browser `Origin` when one is sent, the buyer or supplier role, no
+pause, an open thread of the caller and daily budget left. One user holds one
+session per process (409 `VOICE_SESSION_ACTIVE`). The cap of 24 voice
+sessions per UTC day (429 `VOICE_DAILY_LIMIT`) is checked and the
+`voice_session_started` row written in one transaction under a per-user
+advisory lock, so parallel admissions in several processes cannot pass it. A
+session lasts at most 15 minutes and checks the account, role, pause, thread
+and daily budget every minute; a bearer session ends at the token's signed
+expiry by its own timer, and the expiry of a ticket does not end an open call.
+The expiry, the time limit, a refused check, a hangup and a server shutdown
+also end the session while a tool runs, and no new tool starts after that. On
+shutdown `serve` signals open sessions (`runtime/shutdown.rs`) and waits up to
+20 seconds for them to store their partial turn and their end. The browser
+sends 16 kHz PCM (at most one second per frame and twice real time) and
+`end_turn`, `hangup` and `set_mode`; the server sends 24 kHz 16-bit mono PCM
+in a call (other model audio formats are refused), `state`, `transcript_in`,
+`transcript_out`, `artifact`, `barge_in` and `error` frames
 (`voiceProtocol.ts`). A call runs the model's tool calls in process through
-`tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or
-order action), and sends each card at once. The first tool call of a turn
-stores a `user_voice` event and claims a turn attempt; the end of the turn
-completes the attempt and stores the `assistant_turn` event, cards and
-`turn_completed` audit row (`actor_mode = call`) in one transaction. A turn
-without tools gets a completed attempt too, so every call turn counts against
-the daily budget, and a spent budget ends the call. A hangup, timeout or error
-stores the partial turn. A dictation stores no turn
+`tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or order
+action), and sends each card at once, after the turn records it. A call holds
+the model's words and speech of a turn (at most 4 MiB of speech) until the
+turn is complete; then the price guard checks the whole answer against the
+turn's tool results and the user's words. Only an answer that the guard
+accepts unchanged is released with its speech; an unverified figure, speech
+without a transcript or a held answer past its limit releases only the safe
+text and no audio, and a barge-in drops the held answer. Each turn claims one
+turn attempt, which holds its share of the daily budget, before its first tool
+runs or before its answer is released; a refused claim ends the call without
+the answer. The claim stores a `user_voice` event; the end of the turn
+completes the attempt and stores the `assistant_turn` event (with the final
+transcript as `heard`, which later typed turns read in place of a partial
+`user_voice` text, because events are append-only), cards and
+`turn_completed` audit row (`actor_mode = call`) in one transaction, before
+the answer is released. A tool write (`create_proposal`, `save_memory`) bounds
+its transaction by `SET LOCAL statement_timeout` and `lock_timeout` from its
+deadline and commits only before it, so it is never cut off from outside and
+cannot commit after its retryable "Try again" refusal. A hangup, timeout,
+error or shutdown stores the partial turn with every proposal that its tools
+stored. A dictation stores no turn
 and no audio: it returns transcript frames, sends a final transcript,
 `state: ended` and close code 1000 after `end_turn`, and the audit chain
 records `voice_session_started` and `voice_session_ended`. The deploy
 projection copies `GEMINI_API_KEY` into the serve file only while
-`AGENT_VOICE_ENABLED` is true, and it does not copy the `DESK_*` keys yet.
+`AGENT_VOICE_ENABLED` is true, or while `DESK_V2_ENABLED` and
+`DESK_V2_VOICE_ENABLED` are both true.
 
 A confirm authenticates in its own transaction, reserves one desk confirm slot,
 two read permits and two pool connections, locks the proposal row, checks its
@@ -386,7 +417,7 @@ status, expiry, that its turn attempt completed (else 409
 through `market_create::dispatch_with_permit` with the key
 `desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
 the proposal's immutable compliance snapshot. The model has no order tool.
-Voice, proactive, mandate, push and passkey routes are later releases.
+Proactive, mandate, push and passkey routes are later releases.
 
 ## Schema and runtime identity
 
@@ -497,17 +528,21 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires one hundred and five desk library cases, three
+`run_desk_unit.sh` requires one hundred and twenty-one desk library cases, three
 desk settings cases and six model-client cases against a loopback stub. The
-library cases include the voice protocol, the session loop against a scripted
-live model and a loopback Live socket. `run_desk_postgres.sh` requires
-forty-two desk HTTP cases with a scripted model on a migrated database with
+library cases include the voice protocol, the voice tickets, the session loop
+against a scripted live model (held answers, expiry and shutdown during tool
+calls, budget claims) and a loopback Live socket. `run_desk_postgres.sh`
+requires forty-eight desk HTTP cases with a scripted model on a migrated database with
 deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt
 claims, budget reservations, the ladder filter and voice sockets on a
-loopback listener with a scripted live model.
+loopback listener with a scripted live model: single-use tickets, the daily
+session cap across two processes, released and withheld speech, a spent
+budget, a proposal write past its lock limit, a client that leaves during a
+tool call and a server shutdown.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
-and instruction cases, one runtime case and ten `serve_env_` projection cases.
+and instruction cases, one runtime case and thirteen `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.
 `tests/tooling/` and
 `tests/monitor/` cover retained host tools. Disposable test resources and temporary
