@@ -34,10 +34,13 @@
 //!
 //! After the upgrade the session lasts at most fifteen minutes and ends at
 //! once when a bearer token expires or the server shuts down. The account,
-//! role, pause and thread are checked again every minute. That check does not
-//! ask for budget: a turn that already holds the last share of the daily
-//! budget finishes, and the claim of the next turn is refused. The expiry of
-//! a ticket does not end an open call. A ticket admits one mode for the whole
+//! role, pause and thread are checked again every minute. The check runs
+//! beside every wait of the session, so a slow database never hides a
+//! hangup, a shutdown or an expiry; while it runs, no answer frame is sent
+//! and no model event is handled. That check does not ask for budget: a turn
+//! that already holds the last share of the daily budget finishes, and the
+//! claim of the next turn is refused. The expiry of a ticket does not end an
+//! open call. A ticket admits one mode for the whole
 //! socket: `set_mode` to the other mode ends the session with
 //! `VOICE_MODE_LOCKED`, and the client gets a new ticket for that mode.
 //!
@@ -1126,6 +1129,13 @@ impl Ending {
         matches!(self, Self::Failed { .. })
     }
 
+    /// True when the ending means that the user may no longer see the
+    /// thread: an expired or refused credential, or a thread that is gone.
+    /// Nothing more of the thread is sent then.
+    fn ends_access(&self) -> bool {
+        matches!(self, Self::Failed { code, .. } if ACCESS_ENDING_CODES.contains(&code.as_str()))
+    }
+
     fn turn_not_saved() -> Self {
         Self::failed(
             "DESK_AUDIT_UNAVAILABLE",
@@ -1161,6 +1171,14 @@ impl Ending {
     }
 }
 
+/// The error codes of endings after which the user may no longer see the
+/// thread (see [`Ending::ends_access`] and [`Ending::refused`]).
+const ACCESS_ENDING_CODES: [&str; 3] = [
+    "VOICE_ACCESS_EXPIRED",
+    "VOICE_ACCESS_REVOKED",
+    "THREAD_NOT_FOUND",
+];
+
 /// What the audit chain records about a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Summary {
@@ -1183,7 +1201,7 @@ enum Next {
 enum Wake {
     Ended(Ending),
     FlushDue,
-    Revalidate,
+    Check(CheckEvent),
     Client(ClientMessage),
     Upstream(Option<Result<UpstreamEvent, UpstreamError>>),
 }
@@ -1201,11 +1219,12 @@ enum Stored {
 
 /// Keep a client message that came while a frame was sent, to handle it
 /// after the send. A hangup or a closed socket ends the session at once and
-/// stops the send. At most `MAX_HELD_CLIENT_MESSAGES` messages wait: more
-/// microphone audio is dropped, as audio past the rate limit is, and more
-/// frames end the session.
+/// stops the send. At most `MAX_HELD_CLIENT_MESSAGES` messages wait. When
+/// they are full, more microphone audio is dropped, as audio past the rate
+/// limit is, and a text frame such as `end_turn` takes the place of the
+/// oldest held audio frame, so audio never crowds out a control frame. Only
+/// a text frame when every held message is a text frame ends the session.
 fn hold_during_send(held: &mut Vec<ClientMessage>, message: ClientMessage) -> Result<(), Ending> {
-    let full = held.len() >= MAX_HELD_CLIENT_MESSAGES;
     match message {
         ClientMessage::Closed => Err(Ending::ClientGone),
         ClientMessage::Text(text)
@@ -1213,13 +1232,23 @@ fn hold_during_send(held: &mut Vec<ClientMessage>, message: ClientMessage) -> Re
         {
             Err(Ending::Hangup)
         }
-        ClientMessage::Audio(_) if full => Ok(()),
-        ClientMessage::Text(_) if full => Err(Ending::failed(
-            "VOICE_FRAME_INVALID",
-            "The voice session got more frames than it accepts.",
-        )),
-        message => {
+        message if held.len() < MAX_HELD_CLIENT_MESSAGES => {
             held.push(message);
+            Ok(())
+        }
+        ClientMessage::Audio(_) => Ok(()),
+        text => {
+            let oldest_audio = held
+                .iter()
+                .position(|message| matches!(message, ClientMessage::Audio(_)));
+            let Some(index) = oldest_audio else {
+                return Err(Ending::failed(
+                    "VOICE_FRAME_INVALID",
+                    "The voice session got more frames than it accepts.",
+                ));
+            };
+            held.remove(index);
+            held.push(text);
             Ok(())
         }
     }
@@ -1234,8 +1263,71 @@ enum Outgoing {
 /// What woke the loop while a tool call runs.
 enum BusyWake {
     Ended(Ending),
-    Revalidate,
+    Check(CheckEvent),
     Client(ClientMessage),
+}
+
+/// The minute access check of a session. A check that comes due is kept
+/// here and polled as its own branch beside the other branches of every
+/// wait: while the database answers, the session still sees a shutdown, the
+/// time limit, the bearer expiry, the client's hangup and the end of a tool
+/// write. A refused check ends the session when its answer comes.
+struct AccessCheck<'a> {
+    desk: &'a dyn VoiceDesk,
+    every: Interval,
+    /// The check that came due and has no answer yet.
+    running: Option<BoxFuture<'a, Result<(), StatusCode>>>,
+}
+
+/// What the access check did.
+enum CheckEvent {
+    /// The minute came, and a check started.
+    Started,
+    /// A check got its answer.
+    Finished(Result<(), StatusCode>),
+}
+
+impl CheckEvent {
+    /// The ending of a refused check; a started or passed check ends
+    /// nothing.
+    fn verdict(self) -> Result<(), Ending> {
+        match self {
+            Self::Started => Ok(()),
+            Self::Finished(answer) => answer.map_err(Ending::refused),
+        }
+    }
+}
+
+impl<'a> AccessCheck<'a> {
+    fn new(desk: &'a dyn VoiceDesk, every: Duration) -> Self {
+        let mut interval = interval_at(Instant::now() + every, every);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            desk,
+            every: interval,
+            running: None,
+        }
+    }
+
+    /// True while a check waits for its answer.
+    fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// The next event of the check: a check starts when the minute comes,
+    /// and a running check reports its answer. Cancel-safe: a dropped wait
+    /// keeps the running check, and the next wait goes on with it.
+    async fn next(&mut self) -> CheckEvent {
+        if let Some(check) = &mut self.running {
+            let answer = check.await;
+            self.running = None;
+            return CheckEvent::Finished(answer);
+        }
+        self.every.tick().await;
+        let desk = self.desk;
+        self.running = Some(desk.revalidate());
+        CheckEvent::Started
+    }
 }
 
 /// The forwarding decision for one audio frame.
@@ -1567,9 +1659,6 @@ pub(crate) async fn run_session<C: ClientChannel>(
             };
         }
     };
-    let every = limits.revalidate_every;
-    let mut revalidation = interval_at(Instant::now() + every, every);
-    revalidation.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut session = Session {
         client,
         factory,
@@ -1581,7 +1670,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
         session_end,
         access_end: ends.access_expiry,
         shutdown: ends.shutdown,
-        revalidation,
+        check: AccessCheck::new(desk, limits.revalidate_every),
         state: Some(VoiceState::Connecting),
         input_line: Utterance::default(),
         turn: CallTurn::default(),
@@ -1610,7 +1699,7 @@ struct Session<'a, C> {
     /// The expiry of the bearer token that admitted the session.
     access_end: Option<Instant>,
     shutdown: watch::Receiver<bool>,
-    revalidation: Interval,
+    check: AccessCheck<'a>,
     /// The last state sent to the client.
     state: Option<VoiceState>,
     /// The user's utterance on the client.
@@ -1637,7 +1726,7 @@ impl<C: ClientChannel> Session<'_, C> {
             let next = match self.next_wake().await {
                 Wake::Ended(ending) => Err(ending),
                 Wake::FlushDue => Err(Ending::Finished),
-                Wake::Revalidate => self.revalidate().await.map(|()| Next::Continue),
+                Wake::Check(event) => event.verdict().map(|()| Next::Continue),
                 Wake::Client(message) => self.on_client(message).await,
                 Wake::Upstream(event) => self.on_upstream(event).await,
             };
@@ -1657,11 +1746,14 @@ impl<C: ClientChannel> Session<'_, C> {
 
     /// The next wake. The shutdown and the time limits come first, then a due
     /// dictation flush and the access check, then the model, then the
-    /// client, so neither side can hold off the limits.
+    /// client, so neither side can hold off the limits. While an access check
+    /// runs, the model's events wait, so no tool or answer starts before the
+    /// check passes; the client is still read.
     async fn next_wake(&mut self) -> Wake {
         let flush_at = self.flush_at;
         let access_end = self.access_end;
         let session_end = self.session_end;
+        let checking = self.check.is_running();
         tokio::select! {
             biased;
             () = stopped(&mut self.shutdown) => Wake::Ended(Ending::shutdown()),
@@ -1672,8 +1764,8 @@ impl<C: ClientChannel> Session<'_, C> {
             () = sleep_until(flush_at.unwrap_or(session_end)), if flush_at.is_some() => {
                 Wake::FlushDue
             }
-            _ = self.revalidation.tick() => Wake::Revalidate,
-            event = self.upstream.next_event() => Wake::Upstream(event),
+            event = self.check.next() => Wake::Check(event),
+            event = self.upstream.next_event(), if !checking => Wake::Upstream(event),
             message = self.client.recv() => Wake::Client(message),
         }
     }
@@ -1690,7 +1782,7 @@ impl<C: ClientChannel> Session<'_, C> {
             () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
                 BusyWake::Ended(Ending::access_expired())
             }
-            _ = self.revalidation.tick() => BusyWake::Revalidate,
+            event = self.check.next() => BusyWake::Check(event),
             message = self.client.recv() => BusyWake::Client(message),
         }
     }
@@ -1721,17 +1813,13 @@ impl<C: ClientChannel> Session<'_, C> {
             };
             match wake {
                 BusyWake::Ended(ending) => return Err(ending),
-                BusyWake::Revalidate => self.revalidate().await?,
+                BusyWake::Check(event) => event.verdict()?,
                 BusyWake::Client(message) => match self.on_client(message).await? {
                     Next::Continue => {}
                     Next::Switch(mode) => self.pending_switch = Some(mode),
                 },
             }
         }
-    }
-
-    async fn revalidate(&mut self) -> Result<(), Ending> {
-        self.desk.revalidate().await.map_err(Ending::refused)
     }
 
     async fn send(&mut self, frame: ServerFrame) -> Result<(), Ending> {
@@ -2015,8 +2103,9 @@ impl<C: ClientChannel> Session<'_, C> {
     /// the user's own hangup or a closed socket the write is kept, but the
     /// client is no longer read, and a shutdown, the time limit, the bearer
     /// expiry or a refused access check that comes while the write still
-    /// waits, for example for a row lock, withdraws it then. Either way the
-    /// write ends with its commit or its rollback.
+    /// waits, for example for a row lock, withdraws it then. An access check
+    /// that waits for the database never hides the other endings. Either way
+    /// the write ends with its commit or its rollback.
     async fn drain_write(
         &mut self,
         work: &mut BoxFuture<'_, ToolOutput>,
@@ -2026,7 +2115,6 @@ impl<C: ClientChannel> Session<'_, C> {
         if !withdraw_now {
             let access_end = self.access_end;
             let session_end = self.session_end;
-            let desk = self.desk;
             loop {
                 let withdraws = tokio::select! {
                     biased;
@@ -2036,7 +2124,7 @@ impl<C: ClientChannel> Session<'_, C> {
                     () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
                         true
                     }
-                    _ = self.revalidation.tick() => desk.revalidate().await.is_err(),
+                    event = self.check.next() => event.verdict().is_err(),
                 };
                 if withdraws {
                     break;
@@ -2169,7 +2257,8 @@ impl<C: ClientChannel> Session<'_, C> {
     /// Send one frame of a released answer unless the session ends first.
     /// A slow client cannot hold the answer past the bearer expiry, the
     /// session limit or a shutdown: the send is dropped at that moment. A
-    /// minute check that comes due runs during the send, and a refused check
+    /// minute check that comes due pauses the send until its answer, while
+    /// the endings and the client are still watched, and a refused check
     /// ends the session. The client is read during the send too: its hangup
     /// or a closed socket stops the send at once, and its other messages are
     /// handled after the send (see [`hold_during_send`]). Before each frame
@@ -2182,7 +2271,6 @@ impl<C: ClientChannel> Session<'_, C> {
         }
         let access_end = self.access_end;
         let session_end = self.session_end;
-        let desk = self.desk;
         let mut held = Vec::new();
         let sent = {
             let (sink, source) = self.client.halves();
@@ -2191,6 +2279,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 Outgoing::Audio(audio) => sink.send_audio(audio),
             };
             loop {
+                let checking = self.check.is_running();
                 tokio::select! {
                     biased;
                     () = stopped(&mut self.shutdown) => return Err(Ending::shutdown()),
@@ -2198,10 +2287,8 @@ impl<C: ClientChannel> Session<'_, C> {
                     () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
                         return Err(Ending::access_expired());
                     }
-                    _ = self.revalidation.tick() => {
-                        desk.revalidate().await.map_err(Ending::refused)?;
-                    }
-                    sent = &mut send => break sent,
+                    event = self.check.next() => event.verdict()?,
+                    sent = &mut send, if !checking => break sent,
                     message = source.recv() => hold_during_send(&mut held, message)?,
                 }
             }
@@ -2233,17 +2320,34 @@ impl<C: ClientChannel> Session<'_, C> {
     }
 
     /// Store a partial call turn, send the last frames and close. Nothing
-    /// of a partial answer is released.
+    /// of a partial answer is released. When the stored turn's attempt had
+    /// expired, a client that is still connected and may still see the
+    /// thread gets each withdrawn card again, `rejected`, before the last
+    /// frames.
     async fn end(mut self, mut ending: Ending) -> Summary {
+        let mut withdrawn = Vec::new();
         if self.mode == VoiceMode::Call && !self.turn.is_empty() {
             let stopped = Some(ending.code().to_owned());
-            if let Err(unsaved) = self.store_partial_turn(stopped).await {
-                tracing::warn!(
-                    error_code = "voice_turn_not_saved",
-                    "desk voice turn was not saved"
-                );
-                if !matches!(ending, Ending::ClientGone | Ending::Hangup) {
-                    ending = unsaved;
+            match self.store_partial_turn(stopped).await {
+                Ok(cards) => withdrawn = cards,
+                Err(unsaved) => {
+                    tracing::warn!(
+                        error_code = "voice_turn_not_saved",
+                        "desk voice turn was not saved"
+                    );
+                    if !matches!(ending, Ending::ClientGone | Ending::Hangup) {
+                        ending = unsaved;
+                    }
+                }
+            }
+        }
+        if !matches!(ending, Ending::ClientGone) && !ending.ends_access() {
+            for card in withdrawn {
+                let frame = ServerFrame::Artifact {
+                    artifact: Box::new(card),
+                };
+                if self.send(frame).await.is_err() {
+                    break;
                 }
             }
         }
@@ -2654,7 +2758,7 @@ mod tests {
     use super::*;
     use crate::desk::{
         artifacts::Side,
-        voice::scripted::{ScriptedTurn, ScriptedVoice, Step, Trigger},
+        voice::scripted::{Recorded, ScriptedTurn, ScriptedVoice, Step, Trigger},
     };
 
     /// What the session sent to the client.
@@ -2730,6 +2834,8 @@ mod tests {
         finished: Mutex<Vec<FinishedTurn>>,
         revalidations: Mutex<u32>,
         refuse_revalidation: Option<StatusCode>,
+        /// Every access check waits forever for the database.
+        stall_revalidation: bool,
         /// After this many claimed turns, a claim is refused as a spent
         /// daily budget refuses it.
         turns_allowed: Option<usize>,
@@ -2750,6 +2856,7 @@ mod tests {
                 finished: Mutex::new(Vec::new()),
                 revalidations: Mutex::new(0),
                 refuse_revalidation: None,
+                stall_revalidation: false,
                 turns_allowed: None,
                 tool_delay: Duration::ZERO,
                 writes_withdrawn: Mutex::new(0),
@@ -2882,6 +2989,9 @@ mod tests {
 
         fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>> {
             *self.revalidations.lock().unwrap() += 1;
+            if self.stall_revalidation {
+                return Box::pin(std::future::pending());
+            }
             let result = self.refuse_revalidation.map_or(Ok(()), Err);
             Box::pin(async move { result })
         }
@@ -4124,5 +4234,195 @@ mod tests {
         let stored = desk.finished();
         assert_eq!(stored[0].proposal_ids, vec![PROPOSAL]);
         assert_eq!(stored[0].stopped.as_deref(), Some("hangup"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_during_a_stalled_access_check_withdraws_a_drained_write() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+                output_end("I prepared the bid."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        // The write waits, as for a row lock, past the first minute check,
+        // and that check never gets an answer from the database.
+        let desk = FakeDesk {
+            tool_delay: 3 * REVALIDATE_EVERY,
+            stall_revalidation: true,
+            ..FakeDesk::new()
+        };
+        let mut harness = start(VoiceMode::Call, vec![turn], desk);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Thinking)).await;
+        harness.send_text(HANGUP);
+        // The hangup keeps the write; the minute check then starts and stalls.
+        tokio::time::sleep(REVALIDATE_EVERY + Duration::from_secs(1)).await;
+        assert_eq!(*harness.desk.revalidations.lock().unwrap(), 1);
+        assert_eq!(*harness.desk.writes_withdrawn.lock().unwrap(), 0);
+        // The shutdown withdraws the write at once, although the check
+        // still waits: the write ends with its rollback, not its commit.
+        let started = Instant::now();
+        harness.shutdown.send(true).unwrap();
+        let (_, summary, voice, desk) = harness.finish().await;
+        let lasted = Instant::now() - started;
+        assert!(lasted < Duration::from_secs(1), "{lasted:?}");
+        assert_eq!(summary.ending, Ending::Hangup);
+        assert_eq!(*desk.writes_withdrawn.lock().unwrap(), 1);
+        assert!(voice.tool_results().is_empty());
+        let stored = desk.finished();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].proposal_ids.is_empty());
+        assert!(stored[0].artifacts.is_empty());
+        assert_eq!(stored[0].stopped.as_deref(), Some("hangup"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hangup_during_a_stalled_access_check_stops_a_slow_speech_send() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Hello"),
+                speech(SPEECH),
+                speech(SPEECH),
+                output_end("Hello."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        // The first audio frame would reach the client 10 s after the minute
+        // check starts, and that check never gets an answer.
+        let options = Options {
+            audio_delay: REVALIDATE_EVERY + Duration::from_secs(10),
+            ..Options::default()
+        };
+        let desk = FakeDesk {
+            stall_revalidation: true,
+            ..FakeDesk::new()
+        };
+        let mut harness = start_with(VoiceMode::Call, vec![turn], desk, options);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.until(&said("Hello.")).await;
+        // The check starts during the send and pauses it: no audio arrives,
+        // also after the send's own wait.
+        tokio::time::sleep(REVALIDATE_EVERY + Duration::from_secs(20)).await;
+        assert_eq!(*harness.desk.revalidations.lock().unwrap(), 1);
+        assert!(harness.from_session.try_recv().is_err());
+        // The hangup ends the session at once; it does not wait for the check.
+        let started = Instant::now();
+        harness.send_text(HANGUP);
+        let (rest, summary, _, _) = harness.finish().await;
+        let lasted = Instant::now() - started;
+        assert!(lasted < Duration::from_secs(1), "{lasted:?}");
+        assert_eq!(summary.ending, Ending::Hangup);
+        assert_eq!(audio_sent(&rest), 0, "{rest:?}");
+        assert_eq!(rest, vec![Sent::Close]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_end_turn_after_full_held_audio_is_handled_after_a_slow_send() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Hello"),
+                speech(SPEECH),
+                output_end("Hello."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let options = Options {
+            audio_delay: Duration::from_secs(10),
+            ..Options::default()
+        };
+        let mut harness = start_with(VoiceMode::Call, vec![turn], FakeDesk::new(), options);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.until(&said("Hello.")).await;
+        // While the audio frame waits for the slow client, microphone audio
+        // fills every held slot, and then the user ends the turn.
+        for _ in 0..MAX_HELD_CLIENT_MESSAGES {
+            harness.send(audio());
+        }
+        harness.send_text(END_TURN);
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(audio_sent(&sent), SPEECH.len(), "{sent:?}");
+        assert_eq!(error_code(&sent), None, "{sent:?}");
+        harness.send_text(HANGUP);
+        let (rest, summary, voice, _) = harness.finish().await;
+        assert_eq!(summary.ending, Ending::Hangup);
+        assert_eq!(error_code(&rest), None, "{rest:?}");
+        // The model heard the end of both turns.
+        let audio_ends = voice
+            .inputs()
+            .into_iter()
+            .filter(|input| *input == Recorded::AudioEnd)
+            .count();
+        assert_eq!(audio_ends, 2);
+    }
+
+    #[test]
+    fn a_control_frame_takes_the_place_of_the_oldest_held_audio() {
+        let mut held = Vec::new();
+        for _ in 0..MAX_HELD_CLIENT_MESSAGES {
+            hold_during_send(&mut held, audio()).unwrap();
+        }
+        // More audio is dropped.
+        hold_during_send(&mut held, audio()).unwrap();
+        assert_eq!(held.len(), MAX_HELD_CLIENT_MESSAGES);
+        hold_during_send(&mut held, ClientMessage::Text(END_TURN.to_owned())).unwrap();
+        assert_eq!(held.len(), MAX_HELD_CLIENT_MESSAGES);
+        assert!(matches!(
+            held.last(),
+            Some(ClientMessage::Text(text)) if text == END_TURN
+        ));
+        // Only text frames that fill every slot end the session.
+        let mut frames = vec![ClientMessage::Text(END_TURN.to_owned()); MAX_HELD_CLIENT_MESSAGES];
+        let refused = hold_during_send(&mut frames, ClientMessage::Text(END_TURN.to_owned()));
+        assert_eq!(refused.unwrap_err().code(), "VOICE_FRAME_INVALID");
+    }
+
+    #[tokio::test]
+    async fn an_expired_attempt_at_the_session_end_sends_its_withdrawn_card_first() {
+        // The model closes the session after the write, before the turn is
+        // complete; the attempt has lost its lease by then.
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+                Step::Close,
+            ],
+        );
+        let desk = FakeDesk {
+            expire_attempts: true,
+            ..FakeDesk::new()
+        };
+        let harness = start(VoiceMode::Call, vec![turn], desk);
+        harness.send_text(END_TURN);
+        let (sent, summary, _, desk) = harness.finish().await;
+        assert_eq!(summary.ending, Ending::Finished);
+        let mut withdrawn = proposal_card();
+        withdraw_card(&mut withdrawn);
+        let card_frame = |card: DeskArtifact| {
+            Sent::Frame(ServerFrame::Artifact {
+                artifact: Box::new(card),
+            })
+        };
+        let position = |item: &Sent| sent.iter().position(|sent_item| sent_item == item);
+        let pending_at = position(&card_frame(proposal_card())).expect("the pending card");
+        let rejected_at = position(&card_frame(withdrawn.clone())).expect("the rejected card");
+        let ended_at = position(&state(VoiceState::Ended)).expect("the end state");
+        assert!(
+            pending_at < rejected_at && rejected_at < ended_at,
+            "{sent:?}"
+        );
+        let stored = desk.finished();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].stopped.as_deref(), Some(TURN_EXPIRED));
+        assert_eq!(stored[0].artifacts, vec![withdrawn]);
     }
 }

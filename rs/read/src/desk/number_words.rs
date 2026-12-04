@@ -12,7 +12,8 @@
 //! * `point` and digit words add decimals: `seven forty point two five` is
 //!   740.25;
 //! * `minus` or `negative` right before a run makes it negative: `minus
-//!   seven hundred` is -700.
+//!   seven hundred` is -700. The same words before an amount in digits are
+//!   a minus sign too (see [`with_signed_digits`]): `minus 700` is `-700`.
 //!
 //! Words that do not continue the run end it, so `seven four` is two numbers
 //! and `one moment` is the number 1 before a word. Only whitespace and
@@ -22,8 +23,12 @@
 //! the guard reads as a scale (`1.5 million`).
 use rust_decimal::Decimal;
 
-/// Words right before a run of number words that make it negative.
+/// Words right before an amount, in words or in digits, that make it
+/// negative.
 const SIGN_WORDS: [&str; 2] = ["minus", "negative"];
+/// Currency signs that may stand between a sign word and an amount in
+/// digits: `minus $700` is `-$700`.
+const CURRENCY_SIGNS: [char; 3] = ['$', '\u{20AC}', '\u{00A5}'];
 
 /// One run of number words in a text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +241,41 @@ fn decimal_digits(words: &[Word]) -> String {
     digits
 }
 
+fn is_sign_word(word: &str) -> bool {
+    SIGN_WORDS
+        .iter()
+        .any(|sign| sign.eq_ignore_ascii_case(word))
+}
+
+/// `text` with each sign word right before an amount in digits written as a
+/// minus sign: `minus 700` is `-700` and `negative $5` is `-$5`. A run of
+/// number words takes its sign word in [`spoken_numbers`], so `minus 700`
+/// and `minus seven hundred` are read alike. The sign word must join the
+/// amount as a number word joins a run: only whitespace and hyphens may
+/// stand between them.
+pub(crate) fn with_signed_digits(text: &str) -> String {
+    let mut written = String::with_capacity(text.len());
+    let mut copied = 0;
+    for token in tokens(text)
+        .into_iter()
+        .filter(|token| is_sign_word(token.text))
+    {
+        let rest = &text[token.end..];
+        let amount = rest
+            .trim_start_matches(|character: char| character.is_whitespace() || character == '-');
+        let gap = &rest[..rest.len() - amount.len()];
+        let digits = amount.strip_prefix(CURRENCY_SIGNS).unwrap_or(amount);
+        if !joins(gap) || !digits.starts_with(|character: char| character.is_ascii_digit()) {
+            continue;
+        }
+        written.push_str(&text[copied..token.start]);
+        written.push('-');
+        copied = token.end + gap.len();
+    }
+    written.push_str(&text[copied..]);
+    written
+}
+
 /// Every run of number words in `text` with its exact value. A value past
 /// the largest `u64` stays at that bound; no tool returns such a figure.
 pub(crate) fn spoken_numbers(text: &str) -> Vec<SpokenNumber> {
@@ -314,9 +354,7 @@ pub(crate) fn spoken_numbers(text: &str) -> Vec<SpokenNumber> {
             }
         }
         // A sign word joined to the run makes it negative and is part of it.
-        let signed = index > 0
-            && joined(index)
-            && SIGN_WORDS.contains(&words[index - 1].text.to_ascii_lowercase().as_str());
+        let signed = index > 0 && joined(index) && is_sign_word(words[index - 1].text);
         let (start, value) = if signed {
             (words[index - 1].start, -value)
         } else {
@@ -390,5 +428,24 @@ mod tests {
         // A sign word that does not touch the run, or no run, stays text.
         assert_eq!(values("minus, seven"), ["7"]);
         assert_eq!(values("minus the fee"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_spoken_sign_before_digits_becomes_a_minus_sign() {
+        for (text, written) in [
+            ("minus 700 dollars per tonne", "-700 dollars per tonne"),
+            ("The spread is Negative 12.5.", "The spread is -12.5."),
+            ("minus $700 a tonne", "-$700 a tonne"),
+            ("minus-700", "-700"),
+            // Number words keep their sign word for `spoken_numbers`.
+            ("minus seven hundred", "minus seven hundred"),
+            // A sign word that does not touch an amount stays text.
+            ("minus, 700", "minus, 700"),
+            ("minus the fee of 700", "minus the fee of 700"),
+            ("minus700", "minus700"),
+            ("nonnegative 700", "nonnegative 700"),
+        ] {
+            assert_eq!(with_signed_digits(text), written, "{text}");
+        }
     }
 }

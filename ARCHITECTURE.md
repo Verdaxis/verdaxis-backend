@@ -327,13 +327,19 @@ unless a quantity unit follows it. Reply amounts apply a scale word
 `fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
 text. Amounts in English words count as figures on both sides ("seven
-hundred dollars per tonne" is `700 USD/MT`, "minus seven hundred" is `-700`,
-and "a tonne" is a per-tonne unit like "per tonne"). An untagged amount, typed
-or spoken, after a price word (`price`, `bid`, `offer`, `ask`, `quote`) with
-at most two link words (`the best ask is 700`, `the price is ninety-nine`) is
-a price per tonne of any size, as `@ 700`; an amount followed by `of`, `%` or
-`percent` stays prose. A spoken amount after `at` alone is a price only from
-100 up (`at one point` stays prose). Tool figures count only from structured money fields; prose fields such
+hundred dollars per tonne" is `700 USD/MT`, "minus seven hundred" and "minus
+700" are `-700`, and "a tonne" is a per-tonne unit like "per tonne"). An
+amount, typed or spoken, after a price word (`price`, `bid`, `offer`, `ask`,
+`quote`) linked by one or two link words or a link sign (`the best ask is
+700`, `the price is ninety-nine`, `best ask: 700`) is a price per tonne of any
+size, as `@ 700`, also with a currency (`the best ask is $700` is `@ $700`)
+unless `total` comes before the price word or in the clause after the amount.
+A price word right before an amount is a verb with a count (`offer two
+alternatives`) and names no price. The other endpoint of a named range (`the
+bid is 700 to 900`, `between 700 and 900`, `from $700 to $900`, `700-900`) is
+a price too and takes the range's currency, so both endpoints need evidence.
+An amount followed by `of`, `%` or `percent` stays prose. A spoken amount after
+`at` alone is a price only from 100 up (`at one point` stays prose). Tool figures count only from structured money fields; prose fields such
 as `source_text` never count. Proposals belong to the attempt that
 stores them and are unique per attempt and proposal key. An attempt stores a
 proposal and completes only under the thread lock while its lease is live;
@@ -411,7 +417,13 @@ figure, speech without a finished transcript, speech after the last end mark
 or a held answer past its limit releases only the safe text and no audio, and
 a barge-in drops the held answer. While a frame of the answer is sent the
 socket is still read (`ClientChannel::halves`): a hangup or a closed socket
-stops a send that waits for a slow client at once. Each turn claims one
+stops a send that waits for a slow client at once. Other client messages wait
+for the end of the send (at most 64); when they are full, more audio is
+dropped and a control frame such as `end_turn` replaces the oldest held audio.
+The minute access check runs as its own branch beside every wait
+(`AccessCheck`): while the database answers, the session still sees a
+shutdown, the time limit, the bearer expiry, the client's hangup and the end of
+a tool write; answer frames and model events wait for the answer. Each turn claims one
 turn attempt, which holds its share of the daily budget, before its first tool
 runs or before its answer is released; a refused claim ends the call without
 the answer. The claim stores a `user_voice` event; the end of the turn
@@ -423,7 +435,9 @@ the answer is released. An attempt that lost its lease is marked failed in
 that transaction, its proposals are withdrawn, its stored event keeps the
 safe expiry reply and its proposal cards as `rejected`, and the client gets
 each card that it got as pending again, `rejected` with the same artifact ID,
-then only that reply. `GET /api/desk/threads/{id}/events` projects, without changing the
+then only that reply. When the session ends before the turn is complete, a
+client that is still connected and may still see the thread gets those
+`rejected` cards before the last frames. `GET /api/desk/threads/{id}/events` projects, without changing the
 stored rows, `content.reply` of an `assistant_turn` as `content.text` and the
 final `heard` transcript of a call answer as `content.text` of its
 `user_voice` event; the page's transcripts come from one set-based lookup
@@ -437,8 +451,9 @@ commit refuse, and the statement that it runs, for example a lock wait, is
 cancelled with `pg_cancel_backend` from a second connection while the write
 still holds its own; a commit that won the race is kept. After a hangup the
 session stops reading the client but still watches the shutdown, the time
-limit, the bearer expiry and the minute check while the kept write waits, and
-withdraws it when one of them ends access. A hangup, timeout,
+limit, the bearer expiry and the minute check while the kept write waits, also
+while that check waits for the database, and withdraws it when one of them
+ends access. A hangup, timeout,
 error or shutdown stores the partial turn with every proposal that its tools
 stored. A dictation stores no turn
 and no audio: it returns transcript frames, sends a final transcript,
@@ -566,12 +581,12 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires one hundred and twenty-one desk library cases, three
+`run_desk_unit.sh` requires one hundred and forty-nine desk library cases, three
 desk settings cases and six model-client cases against a loopback stub. The
 library cases include the voice protocol, the voice tickets, the session loop
 against a scripted live model (held answers, expiry and shutdown during tool
 calls, budget claims) and a loopback Live socket. `run_desk_postgres.sh`
-requires forty-eight desk HTTP cases with a scripted model on a migrated database with
+requires fifty-four desk HTTP cases with a scripted model on a migrated database with
 deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt
 claims, budget reservations, the ladder filter and voice sockets on a
