@@ -694,6 +694,60 @@ pub async fn ensure_budget(
     Ok(admitted_at)
 }
 
+/// The operating limits that apply to one user: the most restrictive value
+/// of the global, organization and user controls, or the schema default
+/// where no control row exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveLimits {
+    pub max_daily_proactive_wakes: i64,
+    pub max_mandate_orders_per_hour: i64,
+    pub max_cancel_ratio: Decimal,
+}
+
+impl Default for EffectiveLimits {
+    /// The defaults of `desk_controls`.
+    fn default() -> Self {
+        Self {
+            max_daily_proactive_wakes: 24,
+            max_mandate_orders_per_hour: 10,
+            max_cancel_ratio: Decimal::new(50, 2),
+        }
+    }
+}
+
+/// The [`EffectiveLimits`] of one user in one organization.
+pub async fn effective_limits(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    organization_id: Uuid,
+) -> Result<EffectiveLimits, ApiError> {
+    let row = sqlx::query(
+        "SELECT min(max_daily_proactive_wakes)::bigint AS wakes, \
+         min(max_mandate_orders_per_hour)::bigint AS orders, \
+         min(max_cancel_ratio)::text AS cancel_ratio \
+         FROM public.desk_controls WHERE scope = 'global' \
+         OR (scope = 'organization' AND scope_id = $2) OR (scope = 'user' AND scope_id = $1)",
+    )
+    .bind(user_id)
+    .bind(organization_id)
+    .fetch_one(conn)
+    .await
+    .map_err(database)?;
+    let defaults = EffectiveLimits::default();
+    let wakes: Option<i64> = row.try_get("wakes").map_err(database)?;
+    let orders: Option<i64> = row.try_get("orders").map_err(database)?;
+    let cancel_ratio: Option<String> = row.try_get("cancel_ratio").map_err(database)?;
+    let cancel_ratio = match cancel_ratio {
+        Some(text) => amounts::parse_exact(&text).ok_or_else(ApiError::internal)?,
+        None => defaults.max_cancel_ratio,
+    };
+    Ok(EffectiveLimits {
+        max_daily_proactive_wakes: wakes.unwrap_or(defaults.max_daily_proactive_wakes),
+        max_mandate_orders_per_hour: orders.unwrap_or(defaults.max_mandate_orders_per_hour),
+        max_cancel_ratio: cancel_ratio,
+    })
+}
+
 /// One control change by an administrator.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

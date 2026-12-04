@@ -87,6 +87,7 @@ for case in cutoff_is_taken_after_user_lock cutoffs_never_move_back \
   all_refresh_families_and_credentials_are_invalidated \
   old_equal_malformed_and_future_iat_fail_closed \
   credential_cutoff_requires_the_held_user_lock \
-  credential_cutoff_refuses_without_the_caller_lock; do
+  credential_cutoff_refuses_without_the_caller_lock \
+  the_cutoff_revokes_every_desk_push_subscription_of_the_account; do
   grep -q "test offboarding_credentials_postgres::$case ... ok" "$log" || { echo "case did not run: $case" >&2; exit 1; }
 done

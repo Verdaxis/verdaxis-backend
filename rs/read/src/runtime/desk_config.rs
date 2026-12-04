@@ -4,8 +4,10 @@
 //! `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`, `DESK_VOICE_MODEL`,
 //! `DESK_VAPID_PUBLIC_KEY`, `DESK_VAPID_PRIVATE_KEY`, `DESK_WEBAUTHN_RP_ID` and
 //! `DESK_WEBAUTHN_ORIGIN`. The voice switch and model mount the voice socket
-//! with `GEMINI_API_KEY`. The proactive, push and passkey settings are
-//! validated now and used by later waves; this release mounts no route for them.
+//! with `GEMINI_API_KEY`. The proactive switch starts the proactive reactor
+//! and the feed stream; with both VAPID keys it also starts Web Push. The
+//! passkey relying party is `DESK_WEBAUTHN_RP_ID` and `DESK_WEBAUTHN_ORIGIN`,
+//! or the host and origin of `FRONTEND_URL` when they are absent.
 use std::collections::HashMap;
 
 pub const SWITCH: &str = "DESK_V2_ENABLED";

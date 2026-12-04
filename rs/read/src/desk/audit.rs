@@ -47,7 +47,7 @@ impl ActorMode {
     }
 }
 
-/// The audit event kinds of this release.
+/// The audit event kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuditKind {
     TurnCompleted,
@@ -68,10 +68,28 @@ pub enum AuditKind {
     VoiceSessionStarted,
     /// A voice call or dictation ended, with how it ended.
     VoiceSessionEnded,
+    /// A buyer mandate or supplier quote rule was created, active.
+    MandateCreated,
+    MandatePaused,
+    MandateResumed,
+    MandateRevoked,
+    /// The mandate engine placed an order inside an active mandate.
+    MandateExecuted,
+    /// An order at or above the last-look size waits for the user's confirmation.
+    MandateLastLook,
+    PasskeyRegistered,
+    PasskeyRevoked,
+    PushSubscribed,
+    PushRevoked,
+    TriggerCreated,
+    TriggerUpdated,
+    TriggerDeleted,
+    /// The reactor stored a proactive card in the user's feed.
+    ProactiveCardSent,
 }
 
 impl AuditKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 29] = [
         Self::TurnCompleted,
         Self::TurnFailed,
         Self::ProposalCreated,
@@ -87,6 +105,20 @@ impl AuditKind {
         Self::ControlChanged,
         Self::VoiceSessionStarted,
         Self::VoiceSessionEnded,
+        Self::MandateCreated,
+        Self::MandatePaused,
+        Self::MandateResumed,
+        Self::MandateRevoked,
+        Self::MandateExecuted,
+        Self::MandateLastLook,
+        Self::PasskeyRegistered,
+        Self::PasskeyRevoked,
+        Self::PushSubscribed,
+        Self::PushRevoked,
+        Self::TriggerCreated,
+        Self::TriggerUpdated,
+        Self::TriggerDeleted,
+        Self::ProactiveCardSent,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -106,6 +138,20 @@ impl AuditKind {
             Self::ControlChanged => "control_changed",
             Self::VoiceSessionStarted => "voice_session_started",
             Self::VoiceSessionEnded => "voice_session_ended",
+            Self::MandateCreated => "mandate_created",
+            Self::MandatePaused => "mandate_paused",
+            Self::MandateResumed => "mandate_resumed",
+            Self::MandateRevoked => "mandate_revoked",
+            Self::MandateExecuted => "mandate_executed",
+            Self::MandateLastLook => "mandate_last_look",
+            Self::PasskeyRegistered => "passkey_registered",
+            Self::PasskeyRevoked => "passkey_revoked",
+            Self::PushSubscribed => "push_subscribed",
+            Self::PushRevoked => "push_revoked",
+            Self::TriggerCreated => "trigger_created",
+            Self::TriggerUpdated => "trigger_updated",
+            Self::TriggerDeleted => "trigger_deleted",
+            Self::ProactiveCardSent => "proactive_card_sent",
         }
     }
 

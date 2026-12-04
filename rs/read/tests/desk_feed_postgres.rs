@@ -1,0 +1,574 @@
+//! Desk trigger routes, the proactive feed page and the live feed stream on a
+//! migrated disposable PostgreSQL with deployed ACLs. Run by
+//! `run_desk_postgres.sh`; every case starts from emptied desk tables.
+#![cfg(feature = "contract-tests")]
+
+#[path = "support/desk_fixture.rs"]
+mod desk_fixture;
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use axum::{
+    body::{Body, BodyDataStream},
+    http::{Method, Request, StatusCode},
+    response::Response,
+};
+use chrono::Utc;
+use desk_fixture::{DESK, DeskFixture, ISSUER, POINT, PRODUCT, SECRET, token};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection};
+use tower::ServiceExt;
+use uuid::Uuid;
+use verdaxis_read::desk::{
+    DeskActor, DeskRole,
+    artifacts::{DeskArtifact, Provenance},
+    feed::{FeedEventKind, FeedMessage, append_feed_event, feed_thread_id},
+    triggers::{TriggerKind, claim_fire, due_triggers},
+};
+
+const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+/// The longest wait for one stream frame.
+const FRAME_WAIT: Duration = Duration::from_secs(10);
+
+fn price_trigger(threshold: &str) -> Value {
+    json!({
+        "kind": "price_below",
+        "config": {
+            "market_product": PRODUCT,
+            "delivery_point": POINT,
+            "threshold_usd_per_mt": threshold,
+        },
+    })
+}
+
+/// A stream token of `user` for `organization`, as `/api/auth/stream-token`
+/// issues it, valid for `seconds`.
+fn stream_token(user: Uuid, organization: Uuid, seconds: i64) -> String {
+    let now = Utc::now().timestamp();
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({"sub": user, "org_id": organization, "environment": "test", "type": "stream",
+            "iat": now - 1, "exp": now + seconds, "iss": ISSUER, "aud": ISSUER}),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap()
+}
+
+fn opportunity(headline: &str) -> DeskArtifact {
+    DeskArtifact::ProactiveOpportunity {
+        artifact_id: Uuid::new_v4(),
+        trigger_kind: "price_below".to_owned(),
+        headline: headline.to_owned(),
+        summary: "A real offer is at or below your threshold.".to_owned(),
+        recommended_proposal_id: None,
+        savings_usd_per_mt: None,
+        provenance: Provenance::Live,
+    }
+}
+
+fn actor(f: &DeskFixture, user: Uuid) -> DeskActor {
+    DeskActor {
+        user_id: user,
+        organization_id: f.buyer_organization,
+        role: DeskRole::Buyer,
+    }
+}
+
+async fn read_write(f: &DeskFixture) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    f.app.acquire().await.unwrap()
+}
+
+/// Store `count` feed cards of `user` in one transaction, so they share one
+/// time; returns their ids.
+async fn store_cards(f: &DeskFixture, user: Uuid, count: usize) -> Vec<String> {
+    let mut connection = read_write(f).await;
+    let connection: &mut PgConnection = &mut connection;
+    let mut tx = connection.begin_with(BEGIN_READ_WRITE).await.unwrap();
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let event = append_feed_event(
+            &mut tx,
+            &actor(f, user),
+            FeedEventKind::ProactiveCard,
+            &format!("Card {index}"),
+            &[opportunity(&format!("Offer {index}"))],
+        )
+        .await
+        .unwrap();
+        ids.push(event["id"].as_str().unwrap().to_owned());
+    }
+    tx.commit().await.unwrap();
+    ids
+}
+
+async fn open_stream(f: &DeskFixture, request: Request<Body>) -> Response {
+    f.router().oneshot(request).await.unwrap()
+}
+
+fn stream_request(query_token: Option<&str>, bearer: Option<Uuid>) -> Request<Body> {
+    let uri = match query_token {
+        Some(value) => format!("{DESK}/feed/stream?stream_token={value}"),
+        None => format!("{DESK}/feed/stream"),
+    };
+    let mut request = Request::builder().method(Method::GET).uri(uri);
+    if let Some(user) = bearer {
+        request = request.header("authorization", format!("Bearer {}", token(user)));
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+async fn refusal(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Read the stream until `text` holds `needle`.
+async fn read_until(stream: &mut BodyDataStream, text: &mut String, needle: &str) {
+    while !text.contains(needle) {
+        let chunk = tokio::time::timeout(FRAME_WAIT, stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("no {needle} in time; got {text}"))
+            .unwrap_or_else(|| panic!("the stream ended before {needle}; got {text}"))
+            .unwrap();
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+}
+
+/// The JSON data of the first frame named `name`.
+fn frame_data(text: &str, name: &str) -> Value {
+    let frame = text
+        .split("\n\n")
+        .find(|frame| frame.lines().any(|line| line == format!("event: {name}")))
+        .unwrap_or_else(|| panic!("no {name} frame in {text}"));
+    let data = frame
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or_else(|| panic!("no data in {frame}"));
+    serde_json::from_str(data).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn triggers_round_trip_and_belong_to_their_user() {
+    let f = DeskFixture::new().await;
+    let triggers = format!("{DESK}/triggers");
+    let (status, created) = f
+        .send(
+            Method::POST,
+            &triggers,
+            Some(f.buyer),
+            Some(price_trigger("748.50")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let trigger = &created["trigger"];
+    assert_eq!(trigger["kind"], "price_below");
+    assert_eq!(trigger["config"]["threshold_usd_per_mt"], "748.5");
+    assert_eq!(trigger["enabled"], true);
+    assert_eq!(trigger["cooldown_seconds"], 1800);
+    assert_eq!(trigger["last_fired_at"], Value::Null);
+    let id = trigger["id"].as_str().unwrap().to_owned();
+    let item = format!("{triggers}/{id}");
+
+    let (status, listed) = f.send(Method::GET, &triggers, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["triggers"].as_array().unwrap().len(), 1);
+    let (_, other) = f
+        .send(Method::GET, &triggers, Some(f.other_buyer), None)
+        .await;
+    assert_eq!(other["triggers"], json!([]));
+
+    let update = json!({"enabled": false, "cooldown_seconds": 300,
+        "config": {"market_product": PRODUCT, "delivery_point": POINT, "threshold_usd_per_mt": "700"}});
+    let (status, patched) = f
+        .send(Method::PATCH, &item, Some(f.buyer), Some(update.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["trigger"]["enabled"], false);
+    assert_eq!(patched["trigger"]["cooldown_seconds"], 300);
+    assert_eq!(patched["trigger"]["config"]["threshold_usd_per_mt"], "700");
+    let (status, _) = f
+        .send(Method::PATCH, &item, Some(f.other_buyer), Some(update))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, short) = f
+        .send(
+            Method::PATCH,
+            &item,
+            Some(f.buyer),
+            Some(json!({"cooldown_seconds": 59})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{short}");
+    let wrong_shape = json!({"config": {"market_product": PRODUCT, "min_quantity_mt": "5"}});
+    let (status, _) = f
+        .send(Method::PATCH, &item, Some(f.buyer), Some(wrong_shape))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _) = f
+        .send(Method::DELETE, &item, Some(f.other_buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, deleted) = f.send(Method::DELETE, &item, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["deleted"]["id"], json!(id));
+    let (status, _) = f.send(Method::DELETE, &item, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let audited = f
+        .count(
+            "SELECT count(*) FROM public.desk_audit_events \
+             WHERE kind IN ('trigger_created', 'trigger_updated', 'trigger_deleted')",
+        )
+        .await;
+    assert_eq!(audited, 3);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn trigger_kinds_and_configs_are_checked_and_limited_per_user() {
+    let f = DeskFixture::new().await;
+    let triggers = format!("{DESK}/triggers");
+    let refused = [
+        json!({"kind": "price_drop", "config": {}}),
+        json!({"kind": "morning_brief", "config": {"market_product": PRODUCT}}),
+        json!({"kind": "bid_demand", "config": {"market_product": PRODUCT, "delivery_point": POINT,
+            "min_quantity_mt": "-5"}}),
+        json!({"kind": "price_above", "config": {"market_product": PRODUCT,
+            "delivery_point": "Atlantis", "threshold_usd_per_mt": "700"}}),
+        json!({"kind": "match_approval", "config": {}, "cooldown_seconds": 30}),
+        price_trigger("100000.01"),
+    ];
+    for body in refused {
+        let (status, answer) = f
+            .send(Method::POST, &triggers, Some(f.buyer), Some(body.clone()))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body} {answer}");
+    }
+    let savings = json!({"kind": "compliant_savings",
+        "config": {"market_product": PRODUCT, "min_savings_usd_per_mt": "12.5"}});
+    let (status, _) = f
+        .send(Method::POST, &triggers, Some(f.buyer), Some(savings))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    for _ in 1..20 {
+        let brief = json!({"kind": "morning_brief", "config": {}});
+        let (status, answer) = f
+            .send(Method::POST, &triggers, Some(f.buyer), Some(brief))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+    }
+    let brief = json!({"kind": "morning_brief", "config": {}});
+    let (status, limited) = f
+        .send(Method::POST, &triggers, Some(f.buyer), Some(brief.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{limited}");
+    assert_eq!(limited["code"], "TRIGGER_LIMIT");
+    let (status, _) = f
+        .send(Method::POST, &triggers, Some(f.other_buyer), Some(brief))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn due_triggers_follow_the_cooldown_and_one_claim_wins() {
+    let f = DeskFixture::new().await;
+    let (status, created) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/triggers"),
+            Some(f.buyer),
+            Some(price_trigger("700")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: Uuid = created["trigger"]["id"].as_str().unwrap().parse().unwrap();
+    let now = Utc::now();
+    let mut connection = read_write(&f).await;
+    let connection: &mut PgConnection = &mut connection;
+    let due = due_triggers(connection, &[TriggerKind::PriceBelow], now, 10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].0, actor(&f, f.buyer));
+    assert_eq!(due[0].1.id, id);
+    let other_kind = due_triggers(connection, &[TriggerKind::MorningBrief], now, 10)
+        .await
+        .unwrap();
+    assert!(other_kind.is_empty());
+
+    let mut tx = connection.begin_with(BEGIN_READ_WRITE).await.unwrap();
+    assert!(claim_fire(&mut tx, id, now).await.unwrap());
+    assert!(!claim_fire(&mut tx, id, now).await.unwrap());
+    tx.commit().await.unwrap();
+    let cooling = due_triggers(connection, &[TriggerKind::PriceBelow], now, 10)
+        .await
+        .unwrap();
+    assert!(cooling.is_empty());
+    let later = now + chrono::Duration::seconds(1800);
+    let ready = due_triggers(connection, &[TriggerKind::PriceBelow], later, 10)
+        .await
+        .unwrap();
+    assert_eq!(ready.len(), 1);
+
+    sqlx::query("UPDATE public.users SET status = 'REJECTED' WHERE id = $1")
+        .bind(f.buyer)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let rejected = due_triggers(connection, &[TriggerKind::PriceBelow], later, 10)
+        .await
+        .unwrap();
+    assert!(rejected.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn feed_pages_walk_back_without_skips_or_repeats() {
+    let f = DeskFixture::new().await;
+    // Five cards share one time; two more come later.
+    let mut stored = store_cards(&f, f.buyer, 5).await;
+    stored.extend(store_cards(&f, f.buyer, 2).await);
+    store_cards(&f, f.other_buyer, 1).await;
+
+    let mut seen = Vec::new();
+    let mut before: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let path = match &before {
+            Some(cursor) => format!("{DESK}/feed?limit=3&before={cursor}"),
+            None => format!("{DESK}/feed?limit=3"),
+        };
+        let (status, page) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        pages += 1;
+        for item in page["items"].as_array().unwrap() {
+            assert_eq!(item["mode"], "proactive");
+            assert_eq!(item["kind"], "proactive_card");
+            assert_eq!(
+                item["artifacts"][0]["artifact_type"],
+                "proactive_opportunity"
+            );
+            assert_eq!(
+                item["thread_id"],
+                json!(feed_thread_id(f.buyer, f.buyer_organization))
+            );
+            seen.push(item["id"].as_str().unwrap().to_owned());
+        }
+        match page["next_cursor"].as_str() {
+            Some(cursor) => before = Some(cursor.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), 7);
+    let unique: HashSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), 7);
+    let expected: HashSet<&String> = stored.iter().collect();
+    assert_eq!(unique, expected);
+    // The two later cards come first.
+    let later: HashSet<&String> = stored[5..].iter().collect();
+    let first_two: HashSet<&String> = seen[..2].iter().collect();
+    assert_eq!(first_two, later);
+
+    let (_, other) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/feed"),
+            Some(f.other_buyer),
+            None,
+        )
+        .await;
+    assert_eq!(other["items"].as_array().unwrap().len(), 1);
+    assert_eq!(other["next_cursor"], Value::Null);
+    let future = format!("{DESK}/feed?before=2999-01-01T00:00:00Z");
+    let (status, all) = f.send(Method::GET, &future, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().len(), 7);
+    for bad in [
+        "?before=not-a-cursor%20at-all",
+        "?limit=0",
+        "?limit=51",
+        "?other=1",
+    ] {
+        let (status, _) = f
+            .send(
+                Method::GET,
+                &format!("{DESK}/feed{bad}"),
+                Some(f.buyer),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_stream_sends_each_message_as_its_named_event_by_token_and_by_bearer() {
+    let f = DeskFixture::new().await;
+    let token = stream_token(f.buyer, f.buyer_organization, 60);
+    let response = open_stream(&f, stream_request(Some(&token), None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let mut stream = response.into_body().into_data_stream();
+    let event = store_cards(&f, f.buyer, 1).await;
+    let card = json!({"id": event[0], "kind": "proactive_card"});
+    f.state.desk_feed.publish(
+        f.other_buyer,
+        FeedMessage::ProactiveCard {
+            event: json!({"id": "not yours"}),
+        },
+    );
+    f.state.desk_feed.publish(
+        f.buyer,
+        FeedMessage::ProactiveCard {
+            event: card.clone(),
+        },
+    );
+    let mut text = String::new();
+    read_until(&mut stream, &mut text, "event: proactive_card").await;
+    read_until(&mut stream, &mut text, "\n\n").await;
+    assert_eq!(frame_data(&text, "proactive_card"), json!({"event": card}));
+    assert!(!text.contains("not yours"));
+    assert_eq!(f.state.desk_feed.subscriber_count(), 1);
+
+    let bearer = open_stream(&f, stream_request(None, Some(f.buyer))).await;
+    assert_eq!(bearer.status(), StatusCode::OK);
+    let mut bearer_stream = bearer.into_body().into_data_stream();
+    assert_eq!(f.state.desk_feed.subscriber_count(), 2);
+    let receipt = json!({"id": "receipt", "kind": "system_event"});
+    let proposal = json!({"id": "proposal", "status": "confirmed"});
+    f.state.desk_feed.publish(
+        f.buyer,
+        FeedMessage::ExecutionReceipt {
+            event: receipt.clone(),
+        },
+    );
+    f.state.desk_feed.publish(
+        f.buyer,
+        FeedMessage::ProposalUpdated {
+            proposal: proposal.clone(),
+        },
+    );
+    let mut bearer_text = String::new();
+    read_until(
+        &mut bearer_stream,
+        &mut bearer_text,
+        "event: proposal_updated",
+    )
+    .await;
+    read_until(&mut bearer_stream, &mut bearer_text, "\"confirmed\"}").await;
+    assert_eq!(
+        frame_data(&bearer_text, "execution_receipt"),
+        json!({"event": receipt})
+    );
+    assert_eq!(
+        frame_data(&bearer_text, "proposal_updated"),
+        json!({"proposal": proposal})
+    );
+    read_until(&mut stream, &mut text, "event: proposal_updated").await;
+
+    drop(stream);
+    drop(bearer_stream);
+    assert_eq!(f.state.desk_feed.subscriber_count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_stream_ends_with_auth_expired_at_the_signed_expiry() {
+    let f = DeskFixture::new().await;
+    let token = stream_token(f.buyer, f.buyer_organization, 2);
+    let response = open_stream(&f, stream_request(Some(&token), None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut text = String::new();
+    read_until(&mut stream, &mut text, "event: auth_expired").await;
+    read_until(&mut stream, &mut text, "token_expired").await;
+    let ended = tokio::time::timeout(FRAME_WAIT, stream.next())
+        .await
+        .expect("the stream ends after auth_expired");
+    assert!(ended.is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_stream_refuses_bad_credentials_other_roles_and_other_organizations() {
+    let f = DeskFixture::new().await;
+    let (status, body) = refusal(open_stream(&f, stream_request(None, None)).await).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "STREAM_TOKEN_REQUIRED");
+    let (status, body) =
+        refusal(open_stream(&f, stream_request(Some("not-a-token"), None)).await).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "STREAM_TOKEN_INVALID");
+    let foreign = stream_token(f.buyer, f.supplier_organization, 60);
+    let (status, _) = refusal(open_stream(&f, stream_request(Some(&foreign), None)).await).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let administrator = stream_token(f.administrator, f.buyer_organization, 60);
+    let (status, body) =
+        refusal(open_stream(&f, stream_request(Some(&administrator), None)).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "TRADER_REQUIRED");
+    let (status, _) =
+        refusal(open_stream(&f, stream_request(None, Some(f.administrator))).await).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(f.state.desk_feed.subscriber_count(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_paused_desk_refuses_the_feed_and_the_stream_with_423() {
+    let f = DeskFixture::new().await;
+    f.pause(true).await;
+    let (status, body) = f
+        .send(Method::GET, &format!("{DESK}/feed"), Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::LOCKED, "{body}");
+    let token = stream_token(f.buyer, f.buyer_organization, 60);
+    let (status, body) = refusal(open_stream(&f, stream_request(Some(&token), None)).await).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(body["code"], "DESK_PAUSED");
+    assert_eq!(body["reason"], "Operator maintenance");
+    let (status, _) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/triggers"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::LOCKED);
+    f.pause(false).await;
+    let response = open_stream(&f, stream_request(Some(&token), None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_stream_is_refused_while_the_proactive_switch_is_off() {
+    let f = DeskFixture::with_desk(json!({"enabled": true})).await;
+    let token = stream_token(f.buyer, f.buyer_organization, 60);
+    let (status, body) = refusal(open_stream(&f, stream_request(Some(&token), None)).await).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "DESK_PROACTIVE_OFF");
+    let (status, page) = f
+        .send(Method::GET, &format!("{DESK}/feed"), Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"], json!([]));
+}

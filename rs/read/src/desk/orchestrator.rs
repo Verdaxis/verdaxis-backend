@@ -1702,21 +1702,25 @@ const PRICE_WORDS: [&str; 13] = [
     "ask", "asks", "asking",
 ];
 /// Words that may stand between a price word and its amount: `the price is
-/// about seven hundred`. A price word names an amount only through at least
-/// one of them, or through a link sign: right before an amount it is mostly
-/// a verb with a count, as in `offer two alternatives`. `at` alone before an
-/// amount may be a price too.
-const PRICE_LINK_WORDS: [&str; 9] = [
-    "is", "was", "of", "at", "around", "about", "to", "now", "be",
-];
+/// seven hundred`. A price word names an amount only through at least one of
+/// them, or through a link sign: right before an amount it is mostly a verb
+/// with a count, as in `offer two alternatives`. `at` alone before an amount
+/// may be a price too.
+const PRICE_LINK_WORDS: [&str; 7] = ["is", "was", "of", "at", "to", "now", "be"];
+/// Words that make an amount approximate: `the price is about seven
+/// hundred`. Such a word may stand between a price word and its amount, but
+/// it does not link them: in `offer about two alternatives` the price word
+/// is still a verb with a count.
+const APPROXIMATION_WORDS: [&str; 4] = ["about", "around", "roughly", "approximately"];
 /// Signs after a price word that link it to its amount: `best ask: 700`,
 /// `price = 700`, `best ask — 700`.
 const PRICE_LINK_SIGNS: [char; 4] = [':', '=', '\u{2013}', '\u{2014}'];
 /// The most words between a price word and its amount.
 const MAX_PRICE_LINK_WORDS: usize = 2;
-/// A word right before a price word, or in the clause after its amount,
-/// that makes an amount with a currency a total: `the total price is
-/// $5,000`, `the bid is $5,000 in total`.
+/// A word right before a price word, or right after its amount, that makes
+/// an amount with a currency a total: `the total price is $5,000`, `the bid
+/// is $5,000 in total`. After the amount it must modify the amount: in `the
+/// ask is $700 and total volume is 500 MT` it names the volume.
 const TOTAL_WORD: &str = "total";
 /// Words that open a range of prices, with the word that joins its two
 /// endpoints: `the bid is between 700 and 900`, `the offer is from $700 to
@@ -1805,6 +1809,9 @@ fn price_context(before: &str, opens_range: bool) -> Option<PriceContext> {
                 PriceContext::Named
             });
         }
+        if APPROXIMATION_WORDS.contains(&word) {
+            continue;
+        }
         let opens =
             opens_range && position == 0 && RANGE_OPENERS.iter().any(|(opener, _)| *opener == word);
         if !opens && !PRICE_LINK_WORDS.contains(&word) {
@@ -1876,12 +1883,24 @@ fn clause_after(after: &str) -> &str {
     clause_end.map_or(after, |(index, _)| &after[..index])
 }
 
-/// True when the clause after an amount says `total`: `$5,000 in total`,
+/// True when `total` right after an amount, its scale word and its currency
+/// modifies the amount: `$5,000 in total`, or `$5,000 total` at the end of
+/// its clause. In `$700 and total volume` and `$700 total volume` the word
+/// names another thing. A range reads the text after its last endpoint:
 /// `between 740 USD and 760 USD in total`.
 fn names_total_after(after: &str) -> bool {
-    clause_after(after)
-        .split(|character: char| !character.is_ascii_alphabetic())
-        .any(|word| word == TOTAL_WORD)
+    let (_, rest) = scale_after(after);
+    let rest = rest.trim_start_matches(is_marker_gap);
+    let rest = currency_after(rest).map_or(rest, |(_, after_currency)| after_currency);
+    let rest = rest.trim_start_matches(is_marker_gap);
+    let in_total = strip_leading_token(rest, "in")
+        .map(|after_in| after_in.trim_start_matches(is_marker_gap))
+        .and_then(|after_in| strip_leading_token(after_in, TOTAL_WORD));
+    if in_total.is_some() {
+        return true;
+    }
+    strip_leading_token(rest, TOTAL_WORD)
+        .is_some_and(|after_total| clause_after(after_total).trim().is_empty())
 }
 
 /// `text` in lowercase, with every spoken amount written in digits, so the
@@ -1894,7 +1913,7 @@ fn names_total_after(after: &str) -> bool {
 /// amount is read later, for typed and spoken amounts alike (see
 /// [`with_named_prices`]).
 fn with_spoken_amounts(text: &str) -> String {
-    let lower = number_words::with_signed_digits(&text.to_lowercase());
+    let lower = number_words::with_signed_digits(&text.to_lowercase(), currency_prefix);
     let mut written = String::with_capacity(lower.len());
     let mut copied = 0;
     for number in number_words::spoken_numbers(&lower) {
@@ -1911,6 +1930,13 @@ fn with_spoken_amounts(text: &str) -> String {
     }
     written.push_str(&lower[copied..]);
     written
+}
+
+/// The text after the currency sign or code at the start of `text`, or
+/// `None` when it starts with none: the currency reading of the guard, which
+/// a spoken sign word also uses (`minus usd 700` is `-usd 700`).
+fn currency_prefix(text: &str) -> Option<&str> {
+    currency_after(text).map(|(_, rest)| rest)
 }
 
 /// The length of `before`, the text right before an amount, without the
@@ -1952,7 +1978,8 @@ struct NamedAmount {
     /// The end of the amount in the text.
     end: usize,
     context: PriceContext,
-    /// Its own currency, or the currency of the range that it ends.
+    /// The currency that the amount writes. An endpoint without one takes
+    /// the currency of its range (see [`NamedRange`]).
     currency: Option<Currency>,
     /// The word that may join it to the next amount in a range.
     joint: &'static str,
@@ -1995,6 +2022,28 @@ fn named_amount(
     })
 }
 
+/// One amount that a price word names, and the range that it belongs to.
+#[derive(Clone, Copy, Debug)]
+struct NamedMark {
+    /// The index of the amount in the numbers of the text.
+    index: usize,
+    named: NamedAmount,
+    /// The index of its range in the ranges of the text. A single amount is
+    /// a range of its own.
+    range: usize,
+}
+
+/// What a range of named amounts says about all of its endpoints.
+#[derive(Clone, Copy, Debug)]
+struct NamedRange {
+    /// The currency that an endpoint writes, which an endpoint without one
+    /// takes: `700 to 900 EUR` is a euro range.
+    currency: Option<Currency>,
+    /// True when the range is a total: after `total`, or with `total` after
+    /// its last endpoint.
+    total: bool,
+}
+
 /// The lowercase `text` with the trader's `@` before every amount that a
 /// price word names, so it is a price per tonne whatever its size and
 /// currency: `the best ask is 700`, `the best ask is $700` and `the price
@@ -2003,9 +2052,11 @@ fn named_amount(
 /// bid is @ -5`. An amount with a currency stays a total after `total`:
 /// `the total price is $5,000` and `the bid is $5,000 in total`. The other
 /// endpoint of a named range (`the bid is 700 to 900`, `between $700 and
-/// 900`, `from 700 to 900`, `700-900`) is named too, and it takes the
-/// currency of the range when it has none: `between @ $700 and @ $900`.
-/// Prose (`one of the lowest`) and quantities (`500 mt`) stay as they are.
+/// 900`, `from 700 to 900`, `700-900`) is named too. The currency of a range
+/// is known before any endpoint is marked, so an endpoint without a
+/// currency takes the currency of either other endpoint: `between @ $700 and
+/// @ $900` and `@ €700 to @ 900 eur`. Prose (`one of the lowest`) and
+/// quantities (`500 mt`) stay as they are.
 fn with_named_prices(text: &str) -> String {
     let numbers = numbers_in(text);
     // Where the marks of each amount go: never before the end of the amount
@@ -2016,42 +2067,24 @@ fn with_named_prices(text: &str) -> String {
         leads.push(amount_lead_len(&text[..start]).max(previous_end));
         previous_end = end;
     }
+    let marks = named_marks(text, &numbers, &leads);
+    let ranges = named_ranges(text, &numbers, &marks);
     let mut written = String::with_capacity(text.len());
     let mut copied = 0;
-    let mut previous: Option<NamedAmount> = None;
-    for (index, &(start, end, _)) in numbers.iter().enumerate() {
-        let lead = leads[index];
-        let after = &text[end..];
-        let own_currency = amount_currency(text, start, end);
-        let in_range = previous.take().filter(|lower| {
-            text.get(lower.end..lead)
-                .is_some_and(|gap| joins_range(gap, &[lower.joint]))
-        });
-        let named = match in_range {
-            Some(lower) => Some(NamedAmount {
-                end,
-                currency: own_currency.or(lower.currency),
-                ..lower
-            }),
-            None => named_amount(text, &numbers, &leads, index),
-        };
-        let Some(named) = named else { continue };
-        if is_prose_amount(after) || is_quantity_amount(after) {
-            continue;
-        }
-        previous = Some(named);
+    for mark in &marks {
+        let lead = leads[mark.index];
+        let range = ranges[mark.range];
         let at_price = text[..lead]
             .trim_end_matches(is_marker_gap)
             .ends_with(AT_PRICE);
-        let total = named.context == PriceContext::NamedTotal || names_total_after(after);
-        let unit_mark = if at_price || (named.currency.is_some() && total) {
+        let unit_mark = if at_price || (range.currency.is_some() && range.total) {
             ""
         } else {
             "@ "
         };
-        let currency_mark = match own_currency {
+        let currency_mark = match mark.named.currency {
             Some(_) => "",
-            None => named.currency.and_then(currency_sign).unwrap_or(""),
+            None => range.currency.and_then(currency_sign).unwrap_or(""),
         };
         if unit_mark.is_empty() && currency_mark.is_empty() {
             continue;
@@ -2063,6 +2096,80 @@ fn with_named_prices(text: &str) -> String {
     }
     written.push_str(&text[copied..]);
     written
+}
+
+/// The amounts of `text` that a price word names, in text order, each with
+/// its range: an amount that a range joint joins to the named amount before
+/// it is an endpoint of the same range. Prose and quantities are not named
+/// and end a range.
+fn named_marks(text: &str, numbers: &[(usize, usize, Decimal)], leads: &[usize]) -> Vec<NamedMark> {
+    let mut marks: Vec<NamedMark> = Vec::new();
+    let mut ranges = 0_usize;
+    let mut previous: Option<NamedAmount> = None;
+    for (index, &(start, end, _)) in numbers.iter().enumerate() {
+        let lead = leads[index];
+        let after = &text[end..];
+        let in_range = previous.take().filter(|lower| {
+            text.get(lower.end..lead)
+                .is_some_and(|gap| joins_range(gap, &[lower.joint]))
+        });
+        let (named, range) = match (in_range, marks.last()) {
+            (Some(lower), Some(last)) => (
+                NamedAmount {
+                    end,
+                    currency: amount_currency(text, start, end),
+                    ..lower
+                },
+                last.range,
+            ),
+            _ => match named_amount(text, numbers, leads, index) {
+                Some(named) => (named, ranges),
+                None => continue,
+            },
+        };
+        if is_prose_amount(after) || is_quantity_amount(after) {
+            continue;
+        }
+        if range == ranges {
+            ranges += 1;
+        }
+        previous = Some(named);
+        marks.push(NamedMark {
+            index,
+            named,
+            range,
+        });
+    }
+    marks
+}
+
+/// The currency and the kind of each range of `marks`: the first currency
+/// that an endpoint writes, and whether the first endpoint follows `total`
+/// or `total` follows the last endpoint.
+fn named_ranges(
+    text: &str,
+    numbers: &[(usize, usize, Decimal)],
+    marks: &[NamedMark],
+) -> Vec<NamedRange> {
+    let mut ranges: Vec<NamedRange> = Vec::new();
+    for (position, mark) in marks.iter().enumerate() {
+        let is_last_endpoint = marks
+            .get(position + 1)
+            .is_none_or(|next| next.range != mark.range);
+        let (_, end, _) = numbers[mark.index];
+        let total_after = is_last_endpoint && names_total_after(&text[end..]);
+        match ranges.get_mut(mark.range) {
+            Some(range) => {
+                range.currency = range.currency.or(mark.named.currency);
+                range.total |= total_after;
+            }
+            None => ranges.push(NamedRange {
+                currency: mark.named.currency,
+                total: mark.named.context == PriceContext::NamedTotal || total_after,
+            }),
+        }
+    }
+    ranges
 }
 
 /// `text` as the guard reads its figures: in lowercase, with spoken amounts
@@ -2816,6 +2923,119 @@ mod tests {
         assert!(guard_reply("The bid is $700 to 900.", &euro_upper, "").replaced);
         // An opening word without its range links no price word.
         assert!(!guard_reply("The best offer from 3 suppliers is ready.", &[], "").replaced);
+    }
+
+    #[test]
+    fn an_approximation_word_after_a_price_word_names_no_price() {
+        for request in [
+            "Can you offer about two alternatives?",
+            "Can you offer around two alternatives?",
+            "Can you offer roughly two alternatives?",
+        ] {
+            let prose = guard_reply(request, &[], "");
+            assert!(!prose.replaced, "{request}: {prose:?}");
+            // The request is no evidence for a price of 2.
+            let caught = guard_reply("The best ask is 2.", &[], request);
+            assert!(caught.replaced, "{request}: {caught:?}");
+            assert_eq!(caught.unverified, ["2"], "{request}");
+        }
+        // After a link word, an approximation word still names a price.
+        let unit_price = vec![json!({"best_ask_usd_per_mt": "700.00"})];
+        for reply in [
+            "The price is about 700.",
+            "The best ask is around seven hundred.",
+            "Bid at about 700.",
+        ] {
+            let caught = guard_reply(reply, &[], "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            let passed = guard_reply(reply, &unit_price, "");
+            assert!(!passed.replaced, "{reply}: {passed:?}");
+        }
+    }
+
+    #[test]
+    fn a_spoken_sign_before_a_currency_code_keeps_the_sign() {
+        let positive = vec![json!({"spread_usd_per_mt": "700.00"})];
+        let negative = vec![json!({"spread_usd_per_mt": "-700.00"})];
+        for spoken in [
+            "Minus USD 700 per tonne.",
+            "The spread is negative EUR 700 per tonne.",
+        ] {
+            let caught = guard_reply(spoken, &positive, "");
+            assert!(caught.replaced, "{spoken}: {caught:?}");
+            assert_eq!(caught.unverified, ["-700"], "{spoken}");
+        }
+        let passed = guard_reply("Minus USD 700 per tonne.", &negative, "");
+        assert!(!passed.replaced, "{passed:?}");
+        // A negative dollar spread never verifies a negative euro spread.
+        let caught = guard_reply("The spread is negative EUR 700 per tonne.", &negative, "");
+        assert!(caught.replaced, "{caught:?}");
+    }
+
+    #[test]
+    fn total_after_an_amount_must_modify_the_amount() {
+        let total_only = vec![json!({"total_value_usd": "700.00"})];
+        let unit_price = vec![json!({"best_ask_usd_per_mt": "700.00"})];
+        for reply in [
+            "The best ask is $700 and total volume is 500 MT.",
+            "The best ask is $700 total volume.",
+        ] {
+            let caught = guard_reply(reply, &total_only, "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            assert_eq!(caught.unverified, ["700"], "{reply}");
+            let passed = guard_reply(reply, &unit_price, "");
+            assert!(!passed.replaced, "{reply}: {passed:?}");
+        }
+        // `total` right after the amount still makes it a total.
+        for reply in [
+            "The best ask is $700 in total.",
+            "The best ask is $700 total.",
+        ] {
+            assert!(!guard_reply(reply, &total_only, "").replaced, "{reply}");
+            assert!(guard_reply(reply, &unit_price, "").replaced, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_range_takes_the_currency_of_either_endpoint() {
+        let reply = "The bid is 700 to 900 EUR.";
+        let mixed = vec![
+            json!({"best_bid_usd_per_mt": "700.00"}),
+            json!({"price_eur_per_mt": "900.00"}),
+        ];
+        let caught = guard_reply(reply, &mixed, "");
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["700"]);
+        let euros = vec![
+            json!({"price_eur_per_mt": "700.00"}),
+            json!({"price_eur_per_mt": "900.00"}),
+        ];
+        let passed = guard_reply(reply, &euros, "");
+        assert!(!passed.replaced, "{passed:?}");
+        // The lower endpoint's currency still reaches the upper endpoint.
+        let lower_dollars = vec![
+            json!({"best_bid_usd_per_mt": "700.00"}),
+            json!({"price_eur_per_mt": "900.00"}),
+        ];
+        assert!(guard_reply("The bid is $700 to 900.", &lower_dollars, "").replaced);
+    }
+
+    #[test]
+    fn both_endpoints_of_a_spoken_between_range_need_evidence() {
+        let reply = "The bid is between seven hundred and nine hundred.";
+        let none = guard_reply(reply, &[], "");
+        assert!(none.replaced, "{none:?}");
+        assert_eq!(none.unverified, ["700", "900"]);
+        let lower_only = vec![json!({"best_bid_usd_per_mt": "700.00"})];
+        let caught = guard_reply(reply, &lower_only, "");
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["900"]);
+        let both = vec![
+            json!({"best_bid_usd_per_mt": "700.00"}),
+            json!({"best_bid_usd_per_mt": "900.00"}),
+        ];
+        let passed = guard_reply(reply, &both, "");
+        assert!(!passed.replaced, "{passed:?}");
     }
 
     #[test]

@@ -122,6 +122,9 @@ pub const VOICE_TICKET: &str = "/api/desk/voice/ticket";
 pub const MAX_SESSION: Duration = Duration::from_secs(15 * 60);
 /// How often an open session checks the account, role, pause and thread.
 const REVALIDATE_EVERY: Duration = Duration::from_secs(60);
+/// The longest wait for the access check that comes before the teardown
+/// sends a withdrawn card. Without an answer by then, no card is sent.
+const TEARDOWN_ACCESS_CHECK: Duration = Duration::from_secs(5);
 /// How long a finished dictation waits for its last transcript. The client
 /// waits four seconds (`DICTATION_FLUSH_MS`), so the server ends first.
 const DICTATION_FLUSH: Duration = Duration::from_secs(3);
@@ -2319,11 +2322,70 @@ impl<C: ClientChannel> Session<'_, C> {
         self.set_state(VoiceState::Listening).await
     }
 
+    /// Check the access of the session now, at the teardown. The storage of
+    /// the partial turn can wait for a lock, and the bearer token can expire
+    /// or the account can lose its access while it waits. `Ok` when no
+    /// ending is due and a fresh access check passes. `Err(Some(ending))`
+    /// when an ending is due or the check refuses; `Err(None)` when the
+    /// check gives no answer within [`TEARDOWN_ACCESS_CHECK`].
+    async fn access_at_teardown(&mut self) -> Result<(), Option<Ending>> {
+        if let Some(ending) = self.due_ending() {
+            return Err(Some(ending));
+        }
+        let access_end = self.access_end;
+        let session_end = self.session_end;
+        let check_end = Instant::now() + TEARDOWN_ACCESS_CHECK;
+        let desk = self.desk;
+        let check = desk.revalidate();
+        tokio::select! {
+            biased;
+            () = stopped(&mut self.shutdown) => Err(Some(Ending::shutdown())),
+            () = sleep_until(session_end) => Err(Some(Ending::time_limit())),
+            () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
+                Err(Some(Ending::access_expired()))
+            }
+            answer = check => answer.map_err(|status| Some(Ending::refused(status))),
+            () = sleep_until(check_end) => Err(None),
+        }
+    }
+
+    /// Send the cards that the stored partial turn withdrew, at the
+    /// teardown, only while the session may still see the thread: the
+    /// access is checked again after the storage, and each card goes by
+    /// [`Self::deliver`], which stops at an expiry, the time limit, a
+    /// shutdown or a refused check. The result is the ending of the
+    /// session after the send.
+    async fn show_withdrawn_at_teardown(
+        &mut self,
+        withdrawn: Vec<DeskArtifact>,
+        ending: Ending,
+    ) -> Ending {
+        if withdrawn.is_empty() {
+            return ending;
+        }
+        let stop = match self.access_at_teardown().await {
+            Ok(()) => match self.show_withdrawn(withdrawn).await {
+                Ok(()) => return ending,
+                Err(stop) => stop,
+            },
+            Err(Some(stop)) => stop,
+            Err(None) => return ending,
+        };
+        // An ending that removes the access, or a closed socket, replaces
+        // the ending; another stop replaces only an ending without an error.
+        if matches!(stop, Ending::ClientGone) || stop.ends_access() || !ending.cancels_writes() {
+            stop
+        } else {
+            ending
+        }
+    }
+
     /// Store a partial call turn, send the last frames and close. Nothing
     /// of a partial answer is released. When the stored turn's attempt had
     /// expired, a client that is still connected and may still see the
     /// thread gets each withdrawn card again, `rejected`, before the last
-    /// frames.
+    /// frames. The access is checked again after the storage (see
+    /// [`Self::show_withdrawn_at_teardown`]).
     async fn end(mut self, mut ending: Ending) -> Summary {
         let mut withdrawn = Vec::new();
         if self.mode == VoiceMode::Call && !self.turn.is_empty() {
@@ -2342,14 +2404,7 @@ impl<C: ClientChannel> Session<'_, C> {
             }
         }
         if !matches!(ending, Ending::ClientGone) && !ending.ends_access() {
-            for card in withdrawn {
-                let frame = ServerFrame::Artifact {
-                    artifact: Box::new(card),
-                };
-                if self.send(frame).await.is_err() {
-                    break;
-                }
-            }
+            ending = self.show_withdrawn_at_teardown(withdrawn, ending).await;
         }
         match &ending {
             Ending::ClientGone => {}
@@ -2846,6 +2901,8 @@ mod tests {
         writes_withdrawn: Mutex<u32>,
         /// Every attempt has lost its lease when its turn is stored.
         expire_attempts: bool,
+        /// How long the storage of a turn waits, as for a row lock.
+        finish_delay: Duration,
     }
 
     impl FakeDesk {
@@ -2861,6 +2918,7 @@ mod tests {
                 tool_delay: Duration::ZERO,
                 writes_withdrawn: Mutex::new(0),
                 expire_attempts: false,
+                finish_delay: Duration::ZERO,
             }
         }
 
@@ -2984,7 +3042,11 @@ mod tests {
                 (turn, TurnFinishOutcome::Completed)
             };
             self.finished.lock().unwrap().push(stored);
-            Box::pin(async move { Ok(outcome) })
+            let delay = self.finish_delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(outcome)
+            })
         }
 
         fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>> {
@@ -4424,5 +4486,52 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].stopped.as_deref(), Some(TURN_EXPIRED));
         assert_eq!(stored[0].artifacts, vec![withdrawn]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bearer_that_expires_while_the_partial_turn_is_stored_gets_no_withdrawn_card() {
+        // The model closes after the tool call, and the storage of the
+        // partial turn waits past the bearer expiry; the attempt has lost
+        // its lease by then.
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+                Step::Close,
+            ],
+        );
+        let desk = FakeDesk {
+            expire_attempts: true,
+            finish_delay: Duration::from_secs(45),
+            ..FakeDesk::new()
+        };
+        let options = Options {
+            access_for: Some(Duration::from_secs(30)),
+            ..Options::default()
+        };
+        let harness = start_with(VoiceMode::Call, vec![turn], desk, options);
+        harness.send_text(END_TURN);
+        let (sent, summary, _, desk) = harness.finish().await;
+        let mut withdrawn = proposal_card();
+        withdraw_card(&mut withdrawn);
+        // The stored card is rejected.
+        let stored = desk.finished();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].artifacts, vec![withdrawn]);
+        // The client got only the pending card of the tool call: no card
+        // reached the socket after the storage, and the session ended with
+        // the expiry.
+        let artifacts: Vec<&Sent> = sent
+            .iter()
+            .filter(|item| matches!(item, Sent::Frame(ServerFrame::Artifact { .. })))
+            .collect();
+        let pending = Sent::Frame(ServerFrame::Artifact {
+            artifact: Box::new(proposal_card()),
+        });
+        assert_eq!(artifacts, vec![&pending], "{sent:?}");
+        assert_eq!(summary.ending.code(), "VOICE_ACCESS_EXPIRED");
+        assert_eq!(error_code(&sent), error("VOICE_ACCESS_EXPIRED"));
     }
 }

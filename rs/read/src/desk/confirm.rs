@@ -23,6 +23,12 @@
 //!    `proposal_confirmed` audit event and commits.
 //!
 //! A discard locks the same row, so a confirm and a discard never both win.
+//!
+//! The mandate engine (`desk::policy`) places its orders through
+//! [`execute_mandate_proposal`], on the same reservation, row lock, terms
+//! check and order key. Its order command authenticates the mandate's user
+//! with the mandate's activation time as the issuance time, so a later
+//! revocation of the user's credentials stops the mandate.
 use std::{net::IpAddr, time::Duration};
 
 use axum::http::{HeaderMap, StatusCode};
@@ -37,6 +43,7 @@ use uuid::Uuid;
 
 use super::artifacts::{DeskArtifact, ExecutedVia, ProposalStatus, Side};
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
+use super::feed::{self, FeedEventKind};
 use super::policy::{self, ExecutionPath};
 use super::tools::proposals::{
     StoredProposal, ladder_artifact, ladder_proposals, lock_owned_proposal, owned_proposal,
@@ -257,6 +264,9 @@ pub struct ConfirmRequest {
     pub actor: DeskActor,
     pub audit: AuditContext,
     pub now: DateTime<Utc>,
+    /// `PasskeyConfirm` when a passkey signed this confirmation, else
+    /// `HumanConfirm`. The receipt names it.
+    pub executed_via: ExecutedVia,
 }
 
 /// Confirm one proposal and return the proposal, its order and its receipt.
@@ -292,6 +302,7 @@ async fn run_confirm(
         actor,
         audit,
         now,
+        executed_via,
     } = request;
     let reservation = reserve(&app).await?;
     let Reservation {
@@ -313,16 +324,16 @@ async fn run_confirm(
         .ok_or_else(proposal_not_found)?;
     let decision = decide(&mut locked.tx, &actor, &proposal).await?;
     if let Decision::AlreadyConfirmed = decision {
-        let result = confirmed_result(&mut locked.tx, &proposal).await?;
+        let result = confirmed_result(&mut locked.tx, &proposal, executed_via).await?;
         locked.commit().await?;
         return Ok(result);
     }
     let placed = place_order(&app, access, audit, now, order_lane, &proposal).await?;
-    record_confirmation(&mut locked.tx, &actor, &proposal, &placed).await?;
+    record_confirmation(&mut locked.tx, &actor, &proposal, &placed, executed_via).await?;
     let confirmed = owned_proposal(&mut locked.tx, &actor, proposal_id)
         .await?
         .ok_or_else(ApiError::internal)?;
-    let result = confirmed_result(&mut locked.tx, &confirmed).await?;
+    let result = confirmed_result(&mut locked.tx, &confirmed, executed_via).await?;
     locked.commit().await?;
     Ok(result)
 }
@@ -354,7 +365,12 @@ async fn decide(
     actor: &DeskActor,
     proposal: &StoredProposal,
 ) -> Result<Decision, ApiError> {
-    if proposal.stored_status == ProposalStatus::Confirmed {
+    // A proposal that the mandate engine executed is settled: a click on its
+    // card returns the stored result and never replaces its status.
+    if matches!(
+        proposal.stored_status,
+        ProposalStatus::Confirmed | ProposalStatus::AutoExecuted
+    ) {
         return Ok(Decision::AlreadyConfirmed);
     }
     if order_under_key(&mut *conn, actor, proposal.id)
@@ -496,6 +512,7 @@ async fn record_confirmation(
     actor: &DeskActor,
     proposal: &StoredProposal,
     placed: &PlacedOrder,
+    executed_via: ExecutedVia,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE public.desk_proposals SET status = 'confirmed', order_id = $2, updated_at = now() \
@@ -518,6 +535,7 @@ async fn record_confirmation(
             "order_id": placed.order_id,
             "replayed": placed.replayed,
             "ladder_group_id": proposal.terms.ladder_group_id,
+            "passkey": executed_via == ExecutedVia::PasskeyConfirm,
         }),
     };
     audit::append(conn, event)
@@ -531,6 +549,7 @@ async fn record_confirmation(
 async fn confirmed_result(
     conn: &mut PgConnection,
     proposal: &StoredProposal,
+    executed_via: ExecutedVia,
 ) -> Result<Value, ApiError> {
     let order = match proposal.order_id {
         Some(order_id) => {
@@ -547,7 +566,7 @@ async fn confirmed_result(
     };
     let receipt = proposal
         .order_id
-        .map(|order_id| execution_receipt(proposal, order_id));
+        .map(|order_id| execution_receipt(proposal, order_id, executed_via));
     Ok(json!({
         "proposal": proposal.to_json(),
         "order": order,
@@ -555,7 +574,11 @@ async fn confirmed_result(
     }))
 }
 
-pub fn execution_receipt(proposal: &StoredProposal, order_id: Uuid) -> DeskArtifact {
+pub fn execution_receipt(
+    proposal: &StoredProposal,
+    order_id: Uuid,
+    executed_via: ExecutedVia,
+) -> DeskArtifact {
     let terms = &proposal.terms;
     DeskArtifact::ExecutionReceipt {
         artifact_id: Uuid::new_v4(),
@@ -566,7 +589,7 @@ pub fn execution_receipt(proposal: &StoredProposal, order_id: Uuid) -> DeskArtif
         availability_window: terms.availability_window.clone(),
         quantity_mt: amounts::plain_text(terms.quantity_mt),
         price_usd_per_mt: amounts::money_text(terms.limit_price_usd),
-        executed_via: ExecutedVia::HumanConfirm,
+        executed_via,
     }
 }
 
@@ -597,6 +620,7 @@ pub async fn confirm_ladder(
             actor,
             audit: request.audit.clone(),
             now: Utc::now(),
+            executed_via: request.executed_via,
         };
         match confirm_proposal(app, row_request, row.id).await {
             Ok(result) => {
@@ -704,6 +728,203 @@ async fn record_ladder_summary(
         })
     })
     .await
+}
+
+// ---- mandate execution -------------------------------------------------------
+
+/// The longest life of the access that a mandate order presents to the
+/// order command: the order deadline and a small margin.
+const MANDATE_ACCESS_SECONDS: i64 = 60;
+
+/// One order of the mandate engine: the pending proposal that the engine
+/// stored for the mandate, and the mandate that allows it.
+pub struct MandateExecution {
+    pub actor: DeskActor,
+    pub mandate_id: Uuid,
+    pub proposal_id: Uuid,
+    /// The mandate's activation time: the issuance time of the order access.
+    pub issued_at: DateTime<Utc>,
+    /// `BuyerMandate` or `SupplierQuoteRule`.
+    pub executed_via: ExecutedVia,
+}
+
+/// The executed proposal and the receipt event of the user's feed.
+pub struct MandateExecuted {
+    pub proposal: Value,
+    pub event: Value,
+}
+
+/// Place the order of one mandate proposal and mark it `auto_executed`.
+///
+/// The steps are those of a confirm: the reservation, the proposal row lock,
+/// the status, expiry, pause, terms digest and gate checks, and the order key
+/// `desk-proposal-<id>`. Under the same lock the mandate must still be active
+/// and unexpired (`FOR SHARE`, so a pause or revoke waits for this order and
+/// stops the next one). A refusal of the order command withdraws the
+/// proposal; a fault leaves it pending, so the user can confirm or discard it.
+/// The work runs in a task of its own, as a confirm does.
+pub async fn execute_mandate_proposal(
+    app: &AppState,
+    execution: MandateExecution,
+) -> Result<MandateExecuted, ApiError> {
+    let app = app.clone();
+    match tokio::spawn(run_mandate_execution(app, execution)).await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::internal()),
+    }
+}
+
+async fn run_mandate_execution(
+    app: AppState,
+    execution: MandateExecution,
+) -> Result<MandateExecuted, ApiError> {
+    let MandateExecution {
+        actor,
+        mandate_id,
+        proposal_id,
+        issued_at,
+        executed_via,
+    } = execution;
+    let now = Utc::now();
+    let Reservation {
+        slot,
+        transaction_permit,
+        transaction_connection,
+        order_lane,
+    } = reserve(&app).await?;
+    let mut locked =
+        LockedTransaction::begin(transaction_connection, transaction_permit, slot).await?;
+    let found = lock_owned_proposal(&mut locked.tx, &actor, proposal_id)
+        .await
+        .map_err(lock_error)?;
+    if !found {
+        return Err(proposal_not_found());
+    }
+    let proposal = owned_proposal(&mut locked.tx, &actor, proposal_id)
+        .await?
+        .ok_or_else(proposal_not_found)?;
+    let allowed: Option<Uuid> = sqlx::query_scalar(
+        "SELECT m.id FROM public.desk_mandates m \
+         JOIN public.desk_proposals p ON p.executed_by_mandate_id = m.id \
+         WHERE p.id = $1 AND m.id = $2 AND m.user_id = $3 AND m.organization_id = $4 \
+         AND m.status = 'active' AND m.expires_at > now() FOR SHARE OF m",
+    )
+    .bind(proposal_id)
+    .bind(mandate_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_optional(&mut *locked.tx)
+    .await
+    .map_err(lock_error)?;
+    if allowed.is_none() {
+        return Err(conflict(
+            "MANDATE_NOT_ACTIVE",
+            "The mandate is no longer active.",
+        ));
+    }
+    if proposal.status() != ProposalStatus::Pending {
+        return Err(conflict(
+            "PROPOSAL_NOT_PENDING",
+            "The proposal is not pending.",
+        ));
+    }
+    profile::ensure_not_paused(&mut locked.tx, &actor).await?;
+    if proposal.terms.digest()? != proposal.terms_digest {
+        return Err(conflict(
+            "PROPOSAL_CHANGED",
+            "The proposal terms have changed.",
+        ));
+    }
+    policy::check_execution(&actor, &proposal.terms, ExecutionPath::Mandate)
+        .map_err(|refused| refusal(StatusCode::CONFLICT, refused.code(), refused.message()))?;
+    let access = VerifiedAccess {
+        subject: actor.user_id,
+        expires_at: now + chrono::Duration::seconds(MANDATE_ACCESS_SECONDS),
+        issued_at: Some(issued_at),
+        issuance_out_of_range: false,
+    };
+    let audit_context = AuditContext::new(None, None).map_err(|_| ApiError::internal())?;
+    let placed = match place_order(&app, access, audit_context, now, order_lane, &proposal).await {
+        Ok(placed) => placed,
+        Err(error) => {
+            if error.status.is_client_error() {
+                withdraw_proposal(&mut locked.tx, proposal_id).await?;
+                locked.commit().await?;
+            }
+            return Err(error);
+        }
+    };
+    sqlx::query(
+        "UPDATE public.desk_proposals SET status = 'auto_executed', order_id = $2, \
+         updated_at = now() WHERE id = $1",
+    )
+    .bind(proposal_id)
+    .bind(placed.order_id)
+    .execute(&mut *locked.tx)
+    .await
+    .map_err(|_| ApiError::database())?;
+    let receipt = execution_receipt(&proposal, placed.order_id, executed_via);
+    let event = feed::append_feed_event(
+        &mut locked.tx,
+        &actor,
+        FeedEventKind::ExecutionReceipt,
+        &receipt_text(&proposal),
+        std::slice::from_ref(&receipt),
+    )
+    .await?;
+    let evidence = AuditEvent {
+        kind: AuditKind::MandateExecuted,
+        mode: ActorMode::Mandate,
+        user_id: Some(actor.user_id),
+        organization_id: Some(actor.organization_id),
+        thread_id: Some(proposal.thread_id),
+        payload: json!({
+            "mandate_id": mandate_id,
+            "proposal_id": proposal_id,
+            "order_id": placed.order_id,
+            "replayed": placed.replayed,
+            "terms_digest": proposal.terms_digest,
+            "quantity_mt": amounts::plain_text(proposal.terms.quantity_mt),
+            "limit_price_usd": amounts::money_text(proposal.terms.limit_price_usd),
+        }),
+    };
+    audit::append(&mut locked.tx, evidence)
+        .await
+        .map_err(|_| audit_unavailable())?;
+    let executed = owned_proposal(&mut locked.tx, &actor, proposal_id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    locked.commit().await?;
+    Ok(MandateExecuted {
+        proposal: executed.to_json(),
+        event,
+    })
+}
+
+/// Mark a pending proposal `rejected`: the order command refused its order.
+async fn withdraw_proposal(conn: &mut PgConnection, proposal_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE public.desk_proposals SET status = 'rejected', updated_at = now() \
+         WHERE id = $1 AND status = 'pending' AND order_id IS NULL",
+    )
+    .bind(proposal_id)
+    .execute(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    Ok(())
+}
+
+/// The receipt line of the feed: the exact terms of the order.
+fn receipt_text(proposal: &StoredProposal) -> String {
+    let terms = &proposal.terms;
+    format!(
+        "Your mandate placed a {} order: {} t of {} at {}, {} USD/t.",
+        terms.side.as_str(),
+        amounts::plain_text(terms.quantity_mt),
+        terms.market_product,
+        terms.delivery_point,
+        amounts::money_text(terms.limit_price_usd),
+    )
 }
 
 // ---- discard -------------------------------------------------------------------

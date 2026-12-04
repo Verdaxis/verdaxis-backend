@@ -993,3 +993,57 @@ async fn credential_cutoff_refuses_without_the_caller_lock() {
 }
 
 // ---------------------------------------------------------------------------
+
+/// Store one desk push subscription of `user` as the schema owner; a revoked
+/// one was revoked a day ago.
+async fn push_subscription(db: &Database, user: Uuid, revoked: bool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.desk_push_subscriptions \
+         (id, user_id, endpoint, p256dh, auth, revoked_at) \
+         VALUES ($1, $2, $3, 'synthetic-key', 'synthetic-auth', \
+         CASE WHEN $4 THEN now() - interval '1 day' END)",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(format!("https://push.example.test/{id}"))
+    .bind(revoked)
+    .execute(&db.owner)
+    .await
+    .unwrap();
+    id
+}
+
+async fn push_revoked_at(db: &Database, id: Uuid) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("SELECT revoked_at FROM public.desk_push_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&db.owner)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated disposable PostgreSQL database and Python"]
+async fn the_cutoff_revokes_every_desk_push_subscription_of_the_account() {
+    let db = Database::connect().await;
+    let user = db.user(None).await;
+    let other = db.user(None).await;
+    let first = push_subscription(&db, user.id, false).await;
+    let second = push_subscription(&db, user.id, false).await;
+    let earlier = push_subscription(&db, user.id, true).await;
+    let kept = push_subscription(&db, other.id, false).await;
+    let earlier_revoked_at = push_revoked_at(&db, earlier).await;
+    assert!(earlier_revoked_at.is_some());
+
+    let revocation = cut_off(&db.cutoff, user.id).await;
+    assert_eq!(revocation.push_subscriptions_revoked, 2);
+    for id in [first, second] {
+        assert!(push_revoked_at(&db, id).await.is_some());
+    }
+    // An earlier revocation keeps its time; another account keeps its alerts.
+    assert_eq!(push_revoked_at(&db, earlier).await, earlier_revoked_at);
+    assert!(push_revoked_at(&db, kept).await.is_none());
+
+    let again = cut_off(&db.cutoff, user.id).await;
+    assert_eq!(again.push_subscriptions_revoked, 0);
+}

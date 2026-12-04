@@ -1,0 +1,931 @@
+//! The proactive feed: `GET /api/desk/feed`, its live stream
+//! `GET /api/desk/feed/stream` and the per-user [`FeedHub`].
+//!
+//! Proactive cards and mandate receipts are `desk_events` rows with mode
+//! `proactive` in the user's feed thread, a thread whose id follows from the
+//! user and the organization ([`feed_thread_id`]). [`append_feed_event`]
+//! stores one in the caller's transaction; after the commit the caller
+//! publishes it on the hub, which sends it to the user's open streams.
+//!
+//! The feed page is newest first. Its cursor names the last row of the page
+//! (time and id), so the next page starts strictly after it: a page never
+//! repeats or skips a row, also when rows share a time.
+//!
+//! The stream admits a short-lived stream token (`stream_token`, as an
+//! `EventSource` cannot send a header) or a bearer access token. Every refusal
+//! is an HTTP error before any header. An open stream checks the account, the
+//! organization, the role and the desk pause every 30 seconds, and ends at
+//! the signed expiry with `auth_expired`, after a revocation with
+//! `auth_revoked`, and without a control event when the desk is paused, the
+//! process stops or the client is too slow (a full queue). The client then
+//! opens the stream again and reads the feed page to fill the gap.
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    extract::{RawQuery, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::get,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use futures_util::stream::unfold;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, Row};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+use uuid::Uuid;
+
+use super::artifacts::DeskArtifact;
+use super::orchestrator::DeskRuntime;
+use super::routes::{Gate, QueryResult, authenticated, desk_actor, query_value, respond};
+use super::{DeskActor, DeskRole, invalid_request, profile, refusal};
+use crate::{
+    ApiError, AppState,
+    auth::{AuthenticatedTransaction, TokenIssuance},
+    streams::{
+        auth::{DB_ACQUIRE_DEADLINE, StreamError, revalidate_identity, verify_stream},
+        bus::Terminal,
+    },
+};
+
+pub const FEED: &str = "/api/desk/feed";
+pub const FEED_STREAM: &str = "/api/desk/feed/stream";
+
+/// The title of the feed thread in the user's thread list.
+pub const FEED_THREAD_TITLE: &str = "Desk alerts";
+/// The domain text of the feed thread id digest.
+const FEED_THREAD_DOMAIN: &[u8] = b"verdaxis-desk-feed-thread";
+
+/// The most open streams of one user: a few tabs and devices.
+const MAX_STREAMS_PER_USER: usize = 5;
+/// The most open streams of the process.
+const MAX_STREAMS: usize = 1_000;
+/// The messages that wait for one slow stream before it is ended.
+const STREAM_QUEUE: usize = 64;
+
+/// A feed page has 20 events unless the request names 1 to 50.
+const DEFAULT_PAGE: i64 = 20;
+const MAX_PAGE: i64 = 50;
+/// The longest `before` value that is read.
+const MAX_CURSOR_CHARS: usize = 200;
+
+/// How often an open stream checks the account, the organization, the role
+/// and the pause.
+const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How often an idle stream sends a comment, so proxies keep it open.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+// ---- the hub ---------------------------------------------------------------------
+
+/// One message of a user's live feed. The JSON values are the event and the
+/// proposal exactly as the feed page and the proposal routes show them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeedMessage {
+    ProactiveCard { event: Value },
+    ExecutionReceipt { event: Value },
+    ProposalUpdated { proposal: Value },
+}
+
+impl FeedMessage {
+    /// The SSE event name.
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::ProactiveCard { .. } => "proactive_card",
+            Self::ExecutionReceipt { .. } => "execution_receipt",
+            Self::ProposalUpdated { .. } => "proposal_updated",
+        }
+    }
+
+    /// The SSE data: `{"event": ...}` or `{"proposal": ...}`.
+    pub fn data(&self) -> Value {
+        match self {
+            Self::ProactiveCard { event } | Self::ExecutionReceipt { event } => {
+                json!({"event": event})
+            }
+            Self::ProposalUpdated { proposal } => json!({"proposal": proposal}),
+        }
+    }
+
+    fn into_event(self) -> Event {
+        Event::default()
+            .event(self.event_name())
+            .data(self.data().to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HubLimits {
+    per_user: usize,
+    total: usize,
+    queue: usize,
+}
+
+#[derive(Default)]
+struct Registry {
+    users: HashMap<Uuid, HashMap<u64, mpsc::Sender<FeedMessage>>>,
+    count: usize,
+    next_id: u64,
+}
+
+struct HubInner {
+    limits: HubLimits,
+    registry: Mutex<Registry>,
+}
+
+impl HubInner {
+    fn lock(&self) -> MutexGuard<'_, Registry> {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The per-user fan-out of the live feed. Clones share one registry.
+/// Publishing never waits: a stream whose queue is full is ended.
+#[derive(Clone)]
+pub struct FeedHub {
+    inner: Arc<HubInner>,
+}
+
+impl Default for FeedHub {
+    fn default() -> Self {
+        Self::with_limits(HubLimits {
+            per_user: MAX_STREAMS_PER_USER,
+            total: MAX_STREAMS,
+            queue: STREAM_QUEUE,
+        })
+    }
+}
+
+impl FeedHub {
+    fn with_limits(limits: HubLimits) -> Self {
+        Self {
+            inner: Arc::new(HubInner {
+                limits,
+                registry: Mutex::new(Registry::default()),
+            }),
+        }
+    }
+
+    /// Send `message` to every open stream of `user_id`. A stream whose queue
+    /// is full or closed is removed; it ends after its queued messages.
+    pub fn publish(&self, user_id: Uuid, message: FeedMessage) {
+        let mut guard = self.inner.lock();
+        let registry = &mut *guard;
+        let Some(streams) = registry.users.get_mut(&user_id) else {
+            return;
+        };
+        let before = streams.len();
+        streams.retain(|_, sender| sender.try_send(message.clone()).is_ok());
+        let removed = before - streams.len();
+        if streams.is_empty() {
+            registry.users.remove(&user_id);
+        }
+        registry.count -= removed;
+    }
+
+    /// A new stream of `user_id`, or `None` at the user's or the process's limit.
+    pub fn subscribe(&self, user_id: Uuid) -> Option<FeedSubscription> {
+        let limits = self.inner.limits;
+        let mut guard = self.inner.lock();
+        let registry = &mut *guard;
+        let open_for_user = registry.users.get(&user_id).map_or(0, HashMap::len);
+        if registry.count >= limits.total || open_for_user >= limits.per_user {
+            return None;
+        }
+        let id = registry.next_id.checked_add(1)?;
+        registry.next_id = id;
+        let (sender, receiver) = mpsc::channel(limits.queue);
+        registry
+            .users
+            .entry(user_id)
+            .or_default()
+            .insert(id, sender);
+        registry.count += 1;
+        drop(guard);
+        Some(FeedSubscription {
+            receiver,
+            registration: Registration {
+                inner: self.inner.clone(),
+                user_id,
+                id,
+            },
+        })
+    }
+
+    /// The open streams of the process.
+    pub fn subscriber_count(&self) -> usize {
+        self.inner.lock().count
+    }
+}
+
+/// One open stream. Dropping it removes its registration.
+pub struct FeedSubscription {
+    // Fields drop in declaration order: the queue before the registration.
+    receiver: mpsc::Receiver<FeedMessage>,
+    registration: Registration,
+}
+
+impl FeedSubscription {
+    /// The next message, or `None` after the hub removed this stream and its
+    /// queued messages were read.
+    pub async fn recv(&mut self) -> Option<FeedMessage> {
+        self.receiver.recv().await
+    }
+
+    /// The user of this stream.
+    pub fn user_id(&self) -> Uuid {
+        self.registration.user_id
+    }
+}
+
+struct Registration {
+    inner: Arc<HubInner>,
+    user_id: Uuid,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock();
+        let registry = &mut *guard;
+        let Some(streams) = registry.users.get_mut(&self.user_id) else {
+            return;
+        };
+        let removed = streams.remove(&self.id).is_some();
+        if streams.is_empty() {
+            registry.users.remove(&self.user_id);
+        }
+        if removed {
+            registry.count -= 1;
+        }
+    }
+}
+
+// ---- stored feed events ------------------------------------------------------------
+
+/// The kind of a stored feed event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedEventKind {
+    /// A proactive card: `desk_events.kind = 'proactive_card'`.
+    ProactiveCard,
+    /// An order that a mandate placed: `desk_events.kind = 'system_event'`.
+    ExecutionReceipt,
+}
+
+impl FeedEventKind {
+    fn event_kind(self) -> &'static str {
+        match self {
+            Self::ProactiveCard => "proactive_card",
+            Self::ExecutionReceipt => "system_event",
+        }
+    }
+}
+
+/// The JSON of one event `e` as the feed and the client read it.
+const FEED_EVENT_JSON: &str = "jsonb_build_object('id', e.id, 'thread_id', e.thread_id, \
+     'seq', e.seq, 'kind', e.kind, 'mode', e.mode, 'client_turn_id', e.client_turn_id, \
+     'content', e.content, 'artifacts', e.artifacts, 'model_id', e.model_id, \
+     'created_at', e.created_at)";
+
+/// The id of the feed thread of one user in one organization: the first 16
+/// bytes of SHA-256 over a domain text, a zero byte, the user id and the
+/// organization id, marked as a version 8 RFC 4122 UUID. The same user and
+/// organization always give the same thread, so no lookup is needed.
+pub fn feed_thread_id(user_id: Uuid, organization_id: Uuid) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(FEED_THREAD_DOMAIN);
+    hasher.update([0_u8]);
+    hasher.update(user_id.as_bytes());
+    hasher.update(organization_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Version 8 (custom) in the high nibble of byte 6, the RFC 4122 variant
+    // in the two high bits of byte 8.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Create the actor's feed thread when it is absent, lock it until the
+/// caller's transaction ends and return its id. The lock orders the events
+/// and the proposals that the caller then stores in the thread.
+pub async fn ensure_feed_thread(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+) -> Result<Uuid, ApiError> {
+    let thread_id = feed_thread_id(actor.user_id, actor.organization_id);
+    sqlx::query(
+        "INSERT INTO public.desk_threads (id, user_id, organization_id, title) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(thread_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .bind(FEED_THREAD_TITLE)
+    .execute(&mut *conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    let locked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM public.desk_threads \
+         WHERE id = $1 AND user_id = $2 AND organization_id = $3 FOR UPDATE",
+    )
+    .bind(thread_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    // The id is a digest of the owner, so another owner cannot hold it.
+    locked.ok_or_else(ApiError::internal)
+}
+
+/// Store one feed event of the actor in the caller's READ WRITE transaction
+/// and return its JSON as the feed shows it. The caller publishes the event
+/// on [`FeedHub`] only after its commit.
+pub async fn append_feed_event(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    kind: FeedEventKind,
+    text: &str,
+    artifacts: &[DeskArtifact],
+) -> Result<Value, ApiError> {
+    let thread_id = ensure_feed_thread(&mut *conn, actor).await?;
+    let artifacts = serde_json::to_value(artifacts).map_err(|_| ApiError::internal())?;
+    let sql = format!(
+        "INSERT INTO public.desk_events AS e (id, thread_id, user_id, organization_id, seq, \
+         kind, mode, content, artifacts) \
+         SELECT $1, $2, $3, $4, coalesce(max(seq), 0) + 1, $5, 'proactive', $6, $7 \
+         FROM public.desk_events WHERE thread_id = $2 RETURNING {FEED_EVENT_JSON}"
+    );
+    let stored: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .bind(kind.event_kind())
+        .bind(json!({"text": text}))
+        .bind(&artifacts)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    sqlx::query("UPDATE public.desk_threads SET updated_at = now() WHERE id = $1")
+        .bind(thread_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    Ok(stored)
+}
+
+// ---- the feed page -----------------------------------------------------------------
+
+/// The position after which the next page starts: the time and id of the
+/// last row of a page. An RFC 3339 `before` has the nil id, which is lower
+/// than every id, so it reads the rows strictly before that time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeedCursor {
+    created_at: DateTime<Utc>,
+    id: Uuid,
+}
+
+impl FeedCursor {
+    /// Base64url of `<created_at in microseconds>:<id>`.
+    fn encode(&self) -> String {
+        let text = format!("{}:{}", self.created_at.timestamp_micros(), self.id);
+        URL_SAFE_NO_PAD.encode(text)
+    }
+
+    /// A cursor of [`Self::encode`], or an RFC 3339 time.
+    fn parse(text: &str) -> Option<Self> {
+        if text.is_empty() || text.len() > MAX_CURSOR_CHARS {
+            return None;
+        }
+        // An RFC 3339 time has `:`, which is not base64url, so it never decodes.
+        if let Ok(decoded) = URL_SAFE_NO_PAD.decode(text) {
+            let decoded = String::from_utf8(decoded).ok()?;
+            let (micros, id) = decoded.split_once(':')?;
+            let micros: i64 = micros.parse().ok()?;
+            return Some(Self {
+                created_at: DateTime::from_timestamp_micros(micros)?,
+                id: Uuid::parse_str(id).ok()?,
+            });
+        }
+        let instant = DateTime::parse_from_rfc3339(text).ok()?;
+        Some(Self {
+            created_at: instant.with_timezone(&Utc),
+            id: Uuid::nil(),
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedQuery {
+    before: Option<String>,
+    limit: Option<i64>,
+}
+
+pub fn user_routes() -> Router<DeskRuntime> {
+    Router::new()
+        .route(FEED, get(read_feed))
+        .route(FEED_STREAM, get(feed_stream))
+}
+
+async fn read_feed(
+    State(runtime): State<DeskRuntime>,
+    query: QueryResult<FeedQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let query = query_value(query);
+    let result = authenticated(
+        &runtime,
+        &headers,
+        "GET",
+        FEED,
+        Gate::ActiveTrader,
+        move |tx| Box::pin(read_feed_in(tx, query)),
+    )
+    .await;
+    respond(result)
+}
+
+async fn read_feed_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    query: Result<FeedQuery, ApiError>,
+) -> Result<Value, ApiError> {
+    let actor = desk_actor(tx)?;
+    let query = query?;
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE);
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(invalid_request("Use a limit from 1 to 50."));
+    }
+    let cursor = match query.before.as_deref() {
+        None => None,
+        Some(text) => Some(
+            FeedCursor::parse(text)
+                .ok_or_else(|| invalid_request("The feed cursor is invalid."))?,
+        ),
+    };
+    let sql = format!(
+        "SELECT {FEED_EVENT_JSON} AS event, e.created_at, e.id FROM public.desk_events e \
+         WHERE e.user_id = $1 AND e.organization_id = $2 AND e.mode = 'proactive' \
+         AND e.kind IN ('proactive_card', 'system_event') \
+         AND ($3::timestamptz IS NULL OR (e.created_at, e.id) < ($3::timestamptz, $4::uuid)) \
+         ORDER BY e.created_at DESC, e.id DESC LIMIT $5"
+    );
+    // One row more than the page tells whether an older page exists.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .bind(cursor.map(|cursor| cursor.created_at))
+        .bind(cursor.map(|cursor| cursor.id))
+        .bind(limit + 1)
+        .fetch_all(tx.connection())
+        .await
+        .map_err(|_| ApiError::database())?;
+    let page_size = usize::try_from(limit).map_err(|_| ApiError::internal())?;
+    let mut items = Vec::with_capacity(page_size);
+    let mut last = None;
+    for row in rows.iter().take(page_size) {
+        let read = |_| ApiError::database();
+        items.push(row.try_get::<Value, _>("event").map_err(read)?);
+        last = Some(FeedCursor {
+            created_at: row.try_get("created_at").map_err(read)?,
+            id: row.try_get("id").map_err(read)?,
+        });
+    }
+    let next_cursor = if rows.len() > page_size {
+        last.map(|cursor| cursor.encode())
+    } else {
+        None
+    };
+    Ok(json!({"items": items, "next_cursor": next_cursor}))
+}
+
+// ---- the live stream ---------------------------------------------------------------
+
+/// A verified stream credential: the stream token's organization, or `None`
+/// for a bearer token, whose organization is the user's current one.
+#[derive(Clone, Copy, Debug)]
+struct StreamIdentity {
+    user_id: Uuid,
+    organization_id: Option<Uuid>,
+    issuance: TokenIssuance,
+    expires_at: DateTime<Utc>,
+}
+
+/// Why a stream is refused at its start or ended later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamRefusal {
+    Token(StreamError),
+    TraderRequired,
+    OrganizationRequired,
+    Paused(String),
+}
+
+impl StreamRefusal {
+    /// The HTTP refusal before any header.
+    fn into_response(self) -> Response {
+        let error = match self {
+            Self::Token(error) => {
+                let status =
+                    StatusCode::from_u16(error.status()).unwrap_or(StatusCode::UNAUTHORIZED);
+                refusal(status, error.code(), "The stream credential was refused.")
+            }
+            Self::TraderRequired => refusal(
+                StatusCode::FORBIDDEN,
+                "TRADER_REQUIRED",
+                "Buyer or supplier access is required.",
+            ),
+            Self::OrganizationRequired => refusal(
+                StatusCode::FORBIDDEN,
+                "ORGANIZATION_REQUIRED",
+                "An organization is required to use the desk.",
+            ),
+            Self::Paused(reason) => {
+                let mut paused = refusal(StatusCode::LOCKED, "DESK_PAUSED", "The desk is paused.");
+                paused.detail["reason"] = json!(reason);
+                paused
+            }
+        };
+        error.into_response()
+    }
+
+    /// The control event that ends an open stream; a pause ends it without one.
+    fn terminal(&self) -> Option<Terminal> {
+        match self {
+            Self::Token(StreamError::AuthorizationUnavailable) => {
+                Some(Terminal::AuthorizationUnavailable)
+            }
+            Self::Token(_) | Self::TraderRequired | Self::OrganizationRequired => {
+                Some(Terminal::AuthRevoked)
+            }
+            Self::Paused(_) => None,
+        }
+    }
+}
+
+fn stream_unavailable(code: &str, message: &str) -> Response {
+    refusal(StatusCode::SERVICE_UNAVAILABLE, code, message).into_response()
+}
+
+/// The last `stream_token` of the query, if any.
+fn stream_token(query: Option<&str>) -> Option<String> {
+    url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .filter(|(name, _)| name == "stream_token")
+        .map(|(_, value)| value.into_owned())
+        .last()
+}
+
+/// The current account, organization, role and pause of a stream: the same
+/// rules as the market streams, plus the desk role and the desk pause.
+async fn check_access(
+    app: &AppState,
+    identity: &StreamIdentity,
+) -> Result<DeskActor, StreamRefusal> {
+    let unavailable = StreamRefusal::Token(StreamError::AuthorizationUnavailable);
+    let mut connection = tokio::time::timeout(DB_ACQUIRE_DEADLINE, app.pools.read.acquire())
+        .await
+        .map_err(|_| unavailable.clone())?
+        .map_err(|_| unavailable.clone())?;
+    let row =
+        sqlx::query("SELECT role::text AS role, organization_id FROM public.users WHERE id = $1")
+            .bind(identity.user_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|_| unavailable.clone())?
+            .ok_or(StreamRefusal::Token(StreamError::TokenInvalid))?;
+    let role: Option<String> = row.try_get("role").map_err(|_| unavailable.clone())?;
+    let current_organization: Option<Uuid> = row
+        .try_get("organization_id")
+        .map_err(|_| unavailable.clone())?;
+    let organization_id = identity
+        .organization_id
+        .or(current_organization)
+        .ok_or(StreamRefusal::OrganizationRequired)?;
+    revalidate_identity(
+        &mut connection,
+        identity.user_id,
+        organization_id,
+        identity.issuance,
+    )
+    .await
+    .map_err(StreamRefusal::Token)?;
+    let role = DeskRole::from_user_role(role.as_deref()).ok_or(StreamRefusal::TraderRequired)?;
+    let paused = profile::pause_reason(&mut connection, identity.user_id, organization_id)
+        .await
+        .map_err(|_| unavailable)?;
+    if let Some(reason) = paused {
+        return Err(StreamRefusal::Paused(reason));
+    }
+    Ok(DeskActor {
+        user_id: identity.user_id,
+        organization_id,
+        role,
+    })
+}
+
+/// The admission order: the desk and its proactive switch, the credential,
+/// the current account and desk state, then a hub slot.
+async fn feed_stream(
+    State(runtime): State<DeskRuntime>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let app = runtime.app.clone();
+    let Some(settings) = app.phase2.as_ref() else {
+        return stream_unavailable("DESK_UNAVAILABLE", "The desk is unavailable.");
+    };
+    if !app.config.phase2.desk.proactive_enabled {
+        return stream_unavailable("DESK_PROACTIVE_OFF", "The proactive desk is off.");
+    }
+    if app.shutdown.is_stopping() {
+        return stream_unavailable("DESK_UNAVAILABLE", "The desk is unavailable.");
+    }
+    let now = Utc::now();
+    let identity = if headers.contains_key(header::AUTHORIZATION) {
+        let access = match super::routes::verify_access(&runtime, &headers) {
+            Ok(access) => access,
+            Err(refused) => return *refused,
+        };
+        StreamIdentity {
+            user_id: access.subject,
+            organization_id: None,
+            issuance: TokenIssuance {
+                issued_at: access.issued_at,
+                out_of_range: access.issuance_out_of_range,
+            },
+            expires_at: access.expires_at,
+        }
+    } else {
+        let token = stream_token(query.as_deref()).unwrap_or_default();
+        match verify_stream(&token, &settings.verification, &app.config.environment, now) {
+            Ok(principal) => StreamIdentity {
+                user_id: principal.user_id(),
+                organization_id: Some(principal.organization_id()),
+                issuance: principal.issuance(),
+                expires_at: principal.expires_at(),
+            },
+            Err(error) => return StreamRefusal::Token(error).into_response(),
+        }
+    };
+    let actor = match check_access(&app, &identity).await {
+        Ok(actor) => actor,
+        Err(refused) => return refused.into_response(),
+    };
+    // A stream token names its organization; a bearer stream keeps the one
+    // it was admitted with, so a move to another organization ends it.
+    let identity = StreamIdentity {
+        organization_id: Some(actor.organization_id),
+        ..identity
+    };
+    let Some(subscription) = app.desk_feed.subscribe(actor.user_id) else {
+        return stream_unavailable("DESK_FEED_CAPACITY", "Too many feed streams are open.");
+    };
+    let remaining = (identity.expires_at - Utc::now())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let body = FeedStream {
+        shutdown: app.shutdown.signal(),
+        app,
+        identity,
+        subscription,
+        expires_at: Instant::now() + remaining,
+        next_check: Instant::now() + CHECK_INTERVAL,
+        finished: false,
+    };
+    let events = unfold(body, |mut body| async move {
+        body.next()
+            .await
+            .map(|event| (Ok::<_, Infallible>(event), body))
+    });
+    let keep_alive = KeepAlive::new()
+        .interval(KEEPALIVE_INTERVAL)
+        .text("keepalive");
+    let mut response = Sse::new(events).keep_alive(keep_alive).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    response_headers.insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    response
+}
+
+/// One open stream. It owns its hub subscription, so dropping the body (the
+/// client went away) releases the slot.
+struct FeedStream {
+    app: AppState,
+    identity: StreamIdentity,
+    subscription: FeedSubscription,
+    shutdown: watch::Receiver<bool>,
+    /// The signed expiry of the credential.
+    expires_at: Instant,
+    next_check: Instant,
+    finished: bool,
+}
+
+impl FeedStream {
+    /// The next event, or `None` when the stream ends.
+    async fn next(&mut self) -> Option<Event> {
+        loop {
+            if self.finished {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = crate::runtime::shutdown::stopped(&mut self.shutdown) => {
+                    self.finished = true;
+                    return None;
+                }
+                () = tokio::time::sleep_until(self.expires_at) => {
+                    self.finished = true;
+                    return Some(Terminal::AuthExpired.into_event());
+                }
+                message = self.subscription.recv() => {
+                    let Some(message) = message else {
+                        // The hub removed this stream: its queue was full.
+                        self.finished = true;
+                        return None;
+                    };
+                    return Some(message.into_event());
+                }
+                () = tokio::time::sleep_until(self.next_check) => {
+                    match check_access(&self.app, &self.identity).await {
+                        Ok(_) => self.next_check = Instant::now() + CHECK_INTERVAL,
+                        Err(refused) => {
+                            self.finished = true;
+                            return refused.terminal().map(Terminal::into_event);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small_hub(per_user: usize, total: usize, queue: usize) -> FeedHub {
+        FeedHub::with_limits(HubLimits {
+            per_user,
+            total,
+            queue,
+        })
+    }
+
+    fn card(n: u64) -> FeedMessage {
+        FeedMessage::ProactiveCard {
+            event: json!({"id": n}),
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_reach_only_the_streams_of_their_user() {
+        let hub = FeedHub::default();
+        let alice = Uuid::from_u128(1);
+        let bob = Uuid::from_u128(2);
+        let mut first = hub.subscribe(alice).unwrap();
+        let mut second = hub.subscribe(alice).unwrap();
+        let mut other = hub.subscribe(bob).unwrap();
+        assert_eq!(first.user_id(), alice);
+        hub.publish(alice, card(7));
+        assert_eq!(first.recv().await, Some(card(7)));
+        assert_eq!(second.recv().await, Some(card(7)));
+        let proposal = FeedMessage::ProposalUpdated {
+            proposal: json!({"id": "p", "status": "confirmed"}),
+        };
+        hub.publish(bob, proposal.clone());
+        assert_eq!(other.recv().await, Some(proposal));
+        assert!(first.receiver.try_recv().is_err());
+        hub.publish(Uuid::from_u128(3), card(1));
+        assert_eq!(hub.subscriber_count(), 3);
+    }
+
+    #[test]
+    fn streams_are_bounded_per_user_and_per_process_and_released_on_drop() {
+        let hub = small_hub(2, 3, 4);
+        let alice = Uuid::from_u128(1);
+        let bob = Uuid::from_u128(2);
+        let first = hub.subscribe(alice).unwrap();
+        let _second = hub.subscribe(alice).unwrap();
+        assert!(hub.subscribe(alice).is_none());
+        let _third = hub.subscribe(bob).unwrap();
+        assert!(hub.subscribe(Uuid::from_u128(9)).is_none());
+        assert_eq!(hub.subscriber_count(), 3);
+        drop(first);
+        assert_eq!(hub.subscriber_count(), 2);
+        assert!(hub.subscribe(alice).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_ends_the_slow_stream_after_its_queued_messages() {
+        let hub = small_hub(5, 10, 2);
+        let user = Uuid::from_u128(1);
+        let mut slow = hub.subscribe(user).unwrap();
+        for n in 0..3 {
+            hub.publish(user, card(n));
+        }
+        assert_eq!(hub.subscriber_count(), 0);
+        assert_eq!(slow.recv().await, Some(card(0)));
+        assert_eq!(slow.recv().await, Some(card(1)));
+        assert_eq!(slow.recv().await, None);
+        drop(slow);
+        assert_eq!(hub.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn messages_use_the_event_names_and_data_of_the_contract() {
+        let event = json!({"id": "e"});
+        let receipt = FeedMessage::ExecutionReceipt {
+            event: event.clone(),
+        };
+        assert_eq!(receipt.event_name(), "execution_receipt");
+        assert_eq!(receipt.data(), json!({"event": event}));
+        assert_eq!(card(1).event_name(), "proactive_card");
+        let updated = FeedMessage::ProposalUpdated {
+            proposal: json!({"id": "p"}),
+        };
+        assert_eq!(updated.event_name(), "proposal_updated");
+        assert_eq!(updated.data(), json!({"proposal": {"id": "p"}}));
+    }
+
+    #[test]
+    fn cursors_round_trip_and_bad_cursors_are_refused() {
+        let created_at = DateTime::from_timestamp_micros(1_764_806_400_123_456).unwrap();
+        let cursor = FeedCursor {
+            created_at,
+            id: Uuid::from_u128(42),
+        };
+        let text = cursor.encode();
+        assert!(
+            text.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
+        assert_eq!(FeedCursor::parse(&text), Some(cursor));
+        let time = FeedCursor::parse("2026-12-04T08:00:00Z").unwrap();
+        assert_eq!(time.id, Uuid::nil());
+        assert_eq!(time.created_at.to_rfc3339(), "2026-12-04T08:00:00+00:00");
+        let too_long = "a".repeat(201);
+        for bad in ["", "not a cursor", "bm90LWEtY3Vyc29y", too_long.as_str()] {
+            assert_eq!(FeedCursor::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_feed_thread_id_is_stable_per_user_and_organization() {
+        let user = Uuid::from_u128(1);
+        let organization = Uuid::from_u128(2);
+        let id = feed_thread_id(user, organization);
+        assert_eq!(id, feed_thread_id(user, organization));
+        assert_ne!(id, feed_thread_id(organization, user));
+        assert_ne!(id, feed_thread_id(user, Uuid::from_u128(3)));
+        let bytes = id.as_bytes();
+        assert_eq!(bytes[6] >> 4, 8);
+        assert_eq!(bytes[8] >> 6, 0b10);
+    }
+
+    #[test]
+    fn only_the_last_stream_token_of_the_query_is_read() {
+        assert_eq!(stream_token(None), None);
+        assert_eq!(
+            stream_token(Some("stream_token=a&x=1&stream_token=b%2Bc")),
+            Some("b+c".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_revocation_ends_the_stream_with_auth_revoked_and_a_pause_without_an_event() {
+        assert_eq!(
+            StreamRefusal::Token(StreamError::TokenInvalid).terminal(),
+            Some(Terminal::AuthRevoked)
+        );
+        assert_eq!(
+            StreamRefusal::TraderRequired.terminal(),
+            Some(Terminal::AuthRevoked)
+        );
+        assert_eq!(
+            StreamRefusal::Token(StreamError::AuthorizationUnavailable).terminal(),
+            Some(Terminal::AuthorizationUnavailable)
+        );
+        assert_eq!(StreamRefusal::Paused("ops".to_owned()).terminal(), None);
+        assert_eq!(Terminal::AuthExpired.event_name(), "auth_expired");
+    }
+}

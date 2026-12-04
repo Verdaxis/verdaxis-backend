@@ -5,9 +5,9 @@
 //! (403 `TRADER_REQUIRED`) and, except for capabilities, refuses a paused desk
 //! (423 `DESK_PAUSED`). Admin routes require the administrator role. The
 //! voice ticket route and the voice socket (`voice::gateway`) are mounted
-//! only while voice is on. The
-//! mandate, trigger, feed, push and passkey routes belong to later releases
-//! and are not mounted here.
+//! only while voice is on. The passkey (`webauthn`), mandate (`mandates`),
+//! trigger (`triggers`), feed (`feed`) and push (`proactive::push`) routes
+//! live in their modules and are merged here.
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -29,12 +29,16 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::artifacts::ProposalStatus;
+use super::artifacts::{ExecutedVia, ProposalStatus};
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::confirm::{self, ConfirmRequest};
+use super::feed::FeedMessage;
 use super::orchestrator::{self, DeskRuntime, TurnBody};
 use super::profile::{self, ControlUpdate, ProfileUpdate, SupplyProfile, SupplyProfileInput};
 use super::tools::proposals;
+use super::webauthn::{
+    StepUp, StepUpPurpose, WebAuthnAssertion, WebAuthnSettings, require_step_up,
+};
 use super::{DeskActor, audit_unavailable, invalid_request, is_bounded_text, not_found, refusal};
 use crate::{
     ApiError, ApiErrorKind, MarketPolicy,
@@ -55,6 +59,7 @@ pub const THREADS: &str = "/api/desk/threads";
 pub const THREAD_EVENTS: &str = "/api/desk/threads/{thread_id}/events";
 pub const THREAD_TURNS: &str = "/api/desk/threads/{thread_id}/turns";
 pub const PROPOSALS: &str = "/api/desk/proposals";
+pub const PROPOSAL: &str = "/api/desk/proposals/{proposal_id}";
 pub const PROPOSAL_CONFIRM: &str = "/api/desk/proposals/{proposal_id}/confirm";
 pub const PROPOSAL_DISCARD: &str = "/api/desk/proposals/{proposal_id}/discard";
 pub const LADDER_CONFIRM_ALL: &str = "/api/desk/ladders/{ladder_group_id}/confirm-all";
@@ -86,9 +91,15 @@ pub fn user_routes(runtime: DeskRuntime) -> Router {
         .route(THREAD_EVENTS, get(thread_events))
         .route(THREAD_TURNS, post(run_turn))
         .route(PROPOSALS, get(list_proposals))
+        .route(PROPOSAL, get(read_proposal))
         .route(PROPOSAL_CONFIRM, post(confirm_proposal))
         .route(PROPOSAL_DISCARD, post(discard_proposal))
-        .route(LADDER_CONFIRM_ALL, post(confirm_ladder));
+        .route(LADDER_CONFIRM_ALL, post(confirm_ladder))
+        .merge(super::webauthn::user_routes())
+        .merge(super::mandates::user_routes())
+        .merge(super::triggers::user_routes())
+        .merge(super::feed::user_routes())
+        .merge(super::proactive::push::user_routes());
     let routes = if runtime.voice.is_some() {
         routes
             .route(VOICE_TICKET, post(super::voice::gateway::voice_ticket))
@@ -126,14 +137,14 @@ pub(super) fn api_response(error: ApiError) -> Response {
     error.into_response()
 }
 
-fn respond(result: Result<Value, Response>) -> Response {
+pub(super) fn respond(result: Result<Value, Response>) -> Response {
     match result {
         Ok(value) => axum::Json(value).into_response(),
         Err(response) => response,
     }
 }
 
-fn created(result: Result<Value, Response>) -> Response {
+pub(super) fn created(result: Result<Value, Response>) -> Response {
     match result {
         Ok(value) => (StatusCode::CREATED, axum::Json(value)).into_response(),
         Err(response) => response,
@@ -249,7 +260,7 @@ where
 }
 
 /// The desk actor of an authenticated transaction.
-fn desk_actor(tx: &AuthenticatedTransaction<'_>) -> Result<DeskActor, ApiError> {
+pub(super) fn desk_actor(tx: &AuthenticatedTransaction<'_>) -> Result<DeskActor, ApiError> {
     DeskActor::from_current(tx.actor())
 }
 
@@ -271,7 +282,31 @@ pub(super) async fn body<T: DeserializeOwned>(request: Request) -> Result<T, Api
         .map_err(|_| invalid_request("The body does not match the request schema."))
 }
 
-fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
+/// A JSON body of type `T`, at most `BODY_BYTES` long; an empty body is
+/// `T::default()`. A confirm, a revoke and a removal may have no body.
+pub(super) async fn optional_body<T: DeserializeOwned + Default>(
+    request: Request,
+) -> Result<T, ApiError> {
+    let is_json = request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    let bytes = to_bytes(request.into_body(), BODY_BYTES)
+        .await
+        .map_err(|_| invalid_request("The body is too large."))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    if !is_json {
+        return Err(invalid_request("Send a JSON body."));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| invalid_request("The body does not match the request schema."))
+}
+
+pub(super) fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
     let limit = limit.unwrap_or(DEFAULT_PAGE);
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err(invalid_request("Use a limit from 1 to 200."));
@@ -279,14 +314,17 @@ fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
     Ok(limit)
 }
 
-async fn append_audit(conn: &mut PgConnection, event: AuditEvent) -> Result<(), ApiError> {
+pub(super) async fn append_audit(
+    conn: &mut PgConnection,
+    event: AuditEvent,
+) -> Result<(), ApiError> {
     audit::append(conn, event)
         .await
         .map_err(|_| audit_unavailable())?;
     Ok(())
 }
 
-fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> AuditEvent {
+pub(super) fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> AuditEvent {
     AuditEvent {
         kind,
         mode: ActorMode::UserClick,
@@ -303,26 +341,43 @@ fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> AuditEvent 
 /// while a pause applies it still answers 200 with `paused: true` and the
 /// operator's `pause_reason`, so the app can show why the desk is paused.
 /// Every operational `/api/desk/*` route refuses with 423 `DESK_PAUSED`.
+/// `proactive_enabled` is true only while the proactive switch is on and no
+/// pause applies; `vapid_public_key` is present while Web Push is configured.
 async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
-    let enabled = runtime.app.config.phase2.desk.enabled;
-    // True only while the voice socket is mounted.
-    let voice_enabled = runtime.voice.is_some();
+    let switches = CapabilitySwitches {
+        enabled: runtime.app.config.phase2.desk.enabled,
+        // True only while the voice socket is mounted.
+        voice_enabled: runtime.voice.is_some(),
+        proactive_switch: runtime.app.config.phase2.desk.proactive_enabled,
+        vapid_public_key: runtime
+            .app
+            .desk_push
+            .as_ref()
+            .map(|push| push.public_key().to_owned()),
+    };
     let result = authenticated(
         &runtime,
         &headers,
         "GET",
         CAPABILITIES,
         Gate::Trader,
-        move |tx| Box::pin(capabilities_in(tx, enabled, voice_enabled)),
+        move |tx| Box::pin(capabilities_in(tx, switches)),
     )
     .await;
     respond(result)
 }
 
-async fn capabilities_in(
-    tx: &mut AuthenticatedTransaction<'_>,
+/// The process settings that the capabilities answer reports.
+struct CapabilitySwitches {
     enabled: bool,
     voice_enabled: bool,
+    proactive_switch: bool,
+    vapid_public_key: Option<String>,
+}
+
+async fn capabilities_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    switches: CapabilitySwitches,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
     let pause_reason =
@@ -337,16 +392,19 @@ async fn capabilities_in(
     .fetch_one(tx.connection())
     .await
     .map_err(|_| ApiError::database())?;
-    // The proactive routes are not mounted in this release.
+    let paused = pause_reason.is_some();
+    let proactive_enabled = switches.enabled && switches.proactive_switch && !paused;
     Ok(json!({
-        "enabled": enabled,
-        "voice_enabled": voice_enabled,
-        "proactive_enabled": false,
-        "paused": pause_reason.is_some(),
+        "enabled": switches.enabled,
+        "voice_enabled": switches.voice_enabled,
+        "proactive_enabled": proactive_enabled,
+        "paused": paused,
         "pause_reason": pause_reason,
         "role": actor.role.as_str(),
+        "organization_id": actor.organization_id,
         "has_passkey": has_passkey,
         "has_push": has_push,
+        "vapid_public_key": switches.vapid_public_key,
     }))
 }
 
@@ -585,9 +643,9 @@ async fn create_thread_in(
         .map_err(|_| ApiError::database())
 }
 
-type QueryResult<T> = Result<Query<T>, axum::extract::rejection::QueryRejection>;
+pub(super) type QueryResult<T> = Result<Query<T>, axum::extract::rejection::QueryRejection>;
 
-fn query_value<T>(query: QueryResult<T>) -> Result<T, ApiError> {
+pub(super) fn query_value<T>(query: QueryResult<T>) -> Result<T, ApiError> {
     let Query(value) = query.map_err(|_| invalid_request("The query is invalid."))?;
     Ok(value)
 }
@@ -841,20 +899,90 @@ async fn trader_actor_in(tx: &mut AuthenticatedTransaction<'_>) -> Result<DeskAc
     desk_actor(tx)
 }
 
-/// Authenticate a click on a proposal or ladder, and keep the access for the
-/// order command and the request metadata for its audit columns.
+/// `GET /api/desk/proposals/{id}`: one proposal of the caller, also one
+/// older than the newest page, with the market claims of its slice now.
+async fn read_proposal(
+    State(runtime): State<DeskRuntime>,
+    Path(proposal_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let found = authenticated(
+        &runtime,
+        &headers,
+        "GET",
+        PROPOSAL,
+        Gate::ActiveTrader,
+        move |tx| Box::pin(read_proposal_in(tx, proposal_id)),
+    )
+    .await;
+    let proposal = match found {
+        Ok(proposal) => proposal,
+        Err(response) => return response,
+    };
+    let terms = &proposal.terms;
+    let market = proposals::market_check_at(
+        &runtime.app,
+        &terms.market_product,
+        &terms.delivery_point,
+        &terms.availability_window,
+        Utc::now(),
+    )
+    .await;
+    respond(Ok(
+        json!({"proposal": proposal.to_json_with_market(market)}),
+    ))
+}
+
+async fn read_proposal_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    proposal_id: Uuid,
+) -> Result<proposals::StoredProposal, ApiError> {
+    let actor = desk_actor(tx)?;
+    proposals::owned_proposal(tx.connection(), &actor, proposal_id)
+        .await?
+        .ok_or_else(|| not_found("PROPOSAL_NOT_FOUND", "The proposal was not found."))
+}
+
+/// The body of a confirm or a confirm-all: the passkey assertion, which a
+/// user with an active passkey must send.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmBody {
+    #[serde(default)]
+    webauthn_assertion: Option<WebAuthnAssertion>,
+}
+
+/// The passkey step-up of one click: its purpose and the exact target that
+/// the client's challenge names.
+struct ClickStepUp {
+    purpose: StepUpPurpose,
+    target_id: String,
+    assertion: Option<WebAuthnAssertion>,
+}
+
+/// Authenticate a click on a proposal or ladder, verify its passkey step-up
+/// when the user has a passkey, and keep the access for the order command
+/// and the request metadata for its audit columns. The challenge is used in
+/// the authentication transaction, so it cannot be replayed.
 async fn admit_click(
     runtime: &DeskRuntime,
     headers: &HeaderMap,
     peer: Option<IpAddr>,
     path: &str,
+    step_up: ClickStepUp,
 ) -> Result<ConfirmRequest, Response> {
     let now = Utc::now();
     let access = verify_access(runtime, headers).map_err(|refused| *refused)?;
     let order_access = confirm::copy_access(&access);
-    let actor = authenticated_as(runtime, access, "POST", path, Gate::ActiveTrader, |tx| {
-        Box::pin(trader_actor_in(tx))
-    })
+    let settings = WebAuthnSettings::from_app(&runtime.app);
+    let (actor, executed_via) = authenticated_as(
+        runtime,
+        access,
+        "POST",
+        path,
+        Gate::ActiveTrader,
+        move |tx| Box::pin(admit_click_in(tx, settings, step_up)),
+    )
     .await?;
     let audit = confirm::audit_context(peer, headers).map_err(api_response)?;
     Ok(ConfirmRequest {
@@ -862,26 +990,75 @@ async fn admit_click(
         actor,
         audit,
         now,
+        executed_via,
     })
 }
 
-type Peer = Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>;
+async fn admit_click_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    settings: Option<WebAuthnSettings>,
+    step_up: ClickStepUp,
+) -> Result<(DeskActor, ExecutedVia), ApiError> {
+    let actor = desk_actor(tx)?;
+    let verified = require_step_up(
+        tx.connection(),
+        settings.as_ref(),
+        actor.user_id,
+        step_up.purpose,
+        &step_up.target_id,
+        step_up.assertion.as_ref(),
+    )
+    .await?;
+    let executed_via = match verified {
+        StepUp::Verified { .. } => ExecutedVia::PasskeyConfirm,
+        StepUp::NotRequired => ExecutedVia::HumanConfirm,
+    };
+    Ok((actor, executed_via))
+}
 
-fn peer_ip(peer: Peer) -> Option<IpAddr> {
+pub(super) type Peer = Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>;
+
+pub(super) fn peer_ip(peer: Peer) -> Option<IpAddr> {
     peer.map(|peer| peer.0.0.ip())
+}
+
+/// Tell the user's other open feeds that a proposal changed.
+fn publish_proposal(runtime: &DeskRuntime, user_id: Uuid, result: &Value) {
+    if result["proposal"].is_object() {
+        let proposal = result["proposal"].clone();
+        runtime
+            .app
+            .desk_feed
+            .publish(user_id, FeedMessage::ProposalUpdated { proposal });
+    }
 }
 
 async fn confirm_proposal(
     State(runtime): State<DeskRuntime>,
     peer: Peer,
     Path(proposal_id): Path<Uuid>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Response {
-    let request = match admit_click(&runtime, &headers, peer_ip(peer), PROPOSAL_CONFIRM).await {
+    let headers = request.headers().clone();
+    let body = match optional_body::<ConfirmBody>(request).await {
+        Ok(body) => body,
+        Err(error) => return api_response(error),
+    };
+    let step_up = ClickStepUp {
+        purpose: StepUpPurpose::ConfirmProposal,
+        target_id: proposal_id.to_string(),
+        assertion: body.webauthn_assertion,
+    };
+    let admitted = admit_click(&runtime, &headers, peer_ip(peer), PROPOSAL_CONFIRM, step_up);
+    let request = match admitted.await {
         Ok(request) => request,
         Err(response) => return response,
     };
+    let user_id = request.actor.user_id;
     let result = confirm::confirm_proposal(&runtime.app, request, proposal_id).await;
+    if let Ok(confirmed) = &result {
+        publish_proposal(&runtime, user_id, confirmed);
+    }
     respond(result.map_err(api_response))
 }
 
@@ -889,9 +1066,26 @@ async fn confirm_ladder(
     State(runtime): State<DeskRuntime>,
     peer: Peer,
     Path(ladder_group_id): Path<Uuid>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Response {
-    let request = match admit_click(&runtime, &headers, peer_ip(peer), LADDER_CONFIRM_ALL).await {
+    let headers = request.headers().clone();
+    let body = match optional_body::<ConfirmBody>(request).await {
+        Ok(body) => body,
+        Err(error) => return api_response(error),
+    };
+    let step_up = ClickStepUp {
+        purpose: StepUpPurpose::ConfirmLadder,
+        target_id: ladder_group_id.to_string(),
+        assertion: body.webauthn_assertion,
+    };
+    let admitted = admit_click(
+        &runtime,
+        &headers,
+        peer_ip(peer),
+        LADDER_CONFIRM_ALL,
+        step_up,
+    );
+    let request = match admitted.await {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -918,6 +1112,9 @@ async fn discard_proposal(
         Err(response) => return response,
     };
     let result = confirm::discard_proposal(&runtime.app, actor, proposal_id).await;
+    if let Ok(discarded) = &result {
+        publish_proposal(&runtime, actor.user_id, discarded);
+    }
     respond(result.map_err(api_response))
 }
 

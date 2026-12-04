@@ -5,6 +5,9 @@
 //! `run_desk_postgres.sh`; every case starts from emptied desk tables.
 #![cfg(feature = "contract-tests")]
 
+#[path = "support/passkey_authenticator.rs"]
+mod passkey_authenticator;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -17,6 +20,7 @@ use axum::{
 };
 use chrono::{Datelike, Months, Utc};
 use futures_util::{SinkExt, StreamExt};
+use passkey_authenticator::PasskeyAuthenticator;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use tokio_tungstenite::{
@@ -33,7 +37,10 @@ use verdaxis_read::{
     desk::{
         audit,
         llm::{ChatReply, ChatRequest, DeskModel, ModelError, ModelFuture, ToolCall, Usage},
+        mandates::MandateInput,
         orchestrator::DeskRuntime,
+        policy,
+        proactive::reactor,
         routes::{admin_routes, user_routes},
         voice::{
             ToolInvocation, UpstreamEvent, VoiceMode, VoiceRuntime, VoiceSetup,
@@ -50,6 +57,8 @@ const POINT: &str = "Singapore";
 const QUANTITY: &str = "250.5";
 const PRICE: &str = "905.25";
 const DESK: &str = "/api/desk";
+/// The frontend origin of the fixture, which is also the passkey origin.
+const ORIGIN: &str = "https://app.example.test";
 const ADMIN: &str = "/api/auth/admin/desk";
 const TRUNCATE: &str = "TRUNCATE public.desk_audit_events RESTART IDENTITY; \
      TRUNCATE public.desk_controls, public.desk_proposals, public.desk_turn_attempts, public.desk_events, \
@@ -346,7 +355,7 @@ impl Fixture {
                 "jwt_secret": SECRET, "jwt_issuer": ISSUER, "jwt_audience": ISSUER,
                 "frontend_url": "https://app.example.test", "email_from": "team@example.test",
                 "resend_api_key": "test", "auth_domain_datasets": "null",
-                "desk": {"enabled": true}
+                "desk": {"enabled": true, "proactive_enabled": true}
             }
         }))
         .unwrap();
@@ -551,6 +560,19 @@ impl Fixture {
         let report = audit::verify_chain(&mut connection).await.unwrap();
         assert_eq!(report.first_broken_id, None);
         assert!(report.checked > 0);
+    }
+
+    /// A resting ASK order of the supplier at `PRICE` for `QUANTITY`: the
+    /// supplier's KYC, a supply profile, a proposal and its confirm. The
+    /// order's id.
+    async fn resting_ask(&self) -> String {
+        self.approve_kyc(self.supplier, self.supplier_organization)
+            .await;
+        self.supply_profile().await;
+        let proposal = self.proposal(self.supplier, proposal_arguments()).await;
+        let (status, confirmed) = self.confirm(self.supplier, proposal).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        confirmed["order"]["id"].as_str().unwrap().to_owned()
     }
 
     async fn control(&self, paused: bool) -> (StatusCode, Value) {
@@ -834,9 +856,10 @@ async fn authentication_and_the_trader_role_are_required() {
     assert_eq!(
         body,
         json!({
-            "enabled": true, "voice_enabled": true, "proactive_enabled": false,
+            "enabled": true, "voice_enabled": true, "proactive_enabled": true,
             "paused": false, "pause_reason": null, "role": "BUYER",
-            "has_passkey": false, "has_push": false,
+            "organization_id": f.buyer_organization,
+            "has_passkey": false, "has_push": false, "vapid_public_key": null,
         })
     );
 }
@@ -3596,4 +3619,492 @@ async fn the_proposal_list_finds_one_ladder_beyond_the_newest_page() {
 async fn list_proposals(f: &Fixture, user: Uuid, query: &str) -> (StatusCode, Value) {
     let path = format!("{DESK}/proposals?{query}");
     f.send(Method::GET, &path, Some(user), None).await
+}
+
+// ---- Wave 3: proposals by id, passkeys, mandates and the reactor ------------
+
+/// Register the first passkey of `user` through the routes.
+async fn register_passkey(f: &Fixture, user: Uuid) -> PasskeyAuthenticator {
+    let passkey = PasskeyAuthenticator::new(ORIGIN);
+    let (status, start) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/webauthn/register/start"),
+            Some(user),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let finish = passkey.register(&start, "Desk phone");
+    let (status, finished) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/webauthn/register/finish"),
+            Some(user),
+            Some(finish),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{finished}");
+    passkey
+}
+
+/// A step-up challenge of `user` for `purpose` and `target`.
+async fn step_up(f: &Fixture, user: Uuid, purpose: &str, target: &str) -> Value {
+    let (status, start) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/webauthn/step-up/start"),
+            Some(user),
+            Some(json!({"purpose": purpose, "target_id": target})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    start
+}
+
+/// A buyer mandate on the fixture market: at most `QUANTITY` per order and
+/// per day, at most 910 USD/t, for 30 days.
+fn mandate_body(request: Uuid) -> Value {
+    let expires_at = (Utc::now() + chrono::Duration::days(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    json!({
+        "kind": "buyer_mandate",
+        "label": "Singapore bio methanol",
+        "rules": {"market_product": PRODUCT, "delivery_point": POINT},
+        "max_order_qty_mt": QUANTITY,
+        "max_daily_qty_mt": QUANTITY,
+        "max_price_usd": "910.00",
+        "spread_over_index_usd": null,
+        "last_look_threshold_mt": null,
+        "expires_at": expires_at,
+        "client_request_id": request,
+    })
+}
+
+/// `POST /api/desk/mandates` as `user`.
+async fn create_mandate(f: &Fixture, user: Uuid, body: Value) -> (StatusCode, Value) {
+    f.send(
+        Method::POST,
+        &format!("{DESK}/mandates"),
+        Some(user),
+        Some(body),
+    )
+    .await
+}
+
+/// `GET /api/desk/feed` as `user`.
+async fn feed(f: &Fixture, user: Uuid) -> Vec<Value> {
+    let (status, page) = f
+        .send(Method::GET, &format!("{DESK}/feed"), Some(user), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page["items"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_single_proposal_is_read_by_id_only_by_its_owner() {
+    let f = Fixture::new().await;
+    let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    let path = format!("{DESK}/proposals/{proposal}");
+    let (status, body) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["proposal"]["id"], proposal.to_string());
+    assert_eq!(body["proposal"]["status"], "pending");
+    assert_eq!(body["proposal"]["limit_price_usd"], PRICE);
+    assert!(body["proposal"]["executable_market"].is_boolean(), "{body}");
+    assert!(body["proposal"]["accepts_orders"].is_boolean(), "{body}");
+    for user in [f.other_buyer, f.supplier] {
+        let (status, refused) = f.send(Method::GET, &path, Some(user), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+        assert_eq!(refused["detail"]["code"], "PROPOSAL_NOT_FOUND");
+    }
+    let missing = format!("{DESK}/proposals/{}", Uuid::new_v4());
+    let (status, _) = f.send(Method::GET, &missing, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_registered_passkey_signs_each_confirmation_once() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let mut passkey = register_passkey(&f, f.buyer).await;
+    let first = f.proposal(f.buyer, proposal_arguments()).await;
+    let second = f.proposal(f.buyer, proposal_arguments_at("905.50")).await;
+    let confirm_path = |id: Uuid| format!("{DESK}/proposals/{id}/confirm");
+    let (status, refused) = f.confirm(f.buyer, first).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "WEBAUTHN_REQUIRED");
+    // A signature for the second proposal cannot confirm the first.
+    let other = step_up(&f, f.buyer, "confirm_proposal", &second.to_string()).await;
+    let body = json!({"webauthn_assertion": passkey.assert(&other)});
+    let (status, refused) = f
+        .send(
+            Method::POST,
+            &confirm_path(first),
+            Some(f.buyer),
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "WEBAUTHN_CHALLENGE_INVALID");
+    let start = step_up(&f, f.buyer, "confirm_proposal", &first.to_string()).await;
+    let body = json!({"webauthn_assertion": passkey.assert(&start)});
+    let (status, confirmed) = f
+        .send(
+            Method::POST,
+            &confirm_path(first),
+            Some(f.buyer),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["receipt"]["executed_via"], "passkey_confirm");
+    // The used assertion cannot sign another confirmation.
+    let (status, replayed) = f
+        .send(
+            Method::POST,
+            &confirm_path(second),
+            Some(f.buyer),
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{replayed}");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'BID'")
+            .await,
+        1
+    );
+    // A user without a passkey confirms with the click alone.
+    f.approve_kyc(f.other_buyer, f.buyer_organization).await;
+    let theirs = f.proposal(f.other_buyer, proposal_arguments()).await;
+    let (status, clicked) = f.confirm(f.other_buyer, theirs).await;
+    assert_eq!(status, StatusCode::OK, "{clicked}");
+    assert_eq!(clicked["receipt"]["executed_via"], "human_confirm");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_mandate_is_created_once_per_request_and_changes_inside_its_rules() {
+    let f = Fixture::new().await;
+    let body = mandate_body(Uuid::new_v4());
+    let (status, created) = create_mandate(&f, f.buyer, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["mandate"]["status"], "active");
+    assert_eq!(created["mandate"]["max_price_usd"], "910.00");
+    assert_eq!(created["mandate"]["max_order_qty_mt"], QUANTITY);
+    let id = created["mandate"]["id"].as_str().unwrap().to_owned();
+    let (status, replayed) = create_mandate(&f, f.buyer, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["mandate"]["id"], id.as_str());
+    let mut changed = body.clone();
+    changed["max_price_usd"] = json!("911.00");
+    let (status, refused) = create_mandate(&f, f.buyer, changed).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_REQUEST_CONFLICT");
+    let (status, refused) = create_mandate(&f, f.supplier, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_KIND_NOT_ALLOWED");
+    let mut too_large = mandate_body(Uuid::new_v4());
+    too_large["max_order_qty_mt"] = json!("300");
+    let (status, _) = create_mandate(&f, f.buyer, too_large).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, others) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/mandates"),
+            Some(f.other_buyer),
+            None,
+        )
+        .await;
+    assert_eq!(others["mandates"], json!([]));
+    let item = format!("{DESK}/mandates/{id}");
+    let (status, _) = f
+        .send(
+            Method::PATCH,
+            &item,
+            Some(f.other_buyer),
+            Some(json!({"status": "paused"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for wanted in ["paused", "active"] {
+        let (status, changed) = f
+            .send(
+                Method::PATCH,
+                &item,
+                Some(f.buyer),
+                Some(json!({"status": wanted})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["mandate"]["status"], wanted);
+    }
+    let (status, revoked) = f
+        .send(
+            Method::POST,
+            &format!("{item}/revoke"),
+            Some(f.buyer),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["mandate"]["status"], "revoked");
+    let (status, refused) = f
+        .send(
+            Method::PATCH,
+            &item,
+            Some(f.buyer),
+            Some(json!({"status": "active"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_REVOKED");
+    let (_, listed) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/mandates"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(listed["mandates"][0]["status"], "revoked");
+    for kind in [
+        "mandate_created",
+        "mandate_paused",
+        "mandate_resumed",
+        "mandate_revoked",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM public.desk_audit_events WHERE kind = $1")
+                .bind(kind)
+                .fetch_one(&f.admin)
+                .await
+                .unwrap();
+        assert_eq!(count, 1, "{kind}");
+    }
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_passkey_user_signs_each_mandate_create_resume_and_revoke() {
+    let f = Fixture::new().await;
+    let mut passkey = register_passkey(&f, f.buyer).await;
+    let body = mandate_body(Uuid::new_v4());
+    let (status, refused) = create_mandate(&f, f.buyer, body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "WEBAUTHN_REQUIRED");
+    let input: MandateInput = serde_json::from_value(body.clone()).unwrap();
+    let target = format!("create-mandate:{}", input.terms_digest().unwrap());
+    let start = step_up(&f, f.buyer, "activate_mandate", &target).await;
+    let mut signed = body.clone();
+    signed["webauthn_assertion"] = passkey.assert(&start);
+    let (status, created) = create_mandate(&f, f.buyer, signed).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["mandate"]["id"].as_str().unwrap().to_owned();
+    let item = format!("{DESK}/mandates/{id}");
+    // A pause only narrows the mandate, so it needs no passkey.
+    let (status, paused) = f
+        .send(
+            Method::PATCH,
+            &item,
+            Some(f.buyer),
+            Some(json!({"status": "paused"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    let (status, refused) = f
+        .send(
+            Method::PATCH,
+            &item,
+            Some(f.buyer),
+            Some(json!({"status": "active"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let resume = step_up(
+        &f,
+        f.buyer,
+        "activate_mandate",
+        &format!("resume-mandate:{id}"),
+    )
+    .await;
+    let body = json!({"status": "active", "webauthn_assertion": passkey.assert(&resume)});
+    let (status, resumed) = f
+        .send(Method::PATCH, &item, Some(f.buyer), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["mandate"]["status"], "active");
+    // A resume signature cannot revoke.
+    let wrong = step_up(
+        &f,
+        f.buyer,
+        "activate_mandate",
+        &format!("resume-mandate:{id}"),
+    )
+    .await;
+    let revoke_path = format!("{item}/revoke");
+    let body = json!({"webauthn_assertion": passkey.assert(&wrong)});
+    let (status, refused) = f
+        .send(Method::POST, &revoke_path, Some(f.buyer), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "WEBAUTHN_CHALLENGE_INVALID");
+    let revoke = step_up(
+        &f,
+        f.buyer,
+        "activate_mandate",
+        &format!("revoke-mandate:{id}"),
+    )
+    .await;
+    let body = json!({"webauthn_assertion": passkey.assert(&revoke)});
+    let (status, revoked) = f
+        .send(Method::POST, &revoke_path, Some(f.buyer), Some(body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["mandate"]["status"], "revoked");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_buyer_mandate_buys_a_live_offer_inside_its_bounds_once() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The KYC gate holds the mandate until the buyer is approved.
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!((report.evaluated, report.executed), (1, 0), "{report:?}");
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    // A pause holds it as well.
+    let (status, _) = f.control(true).await;
+    assert_eq!(status, StatusCode::OK);
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(report.executed, 0, "{report:?}");
+    let (status, _) = f.control(false).await;
+    assert_eq!(status, StatusCode::OK);
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(report.executed, 1, "{report:?}");
+    let (_, listed) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/proposals"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    let executed = &listed["proposals"][0];
+    assert_eq!(executed["status"], "auto_executed", "{listed}");
+    assert_eq!(executed["side"], "BID");
+    assert_eq!(executed["quantity_mt"], QUANTITY);
+    assert_eq!(executed["limit_price_usd"], PRICE);
+    let order = f.order(executed["order_id"].as_str().unwrap()).await;
+    assert_eq!(order["side"], "BID");
+    assert_eq!(order["owner_user_id"], json!(f.buyer));
+    let items = feed(&f, f.buyer).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["kind"], "system_event");
+    assert_eq!(
+        items[0]["artifacts"][0]["artifact_type"],
+        "execution_receipt"
+    );
+    assert_eq!(items[0]["artifacts"][0]["executed_via"], "buyer_mandate");
+    // The daily limit is used up: the next pass places nothing.
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(report.executed, 0, "{report:?}");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_executed' AND actor_mode = 'mandate'")
+            .await,
+        1
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let mut body = mandate_body(Uuid::new_v4());
+    body["last_look_threshold_mt"] = json!("200");
+    let (status, created) = create_mandate(&f, f.buyer, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!((report.last_look, report.executed), (1, 0), "{report:?}");
+    let bids = "SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'BID'";
+    assert_eq!(f.count(bids).await, 0);
+    let items = feed(&f, f.buyer).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["kind"], "proactive_card");
+    let card = &items[0]["artifacts"][0];
+    assert_eq!(card["artifact_type"], "proactive_opportunity");
+    assert_eq!(card["headline"], "Last-Look approval needed");
+    assert_eq!(items[0]["artifacts"][1]["artifact_type"], "order_proposal");
+    let proposal: Uuid = card["recommended_proposal_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The open card holds the mandate: the next pass adds nothing.
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!((report.last_look, report.executed), (0, 0), "{report:?}");
+    let (status, confirmed) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["receipt"]["executed_via"], "human_confirm");
+    assert_eq!(f.count(bids).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_price_trigger_fires_once_per_cooldown_inside_the_wake_cap() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    let trigger = |threshold: &str| {
+        json!({
+            "kind": "price_below",
+            "config": {"market_product": PRODUCT, "delivery_point": POINT,
+                "threshold_usd_per_mt": threshold},
+            "cooldown_seconds": 3600,
+        })
+    };
+    let path = format!("{DESK}/triggers");
+    let (status, created) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(trigger("910")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    reactor::market_pass(&f.state, Utc::now()).await;
+    let items = feed(&f, f.buyer).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["kind"], "proactive_card");
+    assert_eq!(items[0]["artifacts"][0]["trigger_kind"], "price_below");
+    // The cooldown holds the trigger.
+    reactor::market_pass(&f.state, Utc::now()).await;
+    assert_eq!(feed(&f, f.buyer).await.len(), 1);
+    // A cap of one card a day holds a second, due trigger.
+    let control = json!({"scope": "user", "scope_id": f.buyer, "paused": false,
+        "reason": "Wake cap", "max_daily_proactive_wakes": 1});
+    let (status, body) = f
+        .send(
+            Method::PUT,
+            &format!("{ADMIN}/controls"),
+            Some(f.administrator),
+            Some(control),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, second) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(trigger("920")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    reactor::market_pass(&f.state, Utc::now()).await;
+    assert_eq!(feed(&f, f.buyer).await.len(), 1);
+    let fired = f
+        .count(
+            "SELECT count(*) FROM public.desk_proactive_triggers WHERE last_fired_at IS NOT NULL",
+        )
+        .await;
+    assert_eq!(fired, 1);
 }

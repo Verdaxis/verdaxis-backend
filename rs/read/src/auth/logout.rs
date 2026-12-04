@@ -1,10 +1,15 @@
 //! Device logout; cookie removal is independent of transaction outcome.
+//!
+//! The logout also revokes the desk Web Push subscriptions of every user whose
+//! session it ends, in the same transaction, so the next person on the device
+//! gets none of the earlier user's desk alerts.
 use crate::{
     ApiError,
     auth::{
         cookies::AuthCookies,
         error::{AuthCode, AuthFailure},
         lock::WriteConflict,
+        offboarding::{revoke_push_subscriptions, revoke_push_subscriptions_of},
         origin::require_trusted_origin,
         store,
         token_bytes::token_digest,
@@ -97,7 +102,10 @@ async fn logout(State(state): State<LogoutState>, jar: CookieJar, request: Reque
                         barrier.wait().await;
                         barrier.wait().await;
                     }
-                    store::revoke_device_families(&mut tx, device, family.map(|(_, f)| f)).await?;
+                    let presented_family = family.map(|(_, f)| f);
+                    let users = device_session_users(&mut tx, device, presented_family).await?;
+                    store::revoke_device_families(&mut tx, device, presented_family).await?;
+                    revoke_push_subscriptions_of(&mut tx, &users).await?;
                 } else if let Some((user, family)) = family {
                     revoke_legacy_family(&mut tx, user, family).await?;
                 }
@@ -130,7 +138,27 @@ async fn revoke_legacy_family(
     family: Uuid,
 ) -> Result<(), sqlx::Error> {
     store::lock_user(conn, user).await?;
-    store::revoke_family(conn, user, family).await
+    store::revoke_family(conn, user, family).await?;
+    revoke_push_subscriptions(conn, user).await?;
+    Ok(())
+}
+
+/// The users whose live sessions this device logout ends: the live families
+/// bound to the device and the presented family. The caller holds the device
+/// lock, so no session of the device starts before the revocation.
+async fn device_session_users(
+    conn: &mut sqlx::PgConnection,
+    device_hash: &str,
+    presented_family: Option<Uuid>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM refresh_sessions \
+         WHERE NOT revoked AND (device_id_hash = $1 OR family_id = $2)",
+    )
+    .bind(device_hash)
+    .bind(presented_family)
+    .fetch_all(conn)
+    .await
 }
 
 fn legacy_family(state: &LogoutState, token: &str) -> Option<(Uuid, Uuid)> {
