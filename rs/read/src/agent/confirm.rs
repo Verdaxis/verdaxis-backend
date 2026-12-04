@@ -252,7 +252,8 @@ fn refuse_unplaceable_terms(draft: &Value) -> Result<(), ApiError> {
             "The draft has no limit price.",
         ));
     }
-    // Offers wait for the supplier role (plan task D5.3).
+    // An ask order needs the supplier data of a supply template, and this
+    // confirm does not copy it yet, so only a bid draft can be confirmed.
     if draft["side"] != "BID" {
         return Err(conflict(
             "DRAFT_SIDE_NOT_SUPPORTED",

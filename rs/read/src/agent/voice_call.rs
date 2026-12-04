@@ -353,7 +353,11 @@ async fn require_session(
 
 /// Parse a call as the text turn parses a tool decision: an object of exactly
 /// the tool's argument fields. `create_draft` must not name its source message.
+/// A tool that only the text assistant has is refused.
 fn parse_call(tool: &str, arguments: Value) -> Option<AgentTool> {
+    if tools::is_text_only(tool) {
+        return None;
+    }
     let Value::Object(mut fields) = arguments else {
         return None;
     };

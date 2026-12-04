@@ -4,7 +4,7 @@
 //! enum, `AgentTool::name`, `AgentTool::provenance`, `AgentTool::validate`, the
 //! match in `execute_inner` and `catalog`. A new tool adds its entry at the end of
 //! each list. The argument types and the operations are in the submodules:
-//! `market`, `account` and `drafts`.
+//! `market`, `account`, `drafts`, `tape` and `ladder`.
 use super::audit::{self, AuditActor, IntentKind};
 use crate::{ApiError, AppState, MarketPolicy};
 use chrono::{DateTime, Utc};
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 mod account;
 mod drafts;
+mod ladder;
 mod market;
 mod tape;
 
@@ -28,11 +29,17 @@ pub use account::{
     GetMyOrdersArguments, GetMyTradesArguments, OrderStatus, PeriodBounds, TradePeriod,
 };
 pub use drafts::{AskUserArguments, CreateDraftArguments, DraftSide};
+pub use ladder::{CreateDraftLadderArguments, ListMySupplyTemplatesArguments};
 pub use market::{CompareSlicesArguments, FindOffersArguments, REGION_ALIASES};
 pub use market::{GetMarketSliceArguments, ListMarketsArguments, PlanVoyageFuelArguments};
 pub use tape::{GetMarketTradesArguments, MarketTradePeriod};
 
 pub const MAX_CONTENT_CHARS: usize = 12_000;
+
+/// The tools that only the text assistant has. The voice call gets no supplier
+/// tools: its instruction has no supplier rules, and a heard ladder can save up to
+/// 24 drafts from one misheard number.
+pub const TEXT_ONLY_TOOLS: [&str; 2] = ["list_my_supply_templates", "create_draft_ladder"];
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(
@@ -52,6 +59,8 @@ pub enum AgentTool {
     FindOffers(FindOffersArguments),
     CompareSlices(CompareSlicesArguments),
     GetMarketTrades(GetMarketTradesArguments),
+    ListMySupplyTemplates(ListMySupplyTemplatesArguments),
+    CreateDraftLadder(CreateDraftLadderArguments),
 }
 
 impl AgentTool {
@@ -67,6 +76,8 @@ impl AgentTool {
             Self::FindOffers(_) => "find_offers",
             Self::CompareSlices(_) => "compare_slices",
             Self::GetMarketTrades(_) => "get_market_trades",
+            Self::ListMySupplyTemplates(_) => "list_my_supply_templates",
+            Self::CreateDraftLadder(_) => "create_draft_ladder",
         }
     }
     /// The provenance of a refusal. A successful result can give a more exact one.
@@ -82,6 +93,8 @@ impl AgentTool {
             Self::FindOffers(_) => ToolProvenance::Calculated,
             Self::CompareSlices(_) => ToolProvenance::Benchmark,
             Self::GetMarketTrades(_) => ToolProvenance::Live,
+            Self::ListMySupplyTemplates(_) => ToolProvenance::UserData,
+            Self::CreateDraftLadder(_) => ToolProvenance::UserData,
         }
     }
     /// The call with each omitted optional argument set to the default that its
@@ -109,6 +122,8 @@ impl AgentTool {
             Self::FindOffers(args) => args.validate(policy, now),
             Self::CompareSlices(args) => args.validate(policy, now),
             Self::GetMarketTrades(args) => args.validate(policy),
+            Self::ListMySupplyTemplates(args) => args.validate(policy),
+            Self::CreateDraftLadder(args) => args.validate(policy, now),
         }
     }
 }
@@ -444,7 +459,7 @@ async fn execute_inner(
             .await
         }
         AgentTool::CreateDraft(args) => {
-            drafts::check_minimum_lot(context, &args).await?;
+            drafts::check_minimum_lot(context, &args.market_product, &args.quantity_mt).await?;
             run_private(context, move |conn, scope| {
                 Box::pin(drafts::create_draft(conn, scope, args, now))
             })
@@ -454,6 +469,19 @@ async fn execute_inner(
         AgentTool::FindOffers(args) => market::find_offers(context, args, now).await,
         AgentTool::CompareSlices(args) => market::compare_slices(context, args, now).await,
         AgentTool::GetMarketTrades(args) => tape::get_market_trades(context, args, now).await,
+        AgentTool::ListMySupplyTemplates(args) => {
+            run_private(context, move |conn, scope| {
+                Box::pin(ladder::list_my_supply_templates(conn, scope, args))
+            })
+            .await
+        }
+        AgentTool::CreateDraftLadder(args) => {
+            drafts::check_minimum_lot(context, &args.market_product, &args.quantity_mt).await?;
+            run_private(context, move |conn, scope| {
+                Box::pin(ladder::create_draft_ladder(conn, scope, args, now))
+            })
+            .await
+        }
     }
 }
 
@@ -544,13 +572,23 @@ pub fn delivery_point_names() -> &'static str {
 }
 
 /// The catalog as Gemini Live function declarations, with the JSON Schema of
-/// each tool under `parametersJsonSchema`. `create_draft` has no
-/// `source_message_seq`: in a call the backend sets it to the turn's user row.
+/// each tool under `parametersJsonSchema`, without the `TEXT_ONLY_TOOLS`.
+/// `create_draft` has no `source_message_seq`: in a call the backend sets it to
+/// the turn's user row.
 pub fn live_function_declarations() -> Value {
     let catalog = catalog();
     let entries = catalog.as_array().map(Vec::as_slice).unwrap_or_default();
-    let declarations: Vec<Value> = entries.iter().map(live_declaration).collect();
+    let declarations: Vec<Value> = entries
+        .iter()
+        .filter(|entry| !is_text_only(entry["name"].as_str().unwrap_or_default()))
+        .map(live_declaration)
+        .collect();
     Value::Array(declarations)
+}
+
+/// A tool of the text assistant that the voice call does not get.
+pub fn is_text_only(tool: &str) -> bool {
+    TEXT_ONLY_TOOLS.contains(&tool)
 }
 
 fn live_declaration(entry: &Value) -> Value {
@@ -663,6 +701,29 @@ pub fn catalog() -> Value {
                 "Use value_usd for each trade; use trade_count and by_product for the count and totals ",
                 "of every matched trade in the period, also those not shown; do not calculate these values. ",
                 "truncated is true when more trades exist than are shown."
+            )
+        ),
+        entry::<ListMySupplyTemplatesArguments>(
+            "list_my_supply_templates",
+            concat!(
+                "Use it before a supply (ASK) ladder. ",
+                "List the user's own ask orders that have the full supplier data, newest first, at most 20, ",
+                "optionally for one market_product. Each template gives template_order_id, market_product, ",
+                "delivery_point, certification_scheme, specification_standard, feedstock, origin and created_at; ",
+                "template_count is the number of templates returned."
+            )
+        ),
+        entry::<CreateDraftLadderArguments>(
+            "create_draft_ladder",
+            concat!(
+                "Use it for drafts of one side, product, delivery point and quantity in a series of windows. ",
+                "Save one draft for each month or quarter from first_window to last_window, at most 24, ",
+                "in one call and without creating an order: all drafts are saved or none. ",
+                "The price of the first draft is first_price_usd, and each next draft adds price_step_usd. ",
+                "An ASK ladder needs a template_order_id from list_my_supply_templates. ",
+                "draft_count is the number of saved drafts; rows give each draft_id, availability_window, ",
+                "limit_price_usd, quantity_mt and value_usd; use total_quantity_mt and total_value_usd ",
+                "for the totals; do not calculate these values."
             )
         )
     ])
@@ -784,16 +845,29 @@ mod tests {
             .is_err()
         );
     }
-    /// The voice model gets the text catalog and nothing else: no confirm tool,
-    /// and no `source_message_seq`, which the backend sets for a call.
+    /// The voice model gets the text catalog without the text-only tools and
+    /// nothing else: no confirm tool, and no `source_message_seq`, which the
+    /// backend sets for a call.
     #[test]
     fn live_declarations_are_the_catalog_without_the_source_message() {
         let declarations = live_function_declarations();
         let declarations = declarations.as_array().expect("declaration array");
         let catalog = catalog();
         let catalog = catalog.as_array().expect("catalog array");
-        assert_eq!(declarations.len(), catalog.len());
-        for (declaration, entry) in declarations.iter().zip(catalog) {
+        let voice_entries: Vec<&Value> = catalog
+            .iter()
+            .filter(|entry| !TEXT_ONLY_TOOLS.contains(&entry["name"].as_str().unwrap_or_default()))
+            .collect();
+        assert_eq!(voice_entries.len(), catalog.len() - TEXT_ONLY_TOOLS.len());
+        assert_eq!(declarations.len(), voice_entries.len());
+        for name in TEXT_ONLY_TOOLS {
+            assert!(
+                declarations
+                    .iter()
+                    .all(|declaration| declaration["name"] != name)
+            );
+        }
+        for (declaration, entry) in declarations.iter().zip(voice_entries) {
             assert_eq!(declaration["name"], entry["name"]);
             assert_eq!(declaration["description"], entry["description"]);
             let schema = &declaration["parametersJsonSchema"];
@@ -821,6 +895,58 @@ mod tests {
             ask["parametersJsonSchema"]["properties"],
             ask_entry["input_schema"]["properties"]
         );
+    }
+
+    /// The steps of a ladder: each window in sequence and each price from the first
+    /// price and the step, with exact values and totals. 2028-Q1 to 2031-Q3 is 15
+    /// quarters from 1000 to 2400 USD.
+    #[test]
+    fn ladder_steps_are_exact_decimals() {
+        let policy: MarketPolicy = serde_json::from_str(include_str!(
+            "../../../../../deploy/rust/market-policy.json"
+        ))
+        .expect("market policy");
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .expect("test time")
+            .with_timezone(&Utc);
+        let arguments = |first: &str, last: &str, price: &str, step: &str, quantity: &str| {
+            let value = json!({"side":"BID","market_product":policy.products[0].code,
+                "delivery_point":policy.points[0].name,"first_window":first,"last_window":last,
+                "first_price_usd":price,"price_step_usd":step,"quantity_mt":quantity,
+                "source_message_seq":1});
+            serde_json::from_value::<CreateDraftLadderArguments>(value).expect("ladder arguments")
+        };
+        let quarters = arguments("2028-Q1", "2031-Q3", "1000", "100", "500");
+        let plan = quarters.plan(&policy, now).expect("ladder plan");
+        assert_eq!(plan.rows.len(), 15);
+        let first = &plan.rows[0];
+        assert_eq!(
+            (first.window.as_str(), first.price.to_string()),
+            ("2028-Q1", "1000".to_owned())
+        );
+        let last = &plan.rows[14];
+        assert_eq!(
+            (last.window.as_str(), last.price.to_string()),
+            ("2031-Q3", "2400".to_owned())
+        );
+        assert_eq!(plan.rows[4].window, "2029-Q1");
+        assert_eq!(last.value.to_string(), "1200000");
+        assert_eq!(plan.total_quantity.normalize().to_string(), "7500");
+        assert_eq!(plan.total_value.to_string(), "12750000");
+        assert_eq!(plan.template, None);
+        let months = arguments("2027-11", "2028-02", "0.1", "0.2", "0.3");
+        let plan = months.plan(&policy, now).expect("ladder plan");
+        let windows: Vec<&str> = plan.rows.iter().map(|row| row.window.as_str()).collect();
+        assert_eq!(windows, ["2027-11", "2027-12", "2028-01", "2028-02"]);
+        let prices: Vec<String> = plan.rows.iter().map(|row| row.price.to_string()).collect();
+        assert_eq!(prices, ["0.1", "0.3", "0.5", "0.7"]);
+        assert_eq!(plan.rows[3].value.normalize().to_string(), "0.21");
+        assert_eq!(plan.total_quantity.normalize().to_string(), "1.2");
+        assert_eq!(plan.total_value.to_string(), "0.48");
+        let falling = arguments("2028-Q1", "2028-Q3", "1000", "-0.5", "10");
+        let plan = falling.plan(&policy, now).expect("ladder plan");
+        let prices: Vec<String> = plan.rows.iter().map(|row| row.price.to_string()).collect();
+        assert_eq!(prices, ["1000", "999.5", "999"]);
     }
 
     #[test]

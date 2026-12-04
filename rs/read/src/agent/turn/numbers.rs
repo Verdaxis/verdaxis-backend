@@ -303,8 +303,8 @@ const COUNT_LINKING_WORDS: [&str; 4] = ["is", "of", "was", "are"];
 const COUNTED_NOUN_WINDOW: usize = 2;
 
 /// Chinese measure words of a count, directly after the number: "1 笔", "2 档",
-/// "3 家", "8 种", "8 个".
-const CHINESE_MEASURE_WORDS: [&str; 5] = ["笔", "档", "家", "种", "个"];
+/// "3 家", "8 种", "8 个", "15 份" (drafts), "2 条" (offers).
+const CHINESE_MEASURE_WORDS: [&str; 7] = ["笔", "档", "家", "种", "个", "份", "条"];
 
 /// A time after 个 makes the number a time, not a count: "2 个月" (2 months).
 const CHINESE_TIMES_AFTER_GE: [&str; 4] = ["个月", "个小时", "个星期", "个工作日"];

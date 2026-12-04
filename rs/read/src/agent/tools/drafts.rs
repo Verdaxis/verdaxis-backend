@@ -10,10 +10,10 @@ use rmcp::schemars::{self, JsonSchema};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-const MAX_DRAFT_AMOUNT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
+pub(super) const MAX_DRAFT_AMOUNT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "UPPERCASE")]
@@ -22,7 +22,7 @@ pub enum DraftSide {
     Ask,
 }
 impl DraftSide {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Bid => "BID",
             Self::Ask => "ASK",
@@ -84,20 +84,20 @@ pub(super) fn ask_user(args: AskUserArguments) -> Result<(ToolProvenance, Value)
 
 /// The refusals of one draft amount: invalid text, and a value above the limit.
 /// The second states the limit, so the model can tell it to the buyer.
-struct AmountRefusals {
-    invalid: ToolError,
-    above_limit: ToolError,
+pub(super) struct AmountRefusals {
+    pub(super) invalid: ToolError,
+    pub(super) above_limit: ToolError,
 }
-const QUANTITY_REFUSALS: AmountRefusals = AmountRefusals {
+pub(super) const QUANTITY_REFUSALS: AmountRefusals = AmountRefusals {
     invalid: ToolError::QUANTITY,
     above_limit: ToolError::QUANTITY_ABOVE_LIMIT,
 };
-const PRICE_REFUSALS: AmountRefusals = AmountRefusals {
+pub(super) const PRICE_REFUSALS: AmountRefusals = AmountRefusals {
     invalid: ToolError::PRICE,
     above_limit: ToolError::PRICE_ABOVE_LIMIT,
 };
 
-fn amount(text: &str, refusals: &AmountRefusals) -> Result<Decimal, ToolError> {
+pub(super) fn amount(text: &str, refusals: &AmountRefusals) -> Result<Decimal, ToolError> {
     // from_str_exact refuses values that would lose precision in NUMERIC binding.
     let value = Decimal::from_str_exact(text).map_err(|_| refusals.invalid.clone())?;
     if value <= Decimal::ZERO {
@@ -194,14 +194,15 @@ fn comparable_expiry(text: &str) -> String {
 /// where the order command reads it, so a draft can later become an order.
 pub(super) async fn check_minimum_lot(
     context: &ToolContext,
-    args: &CreateDraftArguments,
+    market_product: &str,
+    quantity_mt: &str,
 ) -> Result<(), ToolError> {
     let product = context
         .state
         .policy
         .products
         .iter()
-        .find(|product| product.code == args.market_product)
+        .find(|product| product.code == market_product)
         .ok_or(ToolError::PRODUCT)?;
     let product_id = product.id;
     let minimum = crate::run_admitted(&context.state, move |conn| {
@@ -213,27 +214,26 @@ pub(super) async fn check_minimum_lot(
     })
     .await?;
     let minimum = minimum.ok_or_else(ToolError::unavailable)?;
-    let quantity = amount(&args.quantity_mt, &QUANTITY_REFUSALS)?;
+    let quantity = amount(quantity_mt, &QUANTITY_REFUSALS)?;
     if quantity < minimum {
         return Err(ToolError::below_minimum_lot(minimum));
     }
     Ok(())
 }
 
-pub(super) async fn create_draft(
-    conn: &mut PgConnection,
+/// Open the write transaction of a draft and check its context: the account is
+/// locked before the conversation, then both current facts are checked. A
+/// concurrent departure or close must finish before the draft is admitted, or
+/// wait until this transaction (including the audit append) commits. Returns the
+/// transaction and the text of the source message.
+pub(super) async fn begin_draft_write<'c>(
+    conn: &'c mut PgConnection,
     context: &ToolContext,
-    args: CreateDraftArguments,
-    now: DateTime<Utc>,
-) -> Result<Value, ToolError> {
-    let terms = args.canonical_terms(&context.state.policy, now)?;
-    let digest = crate::market::terms::digest_terms(&terms).map_err(|_| ToolError::validation())?;
+    source_message_seq: i32,
+) -> Result<(Transaction<'c, Postgres>, String), ToolError> {
     let mut tx = conn
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
         .await?;
-    // Lock the account before the conversation, then check both current facts.
-    // A concurrent departure or close must finish before this draft is admitted,
-    // or wait until its transaction (including the audit append) commits.
     let user_organization: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT organization_id FROM public.users WHERE id=$1 FOR SHARE")
             .bind(context.user_id)
@@ -250,7 +250,7 @@ pub(super) async fn create_draft(
         return Err(ToolError::context());
     }
     let source: Option<Value> = sqlx::query_scalar("SELECT content FROM public.agent_messages WHERE conversation_id=$1 AND seq=$2 AND role='user'")
-        .bind(context.conversation_id).bind(args.source_message_seq).fetch_optional(&mut *tx).await?;
+        .bind(context.conversation_id).bind(source_message_seq).fetch_optional(&mut *tx).await?;
     let source = source.ok_or(ToolError::SOURCE)?;
     // Messages may contain a JSON string or a structured user content value.
     // Store the exact text for strings, and compact JSON for structured content.
@@ -258,6 +258,18 @@ pub(super) async fn create_draft(
         Value::String(text) => text,
         other => other.to_string(),
     };
+    Ok((tx, source_text))
+}
+
+pub(super) async fn create_draft(
+    conn: &mut PgConnection,
+    context: &ToolContext,
+    args: CreateDraftArguments,
+    now: DateTime<Utc>,
+) -> Result<Value, ToolError> {
+    let terms = args.canonical_terms(&context.state.policy, now)?;
+    let digest = crate::market::terms::digest_terms(&terms).map_err(|_| ToolError::validation())?;
+    let (mut tx, source_text) = begin_draft_write(conn, context, args.source_message_seq).await?;
     let id = Uuid::new_v4();
     let quantity = amount(&args.quantity_mt, &QUANTITY_REFUSALS)?;
     let price = args

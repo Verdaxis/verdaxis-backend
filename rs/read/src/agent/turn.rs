@@ -18,7 +18,7 @@ pub const SAFE_STOP_REPLY: &str = "I could not complete that. Please try again."
 pub const SYSTEM_PROMPT: &str = r#"You are the Verdaxis buyer assistant. Help the signed-in buyer understand markets and prepare drafts. You never place, confirm, cancel, or execute orders. A draft is not an order and requires separate human review.
 Answer in json: return exactly one JSON object without markdown, tags, or extra keys: either {"tool":"listed_tool_name","arguments":{},"reason":"brief reason"} or {"reply":"answer","citations":[{"tool_call":1,"field":"content"}]}. Use only the supplied catalog and exact argument schemas. Never emit DSML or provider control tokens. Contract failures arrive as user observations; use that feedback, not an invented tool.
 Every number of a reply must be in a cited tool result or in a buyer message or attached block of the supplied history. Use {"tool_call":1,"field":"name"} for a successful tool step in this turn, or {"message_seq":N,"field":"name"} for a supplied history row with role tool and tool_result.ok true. Cite a tool result of this turn with tool_call and its step; cite an earlier one with message_seq only from citable_message_seqs. Use a nonempty field name. Do not cite user or assistant messages, failed tools, unseen rows, or future steps. A reply that states a number requires at least one valid citation; the digits of a name, such as B100 or Q1, are not a number. Ground claims in results and identify benchmark, demo, calculated, and user-provided data honestly. Do not invent prices or live liquidity. Ask for missing facts with ask_user, which ends this turn. Use current_time_utc for relative dates and for expires_at. For create_draft use the current source_message_seq; never claim an order was placed. Use the side, quantity, price, product, delivery point and window the buyer gave; if a value is missing or invalid, ask with ask_user and do not correct it yourself. Do not say that a draft replaces or cancels an earlier draft; each draft stays saved.
-Report a draft as saved only if create_draft succeeded for it in this turn; count the saved drafts from those results and say which requested drafts were not saved.
+Report a draft as saved only if create_draft or create_draft_ladder succeeded for it in this turn; count the saved drafts from those results, with draft_count for the drafts of a ladder, and say which requested drafts were not saved.
 If the buyer asks for a number of drafts within the limit, save all of them in this turn before you reply; if you save fewer, give the reason.
 Never use 1 or another placeholder for a quantity that the buyer did not give; ask with ask_user, and if a product word can mean two products, ask which.
 Do not say that the buyer has or does not have orders, trades or purchases unless get_my_orders or get_my_trades gave that fact in this turn or in a citable earlier result.
@@ -31,7 +31,8 @@ To compare a price with the market, call get_market_slice with reference_price_u
 Use get_market_trades for market-wide matched trades and get_my_trades with a period for the buyer's own.
 Say the period that a result covers, from its period_start and period_end.
 If a date has two readings, such as "feb 27" as a day or as February 2027, ask with ask_user with both as options.
-Each draft is one tool call, and a turn permits max_tool_calls_per_turn tool calls; if a request needs more drafts than that, save none and ask with ask_user, stating the number of drafts needed and that limit.
+Each create_draft call saves one draft, and a turn permits max_tool_calls_per_turn tool calls; for drafts of one side, product, delivery point and quantity in a series of consecutive months or quarters, use one create_draft_ladder call, not many create_draft calls; if another request needs more drafts than max_tool_calls_per_turn, save none and ask with ask_user, stating the number of drafts needed and that limit.
+The signed-in user can also be a supplier, and each rule for the buyer applies to a supplier too. For a supply (ASK) ladder, call list_my_supply_templates first and use the template_order_id of a template of the same market_product; if there are two or more, ask with ask_user which one; if there is none, tell the user to post one ask with the supply form first, and save no ASK ladder.
 A number from a refused tool or from a limit of these rules is not evidence for a reply; state it only in an ask_user question.
 When the buyer asks which prices are real or executable, list each offer and slice from this conversation's tool results with its provenance or demo_status; do not leave out a LIVE offer or a REAL_ONLY slice.
 If a result of an earlier turn is not in the supplied history, call its tool again; never say that the result was not read.
@@ -52,9 +53,11 @@ const MAX_KEPT_ROWS: usize = 16;
 /// The most successful tool rows of the conversation, newest first, that the
 /// kept-row query reads.
 const KEPT_SCAN_ROWS: i64 = 200;
-/// The tools whose successful rows the history keeps: each draft, and the latest
-/// row of each market call (by its tool and arguments).
+/// The tools whose successful rows the history keeps: each draft or ladder of
+/// drafts, and the latest row of each market call (by its tool and arguments).
 const DRAFT_TOOL: &str = "create_draft";
+const LADDER_TOOL: &str = "create_draft_ladder";
+const DRAFT_TOOLS: [&str; 2] = [DRAFT_TOOL, LADDER_TOOL];
 const KEPT_MARKET_TOOLS: [&str; 5] = [
     "get_market_slice",
     "find_offers",
@@ -393,7 +396,7 @@ impl ContractError {
             }
             Self::RepeatedCall { step, tool } => {
                 feedback["repeated_tool_call"] = json!(step);
-                if *tool == "create_draft" {
+                if DRAFT_TOOLS.contains(tool) {
                     feedback["repeated_draft"] = json!(REPEATED_DRAFT_RULE);
                 }
             }
@@ -561,12 +564,12 @@ impl TurnProgress {
         let reply = stop_reply(&self.drafts, self.draft_may_be_saved());
         self.outcome(reply, Vec::new(), None, Some(reason))
     }
-    /// A create_draft call ran at the stop and had not returned: its draft can be
-    /// saved and still not be in `drafts`.
+    /// A create_draft or create_draft_ladder call ran at the stop and had not
+    /// returned: its drafts can be saved and still not be in `drafts`.
     fn draft_may_be_saved(&self) -> bool {
         self.active_tool
             .as_ref()
-            .is_some_and(|tool| tool.name == "create_draft" && !tool.returned)
+            .is_some_and(|tool| DRAFT_TOOLS.contains(&tool.name) && !tool.returned)
     }
 }
 const STOPPED: &str = "I stopped before the request was complete.";
@@ -596,6 +599,35 @@ fn stop_reply(drafts: &[DraftSummary], draft_may_be_saved: bool) -> String {
     }
     lines.push(REST_NOT_DONE.to_owned());
     lines.join("\n")
+}
+/// The drafts of a create_draft_ladder result, in window order. Each one has the
+/// terms of its row, the shared terms of the ladder and the ladder_id.
+fn ladder_drafts(content: &Value) -> Result<Vec<DraftSummary>, TurnError> {
+    let rows = content["rows"]
+        .as_array()
+        .ok_or(TurnError::StorageUnavailable)?;
+    rows.iter().map(|row| ladder_draft(content, row)).collect()
+}
+fn ladder_draft(ladder: &Value, row: &Value) -> Result<DraftSummary, TurnError> {
+    let id = row["draft_id"]
+        .as_str()
+        .and_then(|text| Uuid::parse_str(text).ok())
+        .ok_or(TurnError::StorageUnavailable)?;
+    let terms = json!({
+        "side": ladder["side"],
+        "market_product": ladder["market_product"],
+        "delivery_point": ladder["delivery_point"],
+        "availability_window": row["availability_window"],
+        "quantity_mt": row["quantity_mt"],
+        "limit_price_usd": row["limit_price_usd"],
+    });
+    let content = json!({
+        "id": id,
+        "status": row["status"],
+        "ladder_id": ladder["ladder_id"],
+        "terms": terms,
+    });
+    Ok(DraftSummary { id, content })
 }
 /// One saved draft from the terms of its create_draft result, such as
 /// "- BID B30 Singapore SPOT, 500 mt, limit 750 USD/mt".
@@ -969,7 +1001,7 @@ async fn run_loop(
                     active.returned = true;
                 }
                 // Keep successful drafts before any subsequent cancellable I/O.
-                if result.ok && name == "create_draft" {
+                if result.ok && name == DRAFT_TOOL {
                     let id = result
                         .content
                         .get("id")
@@ -980,6 +1012,10 @@ async fn run_loop(
                         id,
                         content: result.content.clone(),
                     });
+                }
+                if result.ok && name == LADDER_TOOL {
+                    let ladder = ladder_drafts(&result.content)?;
+                    progress.drafts.extend(ladder);
                 }
                 let value = json!({"tool_result":{"step":tool_calls,"ok":result.ok,"provenance":result.provenance,"content":result.content}});
                 let mut stored = value.clone();
@@ -1340,8 +1376,8 @@ const KEPT_TOOL_ROWS: &str = "WITH candidate AS (\
         ORDER BY m.seq DESC LIMIT $5), \
     keyed AS (\
         SELECT seq,role,content,\
-        CASE WHEN call->>'tool'=$6 THEN seq::text ELSE call::text END AS kept_key \
-        FROM candidate WHERE call->>'tool'=$6 OR call->>'tool'=ANY($7)), \
+        CASE WHEN call->>'tool'=ANY($6) THEN seq::text ELSE call::text END AS kept_key \
+        FROM candidate WHERE call->>'tool'=ANY($6) OR call->>'tool'=ANY($7)), \
     latest AS (\
         SELECT DISTINCT ON (kept_key) seq,role,content FROM keyed ORDER BY kept_key,seq DESC) \
     SELECT seq,role,content FROM latest WHERE seq<$4 ORDER BY seq DESC";
@@ -1363,6 +1399,7 @@ async fn load_kept_rows(
     let Some(before_seq) = recent.first().map(|row| row.seq) else {
         return Ok(Vec::new());
     };
+    let draft_tools: Vec<String> = DRAFT_TOOLS.iter().map(|tool| (*tool).to_owned()).collect();
     let market_tools: Vec<String> = KEPT_MARKET_TOOLS
         .iter()
         .map(|tool| (*tool).to_owned())
@@ -1373,7 +1410,7 @@ async fn load_kept_rows(
         .bind(context.organization_id)
         .bind(before_seq)
         .bind(KEPT_SCAN_ROWS)
-        .bind(DRAFT_TOOL)
+        .bind(draft_tools)
         .bind(market_tools)
         .fetch_all(&mut *conn)
         .await?;
@@ -1409,9 +1446,12 @@ fn current_draft_status_sql() -> String {
 async fn set_current_draft_status(
     conn: &mut PgConnection,
     context: &ToolContext,
-    rows: Vec<&mut HistoryRow>,
+    mut rows: Vec<&mut HistoryRow>,
 ) -> Result<(), TurnError> {
-    let ids: Vec<Uuid> = rows.iter().filter_map(|row| draft_id(row)).collect();
+    let mut ids: Vec<Uuid> = Vec::new();
+    for row in rows.iter_mut() {
+        ids.extend(draft_entries(row).into_iter().map(|(id, _)| id));
+    }
     if ids.is_empty() {
         return Ok(());
     }
@@ -1423,23 +1463,42 @@ async fn set_current_draft_status(
             .fetch_all(&mut *conn)
             .await?;
     for row in rows {
-        let Some(id) = draft_id(row) else {
-            continue;
-        };
-        let current = statuses.iter().find(|(draft, _)| *draft == id);
-        if let Some((_, status)) = current {
-            row.content["tool_result"]["content"]["status"] = json!(status);
+        for (id, entry) in draft_entries(row) {
+            let current = statuses.iter().find(|(draft, _)| *draft == id);
+            if let Some((_, status)) = current {
+                entry["status"] = json!(status);
+            }
         }
     }
     Ok(())
 }
-/// The id of the saved draft of a draft row.
-fn draft_id(row: &HistoryRow) -> Option<Uuid> {
-    if !is_draft_row(row) {
-        return None;
+/// Each saved draft of a draft row with the object that holds its status: the
+/// result of a create_draft row, or each row of a create_draft_ladder result.
+/// Another row has none.
+fn draft_entries(row: &mut HistoryRow) -> Vec<(Uuid, &mut Value)> {
+    let is_ladder = match row_tool(row) {
+        Some(DRAFT_TOOL) => false,
+        Some(LADDER_TOOL) => true,
+        _ => return Vec::new(),
+    };
+    let content = &mut row.content["tool_result"]["content"];
+    if !is_ladder {
+        return draft_entry(content, "id").into_iter().collect();
     }
-    let id = row.content["tool_result"]["content"]["id"].as_str()?;
-    Uuid::parse_str(id).ok()
+    let ladder_rows = content["rows"]
+        .as_array_mut()
+        .map(Vec::as_mut_slice)
+        .unwrap_or_default();
+    ladder_rows
+        .iter_mut()
+        .filter_map(|ladder_row| draft_entry(ladder_row, "draft_id"))
+        .collect()
+}
+/// The draft id in `id_field` of `entry`, with the entry.
+fn draft_entry<'a>(entry: &'a mut Value, id_field: &str) -> Option<(Uuid, &'a mut Value)> {
+    let id = entry[id_field].as_str()?;
+    let id = Uuid::parse_str(id).ok()?;
+    Some((id, entry))
 }
 /// The bytes of `CONTEXT_BYTES` that the summary and the recent rows leave for
 /// the kept rows. The recent rows are never dropped for the kept rows.
@@ -1463,17 +1522,18 @@ fn row_tool(row: &HistoryRow) -> Option<&str> {
     call["tool"].as_str()
 }
 fn is_draft_row(row: &HistoryRow) -> bool {
-    row_tool(row) == Some(DRAFT_TOOL)
+    row_tool(row).is_some_and(|tool| DRAFT_TOOLS.contains(&tool))
 }
-/// The buyer message of a draft row: the source_message_seq of its saved terms.
+/// The buyer message of a draft row: the source_message_seq of the saved terms of
+/// a draft, or of a ladder result.
 fn draft_source_seq(row: &HistoryRow) -> Option<i32> {
-    if !is_draft_row(row) {
-        return None;
-    }
-    let terms = &row.content["tool_result"]["content"]["terms"];
-    terms["source_message_seq"]
-        .as_i64()
-        .and_then(|seq| i32::try_from(seq).ok())
+    let content = &row.content["tool_result"]["content"];
+    let seq = match row_tool(row)? {
+        DRAFT_TOOL => &content["terms"]["source_message_seq"],
+        LADDER_TOOL => &content["source_message_seq"],
+        _ => return None,
+    };
+    seq.as_i64().and_then(|seq| i32::try_from(seq).ok())
 }
 /// The kept rows, in sequence order. The budget is filled in this order: the draft
 /// rows from the newest, each with its buyer message from `sources` (counted one
@@ -1610,8 +1670,10 @@ mod tests {
     const ROUND_NINE_RULES: [&str; 4] = [
         "To compare a price with the market, call get_market_slice with reference_price_usd; \
          a difference between two prices comes only from a tool field, never from your own arithmetic.",
-        "Each draft is one tool call, and a turn permits max_tool_calls_per_turn tool calls; \
-         if a request needs more drafts than that, save none and ask with ask_user, \
+        "Each create_draft call saves one draft, and a turn permits max_tool_calls_per_turn tool calls; \
+         for drafts of one side, product, delivery point and quantity in a series of consecutive \
+         months or quarters, use one create_draft_ladder call, not many create_draft calls; \
+         if another request needs more drafts than max_tool_calls_per_turn, save none and ask with ask_user, \
          stating the number of drafts needed and that limit.",
         "When the buyer asks which prices are real or executable, list each offer and slice \
          from this conversation's tool results with its provenance or demo_status; \
@@ -1657,10 +1719,18 @@ mod tests {
          rejected means that the buyer discarded it, \
          and expired means that it can no longer be confirmed.",
     ];
+    /// The rules for suppliers and supply ladders, each as one exact sentence. The
+    /// rules for the buyer stay as they are and apply to a supplier too.
+    const SUPPLIER_RULES: [&str; 2] = [
+        "The signed-in user can also be a supplier, and each rule for the buyer applies to a supplier too.",
+        "For a supply (ASK) ladder, call list_my_supply_templates first and use the template_order_id \
+         of a template of the same market_product; if there are two or more, ask with ask_user which one; \
+         if there is none, tell the user to post one ask with the supply form first, and save no ASK ladder.",
+    ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
         let catalog = tools::catalog();
-        assert_eq!(catalog.as_array().expect("catalog array").len(), 10);
+        assert_eq!(catalog.as_array().expect("catalog array").len(), 12);
         let encoded = serde_json::to_string(&contract_feedback(&[], &[])).expect("feedback JSON");
         let decoded: Value = serde_json::from_str(&encoded).expect("feedback object");
         assert!(decoded["contract_error"].is_string());
@@ -1671,11 +1741,14 @@ mod tests {
         assert!(SYSTEM_PROMPT.contains(
             "Do not say that a draft replaces or cancels an earlier draft; each draft stays saved."
         ));
-        assert!(SYSTEM_PROMPT.contains("Report a draft as saved only if create_draft succeeded for it in this turn; count the saved drafts from those results and say which requested drafts were not saved."));
+        assert!(SYSTEM_PROMPT.contains("Report a draft as saved only if create_draft or create_draft_ladder succeeded for it in this turn; count the saved drafts from those results, with draft_count for the drafts of a ladder, and say which requested drafts were not saved."));
         assert!(SYSTEM_PROMPT.contains("Before saying that a price, a benchmark or liquidity is missing, call get_market_slice in this turn for the exact product, delivery point and window requested; never substitute another product, and ask with ask_user if the product is unclear."));
         assert!(SYSTEM_PROMPT.contains("Do not say that the buyer has or does not have orders, trades or purchases unless get_my_orders or get_my_trades gave that fact in this turn or in a citable earlier result."));
         assert!(SYSTEM_PROMPT.contains("When the buyer asks if a draft with status draft was bought or placed, say only that this draft is not an order and not a purchase; do not add that nothing was bought or placed in general."));
         assert!(SYSTEM_PROMPT.contains("If a tool returns the same error twice in one turn, do not call it again; tell the buyer what is unavailable."));
+        for sentence in SUPPLIER_RULES {
+            assert!(SYSTEM_PROMPT.contains(sentence), "missing: {sentence}");
+        }
         let rules = QUESTION_TOOL_RULES
             .iter()
             .chain(&ROUND_NINE_RULES)
@@ -2792,5 +2865,137 @@ mod tests {
             panic!("the calculated quarters and prices must be refused");
         };
         assert_eq!(numbers, ["2029", "1400", "1500"]);
+    }
+
+    /// A create_draft_ladder result of 15 quarters, 2028-Q1 to 2031-Q3, from 1000
+    /// to 2400 USD, 500 mt each. The draft ids hold no digits.
+    fn ladder_result() -> Value {
+        let rows: Vec<Value> = (0..15u8)
+            .map(|index| {
+                let year = 2028 + u32::from(index) / 4;
+                let quarter = index % 4 + 1;
+                let price = 1000 + 100 * u32::from(index);
+                json!({
+                    "draft_id": format!("draft-{}", char::from(b'a' + index)),
+                    "availability_window": format!("{year}-Q{quarter}"),
+                    "limit_price_usd": price.to_string(),
+                    "quantity_mt": "500",
+                    "value_usd": (price * 500).to_string(),
+                    "status": "draft"
+                })
+            })
+            .collect();
+        json!({
+            "ladder_id": "ladder", "side": "BID", "market_product": "P", "delivery_point": "Busan",
+            "template_order_id": null, "source_message_seq": 3, "draft_count": 15, "rows": rows,
+            "total_quantity_mt": "7500", "total_value_usd": "12750000"
+        })
+    }
+    /// A reply about a saved ladder can state the count of saved drafts, the first
+    /// and last window and price, and the totals from the cited ladder result, in
+    /// this turn or from a kept history row. A wrong count or a price that is not in
+    /// the result is refused.
+    #[test]
+    fn ladder_reply_numbers_come_from_the_cited_ladder_result() {
+        let current = CitableResults {
+            current: vec![(1, ladder_result())],
+            history: Vec::new(),
+        };
+        let stored =
+            json!({"step": 1, "ok": true, "provenance": "USER_DATA", "content": ladder_result()});
+        let history = CitableResults {
+            current: Vec::new(),
+            history: vec![(7, stored)],
+        };
+        let history_citation = Citation::History {
+            message_seq: 7,
+            field: "rows".to_owned(),
+        };
+        let true_reply = "I saved 15 drafts from 2028-Q1 at 1,000 USD/mt to 2031-Q3 at 2,400 USD/mt, \
+            500 mt each: 7,500 mt with a total value of 12,750,000 USD.";
+        let chinese = "已保存 15 份草稿：2028-Q1 价格 1000 美元，2031-Q3 价格 2400 美元。";
+        for text in [true_reply, chinese] {
+            let reply = reply_of(text, vec![cite_step(1)]);
+            assert!(
+                check_reply_numbers(&reply, &current, &[], None).is_ok(),
+                "{text}"
+            );
+            let reply = reply_of(text, vec![history_citation.clone()]);
+            assert!(
+                check_reply_numbers(&reply, &history, &[], None).is_ok(),
+                "{text}"
+            );
+        }
+        let refused = [
+            ("I saved 14 drafts from 2028-Q1 to 2031-Q3.", vec!["14"]),
+            (
+                "The last draft, 2031-Q3, is at 2,500 USD/mt.",
+                vec!["2,500"],
+            ),
+            ("I saved 15 drafts at a step of 150 USD/mt.", vec!["150"]),
+        ];
+        for (text, expected) in refused {
+            let reply = reply_of(text, vec![cite_step(1)]);
+            let Err(ContractError::UnsupportedNumbers(numbers)) =
+                check_reply_numbers(&reply, &current, &[], None)
+            else {
+                panic!("must be refused: {text}");
+            };
+            assert_eq!(numbers, expected, "{text}");
+        }
+        let uncited = reply_of(true_reply, Vec::new());
+        assert!(check_reply_numbers(&uncited, &current, &[], None).is_err());
+    }
+    /// A successful create_draft_ladder row saved from the buyer message `source`,
+    /// with two drafts.
+    fn kept_ladder_row(seq: i32, source: i32, drafts: [Uuid; 2]) -> HistoryRow {
+        let rows: Vec<Value> = drafts
+            .iter()
+            .map(|id| json!({"draft_id": id, "limit_price_usd": "1000", "status": "draft"}))
+            .collect();
+        let ladder = json!({"source_message_seq": source, "draft_count": 2, "rows": rows});
+        let content = json!({
+            "tool_result": {"step": 1, "ok": true, "content": ladder},
+            "call": {"tool": "create_draft_ladder", "arguments": {"source_message_seq": source}}
+        });
+        HistoryRow {
+            seq,
+            role: "tool".to_owned(),
+            content,
+        }
+    }
+    /// A ladder row is kept as a draft row: before the market rows, with its buyer
+    /// message, and each of its drafts can get its current status.
+    #[test]
+    fn kept_ladder_rows_are_draft_rows_with_a_status_for_each_draft() {
+        let drafts = [Uuid::new_v4(), Uuid::new_v4()];
+        let market = kept_tool_row(2, "get_market_slice", 300);
+        let mut ladder = kept_ladder_row(4, 3, drafts);
+        let sources = [buyer_row(3)];
+        assert!(is_draft_row(&ladder));
+        assert_eq!(draft_source_seq(&ladder), Some(3));
+        let candidates = [market.clone(), ladder.clone()];
+        assert_eq!(kept_seqs(&candidates, &sources, usize::MAX), [2, 3, 4]);
+        let ladder_only = total_bytes(&[&ladder, &sources[0]]);
+        assert_eq!(kept_seqs(&candidates, &sources, ladder_only), [3, 4]);
+        let entries = draft_entries(&mut ladder);
+        let ids: Vec<Uuid> = entries.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, drafts);
+        for (index, (_, entry)) in draft_entries(&mut ladder).into_iter().enumerate() {
+            entry["status"] = json!(if index == 0 { "confirmed" } else { "rejected" });
+        }
+        let rows = &ladder.content["tool_result"]["content"]["rows"];
+        assert_eq!(rows[0]["status"], "confirmed");
+        assert_eq!(rows[1]["status"], "rejected");
+        let mut buyer = buyer_row(5);
+        let before = buyer.content.clone();
+        assert!(draft_entries(&mut buyer).is_empty());
+        assert_eq!(buyer.content, before);
+        let mut text_row = HistoryRow {
+            seq: 6,
+            role: "user".to_owned(),
+            content: json!("Please prepare ten tonnes."),
+        };
+        assert!(draft_entries(&mut text_row).is_empty());
     }
 }
