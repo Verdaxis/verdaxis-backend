@@ -4,8 +4,10 @@
 //! transaction that locks the user's row, requires the BUYER or SUPPLIER role
 //! (403 `TRADER_REQUIRED`) and, except for capabilities, refuses a paused desk
 //! (423 `DESK_PAUSED`). Admin routes require the administrator role. The
-//! voice, mandate, trigger, feed, push and passkey routes belong to later
-//! releases and are not mounted here.
+//! voice ticket route and the voice socket (`voice::gateway`) are mounted
+//! only while voice is on. The
+//! mandate, trigger, feed, push and passkey routes belong to later releases
+//! and are not mounted here.
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -30,7 +32,7 @@ use uuid::Uuid;
 use super::artifacts::ProposalStatus;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::confirm::{self, ConfirmRequest};
-use super::orchestrator::{self, DeskRuntime, EVENT_JSON, TurnBody};
+use super::orchestrator::{self, DeskRuntime, TurnBody};
 use super::profile::{self, ControlUpdate, ProfileUpdate, SupplyProfile, SupplyProfileInput};
 use super::tools::proposals;
 use super::{DeskActor, audit_unavailable, invalid_request, is_bounded_text, not_found, refusal};
@@ -56,6 +58,7 @@ pub const PROPOSALS: &str = "/api/desk/proposals";
 pub const PROPOSAL_CONFIRM: &str = "/api/desk/proposals/{proposal_id}/confirm";
 pub const PROPOSAL_DISCARD: &str = "/api/desk/proposals/{proposal_id}/discard";
 pub const LADDER_CONFIRM_ALL: &str = "/api/desk/ladders/{ladder_group_id}/confirm-all";
+pub use super::voice::gateway::{VOICE_TICKET, VOICE_WS};
 pub const ADMIN_CONTROLS: &str = "/api/auth/admin/desk/controls";
 pub const ADMIN_AUDIT: &str = "/api/auth/admin/desk/audit";
 pub const ADMIN_AUDIT_VERIFY: &str = "/api/auth/admin/desk/audit/verify";
@@ -69,7 +72,7 @@ const MAX_PAGE: i64 = 200;
 const CONTROL_LOCK: i64 = i64::from_be_bytes(*b"DESKCTRL");
 
 pub fn user_routes(runtime: DeskRuntime) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route(CAPABILITIES, get(capabilities))
         .route(PROFILE, get(read_profile).put(update_profile))
         .route(
@@ -85,8 +88,15 @@ pub fn user_routes(runtime: DeskRuntime) -> Router {
         .route(PROPOSALS, get(list_proposals))
         .route(PROPOSAL_CONFIRM, post(confirm_proposal))
         .route(PROPOSAL_DISCARD, post(discard_proposal))
-        .route(LADDER_CONFIRM_ALL, post(confirm_ladder))
-        .with_state(runtime)
+        .route(LADDER_CONFIRM_ALL, post(confirm_ladder));
+    let routes = if runtime.voice.is_some() {
+        routes
+            .route(VOICE_TICKET, post(super::voice::gateway::voice_ticket))
+            .route(VOICE_WS, get(super::voice::gateway::voice_socket))
+    } else {
+        routes
+    };
+    routes.with_state(runtime)
 }
 
 /// The runtime applies its shared administrator quota to this router.
@@ -101,7 +111,7 @@ pub fn admin_routes(runtime: DeskRuntime) -> Router {
 // ---- shared request handling ----------------------------------------------------
 
 /// Faults never show database text; they read as a temporary outage.
-fn api_response(error: ApiError) -> Response {
+pub(super) fn api_response(error: ApiError) -> Response {
     if matches!(
         error.kind,
         ApiErrorKind::Database | ApiErrorKind::Unexpected
@@ -147,7 +157,7 @@ fn auth_failure(error: AuthenticatedError) -> Response {
 
 /// Check the bearer token. The account is checked in the transaction. The
 /// refusal is boxed because a `Response` is large.
-fn verify_access(
+pub(super) fn verify_access(
     runtime: &DeskRuntime,
     headers: &HeaderMap,
 ) -> Result<VerifiedAccess, Box<Response>> {
@@ -168,7 +178,7 @@ fn verify_access(
 
 /// Who may use a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Gate {
+pub(super) enum Gate {
     /// A buyer or supplier, also while the desk is paused.
     Trader,
     /// A buyer or supplier while the desk is not paused.
@@ -178,7 +188,7 @@ enum Gate {
 
 /// Run `work` in one READ WRITE transaction for the account of `access`,
 /// after the gate's role and pause checks.
-async fn authenticated_as<T, F>(
+pub(super) async fn authenticated_as<T, F>(
     runtime: &DeskRuntime,
     access: VerifiedAccess,
     method: &str,
@@ -218,7 +228,7 @@ where
     .map_err(auth_failure)
 }
 
-async fn authenticated<T, F>(
+pub(super) async fn authenticated<T, F>(
     runtime: &DeskRuntime,
     headers: &HeaderMap,
     method: &str,
@@ -244,7 +254,7 @@ fn desk_actor(tx: &AuthenticatedTransaction<'_>) -> Result<DeskActor, ApiError> 
 }
 
 /// A JSON request body of type `T`, at most `BODY_BYTES` long.
-async fn body<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
+pub(super) async fn body<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
     let is_json = request
         .headers()
         .get("content-type")
@@ -295,13 +305,15 @@ fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> AuditEvent 
 /// Every operational `/api/desk/*` route refuses with 423 `DESK_PAUSED`.
 async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
     let enabled = runtime.app.config.phase2.desk.enabled;
+    // True only while the voice socket is mounted.
+    let voice_enabled = runtime.voice.is_some();
     let result = authenticated(
         &runtime,
         &headers,
         "GET",
         CAPABILITIES,
         Gate::Trader,
-        move |tx| Box::pin(capabilities_in(tx, enabled)),
+        move |tx| Box::pin(capabilities_in(tx, enabled, voice_enabled)),
     )
     .await;
     respond(result)
@@ -310,6 +322,7 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
 async fn capabilities_in(
     tx: &mut AuthenticatedTransaction<'_>,
     enabled: bool,
+    voice_enabled: bool,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
     let pause_reason =
@@ -324,10 +337,10 @@ async fn capabilities_in(
     .fetch_one(tx.connection())
     .await
     .map_err(|_| ApiError::database())?;
-    // The voice and proactive routes are not mounted in this release.
+    // The proactive routes are not mounted in this release.
     Ok(json!({
         "enabled": enabled,
-        "voice_enabled": false,
+        "voice_enabled": voice_enabled,
         "proactive_enabled": false,
         "paused": pause_reason.is_some(),
         "pause_reason": pause_reason,
@@ -650,6 +663,50 @@ async fn thread_events(
     respond(result)
 }
 
+/// One event as the feed reads it. Events are append-only, so two values are
+/// projected when the feed reads them, and the stored rows stay as written:
+///
+/// * an `assistant_turn` stores its answer as `content.reply`; the feed also
+///   gets it as `content.text`, which the client shows for every event;
+/// * a `user_voice` event stores the words heard when its turn claimed its
+///   attempt, which may be only the start of a phrase. Its answer stores the
+///   final transcript as `heard`, and the feed gets that as `content.text`.
+///
+/// The final transcript comes from the `final_speech` set of
+/// [`FEED_PAGE_CTE`], so it is found also when the answer is on a later page.
+const FEED_EVENT_JSON: &str = "jsonb_build_object('id', e.id, 'thread_id', e.thread_id, \
+     'seq', e.seq, 'kind', e.kind, 'mode', e.mode, 'client_turn_id', e.client_turn_id, \
+     'content', CASE \
+         WHEN e.kind = 'assistant_turn' AND jsonb_typeof(e.content->'reply') = 'string' \
+             THEN e.content || jsonb_build_object('text', e.content->'reply') \
+         WHEN e.kind = 'user_voice' AND final_speech.heard IS NOT NULL \
+             THEN e.content || jsonb_build_object('text', final_speech.heard) \
+         ELSE e.content END, \
+     'artifacts', e.artifacts, 'model_id', e.model_id, 'created_at', e.created_at)";
+
+/// One page of a thread's feed: the events of user `$2` in thread `$1`
+/// after `seq` `$3`, at most `$4`, as `page`, and the final transcripts of
+/// the page's `user_voice` events as `final_speech`. A final transcript is
+/// the non-blank `heard` of the newest answer of the same thread and user
+/// that replies to the event. The transcripts of the whole page come from
+/// one set-based lookup: an answer comes after its user event, so one range
+/// scan of the thread's events after the page's first voice event, on the
+/// `(thread_id, seq)` index, finds them all, instead of one lookup for each
+/// voice event.
+const FEED_PAGE_CTE: &str = "WITH page AS ( \
+         SELECT e.* FROM public.desk_events e \
+         WHERE e.thread_id = $1 AND e.user_id = $2 AND e.seq > $3 ORDER BY e.seq LIMIT $4), \
+     voice AS (SELECT id::text AS id, seq FROM page WHERE kind = 'user_voice'), \
+     final_speech AS ( \
+         SELECT DISTINCT ON (a.content->>'reply_to') \
+             a.content->>'reply_to' AS reply_to, a.content->>'heard' AS heard \
+         FROM public.desk_events a \
+         WHERE a.thread_id = $1 AND a.user_id = $2 AND a.kind = 'assistant_turn' \
+             AND a.seq > (SELECT min(seq) FROM voice) \
+             AND a.content->>'reply_to' IN (SELECT id FROM voice) \
+             AND btrim(coalesce(a.content->>'heard', '')) <> '' \
+         ORDER BY a.content->>'reply_to', a.seq DESC)";
+
 async fn thread_events_in(
     tx: &mut AuthenticatedTransaction<'_>,
     thread_id: Uuid,
@@ -672,8 +729,8 @@ async fn thread_events_in(
     let thread =
         thread.ok_or_else(|| not_found("THREAD_NOT_FOUND", "The thread was not found."))?;
     let events_sql = format!(
-        "SELECT {EVENT_JSON} FROM public.desk_events e \
-         WHERE e.thread_id = $1 AND e.user_id = $2 AND e.seq > $3 ORDER BY e.seq LIMIT $4"
+        "{FEED_PAGE_CTE} SELECT {FEED_EVENT_JSON} FROM page e \
+         LEFT JOIN final_speech ON final_speech.reply_to = e.id::text ORDER BY e.seq"
     );
     let events: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(events_sql))
         .bind(thread_id)
@@ -728,6 +785,8 @@ async fn admit_turn_in(
 #[serde(deny_unknown_fields)]
 struct ProposalQuery {
     status: Option<String>,
+    /// Only the rows of this ladder, for a ladder older than the newest page.
+    ladder_group_id: Option<Uuid>,
     limit: Option<i64>,
 }
 
@@ -763,7 +822,14 @@ async fn list_proposals_in(
             Some(parsed.ok_or_else(|| invalid_request("Use a known proposal status."))?)
         }
     };
-    let stored = proposals::list_proposals(tx.connection(), &actor, status, limit).await?;
+    let stored = proposals::list_proposals(
+        tx.connection(),
+        &actor,
+        status,
+        query.ladder_group_id,
+        limit,
+    )
+    .await?;
     let items: Vec<Value> = stored
         .iter()
         .map(proposals::StoredProposal::to_json)

@@ -19,7 +19,7 @@ use sqlx::{Connection, PgConnection, Row};
 use uuid::Uuid;
 
 use super::market::{canonical_window, read_slice};
-use super::{ToolContext, ToolError, ToolOutput};
+use super::{ToolContext, ToolError, ToolOutput, WriteDeadline};
 use crate::desk::artifacts::{DemoStatus, DeskArtifact, LadderRow, ProposalStatus, Side};
 use crate::desk::audit::{self, AuditEvent, AuditKind};
 use crate::desk::policy::{ProposalKind, ProposalTerms};
@@ -302,11 +302,14 @@ pub async fn ladder_proposals(
     rows.iter().map(stored_from_row).collect()
 }
 
-/// The actor's proposals, newest first, optionally of one effective status.
+/// The actor's proposals, newest first, optionally of one effective status
+/// and of one ladder. The ladder filter finds the rows of a ladder that is
+/// older than the newest page of proposals.
 pub async fn list_proposals(
     conn: &mut PgConnection,
     actor: &DeskActor,
     status: Option<ProposalStatus>,
+    ladder_group_id: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<StoredProposal>, ApiError> {
     let sql = format!(
@@ -314,12 +317,14 @@ pub async fn list_proposals(
          WHERE p.user_id = $1 AND p.organization_id = $2 AND ($3::text IS NULL OR \
          (CASE WHEN p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= now() \
          THEN 'expired' ELSE p.status END) = $3) \
-         ORDER BY p.created_at DESC, p.id DESC LIMIT $4"
+         AND ($4::uuid IS NULL OR p.ladder_group_id = $4) \
+         ORDER BY p.created_at DESC, p.id DESC LIMIT $5"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(actor.user_id)
         .bind(actor.organization_id)
         .bind(status.map(ProposalStatus::as_str))
+        .bind(ladder_group_id)
         .bind(limit)
         .fetch_all(conn)
         .await
@@ -817,54 +822,68 @@ async fn insert_proposals(
     };
     let mode = context.mode;
     let source = source_text(context);
+    let deadline = WriteDeadline::for_tool(context);
+    let app = context.app.clone();
     let stored = crate::run_admitted(&context.app, move |conn| {
         Box::pin(async move {
-            let mut tx = conn
-                .begin_with(BEGIN_READ_WRITE)
-                .await
-                .map_err(|_| ApiError::database())?;
-            // The thread lock orders this write with attempt claims and
-            // completions, which take the same lock first.
-            crate::desk::orchestrator::lock_open_thread(&mut tx, &actor, thread_id).await?;
-            if !holds_live_attempt(&mut tx, &actor, turn).await? {
-                return Ok(None);
-            }
-            let mut created: Vec<&NewProposal> = Vec::with_capacity(rows.len());
-            for row in &rows {
-                if insert_one(&mut tx, row, thread_id, turn, &source).await? {
-                    created.push(row);
-                }
-            }
-            let mut stored = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let proposal = attempt_proposal(&mut tx, &actor, turn.attempt_id, &row.key)
-                    .await?
-                    .ok_or_else(ApiError::internal)?;
-                stored.push(proposal);
-            }
-            if !created.is_empty() {
-                let ids: Vec<Uuid> = created.iter().map(|row| row.id).collect();
-                let digests: Vec<&str> = created.iter().map(|row| row.digest.as_str()).collect();
-                let event = AuditEvent {
-                    kind: AuditKind::ProposalCreated,
-                    mode,
-                    user_id: Some(actor.user_id),
-                    organization_id: Some(actor.organization_id),
-                    thread_id: Some(thread_id),
-                    payload: json!({
-                        "proposal_ids": ids,
-                        "ladder_group_id": ladder_group_id,
-                        "terms_digests": digests,
-                        "user_event_id": turn.user_event_id,
-                        "attempt_id": turn.attempt_id,
-                    }),
-                };
-                audit::append(&mut tx, event)
+            let backend = deadline.backend(conn).await?;
+            let canceller = deadline.clone();
+            let write = async move {
+                let mut tx = conn
+                    .begin_with(BEGIN_READ_WRITE)
                     .await
-                    .map_err(|_| crate::desk::audit_unavailable())?;
-            }
-            tx.commit().await.map_err(|_| ApiError::database())?;
-            Ok(Some(stored))
+                    .map_err(|_| ApiError::database())?;
+                // Each step waits at most for the time left: a lock held past
+                // the deadline fails the write, which then rolls back.
+                deadline.bound(&mut tx).await?;
+                // The thread lock orders this write with attempt claims and
+                // completions, which take the same lock first.
+                crate::desk::orchestrator::lock_open_thread(&mut tx, &actor, thread_id).await?;
+                deadline.bound(&mut tx).await?;
+                if !holds_live_attempt(&mut tx, &actor, turn).await? {
+                    return Ok(None);
+                }
+                let mut created: Vec<&NewProposal> = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    deadline.bound(&mut tx).await?;
+                    if insert_one(&mut tx, row, thread_id, turn, &source).await? {
+                        created.push(row);
+                    }
+                }
+                let mut stored = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let proposal = attempt_proposal(&mut tx, &actor, turn.attempt_id, &row.key)
+                        .await?
+                        .ok_or_else(ApiError::internal)?;
+                    stored.push(proposal);
+                }
+                if !created.is_empty() {
+                    let ids: Vec<Uuid> = created.iter().map(|row| row.id).collect();
+                    let digests: Vec<&str> =
+                        created.iter().map(|row| row.digest.as_str()).collect();
+                    let event = AuditEvent {
+                        kind: AuditKind::ProposalCreated,
+                        mode,
+                        user_id: Some(actor.user_id),
+                        organization_id: Some(actor.organization_id),
+                        thread_id: Some(thread_id),
+                        payload: json!({
+                            "proposal_ids": ids,
+                            "ladder_group_id": ladder_group_id,
+                            "terms_digests": digests,
+                            "user_event_id": turn.user_event_id,
+                            "attempt_id": turn.attempt_id,
+                        }),
+                    };
+                    deadline.bound(&mut tx).await?;
+                    audit::append(&mut tx, event)
+                        .await
+                        .map_err(|_| crate::desk::audit_unavailable())?;
+                }
+                deadline.commit(tx).await?;
+                Ok::<_, ApiError>(Some(stored))
+            };
+            canceller.cancellable(&app, backend, write).await
         })
     })
     .await?;
@@ -1049,39 +1068,50 @@ pub async fn save_memory(context: &ToolContext, fact: MemoryFact) -> Result<Tool
         context.thread_id,
         context.mode,
         fact,
+        WriteDeadline::for_tool(context),
     )
     .await?;
     Ok(ToolOutput::content(json!({"saved": saved})))
 }
 
-/// Store one fact and its `memory_saved` event in one READ WRITE transaction.
-pub async fn save_memory_fact(
+/// Store one fact and its `memory_saved` event in one READ WRITE transaction
+/// that commits before `deadline` or rolls back.
+pub(crate) async fn save_memory_fact(
     app: &AppState,
     actor: DeskActor,
     thread_id: Uuid,
     mode: audit::ActorMode,
     fact: MemoryFact,
+    deadline: WriteDeadline,
 ) -> Result<Value, ApiError> {
+    let cancel_app = app.clone();
     crate::run_admitted(app, move |conn| {
         Box::pin(async move {
-            let mut tx = conn
-                .begin_with(BEGIN_READ_WRITE)
-                .await
-                .map_err(|_| ApiError::database())?;
-            let saved = profile::save_memory(&mut tx, &actor, &fact, None).await?;
-            let event = AuditEvent {
-                kind: AuditKind::MemorySaved,
-                mode,
-                user_id: Some(actor.user_id),
-                organization_id: Some(actor.organization_id),
-                thread_id: Some(thread_id),
-                payload: json!({"memory_id": saved["id"], "category": fact.category.as_str()}),
+            let backend = deadline.backend(conn).await?;
+            let canceller = deadline.clone();
+            let write = async move {
+                let mut tx = conn
+                    .begin_with(BEGIN_READ_WRITE)
+                    .await
+                    .map_err(|_| ApiError::database())?;
+                deadline.bound(&mut tx).await?;
+                let saved = profile::save_memory(&mut tx, &actor, &fact, None).await?;
+                let event = AuditEvent {
+                    kind: AuditKind::MemorySaved,
+                    mode,
+                    user_id: Some(actor.user_id),
+                    organization_id: Some(actor.organization_id),
+                    thread_id: Some(thread_id),
+                    payload: json!({"memory_id": saved["id"], "category": fact.category.as_str()}),
+                };
+                deadline.bound(&mut tx).await?;
+                audit::append(&mut tx, event)
+                    .await
+                    .map_err(|_| crate::desk::audit_unavailable())?;
+                deadline.commit(tx).await?;
+                Ok::<_, ApiError>(saved)
             };
-            audit::append(&mut tx, event)
-                .await
-                .map_err(|_| crate::desk::audit_unavailable())?;
-            tx.commit().await.map_err(|_| ApiError::database())?;
-            Ok(saved)
+            canceller.cancellable(&cancel_app, backend, write).await
         })
     })
     .await

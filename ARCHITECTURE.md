@@ -94,7 +94,7 @@ Administrator routes use the existing administrator authorization and the shared
 | `AGENT_RATE_LIMIT_WINDOW_SECONDS` | 600 | 1–86400 |
 | `AGENT_DAILY_TOKEN_BUDGET` | 200000 | 1–1000000000 |
 | `AGENT_VOICE_ENABLED` | false | Deployed boolean spellings |
-| `GEMINI_API_KEY` | absent | Serve receives it only while `AGENT_VOICE_ENABLED` is true |
+| `GEMINI_API_KEY` | absent | Serve receives it only while `AGENT_VOICE_ENABLED` is true, or while `DESK_V2_ENABLED` and `DESK_V2_VOICE_ENABLED` are both true |
 
 The settings are optional serve rows projected by `ops prepare-runtime`; runtime
 parsing applies the same bounds. Global, organization and user pause controls
@@ -280,8 +280,10 @@ import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
 `DESK_VOICE_MODEL`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
 default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
 `MISTRAL_API_KEY` is accepted and the Phase 2 token settings exist. The deploy
-runtime projection does not copy the `DESK_*` keys yet, so hosts keep the desk
-off.
+runtime projection (`ops prepare-runtime`) copies the `DESK_*` keys into the
+serve file as optional rows and checks them as serve does at startup; an absent
+switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
+`DESK_V2_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` are both true.
 
 | Module | Owns |
 |---|---|
@@ -294,7 +296,9 @@ off.
 | `confirm.rs` | Row-locked confirm, ladder confirm-all and discard |
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
+| `number_words.rs` | English number words in speech transcripts, read as exact amounts for the price guard |
 | `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
+| `voice/` | Voice tickets, voice socket gateway, Gemini Live upstream and a scripted upstream for tests |
 
 A turn stores its user event and claims one row of `desk_turn_attempts` in one
 transaction under the thread lock. A running attempt has a 240 s lease; a
@@ -316,11 +320,26 @@ figure never verifies a dollar figure, an untagged figure (`@ 760`) verifies
 only a dollar or untagged figure, and a total (`$760`, `total_value_usd`)
 never verifies a unit price (`760 USD/MT`, `@ 760`). Reply amounts keep a
 minus sign written before the currency (`−$760`) or between a currency code
-and the number (`USD-760`), and apply a scale word
+and the number (`USD-760`, also with spaces: `USD - 760`). An untagged range
+end takes the currency and kind of its start (`740 USD-900`, `$740/mt-900`)
+unless a quantity unit follows it. Reply amounts apply a scale word
 (`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
 `fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
-text. Tool figures count only from structured money fields; prose fields such
+text. Amounts in English words count as figures on both sides ("seven
+hundred dollars per tonne" is `700 USD/MT`, "minus seven hundred" and "minus
+700" are `-700`, and "a tonne" is a per-tonne unit like "per tonne"). An
+amount, typed or spoken, after a price word (`price`, `bid`, `offer`, `ask`,
+`quote`) linked by one or two link words or a link sign (`the best ask is
+700`, `the price is ninety-nine`, `best ask: 700`) is a price per tonne of any
+size, as `@ 700`, also with a currency (`the best ask is $700` is `@ $700`)
+unless `total` comes before the price word or in the clause after the amount.
+A price word right before an amount is a verb with a count (`offer two
+alternatives`) and names no price. The other endpoint of a named range (`the
+bid is 700 to 900`, `between 700 and 900`, `from $700 to $900`, `700-900`) is
+a price too and takes the range's currency, so both endpoints need evidence.
+An amount followed by `of`, `%` or `percent` stays prose. A spoken amount after
+`at` alone is a price only from 100 up (`at one point` stays prose). Tool figures count only from structured money fields; prose fields such
 as `source_text` never count. Proposals belong to the attempt that
 stores them and are unique per attempt and proposal key. An attempt stores a
 proposal and completes only under the thread lock while its lease is live;
@@ -337,7 +356,112 @@ order creation. A card's `executable_market` is true only when real orders
 rest in the slice; `accepts_orders` is true when the read succeeded and the
 slice is not demo-only, so an empty book still takes a resting order.
 Capabilities answer 200 with the pause reason while every other user route
-returns 423 `DESK_PAUSED`.
+returns 423 `DESK_PAUSED`. `GET /api/desk/proposals` also takes
+`ladder_group_id`, so a client can read a ladder older than the newest page.
+
+### Desk voice
+
+`POST /api/desk/voice/ticket` and
+`GET /api/desk/voice/ws?thread_id=..&mode=call|dictate&ticket=..` are mounted,
+and capabilities report `voice_enabled: true`, only while the desk is mounted,
+`DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
+(`runtime/desk.rs::voice_mounts`). The server holds the live model
+connection (`DESK_VOICE_MODEL`, default `gemini-4-live`); the key travels only
+in the `x-goog-api-key` handshake header. A browser gets a ticket with its
+bearer token (`{thread_id, mode}`, an open thread of the caller, the buyer or
+supplier role, no pause): an HS256 token of its own type `desk.voice` with the
+JWT secret, bound to the user, organization, thread, mode and a random `jti`,
+valid 60 seconds and accepted by one socket only (`voice/ticket.rs`; the
+process keeps consumed `jti` values until they expire, in a set bounded per
+user and in total). An
+access or trades stream token is never a ticket, and `?stream_token=` is
+refused (400 `VOICE_STREAM_TOKEN_REFUSED`). Admission runs before the upgrade:
+a ticket for this thread and mode (or a bearer header, never both), the account
+and its revocation cutoffs read again against the ticket's issuance time, a
+trusted browser `Origin` when one is sent, the buyer or supplier role, no
+pause, an open thread of the caller and daily budget left. One user holds one
+session per process (409 `VOICE_SESSION_ACTIVE`). The cap of 24 voice
+sessions per UTC day (429 `VOICE_DAILY_LIMIT`) is checked and the
+`voice_session_started` row written in one transaction under a per-user
+advisory lock, so parallel admissions in several processes cannot pass it.
+That row records the ticket's `jti`, and a start refuses a `jti` that a start
+of the last two minutes recorded, so a ticket opens one socket across
+processes too (401 `VOICE_TICKET_USED`). The ticket's issuance time is read
+inside the authenticated grant transaction, under the account row lock that a
+sign-out also takes, so a sign-out that commits after the grant refuses the
+ticket. A ticket admits its signed mode for the whole socket: `set_mode` to
+the other mode ends the session with `VOICE_MODE_LOCKED` (a bearer session may
+switch). A session lasts at most 15 minutes and checks the account, role,
+pause and thread every minute; that check asks no budget, so a turn that holds
+the last budget share finishes and the next turn's claim is refused. A bearer
+session ends at the token's signed expiry by its own timer, and the expiry of
+a ticket does not end an open call. The expiry, the time limit, a refused
+check, a hangup and a server shutdown also end the session while a tool runs
+or an answer is sent, and no new tool or frame starts after that. On
+shutdown `serve` signals open sessions (`runtime/shutdown.rs`) and waits up to
+20 seconds for them to store their partial turn and their end. The browser
+sends 16 kHz PCM (at most one second per frame and twice real time) and
+`end_turn`, `hangup` and `set_mode`; the server sends 24 kHz 16-bit mono PCM
+in a call (other model audio formats are refused), `state`, `transcript_in`,
+`transcript_out`, `artifact`, `barge_in` and `error` frames
+(`voiceProtocol.ts`). A call runs the model's tool calls in process through
+`tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or order
+action), and sends each card at once, after the turn records it. A call holds
+the model's words and speech of a turn (at most 4 MiB of speech) until the
+turn is complete; then the price guard checks the whole answer against the
+turn's tool results and the user's words. Only an answer whose transcript the
+model marked finished (`outputTranscription.finished`) and that the guard
+accepts unchanged is released with its speech. Speech that comes after the
+last end mark clears it until a new end mark covers it, so an unverified
+figure, speech without a finished transcript, speech after the last end mark
+or a held answer past its limit releases only the safe text and no audio, and
+a barge-in drops the held answer. While a frame of the answer is sent the
+socket is still read (`ClientChannel::halves`): a hangup or a closed socket
+stops a send that waits for a slow client at once. Other client messages wait
+for the end of the send (at most 64); when they are full, more audio is
+dropped and a control frame such as `end_turn` replaces the oldest held audio.
+The minute access check runs as its own branch beside every wait
+(`AccessCheck`): while the database answers, the session still sees a
+shutdown, the time limit, the bearer expiry, the client's hangup and the end of
+a tool write; answer frames and model events wait for the answer. Each turn claims one
+turn attempt, which holds its share of the daily budget, before its first tool
+runs or before its answer is released; a refused claim ends the call without
+the answer. The claim stores a `user_voice` event; the end of the turn
+completes the attempt and stores the `assistant_turn` event (with the final
+transcript as `heard`, which later typed turns read in place of a partial
+`user_voice` text, because events are append-only), cards and
+`turn_completed` audit row (`actor_mode = call`) in one transaction, before
+the answer is released. An attempt that lost its lease is marked failed in
+that transaction, its proposals are withdrawn, its stored event keeps the
+safe expiry reply and its proposal cards as `rejected`, and the client gets
+each card that it got as pending again, `rejected` with the same artifact ID,
+then only that reply. When the session ends before the turn is complete, a
+client that is still connected and may still see the thread gets those
+`rejected` cards before the last frames. `GET /api/desk/threads/{id}/events` projects, without changing the
+stored rows, `content.reply` of an `assistant_turn` as `content.text` and the
+final `heard` transcript of a call answer as `content.text` of its
+`user_voice` event; the page's transcripts come from one set-based lookup
+(one range scan of the thread's answers after the page's first voice event),
+not one lookup per event. A tool write (`create_proposal`, `save_memory`) bounds
+its transaction by `SET LOCAL statement_timeout` and `lock_timeout` from its
+deadline and commits only before it, so it is never cut off from outside and
+cannot commit after its retryable "Try again" refusal. An ending other than
+the user's hangup withdraws a write that has not committed: its next step and
+commit refuse, and the statement that it runs, for example a lock wait, is
+cancelled with `pg_cancel_backend` from a second connection while the write
+still holds its own; a commit that won the race is kept. After a hangup the
+session stops reading the client but still watches the shutdown, the time
+limit, the bearer expiry and the minute check while the kept write waits, also
+while that check waits for the database, and withdraws it when one of them
+ends access. A hangup, timeout,
+error or shutdown stores the partial turn with every proposal that its tools
+stored. A dictation stores no turn
+and no audio: it returns transcript frames, sends a final transcript,
+`state: ended` and close code 1000 after `end_turn`, and the audit chain
+records `voice_session_started` and `voice_session_ended`. The deploy
+projection copies `GEMINI_API_KEY` into the serve file only while
+`AGENT_VOICE_ENABLED` is true, or while `DESK_V2_ENABLED` and
+`DESK_V2_VOICE_ENABLED` are both true.
 
 A confirm authenticates in its own transaction, reserves one desk confirm slot,
 two read permits and two pool connections, locks the proposal row, checks its
@@ -346,7 +470,7 @@ status, expiry, that its turn attempt completed (else 409
 through `market_create::dispatch_with_permit` with the key
 `desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
 the proposal's immutable compliance snapshot. The model has no order tool.
-Voice, proactive, mandate, push and passkey routes are later releases.
+Proactive, mandate, push and passkey routes are later releases.
 
 ## Schema and runtime identity
 
@@ -457,14 +581,21 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires sixty-eight desk library cases, three desk settings
-cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
-requires thirty desk HTTP cases with a scripted model on a migrated database
-with deployed ACLs, including order placement through the real order command,
+`run_desk_unit.sh` requires one hundred and forty-nine desk library cases, three
+desk settings cases and six model-client cases against a loopback stub. The
+library cases include the voice protocol, the voice tickets, the session loop
+against a scripted live model (held answers, expiry and shutdown during tool
+calls, budget claims) and a loopback Live socket. `run_desk_postgres.sh`
+requires fifty-four desk HTTP cases with a scripted model on a migrated database with
+deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt
-claims and budget reservations.
+claims, budget reservations, the ladder filter and voice sockets on a
+loopback listener with a scripted live model: single-use tickets, the daily
+session cap across two processes, released and withheld speech, a spent
+budget, a proposal write past its lock limit, a client that leaves during a
+tool call and a server shutdown.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
-and instruction cases, one runtime case and ten `serve_env_` projection cases.
+and instruction cases, one runtime case and thirteen `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.
 `tests/tooling/` and
 `tests/monitor/` cover retained host tools. Disposable test resources and temporary

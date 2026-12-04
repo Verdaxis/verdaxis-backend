@@ -23,5 +23,6 @@ mod phase4_adapters;
 pub mod phase4_analytics;
 pub mod policy;
 pub mod safe_fs;
+pub mod shutdown;
 pub mod trading_routes;
 pub mod watchdog;

@@ -64,10 +64,14 @@ pub enum AuditKind {
     MemorySaved,
     MemoryDeleted,
     ControlChanged,
+    /// A voice call or dictation started. No audio or transcript is kept.
+    VoiceSessionStarted,
+    /// A voice call or dictation ended, with how it ended.
+    VoiceSessionEnded,
 }
 
 impl AuditKind {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::TurnCompleted,
         Self::TurnFailed,
         Self::ProposalCreated,
@@ -81,6 +85,8 @@ impl AuditKind {
         Self::MemorySaved,
         Self::MemoryDeleted,
         Self::ControlChanged,
+        Self::VoiceSessionStarted,
+        Self::VoiceSessionEnded,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -98,6 +104,8 @@ impl AuditKind {
             Self::MemorySaved => "memory_saved",
             Self::MemoryDeleted => "memory_deleted",
             Self::ControlChanged => "control_changed",
+            Self::VoiceSessionStarted => "voice_session_started",
+            Self::VoiceSessionEnded => "voice_session_ended",
         }
     }
 

@@ -10,9 +10,17 @@ pub mod advisor;
 pub mod market;
 pub mod proposals;
 
+use std::{future::Future, time::Duration};
+
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sqlx::PgConnection;
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 use uuid::Uuid;
 
 use super::{DeskActor, DeskRole, artifacts::DeskArtifact, audit::ActorMode, llm::ToolSpec};
@@ -43,6 +51,187 @@ pub struct ToolContext {
     /// must never become a remembered fact.
     pub untrusted_input: bool,
     pub now: DateTime<Utc>,
+    /// The latest end of a write of this call, for example a voice call's
+    /// tool deadline. `None` keeps the default [`WRITE_TIMEOUT`].
+    pub write_deadline: Option<Instant>,
+    /// Turns true when the caller withdraws a write that has not committed,
+    /// for example a voice call whose access was revoked. `None` for a write
+    /// that only its deadline ends.
+    pub write_cancel: Option<watch::Receiver<bool>>,
+}
+
+/// The longest run of one tool write transaction.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait for one lock in a tool write: the lock timeout of the
+/// shared database pool policy.
+const WRITE_LOCK_WAIT: Duration = Duration::from_secs(3);
+/// The longest wait to cancel the statement of a withdrawn write from a
+/// second connection. Without the cancel the write still stops at its next
+/// step.
+const CANCEL_STATEMENT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The end of one tool write transaction.
+///
+/// The write runs in the `run_admitted` owner task, so a caller that stops
+/// waiting cannot stop it. Instead the transaction bounds itself: every
+/// statement gets `SET LOCAL statement_timeout` and `SET LOCAL lock_timeout`
+/// from the time left, and the commit is refused after the deadline. So the
+/// write commits before its deadline or rolls back, and the caller gets its
+/// outcome only after the commit or the rollback.
+///
+/// The caller may also withdraw the write (see [`ToolContext::write_cancel`]).
+/// Then every next step and the commit refuse, and
+/// [`WriteDeadline::cancellable`] cancels the statement that runs at that
+/// moment, so a write that waits for a lock rolls back at once. A write that
+/// committed before the withdrawal keeps its result.
+#[derive(Clone, Debug)]
+pub(crate) struct WriteDeadline {
+    end: Instant,
+    cancel: Option<watch::Receiver<bool>>,
+}
+
+impl WriteDeadline {
+    /// The deadline of a write that starts now for `context`: at most
+    /// [`WRITE_TIMEOUT`] from now.
+    pub(crate) fn for_tool(context: &ToolContext) -> Self {
+        let longest = Instant::now() + WRITE_TIMEOUT;
+        Self {
+            end: context
+                .write_deadline
+                .map_or(longest, |end| end.min(longest)),
+            cancel: context.write_cancel.clone(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|cancel| *cancel.borrow())
+    }
+
+    /// The time left, or the refusal when the write was withdrawn or no
+    /// time is left.
+    fn left(&self) -> Result<Duration, ApiError> {
+        if self.is_cancelled() {
+            return Err(write_cancelled());
+        }
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(write_timeout());
+        }
+        Ok(left)
+    }
+
+    /// The database process of `conn`, which [`Self::cancellable`] needs,
+    /// or `None` for a write that cannot be withdrawn.
+    pub(crate) async fn backend(&self, conn: &mut PgConnection) -> Result<Option<i32>, ApiError> {
+        if self.cancel.is_none() {
+            return Ok(None);
+        }
+        let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .map_err(|_| ApiError::database())?;
+        Ok(Some(backend))
+    }
+
+    /// Run `write`, one transaction on the connection of process `backend`,
+    /// to its end. When the write is withdrawn first, the statement that the
+    /// process runs is cancelled from a second connection, and `write` is
+    /// still awaited: its failed statement or its next step rolls it back.
+    /// `write` holds its connection until it ends, so the cancel can reach no
+    /// statement of another request. A process that runs no statement
+    /// ignores the cancel. A commit that won the race keeps its result.
+    pub(crate) async fn cancellable<T>(
+        &self,
+        app: &AppState,
+        backend: Option<i32>,
+        write: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        let (Some(mut cancel), Some(backend)) = (self.cancel.clone(), backend) else {
+            return write.await;
+        };
+        let mut write = std::pin::pin!(write);
+        tokio::select! {
+            biased;
+            outcome = &mut write => return outcome,
+            () = crate::runtime::shutdown::stopped(&mut cancel) => {}
+        }
+        cancel_statement(app, backend).await;
+        write.await
+    }
+
+    /// Limit the next statements of the caller's transaction to the time
+    /// left. `set_config(.., true)` is `SET LOCAL`: the pooled session keeps
+    /// its own limits after the transaction.
+    pub(crate) async fn bound(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
+        let left = self.left()?;
+        let lock_wait = left.min(WRITE_LOCK_WAIT);
+        sqlx::query(
+            "SELECT set_config('statement_timeout', $1, true), \
+             set_config('lock_timeout', $2, true)",
+        )
+        .bind(postgres_milliseconds(left))
+        .bind(postgres_milliseconds(lock_wait))
+        .execute(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+        Ok(())
+    }
+
+    /// Commit `tx` only before the deadline and while the write is not
+    /// withdrawn; otherwise roll back and refuse.
+    pub(crate) async fn commit(
+        self,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), ApiError> {
+        if let Err(late) = self.left() {
+            tx.rollback().await.map_err(|_| ApiError::database())?;
+            return Err(late);
+        }
+        tx.commit().await.map_err(|_| ApiError::database())
+    }
+}
+
+/// A duration as a PostgreSQL time setting of at least one millisecond:
+/// `0` would turn the limit off.
+fn postgres_milliseconds(duration: Duration) -> String {
+    format!("{}ms", duration.as_millis().max(1))
+}
+
+/// Cancel the statement that the database process `backend` runs now. A
+/// process of the same role may cancel another one. A failed cancel is only
+/// logged: the write still refuses at its next step or at its commit.
+async fn cancel_statement(app: &AppState, backend: i32) {
+    let cancelled = timeout(
+        CANCEL_STATEMENT_DEADLINE,
+        sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+            .bind(backend)
+            .fetch_one(&app.pools.read),
+    )
+    .await;
+    if !matches!(cancelled, Ok(Ok(_))) {
+        tracing::warn!(
+            error_code = "desk_write_cancel_failed",
+            "desk tool write statement was not cancelled"
+        );
+    }
+}
+
+/// The refusal of a write that its caller withdrew. Nothing is stored.
+pub(crate) fn write_cancelled() -> ApiError {
+    super::refusal(
+        StatusCode::CONFLICT,
+        "DESK_WRITE_CANCELLED",
+        "The session ended, so nothing was stored.",
+    )
+}
+
+/// The retryable refusal of a write that ran out of time. Nothing is stored.
+pub(crate) fn write_timeout() -> ApiError {
+    super::refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "DESK_WRITE_TIMEOUT",
+        "The desk is busy, so nothing was stored. Try again.",
+    )
 }
 
 /// The result of one tool call.
@@ -122,6 +311,7 @@ impl ToolError {
 
 impl From<ApiError> for ToolError {
     /// An expected refusal keeps its message; a fault becomes `unavailable`.
+    /// An expected 503 is a retryable refusal, so it is `unavailable` too.
     fn from(error: ApiError) -> Self {
         if error.kind != ApiErrorKind::Expected {
             return Self::unavailable();
@@ -130,6 +320,12 @@ impl From<ApiError> for ToolError {
             .as_str()
             .or_else(|| error.detail.as_str())
             .unwrap_or("The request was refused.");
+        if error.status == StatusCode::SERVICE_UNAVAILABLE {
+            return Self {
+                code: "unavailable",
+                message: message.to_owned(),
+            };
+        }
         Self::invalid(message)
     }
 }
@@ -139,6 +335,24 @@ impl From<sqlx::Error> for ToolError {
         Self::unavailable()
     }
 }
+
+/// The tools that a voice call may run. A voice call cannot create a ladder:
+/// one misheard number would change every row, and a ladder needs the user to
+/// read its rows. No desk tool creates a mandate or places, amends or cancels
+/// an order, so none of those can run in a call either.
+pub const VOICE_SAFE_TOOLS: [ToolName; 11] = [
+    ToolName::ListMarkets,
+    ToolName::GetMarketSlice,
+    ToolName::FindOffers,
+    ToolName::CompareSlices,
+    ToolName::GetMarketTrades,
+    ToolName::GetMyOrders,
+    ToolName::GetMyTrades,
+    ToolName::EvaluateCompliantOptions,
+    ToolName::CreateProposal,
+    ToolName::SaveMemory,
+    ToolName::ListSupplyProfiles,
+];
 
 /// Every desk tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,9 +408,18 @@ impl ToolName {
         Self::ALL.into_iter().find(|tool| tool.as_str() == name)
     }
 
-    /// Voice cannot create ladders: a ladder needs the user to read its rows.
+    /// True for a tool that stores something: its write must never be cut
+    /// off from outside, see [`WriteDeadline`].
+    pub fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::CreateProposal | Self::CreateLadderProposal | Self::SaveMemory
+        )
+    }
+
+    /// True for a tool in [`VOICE_SAFE_TOOLS`].
     pub fn is_voice_safe(self) -> bool {
-        self != Self::CreateLadderProposal
+        VOICE_SAFE_TOOLS.contains(&self)
     }
 
     /// Supply profiles belong to suppliers only.
@@ -373,6 +596,8 @@ mod tests {
             .collect();
         assert!(supplier_voice.contains(&"list_supply_profiles"));
         assert!(!supplier_voice.contains(&"create_ladder_proposal"));
+        // The voice list is every tool except the ladder tool.
+        assert_eq!(voice.len(), ToolName::ALL.len() - 1);
         let forwarded: Vec<&str> = tools_for(DeskRole::Buyer, false, true)
             .iter()
             .map(|spec| spec.name)
@@ -397,5 +622,23 @@ mod tests {
         assert_eq!(ToolError::from(refused).message, "Use a known product.");
         let fault = ToolError::from(ApiError::database());
         assert_eq!(fault, ToolError::unavailable());
+        let late = ToolError::from(write_timeout());
+        assert_eq!(late.code, "unavailable");
+        assert!(late.message.contains("Try again"), "{late:?}");
+    }
+
+    #[test]
+    fn only_storing_tools_are_writes() {
+        let writes: Vec<&str> = ToolName::ALL
+            .into_iter()
+            .filter(|tool| tool.writes())
+            .map(ToolName::as_str)
+            .collect();
+        assert_eq!(
+            writes,
+            ["create_proposal", "create_ladder_proposal", "save_memory"]
+        );
+        assert_eq!(postgres_milliseconds(Duration::ZERO), "1ms");
+        assert_eq!(postgres_milliseconds(Duration::from_secs(3)), "3000ms");
     }
 }

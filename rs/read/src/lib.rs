@@ -121,11 +121,17 @@ pub struct AppState {
     /// One desk model transport for this process, absent while the desk is
     /// off or the startup credential cannot be accepted.
     pub(crate) desk_model: Option<std::sync::Arc<dyn desk::llm::DeskModel>>,
+    /// One live voice model factory for this process, absent while desk voice
+    /// is off or the startup credential cannot be accepted.
+    pub(crate) desk_voice: Option<std::sync::Arc<dyn desk::voice::VoiceSessionFactory>>,
     /// Bounded desk turn capacity; a turn holds one slot while it runs.
     pub(crate) desk_turn_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// Slots for desk confirms, the only desk requests that hold a proposal
     /// row lock. See `desk::confirm::confirm_slot_capacity`.
     pub(crate) desk_confirm_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The graceful shutdown of work that outlives its request, such as an
+    /// open desk voice socket. `serve` starts it and waits for the holds.
+    pub shutdown: runtime::shutdown::Shutdown,
     pub reference_cache:
         std::sync::Arc<runtime::cache::ReferenceCache<runtime::cache::ReferenceKey>>,
     /// Verified Phase 2 settings; `None` means this composition does not mount
@@ -182,6 +188,7 @@ impl AppState {
         let agent_voice = runtime::agent::startup_voice(&config.phase2.agent);
         config.phase2.desk.validate()?;
         let desk_model = runtime::desk::startup_model(&config.phase2.desk);
+        let desk_voice = runtime::desk::startup_voice(&config.phase2.desk);
         let desk_turn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
             desk_turn_slot_capacity(config.read_admission_slots),
         ));
@@ -224,8 +231,10 @@ impl AppState {
             agent_model,
             agent_voice,
             desk_model,
+            desk_voice,
             desk_turn_slots,
             desk_confirm_slots,
+            shutdown: runtime::shutdown::Shutdown::new(),
             reference_cache,
             phase2,
             streams: None,
