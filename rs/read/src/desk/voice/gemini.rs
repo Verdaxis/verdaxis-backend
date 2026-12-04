@@ -338,14 +338,20 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
             events.push(UpstreamEvent::Audio(Bytes::from(audio)));
         }
     }
-    let said = content
-        .pointer("/outputTranscription/text")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !said.is_empty() {
-        events.push(UpstreamEvent::OutputTranscript {
-            text: said.to_owned(),
-        });
+    if let Some(output) = content.get("outputTranscription") {
+        let said = output
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // The end mark may come on the last words or alone, on an empty
+        // chunk; both are kept.
+        let finished = is_true(output.get("finished"));
+        if !said.is_empty() || finished {
+            events.push(UpstreamEvent::OutputTranscript {
+                text: said.to_owned(),
+                finished,
+            });
+        }
     }
     if is_true(content.get("turnComplete")) {
         events.push(UpstreamEvent::TurnComplete);
@@ -555,11 +561,26 @@ mod tests {
                 },
                 UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0])),
                 UpstreamEvent::OutputTranscript {
-                    text: "Here are".to_owned()
+                    text: "Here are".to_owned(),
+                    finished: false,
                 },
                 UpstreamEvent::TurnComplete,
             ])
         );
+        // The end of the answer's transcript, on its last words or alone.
+        for (output, text) in [
+            (json!({"text": " offers.", "finished": true}), " offers."),
+            (json!({"finished": true}), ""),
+        ] {
+            let message = json!({"serverContent": {"outputTranscription": output}});
+            assert_eq!(
+                parse_server_message(&message.to_string()).unwrap(),
+                ServerMessage::Events(vec![UpstreamEvent::OutputTranscript {
+                    text: text.to_owned(),
+                    finished: true,
+                }])
+            );
+        }
         let interrupted = json!({"serverContent": {"interrupted": true}});
         assert_eq!(
             parse_server_message(&interrupted.to_string()).unwrap(),

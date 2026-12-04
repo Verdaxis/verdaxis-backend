@@ -296,6 +296,7 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `confirm.rs` | Row-locked confirm, ladder confirm-all and discard |
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
+| `number_words.rs` | English number words in speech transcripts, read as exact amounts for the price guard |
 | `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
 | `voice/` | Voice tickets, voice socket gateway, Gemini Live upstream and a scripted upstream for tests |
 
@@ -325,7 +326,10 @@ unless a quantity unit follows it. Reply amounts apply a scale word
 (`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
 `fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
-text. Tool figures count only from structured money fields; prose fields such
+text. Amounts in English words count as figures on both sides ("seven
+hundred dollars per tonne" is `700 USD/MT`); an untagged spoken amount of at
+least 100 after a price word (`price`, `bid`, `offer`, `ask`, `quote`) or
+`at` is a price per tonne, as `@ 700`. Tool figures count only from structured money fields; prose fields such
 as `source_text` never count. Proposals belong to the attempt that
 stores them and are unique per attempt and proposal key. An attempt stores a
 proposal and completes only under the thread lock while its lease is live;
@@ -372,12 +376,18 @@ sessions per UTC day (429 `VOICE_DAILY_LIMIT`) is checked and the
 advisory lock, so parallel admissions in several processes cannot pass it.
 That row records the ticket's `jti`, and a start refuses a `jti` that a start
 of the last two minutes recorded, so a ticket opens one socket across
-processes too (401 `VOICE_TICKET_USED`). A
-session lasts at most 15 minutes and checks the account, role, pause, thread
-and daily budget every minute; a bearer session ends at the token's signed
-expiry by its own timer, and the expiry of a ticket does not end an open call.
-The expiry, the time limit, a refused check, a hangup and a server shutdown
-also end the session while a tool runs, and no new tool starts after that. On
+processes too (401 `VOICE_TICKET_USED`). The ticket's issuance time is read
+inside the authenticated grant transaction, under the account row lock that a
+sign-out also takes, so a sign-out that commits after the grant refuses the
+ticket. A ticket admits its signed mode for the whole socket: `set_mode` to
+the other mode ends the session with `VOICE_MODE_LOCKED` (a bearer session may
+switch). A session lasts at most 15 minutes and checks the account, role,
+pause and thread every minute; that check asks no budget, so a turn that holds
+the last budget share finishes and the next turn's claim is refused. A bearer
+session ends at the token's signed expiry by its own timer, and the expiry of
+a ticket does not end an open call. The expiry, the time limit, a refused
+check, a hangup and a server shutdown also end the session while a tool runs
+or an answer is sent, and no new tool or frame starts after that. On
 shutdown `serve` signals open sessions (`runtime/shutdown.rs`) and waits up to
 20 seconds for them to store their partial turn and their end. The browser
 sends 16 kHz PCM (at most one second per frame and twice real time) and
@@ -389,10 +399,11 @@ in a call (other model audio formats are refused), `state`, `transcript_in`,
 action), and sends each card at once, after the turn records it. A call holds
 the model's words and speech of a turn (at most 4 MiB of speech) until the
 turn is complete; then the price guard checks the whole answer against the
-turn's tool results and the user's words. Only an answer that the guard
+turn's tool results and the user's words. Only an answer whose transcript the
+model marked finished (`outputTranscription.finished`) and that the guard
 accepts unchanged is released with its speech; an unverified figure, speech
-without a transcript or a held answer past its limit releases only the safe
-text and no audio, and a barge-in drops the held answer. Each turn claims one
+without a finished transcript or a held answer past its limit releases only
+the safe text and no audio, and a barge-in drops the held answer. Each turn claims one
 turn attempt, which holds its share of the daily budget, before its first tool
 runs or before its answer is released; a refused claim ends the call without
 the answer. The claim stores a `user_voice` event; the end of the turn
@@ -400,10 +411,20 @@ completes the attempt and stores the `assistant_turn` event (with the final
 transcript as `heard`, which later typed turns read in place of a partial
 `user_voice` text, because events are append-only), cards and
 `turn_completed` audit row (`actor_mode = call`) in one transaction, before
-the answer is released. A tool write (`create_proposal`, `save_memory`) bounds
+the answer is released. An attempt that lost its lease is marked failed in
+that transaction, its proposals are withdrawn, its stored event keeps the
+safe expiry reply and its proposal cards as `rejected`, and only that reply
+is sent. `GET /api/desk/threads/{id}/events` projects, without changing the
+stored rows, `content.reply` of an `assistant_turn` as `content.text` and the
+final `heard` transcript of a call answer as `content.text` of its
+`user_voice` event. A tool write (`create_proposal`, `save_memory`) bounds
 its transaction by `SET LOCAL statement_timeout` and `lock_timeout` from its
 deadline and commits only before it, so it is never cut off from outside and
-cannot commit after its retryable "Try again" refusal. A hangup, timeout,
+cannot commit after its retryable "Try again" refusal. An ending other than
+the user's hangup withdraws a write that has not committed: its next step and
+commit refuse, and the statement that it runs, for example a lock wait, is
+cancelled with `pg_cancel_backend` from a second connection while the write
+still holds its own; a commit that won the race is kept. A hangup, timeout,
 error or shutdown stores the partial turn with every proposal that its tools
 stored. A dictation stores no turn
 and no audio: it returns transcript frames, sends a final transcript,

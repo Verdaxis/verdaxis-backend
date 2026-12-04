@@ -210,8 +210,11 @@ pub enum UpstreamEvent {
     /// More words of the user's speech. `finished` is true when the model
     /// marks the end of the phrase.
     InputTranscript { text: String, finished: bool },
-    /// More words of the model's speech.
-    OutputTranscript { text: String },
+    /// More words of the model's speech. `finished` is true when the model
+    /// marks the end of the transcript of its answer, on the last words or
+    /// on an empty final chunk. Without that mark the transcript may lack
+    /// the end of the speech, so the speech cannot be checked.
+    OutputTranscript { text: String, finished: bool },
     /// 24 kHz 16-bit little-endian mono PCM of the model's speech.
     Audio(Bytes),
     /// The model asks for tool results before it goes on.

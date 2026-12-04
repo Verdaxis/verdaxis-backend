@@ -19,6 +19,7 @@ pub mod artifacts;
 pub mod audit;
 pub mod confirm;
 pub mod llm;
+mod number_words;
 pub mod orchestrator;
 pub mod policy;
 pub mod profile;

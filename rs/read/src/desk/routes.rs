@@ -32,7 +32,7 @@ use uuid::Uuid;
 use super::artifacts::ProposalStatus;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::confirm::{self, ConfirmRequest};
-use super::orchestrator::{self, DeskRuntime, EVENT_JSON, TurnBody};
+use super::orchestrator::{self, DeskRuntime, TurnBody};
 use super::profile::{self, ControlUpdate, ProfileUpdate, SupplyProfile, SupplyProfileInput};
 use super::tools::proposals;
 use super::{DeskActor, audit_unavailable, invalid_request, is_bounded_text, not_found, refusal};
@@ -663,6 +663,36 @@ async fn thread_events(
     respond(result)
 }
 
+/// One event as the feed reads it. Events are append-only, so two values are
+/// projected when the feed reads them, and the stored rows stay as written:
+///
+/// * an `assistant_turn` stores its answer as `content.reply`; the feed also
+///   gets it as `content.text`, which the client shows for every event;
+/// * a `user_voice` event stores the words heard when its turn claimed its
+///   attempt, which may be only the start of a phrase. Its answer stores the
+///   final transcript as `heard`, and the feed gets that as `content.text`.
+///
+/// The final transcript comes from [`FINAL_SPEECH_JOIN`], so it is found also
+/// when the answer is on a later page.
+const FEED_EVENT_JSON: &str = "jsonb_build_object('id', e.id, 'thread_id', e.thread_id, \
+     'seq', e.seq, 'kind', e.kind, 'mode', e.mode, 'client_turn_id', e.client_turn_id, \
+     'content', CASE \
+         WHEN e.kind = 'assistant_turn' AND jsonb_typeof(e.content->'reply') = 'string' \
+             THEN e.content || jsonb_build_object('text', e.content->'reply') \
+         WHEN e.kind = 'user_voice' AND final_speech.heard IS NOT NULL \
+             THEN e.content || jsonb_build_object('text', final_speech.heard) \
+         ELSE e.content END, \
+     'artifacts', e.artifacts, 'model_id', e.model_id, 'created_at', e.created_at)";
+
+/// The final transcript of a `user_voice` event `e`: the non-blank `heard`
+/// of the newest answer of the same thread and user that replies to it.
+const FINAL_SPEECH_JOIN: &str = "LEFT JOIN LATERAL (SELECT a.content->>'heard' AS heard \
+     FROM public.desk_events a WHERE e.kind = 'user_voice' AND a.thread_id = e.thread_id \
+     AND a.user_id = e.user_id AND a.kind = 'assistant_turn' \
+     AND a.content->>'reply_to' = e.id::text \
+     AND btrim(coalesce(a.content->>'heard', '')) <> '' \
+     ORDER BY a.seq DESC LIMIT 1) final_speech ON true";
+
 async fn thread_events_in(
     tx: &mut AuthenticatedTransaction<'_>,
     thread_id: Uuid,
@@ -685,7 +715,7 @@ async fn thread_events_in(
     let thread =
         thread.ok_or_else(|| not_found("THREAD_NOT_FOUND", "The thread was not found."))?;
     let events_sql = format!(
-        "SELECT {EVENT_JSON} FROM public.desk_events e \
+        "SELECT {FEED_EVENT_JSON} FROM public.desk_events e {FINAL_SPEECH_JOIN} \
          WHERE e.thread_id = $1 AND e.user_id = $2 AND e.seq > $3 ORDER BY e.seq LIMIT $4"
     );
     let events: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(events_sql))

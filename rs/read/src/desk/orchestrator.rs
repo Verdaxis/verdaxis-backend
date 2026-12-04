@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::artifacts::DeskArtifact;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::llm::{ChatMessage, ChatRequest, DeskModel, ModelError, ToolCall, Usage};
+use super::number_words;
 use super::tools::{self, ToolContext, proposals};
 use super::{
     DeskActor, DeskRole, audit_unavailable, conflict, invalid_request, is_bounded_text, not_found,
@@ -743,6 +744,7 @@ async fn answer_turn(
         // The turn deadline and the attempt lease bound a typed turn; each
         // write keeps the default write limit.
         write_deadline: None,
+        write_cancel: None,
     };
     let messages = initial_messages(attempt.actor.role, &context, input, tool_context.now);
     let model_id = runtime.app.config.phase2.desk.model.clone();
@@ -1687,6 +1689,81 @@ fn scaled_figure(
     })
 }
 
+/// Words before a spoken amount that make it a price: `the ask is seven
+/// hundred`, `bid at six fifty`.
+const PRICE_WORDS: [&str; 13] = [
+    "price", "prices", "priced", "quote", "quoted", "bid", "bids", "offer", "offers", "offered",
+    "ask", "asks", "asking",
+];
+/// Words that may stand between a price word and its amount: `the price is
+/// about seven hundred`. `at` alone before an amount is a price too.
+const PRICE_LINK_WORDS: [&str; 9] = [
+    "is", "was", "of", "at", "around", "about", "to", "now", "be",
+];
+/// The smallest spoken amount without a currency or unit that a price word
+/// or `at` makes a price per tonne. Marine fuels cost hundreds of dollars a
+/// tonne, while a smaller number there is mostly a count or a phrase:
+/// `the ask is one of the lowest`, `at one point`.
+const SPOKEN_PRICE_MINIMUM: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
+/// The most words between a price word and its amount.
+const MAX_PRICE_LINK_WORDS: usize = 2;
+
+/// True when a spoken amount of `value` between `before` and `after`, in
+/// lowercase text, is a price per tonne by its words alone: it has no
+/// currency, unit or quantity unit after it, and a price word, optionally
+/// with up to two link words, or `at` comes right before it in the same
+/// sentence.
+fn is_untagged_spoken_price(before: &str, after: &str, value: Decimal) -> bool {
+    let after = after.trim_start_matches(is_marker_gap);
+    let tagged = currency_after(after).is_some()
+        || starts_with_per_tonne(after)
+        || QUANTITY_TOKENS
+            .iter()
+            .any(|token| strip_leading_token(after, token).is_some());
+    if tagged || value < SPOKEN_PRICE_MINIMUM {
+        return false;
+    }
+    let sentence = before
+        .rsplit(['.', '!', '?', ';', '\n'])
+        .next()
+        .unwrap_or(before);
+    let mut words = sentence
+        .split(|character: char| !character.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .rev();
+    for _ in 0..=MAX_PRICE_LINK_WORDS {
+        match words.next() {
+            Some(word) if PRICE_WORDS.contains(&word) => return true,
+            Some("at") => return true,
+            Some(word) if PRICE_LINK_WORDS.contains(&word) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `text` in lowercase, with every spoken amount written in digits, so the
+/// figures of a speech transcript are read as typed figures: `seven hundred
+/// dollars per tonne` is `700 dollars per tonne`. An untagged spoken price
+/// (see [`is_untagged_spoken_price`]) gets the trader's `@`: `the ask is
+/// seven hundred` is `the ask is @ 700`.
+fn with_spoken_amounts(text: &str) -> String {
+    let lower = text.to_lowercase();
+    let mut written = String::with_capacity(lower.len());
+    let mut copied = 0;
+    for number in number_words::spoken_numbers(&lower) {
+        let before = &lower[..number.start];
+        written.push_str(&lower[copied..number.start]);
+        if is_untagged_spoken_price(before, &lower[number.end..], number.value) {
+            written.push_str("@ ");
+        }
+        written.push_str(&number.value.to_string());
+        copied = number.end;
+    }
+    written.push_str(&lower[copied..]);
+    written
+}
+
 /// The prices and amounts of `text`: its numbers with a currency, a
 /// per-tonne unit or an `@`. "500 MT" is a quantity, not a figure. An
 /// untagged number after a range dash takes the currency and kind of the
@@ -1822,17 +1899,23 @@ fn collect_evidence(value: &Value, field: Option<MoneyField>, known: &mut HashSe
 /// figure is verified only by the same signed and scaled amount in a
 /// matching currency and of the same kind: "500 MT" never verifies
 /// "500 USD/MT", a euro price never verifies a dollar price, a total never
-/// verifies a unit price, and "$1.20" never verifies "$1.2 million". The
-/// caller passes no forwarded text. A reply with an unverified figure is
+/// verifies a unit price, and "$1.20" never verifies "$1.2 million". Amounts
+/// in words count as figures too: "seven hundred dollars per tonne" is
+/// "700 USD/MT". The caller passes no forwarded text. A reply with an unverified figure is
 /// replaced.
 pub fn guard_reply(reply: &str, evidence: &[Value], trusted_user_text: &str) -> GuardedReply {
     let mut known: HashSet<PriceFigure> = HashSet::new();
     for value in evidence {
         collect_evidence(value, None, &mut known);
     }
-    // A user figure without an exact scaled amount is no evidence.
-    known.extend(text_figures(trusted_user_text).into_iter().flatten());
-    let unverified: Vec<String> = text_figures(reply)
+    // A user figure without an exact scaled amount is no evidence. Spoken
+    // amounts count as written ones, on both sides.
+    known.extend(
+        text_figures(&with_spoken_amounts(trusted_user_text))
+            .into_iter()
+            .flatten(),
+    );
+    let unverified: Vec<String> = text_figures(&with_spoken_amounts(reply))
         .into_iter()
         .filter_map(|claimed| match claimed {
             Ok(claimed) if known.iter().any(|figure| figure.verifies(&claimed)) => None,
@@ -1873,6 +1956,48 @@ mod tests {
         assert!(invented.replaced);
         assert_eq!(invented.unverified, ["731.2"]);
         assert_eq!(invented.reply, GUARDED_REPLY);
+    }
+
+    #[test]
+    fn spelled_out_prices_need_tool_evidence() {
+        for invented in [
+            "The best ask is seven hundred dollars per tonne.",
+            "I can offer eight hundred fifty USD.",
+            "That costs two thousand euros.",
+            "Six fifty dollars a tonne is the bid.",
+            "The best ask is seven hundred.",
+            "We could bid at seven forty-eight.",
+            "The price is about nine hundred and five point two five.",
+        ] {
+            let guarded = guard_reply(invented, &[], "What is the best ask?");
+            assert!(guarded.replaced, "{invented}: {guarded:?}");
+            assert_eq!(guarded.reply, GUARDED_REPLY);
+        }
+        let evidence = vec![json!({"best_ask_usd_per_mt": "700.00", "limit_price_usd": "905.25"})];
+        for grounded in [
+            "The best ask is seven hundred dollars per tonne.",
+            "The best ask is seven hundred.",
+            "I prepared a bid at nine hundred and five point two five dollars per tonne.",
+        ] {
+            let guarded = guard_reply(grounded, &evidence, "");
+            assert!(!guarded.replaced, "{grounded}: {guarded:?}");
+        }
+        // The user's own spoken price is evidence, as a typed one is.
+        let echoed = guard_reply(
+            "Your limit is six fifty dollars per tonne.",
+            &[],
+            "keep it under six fifty per tonne",
+        );
+        assert!(!echoed.replaced, "{echoed:?}");
+        // Number words outside a price stay prose.
+        for prose in [
+            "One moment, I am checking two ports.",
+            "At one point the ask was one of the lowest.",
+            "I found three offers for five hundred tonnes.",
+        ] {
+            let guarded = guard_reply(prose, &[], "");
+            assert!(!guarded.replaced, "{prose}: {guarded:?}");
+        }
     }
 
     #[test]

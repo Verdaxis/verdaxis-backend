@@ -5,7 +5,9 @@
 //! A browser cannot send a header on a WebSocket, so it first gets a
 //! single-use ticket with its bearer token (see [`super::ticket`]): only a
 //! buyer or supplier, while the desk is not paused, for an open thread of the
-//! caller's organization, for one mode.
+//! caller's organization, for one mode. The ticket is dated inside the
+//! authenticated transaction, while the account row lock holds, so a sign-out
+//! that commits after the grant always dates after the ticket and refuses it.
 //!
 //! Admission runs before the upgrade, so every refusal is an HTTP error:
 //!
@@ -32,21 +34,31 @@
 //!
 //! After the upgrade the session lasts at most fifteen minutes and ends at
 //! once when a bearer token expires or the server shuts down. The account,
-//! role, pause, thread and daily budget are checked again every minute. The
-//! expiry of a ticket does not end an open call.
+//! role, pause and thread are checked again every minute. That check does not
+//! ask for budget: a turn that already holds the last share of the daily
+//! budget finishes, and the claim of the next turn is refused. The expiry of
+//! a ticket does not end an open call. A ticket admits one mode for the whole
+//! socket: `set_mode` to the other mode ends the session with
+//! `VOICE_MODE_LOCKED`, and the client gets a new ticket for that mode.
 //!
 //! A call holds the model's words and speech of each turn until the turn is
 //! complete. Then the price guard checks the whole answer against the turn's
-//! tool results. Only an answer that the guard accepts unchanged is released,
-//! with its speech; otherwise the user gets only the safe text and no audio.
+//! tool results, also amounts in words. Only a transcript that the model
+//! marked finished, and that the guard accepts unchanged, is released with
+//! its speech; otherwise the user gets only the safe text and no audio. Each
+//! word and audio frame is sent only while the session is open, so an expiry,
+//! a refused check, a hangup or a shutdown stops the rest of the answer.
 //! Each turn claims one turn attempt, and with it one share of the daily
 //! budget, before its first tool runs or before its answer is released; a
 //! refused claim ends the call. The end of the turn completes the attempt and
 //! stores the `user_voice` and `assistant_turn` events, the cards and the
-//! audit row before the answer is released. Tools are limited to the
-//! voice-safe tools. A hangup, a timeout, an error or a shutdown stores the
-//! partial turn. A dictation stores no turn: it only returns the transcript,
-//! and the audit chain records when the session started and how it ended.
+//! audit row before the answer is released. An attempt that lost its lease
+//! releases no answer: its stored event keeps the withdrawn cards as
+//! `rejected`. Tools are limited to the voice-safe tools. An ending other
+//! than the user's own hangup withdraws a tool write that has not committed.
+//! A hangup, a timeout, an error or a shutdown stores the partial turn. A
+//! dictation stores no turn: it only returns the transcript, and the audit
+//! chain records when the session started and how it ended.
 use std::time::Duration;
 
 use axum::{
@@ -61,7 +73,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
+use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -84,7 +97,7 @@ use crate::{
     },
     desk::{
         DeskActor, DeskRole,
-        artifacts::DeskArtifact,
+        artifacts::{DeskArtifact, ProposalStatus},
         audit::{self, ActorMode, AuditEvent, AuditKind},
         audit_unavailable, confirm, invalid_request, not_found,
         orchestrator::{self, BEGIN_READ_WRITE, DeskRuntime, GuardedReply, NewEvent},
@@ -141,9 +154,16 @@ const MAX_UTTERANCE_CHARS: usize = 2_000;
 /// The stored text of a user turn whose speech had no transcript.
 const NO_TRANSCRIPT: &str = "[voice turn without a transcript]";
 /// The reply instead of speech that the guard could not check: speech
-/// without a transcript, or more words or speech than a turn holds.
+/// without a finished transcript, or more words or speech than a turn holds.
 const UNCHECKED_REPLY: &str = "I could not check my spoken answer, so I did not play it. \
 Please ask again.";
+/// The reply instead of the answer of a turn whose attempt lost its lease.
+/// Its proposals were withdrawn, so its answer may describe cards that no
+/// longer stand.
+const TURN_EXPIRED_REPLY: &str = "This turn took too long, so I did not use its answer and \
+withdrew its cards. Please ask again.";
+/// Why a turn whose attempt lost its lease stopped.
+const TURN_EXPIRED: &str = "turn_expired";
 /// The WebSocket close code of a normal end.
 const NORMAL_CLOSE: u16 = 1000;
 /// The desk context facts that a call instruction carries.
@@ -214,8 +234,8 @@ pub async fn voice_ticket(State(runtime): State<DeskRuntime>, request: Request) 
     )
     .await;
     match granted {
-        Ok(grant) => {
-            let issued = signer.issue(grant, Utc::now());
+        Ok(Granted { grant, issued_at }) => {
+            let issued = signer.issue(grant, issued_at);
             let expires_at = issued.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true);
             axum::Json(json!({"ticket": issued.ticket, "expires_at": expires_at})).into_response()
         }
@@ -223,21 +243,35 @@ pub async fn voice_ticket(State(runtime): State<DeskRuntime>, request: Request) 
     }
 }
 
+/// A granted ticket and its issuance time.
+struct Granted {
+    grant: TicketGrant,
+    issued_at: DateTime<Utc>,
+}
+
 /// The shared transaction already checked the account, the trading role and
-/// the pause.
+/// the pause, and it holds the account row lock until it commits.
+///
+/// The issuance time is read here, under that lock: a sign-out takes the same
+/// row lock, so a sign-out that commits after this grant writes a later
+/// revocation cutoff (see `auth::store`) and the ticket is refused at the
+/// socket. A time read after the commit could follow such a sign-out and
+/// pass its cutoff. Microseconds match the stored cutoffs.
 async fn grant_in(
     tx: &mut AuthenticatedTransaction<'_>,
     parsed: Result<TicketBody, ApiError>,
-) -> Result<TicketGrant, ApiError> {
+) -> Result<Granted, ApiError> {
     let actor = DeskActor::from_current(tx.actor())?;
     let body = parsed?;
     ensure_open_thread(tx.connection(), &actor, body.thread_id).await?;
-    Ok(TicketGrant {
+    let issued_at = Utc::now().trunc_subsecs(6);
+    let grant = TicketGrant {
         user_id: actor.user_id,
         organization_id: actor.organization_id,
         thread_id: body.thread_id,
         mode: body.mode,
-    })
+    };
+    Ok(Granted { grant, issued_at })
 }
 
 fn voice_unavailable() -> ApiError {
@@ -400,13 +434,26 @@ fn admit_ticket(
     Ok(ticket)
 }
 
+/// What an access check asks besides the account, role, pause and thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// A new session: one more turn must fit in the daily budget.
+    NewTurn,
+    /// The minute check of an open session. It asks no budget: the turn in
+    /// progress already holds its share, and the claim of each new turn
+    /// checks the budget itself (see `VoiceDesk::open_turn`).
+    OpenSession,
+}
+
 /// The desk actor of an admitted credential: a buyer or supplier of the
 /// credential's organization, while the desk is not paused, in an open
-/// thread of that organization, with daily budget left.
+/// thread of that organization, and for [`Check::NewTurn`] with daily budget
+/// left.
 async fn admit(
     runtime: &DeskRuntime,
     credential: &Credential,
     thread_id: Uuid,
+    check: Check,
 ) -> Result<DeskActor, Box<Response>> {
     match credential {
         Credential::Ticket(ticket) => {
@@ -425,6 +472,7 @@ async fn admit(
                     grant.user_id,
                     grant.organization_id,
                     thread_id,
+                    check,
                 ))
             })
             .await
@@ -436,7 +484,7 @@ async fn admit(
             "GET",
             VOICE_WS,
             Gate::ActiveTrader,
-            move |tx| Box::pin(admit_bearer_in(tx, thread_id)),
+            move |tx| Box::pin(admit_bearer_in(tx, thread_id, check)),
         )
         .await
         .map_err(Box::new),
@@ -448,9 +496,10 @@ async fn admit(
 async fn admit_bearer_in(
     tx: &mut AuthenticatedTransaction<'_>,
     thread_id: Uuid,
+    check: Check,
 ) -> Result<DeskActor, ApiError> {
     let actor = DeskActor::from_current(tx.actor())?;
-    admit_thread(tx.connection(), &actor, thread_id).await?;
+    admit_thread(tx.connection(), &actor, thread_id, check).await?;
     Ok(actor)
 }
 
@@ -461,6 +510,7 @@ async fn admit_ticket_in(
     user_id: Uuid,
     organization_id: Uuid,
     thread_id: Uuid,
+    check: Check,
 ) -> Result<DeskActor, ApiError> {
     let mut tx = conn
         .begin_with(BEGIN_READ_ONLY)
@@ -484,7 +534,7 @@ async fn admit_ticket_in(
         email_verified: true,
     })?;
     profile::ensure_not_paused(&mut tx, &actor).await?;
-    admit_thread(&mut tx, &actor, thread_id).await?;
+    admit_thread(&mut tx, &actor, thread_id, check).await?;
     tx.commit().await.map_err(|_| ApiError::database())?;
     Ok(actor)
 }
@@ -512,15 +562,18 @@ async fn ensure_open_thread(
     Ok(())
 }
 
-/// [`ensure_open_thread`], then 429 when one more turn would pass the daily
-/// budget.
+/// [`ensure_open_thread`], then for [`Check::NewTurn`] 429 when one more
+/// turn would pass the daily budget.
 async fn admit_thread(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
+    check: Check,
 ) -> Result<(), ApiError> {
     ensure_open_thread(&mut *conn, actor, thread_id).await?;
-    profile::ensure_budget(conn, actor).await?;
+    if check == Check::NewTurn {
+        profile::ensure_budget(conn, actor).await?;
+    }
     Ok(())
 }
 
@@ -617,7 +670,7 @@ pub async fn voice_socket(
         Ok(credential) => credential,
         Err(response) => return *response,
     };
-    let actor = match admit(&runtime, &credential, query.thread_id).await {
+    let actor = match admit(&runtime, &credential, query.thread_id, Check::NewTurn).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -681,11 +734,16 @@ async fn serve(socket: WebSocket, voice: VoiceRuntime, desk: PgVoiceDesk, mode: 
         access_expiry: desk.credential.expires_at().map(instant_at),
         shutdown: desk.runtime.app.shutdown.signal(),
     };
+    // A ticket signs one mode; a bearer header admits both.
+    let modes = match desk.credential {
+        Credential::Ticket(_) => Modes::Locked,
+        Credential::Bearer(_) => Modes::Switchable,
+    };
     let summary = run_session(
         &mut client,
         voice.factory.as_ref(),
         &desk,
-        mode,
+        Admitted { mode, modes },
         Limits::PRODUCTION,
         ends,
     )
@@ -820,6 +878,56 @@ pub(crate) struct FinishedTurn {
     pub stopped: Option<String>,
 }
 
+/// How storing a turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnFinishOutcome {
+    /// The attempt completed and the turn is stored as given.
+    Completed,
+    /// The attempt had lost its lease: it is marked failed, its proposals
+    /// are withdrawn, and the turn is stored as [`FinishedTurn::expired`].
+    /// Its answer must not be released.
+    AttemptExpired,
+}
+
+impl FinishedTurn {
+    /// The turn as an expired attempt stores it: the safe reply instead of
+    /// the answer, no proposal, and every pending card `rejected`, as the
+    /// withdrawal left its proposals.
+    pub(crate) fn expired(mut self) -> Self {
+        self.answer = GuardedReply {
+            reply: TURN_EXPIRED_REPLY.to_owned(),
+            replaced: true,
+            unverified: self.answer.unverified,
+        };
+        self.proposal_ids.clear();
+        self.stopped = Some(TURN_EXPIRED.to_owned());
+        for card in &mut self.artifacts {
+            withdraw_card(card);
+        }
+        self
+    }
+}
+
+/// Mark the pending proposals of one card `rejected`.
+fn withdraw_card(card: &mut DeskArtifact) {
+    match card {
+        DeskArtifact::OrderProposal { status, .. } => {
+            if *status == ProposalStatus::Pending {
+                *status = ProposalStatus::Rejected;
+            }
+        }
+        DeskArtifact::LadderProposal { rows, .. } => {
+            for row in rows
+                .iter_mut()
+                .filter(|row| row.status == ProposalStatus::Pending)
+            {
+                row.status = ProposalStatus::Rejected;
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The desk side of a session: setup, turn persistence, tools and the
 /// periodic access check.
 pub(crate) trait VoiceDesk: Send + Sync {
@@ -831,7 +939,8 @@ pub(crate) trait VoiceDesk: Send + Sync {
     fn open_turn(&self, heard: String) -> BoxFuture<'_, Result<OpenedTurn, ApiError>>;
     /// Run one voice-safe tool for the opened turn. A read stops at
     /// `deadline`; a write commits before it or rolls back, and its future
-    /// ends only after the commit or the rollback.
+    /// ends only after the commit or the rollback. When `cancel` turns true,
+    /// a write that has not committed rolls back at once.
     fn run_tool(
         &self,
         turn: OpenedTurn,
@@ -839,11 +948,14 @@ pub(crate) trait VoiceDesk: Send + Sync {
         tool: ToolName,
         arguments: Value,
         deadline: Instant,
+        cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'_, ToolOutput>;
     /// Store one finished or partial call turn and complete its attempt.
-    fn finish_turn(&self, turn: FinishedTurn) -> BoxFuture<'_, Result<(), ApiError>>;
-    /// Check the credential, role, pause, thread and daily budget again; the
-    /// refusal is the HTTP status that admission would give.
+    fn finish_turn(&self, turn: FinishedTurn)
+    -> BoxFuture<'_, Result<TurnFinishOutcome, ApiError>>;
+    /// Check the credential, role, pause and thread again; the refusal is
+    /// the HTTP status that admission would give. The daily budget is not
+    /// checked here (see [`Check::OpenSession`]).
     fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>>;
 }
 
@@ -863,6 +975,22 @@ impl Limits {
         revalidate_every: REVALIDATE_EVERY,
         dictation_flush: DICTATION_FLUSH,
     };
+}
+
+/// Whether a session may change its mode with `set_mode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Modes {
+    /// A bearer header admits every mode.
+    Switchable,
+    /// A ticket signs one mode for the whole socket.
+    Locked,
+}
+
+/// The mode that admission granted, and whether the session keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Admitted {
+    pub mode: VoiceMode,
+    pub modes: Modes,
 }
 
 /// What ends a session from outside, at any time, also during a tool call.
@@ -917,6 +1045,21 @@ impl Ending {
             "VOICE_SERVER_SHUTDOWN",
             "The server is restarting. Start the call again.",
         )
+    }
+
+    fn mode_locked() -> Self {
+        Self::failed(
+            "VOICE_MODE_LOCKED",
+            "This voice ticket is for one mode. Get a new ticket for the other mode.",
+        )
+    }
+
+    /// True when the ending withdraws a tool write that has not committed:
+    /// every ending with an error, such as a refused access check, an expiry,
+    /// the time limit or a shutdown. The user's own hangup, or a socket that
+    /// closed, keeps the write that the user asked for.
+    fn cancels_writes(&self) -> bool {
+        matches!(self, Self::Failed { .. })
     }
 
     fn turn_not_saved() -> Self {
@@ -979,6 +1122,12 @@ enum Wake {
     Revalidate,
     Client(ClientMessage),
     Upstream(Option<Result<UpstreamEvent, UpstreamError>>),
+}
+
+/// One frame of a released answer.
+enum Outgoing {
+    Frame(ServerFrame),
+    Audio(Bytes),
 }
 
 /// What woke the loop while a tool call runs.
@@ -1094,6 +1243,9 @@ struct CallTurn {
     /// True when a part of the model's words did not fit in `said`, so the
     /// answer cannot be checked.
     said_cut: bool,
+    /// True when the model marked the transcript in `said` finished, and no
+    /// words came after the mark.
+    said_finished: bool,
     /// The model's 24 kHz speech of this turn, held until the guard accepts
     /// its words.
     speech: Vec<Bytes>,
@@ -1169,19 +1321,30 @@ impl CallTurn {
         self.evidence.push(output.content.clone());
     }
 
+    /// Add words of the model's transcript. Words after an end mark start
+    /// the transcript's end again: only the last chunk tells if it is
+    /// finished. An empty chunk only adds its mark.
+    fn hold_words(&mut self, text: &str, finished: bool) {
+        if !append_bounded(&mut self.said, text) {
+            self.said_cut = true;
+        }
+        if finished {
+            self.said_finished = true;
+        } else if !text.is_empty() {
+            self.said_finished = false;
+        }
+    }
+
     /// The checked answer of the turn: the model's words when the guard
     /// accepts them against the tool results and the user's own words, or a
     /// safe replacement. Speech without words, or more words or speech than
-    /// a turn holds, cannot be checked and is replaced too.
+    /// a turn holds, cannot be checked and is replaced too. The answer of a
+    /// partial turn is never released, so its words need no end mark.
     fn checked_answer(&self) -> GuardedReply {
         let said = self.said.trim();
         let unchecked = self.said_cut || self.speech_cut || (said.is_empty() && self.spoke);
         if unchecked {
-            return GuardedReply {
-                reply: UNCHECKED_REPLY.to_owned(),
-                replaced: true,
-                unverified: Vec::new(),
-            };
+            return unchecked_reply();
         }
         if said.is_empty() {
             return GuardedReply {
@@ -1191,6 +1354,16 @@ impl CallTurn {
             };
         }
         orchestrator::guard_reply(said, &self.evidence, &self.heard)
+    }
+
+    /// The answer of a complete turn, which may be released: words that the
+    /// model did not mark finished may lack the end of the speech, which the
+    /// guard then never saw, so they and the speech are replaced.
+    fn complete_answer(&self) -> GuardedReply {
+        if has_words(&self.said) && !self.said_finished {
+            return unchecked_reply();
+        }
+        self.checked_answer()
     }
 
     fn finished(
@@ -1215,6 +1388,14 @@ impl CallTurn {
 
 fn has_words(text: &str) -> bool {
     !text.trim().is_empty()
+}
+
+fn unchecked_reply() -> GuardedReply {
+    GuardedReply {
+        reply: UNCHECKED_REPLY.to_owned(),
+        replaced: true,
+        unverified: Vec::new(),
+    }
 }
 
 /// The voice-safe tool of a call, or `None` for a tool that a call cannot
@@ -1249,10 +1430,11 @@ pub(crate) async fn run_session<C: ClientChannel>(
     client: &mut C,
     factory: &dyn VoiceSessionFactory,
     desk: &dyn VoiceDesk,
-    mode: VoiceMode,
+    admitted: Admitted,
     limits: Limits,
     ends: Ends,
 ) -> Summary {
+    let mode = admitted.mode;
     let session_end = Instant::now() + limits.max_duration;
     let connecting = ServerFrame::State {
         state: VoiceState::Connecting,
@@ -1289,6 +1471,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
         desk,
         limits,
         mode,
+        modes: admitted.modes,
         upstream,
         session_end,
         access_end: ends.access_expiry,
@@ -1314,6 +1497,8 @@ struct Session<'a, C> {
     desk: &'a dyn VoiceDesk,
     limits: Limits,
     mode: VoiceMode,
+    /// Whether `set_mode` may change `mode`.
+    modes: Modes,
     upstream: Box<dyn LiveVoiceSession>,
     /// The end of the 15-minute limit.
     session_end: Instant,
@@ -1508,6 +1693,10 @@ impl<C: ClientChannel> Session<'_, C> {
                 Some(ClientFrame::Hangup) => Err(Ending::Hangup),
                 Some(ClientFrame::EndTurn) => self.end_user_turn().await,
                 Some(ClientFrame::SetMode { mode }) if mode == self.mode => Ok(Next::Continue),
+                // A dictation ticket never opens the call tools.
+                Some(ClientFrame::SetMode { .. }) if self.modes == Modes::Locked => {
+                    Err(Ending::mode_locked())
+                }
                 Some(ClientFrame::SetMode { mode }) => Ok(Next::Switch(mode)),
             },
         }
@@ -1603,11 +1792,9 @@ impl<C: ClientChannel> Session<'_, C> {
                     self.finish_input().await?;
                 }
             }
-            UpstreamEvent::OutputTranscript { text } => {
+            UpstreamEvent::OutputTranscript { text, finished } => {
                 self.start_answer().await?;
-                if !append_bounded(&mut self.turn.said, &text) {
-                    self.turn.said_cut = true;
-                }
+                self.turn.hold_words(&text, finished);
             }
             UpstreamEvent::Audio(audio) => {
                 self.start_answer().await?;
@@ -1683,20 +1870,26 @@ impl<C: ClientChannel> Session<'_, C> {
         let opened = self.open_turn().await?;
         let deadline = self.tool_deadline();
         let desk = self.desk;
+        let (withdraw_write, write_withdrawn) = watch::channel(false);
         let mut work = desk.run_tool(
             opened,
             self.turn.heard_text(),
             tool,
             call.arguments.clone(),
             deadline,
+            write_withdrawn,
         );
         let output = match self.during(&mut work).await {
             Ok(output) => output,
             Err(ending) => {
                 // A read is left to end on its own. A write is never left
-                // running: its bounded outcome is awaited, so a stored
-                // proposal is part of the partial turn.
+                // running: an ending that withdraws access withdraws the
+                // write too, and its outcome is awaited either way, so a
+                // proposal that committed first is part of the partial turn.
                 if tool.writes() {
+                    if ending.cancels_writes() {
+                        withdraw_write.send_modify(|withdrawn| *withdrawn = true);
+                    }
                     let output = work.await;
                     self.turn.record(&output);
                 }
@@ -1736,7 +1929,7 @@ impl<C: ClientChannel> Session<'_, C> {
         &mut self,
         answer: GuardedReply,
         stopped: Option<String>,
-    ) -> Result<(), Ending> {
+    ) -> Result<TurnFinishOutcome, Ending> {
         let opened = self.open_turn().await?;
         let turn = std::mem::take(&mut self.turn);
         self.turns = self.turns.saturating_add(1);
@@ -1755,29 +1948,37 @@ impl<C: ClientChannel> Session<'_, C> {
         }
         self.turn.interrupted = true;
         let answer = self.turn.checked_answer();
-        self.store_turn(answer, stopped).await
+        // Nothing of a partial turn is released, so an expired attempt
+        // changes nothing here.
+        self.store_turn(answer, stopped).await.map(|_| ())
     }
 
     /// `turn_complete`: check the whole answer, claim the attempt, store the
-    /// turn, and only then release the answer. Only an answer that the guard
-    /// accepts unchanged is released with its speech; otherwise the user gets
-    /// only the safe text.
+    /// turn, and only then release the answer. Only a finished answer that
+    /// the guard accepts unchanged is released with its speech; otherwise
+    /// the user gets only the safe text. An attempt that lost its lease
+    /// releases only the expiry reply.
     async fn complete_turn(&mut self) -> Result<(), Ending> {
         self.finish_input().await?;
         if !self.turn.is_empty() {
-            let answer = self.turn.checked_answer();
+            let answer = self.turn.complete_answer();
             let speech = if answer.replaced {
                 Vec::new()
             } else {
                 std::mem::take(&mut self.turn.speech)
             };
-            self.store_turn(answer.clone(), None).await?;
-            self.release(&answer.reply, speech).await?;
+            match self.store_turn(answer.clone(), None).await? {
+                TurnFinishOutcome::Completed => self.release(&answer.reply, speech).await?,
+                TurnFinishOutcome::AttemptExpired => {
+                    self.release(TURN_EXPIRED_REPLY, Vec::new()).await?;
+                }
+            }
         }
         self.set_state(VoiceState::Listening).await
     }
 
-    /// Send a checked answer: its words, then its speech.
+    /// Send a checked answer: its words, then its speech, one frame at a
+    /// time while the session stays open (see [`Self::deliver`]).
     async fn release(&mut self, reply: &str, speech: Vec<Bytes>) -> Result<(), Ending> {
         if reply.is_empty() {
             return Ok(());
@@ -1790,15 +1991,47 @@ impl<C: ClientChannel> Session<'_, C> {
                 text,
                 is_final: true,
             };
-            self.send(frame).await?;
+            self.deliver(Outgoing::Frame(frame)).await?;
         }
         for chunk in speech {
-            self.client
-                .send_audio(chunk)
-                .await
-                .map_err(|ClientGone| Ending::ClientGone)?;
+            self.deliver(Outgoing::Audio(chunk)).await?;
         }
         Ok(())
+    }
+
+    /// Send one frame of a released answer unless the session ends first.
+    /// A slow client cannot hold the answer past the bearer expiry, the
+    /// session limit or a shutdown: the send is dropped at that moment. A
+    /// minute check that comes due runs during the send, and a refused check
+    /// ends the session. Before each frame the client's messages that are
+    /// already queued are handled, so a hangup stops the rest.
+    async fn deliver(&mut self, outgoing: Outgoing) -> Result<(), Ending> {
+        while let Some(message) = self.client.recv().now_or_never() {
+            if let Next::Switch(mode) = self.on_client(message).await? {
+                self.pending_switch = Some(mode);
+            }
+        }
+        let access_end = self.access_end;
+        let session_end = self.session_end;
+        let desk = self.desk;
+        let mut send = match outgoing {
+            Outgoing::Frame(frame) => self.client.send_frame(frame),
+            Outgoing::Audio(audio) => self.client.send_audio(audio),
+        };
+        loop {
+            tokio::select! {
+                biased;
+                () = stopped(&mut self.shutdown) => return Err(Ending::shutdown()),
+                () = sleep_until(session_end) => return Err(Ending::time_limit()),
+                () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
+                    return Err(Ending::access_expired());
+                }
+                _ = self.revalidation.tick() => {
+                    desk.revalidate().await.map_err(Ending::refused)?;
+                }
+                sent = &mut send => return sent.map_err(|ClientGone| Ending::ClientGone),
+            }
+        }
     }
 
     /// Close the old mode, then open the model session of `mode`.
@@ -2061,6 +2294,7 @@ impl VoiceDesk for PgVoiceDesk {
         tool: ToolName,
         arguments: Value,
         deadline: Instant,
+        cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'_, ToolOutput> {
         Box::pin(async move {
             let context = ToolContext {
@@ -2075,13 +2309,15 @@ impl VoiceDesk for PgVoiceDesk {
                 untrusted_input: turn.untrusted,
                 now: Utc::now(),
                 write_deadline: Some(deadline),
+                write_cancel: Some(cancel),
             };
             let arguments = arguments.to_string();
             let dispatched = tools::dispatch(&context, tool.as_str(), &arguments);
             if tool.writes() {
                 // The write bounds its own transaction by the deadline and
-                // ends only after its commit or rollback, so it is never cut
-                // off here: a cut-off write could still commit.
+                // the cancel signal, and ends only after its commit or
+                // rollback, so it is never cut off here: a cut-off write
+                // could still commit.
                 return dispatched.await;
             }
             match timeout_at(deadline, dispatched).await {
@@ -2094,13 +2330,14 @@ impl VoiceDesk for PgVoiceDesk {
         })
     }
 
-    fn finish_turn(&self, turn: FinishedTurn) -> BoxFuture<'_, Result<(), ApiError>> {
+    fn finish_turn(
+        &self,
+        turn: FinishedTurn,
+    ) -> BoxFuture<'_, Result<TurnFinishOutcome, ApiError>> {
         let actor = self.actor;
         let thread_id = self.thread_id;
         let model = self.model.clone();
         Box::pin(async move {
-            let artifacts =
-                serde_json::to_value(&turn.artifacts).map_err(|_| ApiError::internal())?;
             crate::run_admitted(&self.runtime.app, move |conn| {
                 Box::pin(async move {
                     let mut tx = conn
@@ -2109,27 +2346,32 @@ impl VoiceDesk for PgVoiceDesk {
                         .map_err(|_| ApiError::database())?;
                     orchestrator::lock_open_thread(&mut tx, &actor, thread_id).await?;
                     let opened = turn.opened;
-                    let mut proposal_ids = turn.proposal_ids;
-                    let mut stopped = turn.stopped;
                     // An attempt past its lease keeps no proposal, as in a
-                    // typed turn.
-                    if !orchestrator::complete_attempt(&mut tx, opened.attempt_id).await? {
-                        orchestrator::fail_attempt(&mut tx, opened.attempt_id).await?;
-                        orchestrator::withdraw_failed_proposals(
-                            &mut tx,
-                            &actor,
-                            thread_id,
-                            opened.user_event_id,
-                            ActorMode::Call,
-                        )
-                        .await?;
-                        proposal_ids.clear();
-                        stopped = Some("turn_expired".to_owned());
-                    }
+                    // typed turn, and its answer is not used.
+                    let (turn, outcome) =
+                        if orchestrator::complete_attempt(&mut tx, opened.attempt_id).await? {
+                            (turn, TurnFinishOutcome::Completed)
+                        } else {
+                            orchestrator::fail_attempt(&mut tx, opened.attempt_id).await?;
+                            orchestrator::withdraw_failed_proposals(
+                                &mut tx,
+                                &actor,
+                                thread_id,
+                                opened.user_event_id,
+                                ActorMode::Call,
+                            )
+                            .await?;
+                            (turn.expired(), TurnFinishOutcome::AttemptExpired)
+                        };
+                    let artifacts =
+                        serde_json::to_value(&turn.artifacts).map_err(|_| ApiError::internal())?;
+                    let proposal_ids = turn.proposal_ids;
+                    let stopped = turn.stopped;
                     // The user event may hold a partial transcript: events
-                    // are append-only, so `heard` keeps the final one, and
-                    // a later turn's history reads it (see
-                    // `orchestrator::history_messages`).
+                    // are append-only, so `heard` keeps the final one, which
+                    // a later turn's history and the feed read (see
+                    // `orchestrator::history_messages` and
+                    // `routes::FEED_EVENT_JSON`).
                     let answer = turn.answer;
                     let content = json!({
                         "reply": answer.reply,
@@ -2185,7 +2427,8 @@ impl VoiceDesk for PgVoiceDesk {
                     audit::append(&mut tx, audit_event)
                         .await
                         .map_err(|_| audit_unavailable())?;
-                    tx.commit().await.map_err(|_| ApiError::database())
+                    tx.commit().await.map_err(|_| ApiError::database())?;
+                    Ok(outcome)
                 })
             })
             .await
@@ -2202,9 +2445,11 @@ impl VoiceDesk for PgVoiceDesk {
                 return Err(StatusCode::UNAUTHORIZED);
             }
             // A ticket session reads the account and its revocation cutoffs
-            // against the ticket's issuance time; the budget is checked
-            // again too, so a spent budget ends the call.
-            let actor = admit(&self.runtime, &self.credential, self.thread_id)
+            // against the ticket's issuance time. The budget is left to the
+            // claim of the next turn, so the turn in progress, which holds
+            // its share, can finish.
+            let check = Check::OpenSession;
+            let actor = admit(&self.runtime, &self.credential, self.thread_id, check)
                 .await
                 .map_err(|response| response.status())?;
             // A changed role or organization ends the session.
@@ -2224,7 +2469,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::desk::voice::scripted::{ScriptedTurn, ScriptedVoice, Step, Trigger};
+    use crate::desk::{
+        artifacts::Side,
+        voice::scripted::{ScriptedTurn, ScriptedVoice, Step, Trigger},
+    };
 
     /// What the session sent to the client.
     #[derive(Clone, Debug, PartialEq)]
@@ -2239,6 +2487,8 @@ mod tests {
         outbound: mpsc::UnboundedSender<Sent>,
         /// Fail every card send, as a socket that closed at that moment.
         refuse_cards: bool,
+        /// How long each audio frame takes to reach the client.
+        audio_delay: Duration,
     }
 
     impl ClientChannel for FakeClient {
@@ -2258,11 +2508,14 @@ mod tests {
         }
 
         fn send_audio(&mut self, audio: Bytes) -> BoxFuture<'_, Result<(), ClientGone>> {
-            let sent = self
-                .outbound
-                .send(Sent::Audio(audio))
-                .map_err(|_| ClientGone);
-            Box::pin(async move { sent })
+            let outbound = self.outbound.clone();
+            let delay = self.audio_delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                outbound.send(Sent::Audio(audio)).map_err(|_| ClientGone)
+            })
         }
 
         fn close(&mut self) -> BoxFuture<'_, ()> {
@@ -2281,8 +2534,13 @@ mod tests {
         /// After this many claimed turns, a claim is refused as a spent
         /// daily budget refuses it.
         turns_allowed: Option<usize>,
-        /// How long each tool call runs.
+        /// How long each tool call runs. A write commits at its end unless
+        /// the session withdraws it first.
         tool_delay: Duration,
+        /// The writes that the session withdrew before they committed.
+        writes_withdrawn: Mutex<u32>,
+        /// Every attempt has lost its lease when its turn is stored.
+        expire_attempts: bool,
     }
 
     impl FakeDesk {
@@ -2295,6 +2553,8 @@ mod tests {
                 refuse_revalidation: None,
                 turns_allowed: None,
                 tool_delay: Duration::ZERO,
+                writes_withdrawn: Mutex::new(0),
+                expire_attempts: false,
             }
         }
 
@@ -2318,6 +2578,28 @@ mod tests {
     const PROPOSAL: Uuid = Uuid::from_u128(77);
     /// The price that every fake tool returns.
     const TOOL_PRICE: &str = "748.00";
+
+    /// The pending card of the fake `create_proposal`.
+    fn proposal_card() -> DeskArtifact {
+        DeskArtifact::OrderProposal {
+            artifact_id: Uuid::from_u128(10),
+            proposal_id: PROPOSAL,
+            side: Side::Bid,
+            market_product: "BIO_METHANOL".to_owned(),
+            delivery_point: "Singapore".to_owned(),
+            availability_window: "SPOT".to_owned(),
+            quantity_mt: "500".to_owned(),
+            limit_price_usd: Some(TOOL_PRICE.to_owned()),
+            total_value_usd: None,
+            expires_at: None,
+            compliance_profile_label: None,
+            status: ProposalStatus::Pending,
+            order_id: None,
+            executable_market: false,
+            accepts_orders: true,
+            source_text: "Prepare a bid".to_owned(),
+        }
+    }
 
     impl VoiceDesk for FakeDesk {
         fn call_setup(&self) -> BoxFuture<'_, Result<VoiceSetup, ApiError>> {
@@ -2358,23 +2640,45 @@ mod tests {
             tool: ToolName,
             _arguments: Value,
             _deadline: Instant,
+            mut cancel: watch::Receiver<bool>,
         ) -> BoxFuture<'_, ToolOutput> {
             self.tools_run.lock().unwrap().push(tool);
             let content = json!({"ran": tool.as_str(), "best_price_usd_per_mt": TOOL_PRICE});
-            let mut output = ToolOutput::with_artifact(content, card(9));
+            let mut output = if tool == ToolName::CreateProposal {
+                ToolOutput::with_artifact(content, proposal_card())
+            } else {
+                ToolOutput::with_artifact(content, card(9))
+            };
             if tool == ToolName::CreateProposal {
                 output.proposal_ids.push(PROPOSAL);
             }
             let delay = self.tool_delay;
             Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                output
+                if !tool.writes() {
+                    tokio::time::sleep(delay).await;
+                    return output;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => output,
+                    () = stopped(&mut cancel) => {
+                        *self.writes_withdrawn.lock().unwrap() += 1;
+                        ToolOutput::content(tool_error("cancelled", "Nothing was stored."))
+                    }
+                }
             })
         }
 
-        fn finish_turn(&self, turn: FinishedTurn) -> BoxFuture<'_, Result<(), ApiError>> {
-            self.finished.lock().unwrap().push(turn);
-            Box::pin(async { Ok(()) })
+        fn finish_turn(
+            &self,
+            turn: FinishedTurn,
+        ) -> BoxFuture<'_, Result<TurnFinishOutcome, ApiError>> {
+            let (stored, outcome) = if self.expire_attempts {
+                (turn.expired(), TurnFinishOutcome::AttemptExpired)
+            } else {
+                (turn, TurnFinishOutcome::Completed)
+            };
+            self.finished.lock().unwrap().push(stored);
+            Box::pin(async move { Ok(outcome) })
         }
 
         fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>> {
@@ -2390,6 +2694,10 @@ mod tests {
         refuse_cards: bool,
         /// The bearer token expires this long after the start.
         access_for: Option<Duration>,
+        /// The session was admitted by a ticket, which keeps its mode.
+        ticket: bool,
+        /// How long each audio frame takes to reach the client.
+        audio_delay: Duration,
     }
 
     struct Harness {
@@ -2424,17 +2732,24 @@ mod tests {
         let factory = voice.clone();
         let session_desk = Arc::clone(&desk);
         let refuse_cards = options.refuse_cards;
+        let audio_delay = options.audio_delay;
+        let modes = if options.ticket {
+            Modes::Locked
+        } else {
+            Modes::Switchable
+        };
         let session = tokio::spawn(async move {
             let mut client = FakeClient {
                 inbound,
                 outbound,
                 refuse_cards,
+                audio_delay,
             };
             run_session(
                 &mut client,
                 &factory,
                 session_desk.as_ref(),
-                mode,
+                Admitted { mode, modes },
                 Limits::PRODUCTION,
                 ends,
             )
@@ -2532,9 +2847,19 @@ mod tests {
         })
     }
 
+    /// Words of the model's answer that more words follow.
     fn output(text: &str) -> Step {
         event(UpstreamEvent::OutputTranscript {
             text: text.to_owned(),
+            finished: false,
+        })
+    }
+
+    /// The last words of the model's answer, with the end mark.
+    fn output_end(text: &str) -> Step {
+        event(UpstreamEvent::OutputTranscript {
+            text: text.to_owned(),
+            finished: true,
         })
     }
 
@@ -2712,7 +3037,7 @@ mod tests {
                 Step::AwaitToolResults,
                 output("The best offer is "),
                 speech(SPEECH),
-                output("$748 per tonne."),
+                output_end("$748 per tonne."),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -2774,7 +3099,7 @@ mod tests {
             Trigger::AudioEnd,
             vec![
                 input("What is the best ask"),
-                output("The best ask is 731.20 USD/mt."),
+                output_end("The best ask is 731.20 USD/mt."),
                 speech(SPEECH),
                 event(UpstreamEvent::TurnComplete),
             ],
@@ -2906,7 +3231,7 @@ mod tests {
         harness.send_text(END_TURN);
         harness.until(&state(VoiceState::Listening)).await;
         let card_frame = Sent::Frame(ServerFrame::Artifact {
-            artifact: Box::new(card(9)),
+            artifact: Box::new(proposal_card()),
         });
         harness.until(&card_frame).await;
         harness.send_text(HANGUP);
@@ -2945,32 +3270,46 @@ mod tests {
         let stored = desk.finished();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].proposal_ids, vec![PROPOSAL]);
-        assert_eq!(stored[0].artifacts, vec![card(9)]);
+        assert_eq!(stored[0].artifacts, vec![proposal_card()]);
         assert_eq!(stored[0].stopped.as_deref(), Some("client_gone"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_spent_budget_ends_the_call_before_the_next_answer_is_released() {
-        let answer = |heard_text: &str, said_text: &str| {
-            ScriptedTurn::new(
-                Trigger::AudioEnd,
-                vec![
-                    input(heard_text),
-                    output(said_text),
-                    speech(SPEECH),
-                    event(UpstreamEvent::TurnComplete),
-                ],
-            )
-        };
+        // The first turn claims the last share of the budget with its tool,
+        // then answers only after a minute access check.
+        let first = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Hi"),
+                calls(&["find_offers"]),
+                Step::AwaitToolResults,
+                Step::Wait(REVALIDATE_EVERY + Duration::from_secs(1)),
+                output_end("Hello."),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let second = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Again"),
+                output_end("Hello again."),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
         let desk = FakeDesk {
             turns_allowed: Some(1),
             ..FakeDesk::new()
         };
-        let turns = vec![answer("Hi", "Hello."), answer("Again", "Hello again.")];
-        let mut harness = start(VoiceMode::Call, turns, desk);
+        let mut harness = start(VoiceMode::Call, vec![first, second], desk);
         harness.send_text(END_TURN);
         harness.until(&state(VoiceState::Listening)).await;
         let first = harness.until(&state(VoiceState::Listening)).await;
+        // The access check ran while the turn held its share, and the turn
+        // finished with its speech.
+        assert!(*harness.desk.revalidations.lock().unwrap() >= 1);
         assert_eq!(audio_sent(&first), SPEECH.len());
         assert!(first.contains(&said("Hello.")));
         harness.send_text(END_TURN);
@@ -3212,5 +3551,203 @@ mod tests {
         assert_eq!(summary.mode, VoiceMode::Dictate);
         let modes: Vec<VoiceMode> = voice.setups().iter().map(|setup| setup.mode).collect();
         assert_eq!(modes, vec![VoiceMode::Call, VoiceMode::Dictate]);
+    }
+
+    #[tokio::test]
+    async fn a_ticket_session_keeps_its_mode_and_never_opens_the_call_tools() {
+        let options = Options {
+            ticket: true,
+            ..Options::default()
+        };
+        let mut harness = start_with(VoiceMode::Dictate, Vec::new(), FakeDesk::new(), options);
+        harness.until(&state(VoiceState::Listening)).await;
+        // The ticket's own mode is accepted; the other mode ends the session.
+        harness.send_text(r#"{"type":"set_mode","mode":"dictate"}"#);
+        harness.send_text(r#"{"type":"set_mode","mode":"call"}"#);
+        let (sent, summary, voice, desk) = harness.finish().await;
+        assert_eq!(error_code(&sent), error("VOICE_MODE_LOCKED"));
+        assert_eq!(sent.last(), Some(&Sent::Close));
+        assert_eq!(summary.mode, VoiceMode::Dictate);
+        // No call setup was opened, so no proposal or memory tool was offered.
+        assert_eq!(voice.setups(), vec![VoiceSetup::dictation()]);
+        assert!(voice.setups().iter().all(|setup| setup.tools.is_empty()));
+        assert_eq!(desk.tools_run(), 0);
+        assert!(desk.opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_answer_transcript_releases_no_speech() {
+        // The guard would accept these words, but the model never marked
+        // them finished, so the speech may hold more than they say.
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Find offers"),
+                calls(&["find_offers"]),
+                Step::AwaitToolResults,
+                output("The best offer is $748 per tonne."),
+                speech(SPEECH),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(audio_sent(&sent), 0, "{sent:?}");
+        assert!(sent.contains(&said(UNCHECKED_REPLY)), "{sent:?}");
+        assert!(!sent.contains(&said("The best offer is $748 per tonne.")));
+        assert!(!sent.contains(&state(VoiceState::Speaking)));
+        harness.send_text(HANGUP);
+        let (_, _, _, desk) = harness.finish().await;
+        let stored = desk.finished();
+        assert_eq!(stored[0].answer.reply, UNCHECKED_REPLY);
+        assert!(stored[0].answer.replaced);
+    }
+
+    #[tokio::test]
+    async fn a_spelled_out_price_without_evidence_releases_no_speech() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("What is the best ask"),
+                output_end("The best ask is seven hundred dollars per tonne."),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(audio_sent(&sent), 0, "{sent:?}");
+        assert!(
+            sent.contains(&said(orchestrator::GUARDED_REPLY)),
+            "{sent:?}"
+        );
+        harness.send_text(HANGUP);
+        let (_, _, _, desk) = harness.finish().await;
+        let stored = desk.finished();
+        assert!(stored[0].answer.replaced);
+        assert_eq!(stored[0].answer.unverified, ["700"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_access_check_withdraws_a_write_that_has_not_committed() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+                output_end("I prepared the bid."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        // The write waits past the first minute check, which is refused.
+        let desk = FakeDesk {
+            refuse_revalidation: Some(StatusCode::UNAUTHORIZED),
+            tool_delay: REVALIDATE_EVERY + Duration::from_secs(30),
+            ..FakeDesk::new()
+        };
+        let harness = start(VoiceMode::Call, vec![turn], desk);
+        let started = Instant::now();
+        harness.send_text(END_TURN);
+        let (sent, summary, voice, desk) = harness.finish().await;
+        let lasted = Instant::now() - started;
+        assert!(lasted >= REVALIDATE_EVERY, "{lasted:?}");
+        assert!(
+            lasted < REVALIDATE_EVERY + Duration::from_secs(30),
+            "{lasted:?}"
+        );
+        assert_eq!(summary.ending.code(), "VOICE_ACCESS_REVOKED");
+        assert_eq!(error_code(&sent), error("VOICE_ACCESS_REVOKED"));
+        assert_eq!(*desk.writes_withdrawn.lock().unwrap(), 1);
+        assert!(voice.tool_results().is_empty());
+        // The withdrawn write stored nothing, so the partial turn links no
+        // proposal.
+        let stored = desk.finished();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].proposal_ids.is_empty());
+        assert!(stored[0].artifacts.is_empty());
+        assert_eq!(stored[0].stopped.as_deref(), Some("VOICE_ACCESS_REVOKED"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_gets_no_more_speech_after_the_bearer_expiry() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Hello"),
+                output_end("Hello."),
+                speech(SPEECH),
+                speech(SPEECH),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        // Each audio frame takes 20 s: the first arrives before the expiry
+        // at 30 s, the second would arrive after it.
+        let options = Options {
+            access_for: Some(Duration::from_secs(30)),
+            audio_delay: Duration::from_secs(20),
+            ..Options::default()
+        };
+        let harness = start_with(VoiceMode::Call, vec![turn], FakeDesk::new(), options);
+        let started = Instant::now();
+        harness.send_text(END_TURN);
+        let (sent, summary, _, _) = harness.finish().await;
+        let lasted = Instant::now() - started;
+        assert!(lasted >= Duration::from_secs(30), "{lasted:?}");
+        assert!(lasted < Duration::from_secs(40), "{lasted:?}");
+        assert!(sent.contains(&said("Hello.")));
+        assert_eq!(audio_sent(&sent), SPEECH.len(), "{sent:?}");
+        assert_eq!(summary.ending.code(), "VOICE_ACCESS_EXPIRED");
+        assert_eq!(error_code(&sent), error("VOICE_ACCESS_EXPIRED"));
+    }
+
+    #[tokio::test]
+    async fn an_expired_attempt_releases_no_answer_and_keeps_no_pending_card() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+                output_end("I prepared a bid at $748 per tonne."),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let desk = FakeDesk {
+            expire_attempts: true,
+            ..FakeDesk::new()
+        };
+        let mut harness = start(VoiceMode::Call, vec![turn], desk);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(audio_sent(&sent), 0, "{sent:?}");
+        assert!(sent.contains(&said(TURN_EXPIRED_REPLY)), "{sent:?}");
+        assert!(!sent.contains(&said("I prepared a bid at $748 per tonne.")));
+        assert!(!sent.contains(&state(VoiceState::Speaking)));
+        harness.send_text(HANGUP);
+        let (_, _, _, desk) = harness.finish().await;
+        let stored = desk.finished();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].answer.reply, TURN_EXPIRED_REPLY);
+        assert!(stored[0].proposal_ids.is_empty());
+        assert_eq!(stored[0].stopped.as_deref(), Some(TURN_EXPIRED));
+        let mut withdrawn = proposal_card();
+        withdraw_card(&mut withdrawn);
+        assert_eq!(stored[0].artifacts, vec![withdrawn]);
+        assert!(matches!(
+            &stored[0].artifacts[0],
+            DeskArtifact::OrderProposal {
+                status: ProposalStatus::Rejected,
+                ..
+            }
+        ));
     }
 }

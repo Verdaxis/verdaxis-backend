@@ -10,14 +10,17 @@ pub mod advisor;
 pub mod market;
 pub mod proposals;
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
-use tokio::time::Instant;
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 use uuid::Uuid;
 
 use super::{DeskActor, DeskRole, artifacts::DeskArtifact, audit::ActorMode, llm::ToolSpec};
@@ -51,6 +54,10 @@ pub struct ToolContext {
     /// The latest end of a write of this call, for example a voice call's
     /// tool deadline. `None` keeps the default [`WRITE_TIMEOUT`].
     pub write_deadline: Option<Instant>,
+    /// Turns true when the caller withdraws a write that has not committed,
+    /// for example a voice call whose access was revoked. `None` for a write
+    /// that only its deadline ends.
+    pub write_cancel: Option<watch::Receiver<bool>>,
 }
 
 /// The longest run of one tool write transaction.
@@ -58,6 +65,10 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest wait for one lock in a tool write: the lock timeout of the
 /// shared database pool policy.
 const WRITE_LOCK_WAIT: Duration = Duration::from_secs(3);
+/// The longest wait to cancel the statement of a withdrawn write from a
+/// second connection. Without the cancel the write still stops at its next
+/// step.
+const CANCEL_STATEMENT_DEADLINE: Duration = Duration::from_secs(2);
 
 /// The end of one tool write transaction.
 ///
@@ -67,34 +78,91 @@ const WRITE_LOCK_WAIT: Duration = Duration::from_secs(3);
 /// from the time left, and the commit is refused after the deadline. So the
 /// write commits before its deadline or rolls back, and the caller gets its
 /// outcome only after the commit or the rollback.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WriteDeadline(Instant);
+///
+/// The caller may also withdraw the write (see [`ToolContext::write_cancel`]).
+/// Then every next step and the commit refuse, and
+/// [`WriteDeadline::cancellable`] cancels the statement that runs at that
+/// moment, so a write that waits for a lock rolls back at once. A write that
+/// committed before the withdrawal keeps its result.
+#[derive(Clone, Debug)]
+pub(crate) struct WriteDeadline {
+    end: Instant,
+    cancel: Option<watch::Receiver<bool>>,
+}
 
 impl WriteDeadline {
     /// The deadline of a write that starts now for `context`: at most
     /// [`WRITE_TIMEOUT`] from now.
     pub(crate) fn for_tool(context: &ToolContext) -> Self {
         let longest = Instant::now() + WRITE_TIMEOUT;
-        Self(
-            context
+        Self {
+            end: context
                 .write_deadline
                 .map_or(longest, |end| end.min(longest)),
-        )
+            cancel: context.write_cancel.clone(),
+        }
     }
 
-    /// The time left, or the retryable refusal when none is left.
-    fn left(self) -> Result<Duration, ApiError> {
-        let left = self.0.saturating_duration_since(Instant::now());
+    fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|cancel| *cancel.borrow())
+    }
+
+    /// The time left, or the refusal when the write was withdrawn or no
+    /// time is left.
+    fn left(&self) -> Result<Duration, ApiError> {
+        if self.is_cancelled() {
+            return Err(write_cancelled());
+        }
+        let left = self.end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(write_timeout());
         }
         Ok(left)
     }
 
+    /// The database process of `conn`, which [`Self::cancellable`] needs,
+    /// or `None` for a write that cannot be withdrawn.
+    pub(crate) async fn backend(&self, conn: &mut PgConnection) -> Result<Option<i32>, ApiError> {
+        if self.cancel.is_none() {
+            return Ok(None);
+        }
+        let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(conn)
+            .await
+            .map_err(|_| ApiError::database())?;
+        Ok(Some(backend))
+    }
+
+    /// Run `write`, one transaction on the connection of process `backend`,
+    /// to its end. When the write is withdrawn first, the statement that the
+    /// process runs is cancelled from a second connection, and `write` is
+    /// still awaited: its failed statement or its next step rolls it back.
+    /// `write` holds its connection until it ends, so the cancel can reach no
+    /// statement of another request. A process that runs no statement
+    /// ignores the cancel. A commit that won the race keeps its result.
+    pub(crate) async fn cancellable<T>(
+        &self,
+        app: &AppState,
+        backend: Option<i32>,
+        write: impl Future<Output = Result<T, ApiError>>,
+    ) -> Result<T, ApiError> {
+        let (Some(mut cancel), Some(backend)) = (self.cancel.clone(), backend) else {
+            return write.await;
+        };
+        let mut write = std::pin::pin!(write);
+        tokio::select! {
+            biased;
+            outcome = &mut write => return outcome,
+            () = crate::runtime::shutdown::stopped(&mut cancel) => {}
+        }
+        cancel_statement(app, backend).await;
+        write.await
+    }
+
     /// Limit the next statements of the caller's transaction to the time
     /// left. `set_config(.., true)` is `SET LOCAL`: the pooled session keeps
     /// its own limits after the transaction.
-    pub(crate) async fn bound(self, conn: &mut PgConnection) -> Result<(), ApiError> {
+    pub(crate) async fn bound(&self, conn: &mut PgConnection) -> Result<(), ApiError> {
         let left = self.left()?;
         let lock_wait = left.min(WRITE_LOCK_WAIT);
         sqlx::query(
@@ -109,7 +177,8 @@ impl WriteDeadline {
         Ok(())
     }
 
-    /// Commit `tx` only before the deadline; after it, roll back and refuse.
+    /// Commit `tx` only before the deadline and while the write is not
+    /// withdrawn; otherwise roll back and refuse.
     pub(crate) async fn commit(
         self,
         tx: sqlx::Transaction<'_, sqlx::Postgres>,
@@ -126,6 +195,34 @@ impl WriteDeadline {
 /// `0` would turn the limit off.
 fn postgres_milliseconds(duration: Duration) -> String {
     format!("{}ms", duration.as_millis().max(1))
+}
+
+/// Cancel the statement that the database process `backend` runs now. A
+/// process of the same role may cancel another one. A failed cancel is only
+/// logged: the write still refuses at its next step or at its commit.
+async fn cancel_statement(app: &AppState, backend: i32) {
+    let cancelled = timeout(
+        CANCEL_STATEMENT_DEADLINE,
+        sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+            .bind(backend)
+            .fetch_one(&app.pools.read),
+    )
+    .await;
+    if !matches!(cancelled, Ok(Ok(_))) {
+        tracing::warn!(
+            error_code = "desk_write_cancel_failed",
+            "desk tool write statement was not cancelled"
+        );
+    }
+}
+
+/// The refusal of a write that its caller withdrew. Nothing is stored.
+pub(crate) fn write_cancelled() -> ApiError {
+    super::refusal(
+        StatusCode::CONFLICT,
+        "DESK_WRITE_CANCELLED",
+        "The session ended, so nothing was stored.",
+    )
 }
 
 /// The retryable refusal of a write that ran out of time. Nothing is stored.

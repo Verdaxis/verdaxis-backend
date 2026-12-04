@@ -5,7 +5,10 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
+
+use tokio::time::{Instant, sleep_until};
 
 use super::{
     BoxFuture, LiveVoiceSession, ToolResult, UpstreamError, UpstreamEvent, UpstreamInput,
@@ -30,6 +33,8 @@ pub enum Step {
     /// Play nothing more until the gateway answered every tool call that
     /// this session sent.
     AwaitToolResults,
+    /// Play nothing more for this long, as a model that is slow to answer.
+    Wait(Duration),
     /// End the session with this failure.
     Fail(UpstreamError),
     /// Close the session normally.
@@ -138,6 +143,7 @@ impl VoiceSessionFactory for ScriptedVoice {
                 shared: Arc::clone(&self.shared),
                 pending: VecDeque::new(),
                 unanswered_calls: 0,
+                wait_until: None,
             };
             session.start(Trigger::Connect);
             Ok(Box::new(session) as Box<dyn LiveVoiceSession>)
@@ -154,6 +160,9 @@ struct ScriptedSession {
     pending: VecDeque<Step>,
     /// Tool call events sent without tool results yet.
     unanswered_calls: usize,
+    /// The end of the `Wait` step in progress. It is kept outside the
+    /// future, so a dropped wait resumes with the same end.
+    wait_until: Option<Instant>,
 }
 
 impl ScriptedSession {
@@ -198,6 +207,14 @@ impl LiveVoiceSession for ScriptedSession {
     fn next_event(&mut self) -> BoxFuture<'_, Option<Result<UpstreamEvent, UpstreamError>>> {
         Box::pin(async move {
             loop {
+                if let Some(Step::Wait(wait)) = self.pending.front() {
+                    let wait = *wait;
+                    let until = *self.wait_until.get_or_insert_with(|| Instant::now() + wait);
+                    sleep_until(until).await;
+                    self.wait_until = None;
+                    self.pending.pop_front();
+                    continue;
+                }
                 let blocked = matches!(self.pending.front(), Some(Step::AwaitToolResults))
                     && self.unanswered_calls > 0;
                 if blocked {
@@ -210,7 +227,8 @@ impl LiveVoiceSession for ScriptedSession {
                         }
                         return Some(Ok(event));
                     }
-                    Some(Step::AwaitToolResults) => {}
+                    // A wait is handled before the match.
+                    Some(Step::AwaitToolResults | Step::Wait(_)) => {}
                     Some(Step::Fail(error)) => return Some(Err(error)),
                     Some(Step::Close) => return None,
                     None => return std::future::pending().await,
