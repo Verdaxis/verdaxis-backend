@@ -911,10 +911,8 @@ impl FinishedTurn {
 /// Mark the pending proposals of one card `rejected`.
 fn withdraw_card(card: &mut DeskArtifact) {
     match card {
-        DeskArtifact::OrderProposal { status, .. } => {
-            if *status == ProposalStatus::Pending {
-                *status = ProposalStatus::Rejected;
-            }
+        DeskArtifact::OrderProposal { status, .. } if *status == ProposalStatus::Pending => {
+            *status = ProposalStatus::Rejected;
         }
         DeskArtifact::LadderProposal { rows, .. } => {
             for row in rows
