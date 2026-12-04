@@ -135,8 +135,9 @@ pub(crate) struct LadderPlan {
 
 impl CreateDraftLadderArguments {
     /// These arguments for the comparison of two calls: the decimals by value, the
-    /// canonical windows and the template id in its canonical form. A value that
-    /// does not parse stays as it is: the validation of the call refuses it.
+    /// canonical windows and the template id in its canonical form. The step of a
+    /// ladder of one window is ignored. A value that does not parse stays as it is:
+    /// the validation of the call refuses it.
     pub(super) fn comparable(&self, today: NaiveDate) -> Self {
         let window = |text: &String| normalize_window(text, today).unwrap_or_else(|_| text.clone());
         let template = |text: &String| {
@@ -144,11 +145,21 @@ impl CreateDraftLadderArguments {
                 .map(|id| id.to_string())
                 .unwrap_or_else(|_| text.clone())
         };
+        let first_window = window(&self.first_window);
+        let last_window = window(&self.last_window);
+        let step_is_decimal = Decimal::from_str_exact(&self.price_step_usd).is_ok();
+        // A ladder of one step has only the first price, so its step changes no draft.
+        let one_step = first_window == last_window && step_is_decimal;
+        let price_step_usd = if one_step {
+            "0".to_owned()
+        } else {
+            super::normalized_decimal_text(&self.price_step_usd)
+        };
         Self {
-            first_window: window(&self.first_window),
-            last_window: window(&self.last_window),
+            first_window,
+            last_window,
             first_price_usd: super::normalized_decimal_text(&self.first_price_usd),
-            price_step_usd: super::normalized_decimal_text(&self.price_step_usd),
+            price_step_usd,
             quantity_mt: super::normalized_decimal_text(&self.quantity_mt),
             template_order_id: self.template_order_id.as_ref().map(template),
             ..self.clone()
@@ -352,7 +363,7 @@ fn product_code(policy: &MarketPolicy, id: Uuid) -> Option<&str> {
 
 const TEMPLATE_ROWS: &str = concat!(
     "SELECT o.id,o.product_id,d.name AS delivery_point,o.certification_scheme,",
-    "o.specification_standard,o.feedstock,o.origin,o.created_at ",
+    "o.specification_standard,o.feedstock,o.origin,o.status::text AS status,o.created_at ",
     "FROM public.orderbook_orders o LEFT JOIN public.delivery_points d ON d.id=o.delivery_point_id ",
     "WHERE ",
     owned_template_filter!(),
@@ -395,6 +406,7 @@ pub(super) async fn list_my_supply_templates(
             "specification_standard": row.try_get::<Option<String>, _>("specification_standard")?,
             "feedstock": row.try_get::<Option<String>, _>("feedstock")?,
             "origin": row.try_get::<Option<String>, _>("origin")?,
+            "status": row.try_get::<String, _>("status")?,
             "created_at": created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         }));
     }
@@ -469,6 +481,7 @@ pub(super) async fn create_draft_ladder(
         "market_product": args.market_product,
         "delivery_point": args.delivery_point,
         "template_order_id": plan.template,
+        "price_step_usd": super::normalized_decimal_text(&args.price_step_usd),
         "source_message_seq": args.source_message_seq,
         "draft_count": rows.len(),
         "rows": rows,

@@ -32,7 +32,7 @@ Use get_market_trades for market-wide matched trades and get_my_trades with a pe
 Say the period that a result covers, from its period_start and period_end.
 If a date has two readings, such as "feb 27" as a day or as February 2027, ask with ask_user with both as options.
 Each create_draft call saves one draft, and a turn permits max_tool_calls_per_turn tool calls; for drafts of one side, product, delivery point and quantity in a series of consecutive months or quarters, use one create_draft_ladder call, not many create_draft calls; if another request needs more drafts than max_tool_calls_per_turn, save none and ask with ask_user, stating the number of drafts needed and that limit.
-The signed-in user can also be a supplier, and each rule for the buyer applies to a supplier too. For a supply (ASK) ladder, call list_my_supply_templates first and use the template_order_id of a template of the same market_product; if there are two or more, ask with ask_user which one; if there is none, tell the user to post one ask with the supply form first, and save no ASK ladder.
+The signed-in user can also be a supplier, and each rule for the buyer applies to a supplier too. For a supply (ASK) ladder, call list_my_supply_templates first and use the template_order_id of a template of the same market_product; if there are two or more, ask with ask_user which one; if there is none, tell the user to post one ask with the supply form first, and save no ASK ladder. When a template has the status CANCELLED, tell the user that this order was withdrawn and ask with ask_user before you use that template.
 A number from a refused tool or from a limit of these rules is not evidence for a reply; state it only in an ask_user question.
 When the buyer asks which prices are real or executable, list each offer and slice from this conversation's tool results with its provenance or demo_status; do not leave out a LIVE offer or a REAL_ONLY slice.
 If a result of an earlier turn is not in the supplied history, call its tool again; never say that the result was not read.
@@ -1735,11 +1735,13 @@ mod tests {
     ];
     /// The rules for suppliers and supply ladders, each as one exact sentence. The
     /// rules for the buyer stay as they are and apply to a supplier too.
-    const SUPPLIER_RULES: [&str; 2] = [
+    const SUPPLIER_RULES: [&str; 3] = [
         "The signed-in user can also be a supplier, and each rule for the buyer applies to a supplier too.",
         "For a supply (ASK) ladder, call list_my_supply_templates first and use the template_order_id \
          of a template of the same market_product; if there are two or more, ask with ask_user which one; \
          if there is none, tell the user to post one ask with the supply form first, and save no ASK ladder.",
+        "When a template has the status CANCELLED, tell the user that this order was withdrawn \
+         and ask with ask_user before you use that template.",
     ];
     #[test]
     fn prompt_contract_and_catalog_are_valid_json() {
@@ -2653,6 +2655,42 @@ mod tests {
             );
         }
     }
+    /// A ladder of one window saves one draft at the first price, so a second
+    /// ladder of that window that has only another price_step_usd repeats it.
+    /// A ladder of two or more windows with another step is not equal.
+    #[test]
+    fn one_window_ladders_compare_without_the_price_step() {
+        let ladder = |last_window: &str, price_step: &str| {
+            let arguments = json!({
+                "side": "BID", "market_product": "B30", "delivery_point": "Rotterdam",
+                "first_window": "2028-Q1", "last_window": last_window,
+                "first_price_usd": "1000", "price_step_usd": price_step, "quantity_mt": "500",
+                "source_message_seq": 3
+            });
+            tool_call("create_draft_ladder", arguments)
+        };
+        let one_window = [(1, ladder("2028-Q1", "100"))];
+        for step in ["0", "-25", "250.5"] {
+            assert_eq!(
+                repeated_step(&ladder("2028-Q1", step), &one_window, turn_time()),
+                Some(1),
+                "{step}"
+            );
+        }
+        let two_windows = [(1, ladder("2028-Q2", "100"))];
+        assert_eq!(
+            repeated_step(&ladder("2028-Q2", "100.0"), &two_windows, turn_time()),
+            Some(1)
+        );
+        assert_eq!(
+            repeated_step(&ladder("2028-Q2", "50"), &two_windows, turn_time()),
+            None
+        );
+        assert_eq!(
+            repeated_step(&ladder("2028-Q1", "abc"), &one_window, turn_time()),
+            None
+        );
+    }
     /// The refusal of an equal ladder names the ladder tool, not create_draft.
     #[test]
     fn repeated_ladder_feedback_names_the_ladder_tool() {
@@ -2664,12 +2702,11 @@ mod tests {
         let rule = feedback["repeated_draft"]
             .as_str()
             .expect("repeated ladder rule");
-        assert!(
-            rule.starts_with("create_draft_ladder was refused"),
-            "{rule}"
-        );
-        assert!(rule.contains("an equal ladder is refused"), "{rule}");
-        assert!(rule.contains("the equal ladder was not saved"), "{rule}");
+        let expected = "create_draft_ladder was refused: this ladder has the same terms \
+            as the ladder of step repeated_tool_call, and an equal ladder is refused in a turn, \
+            also when the user asked for it. Do not call it again; tell the user which drafts \
+            were saved and that the equal ladder was not saved.";
+        assert_eq!(rule, expected);
     }
     /// The refusal of an equal draft
     /// tells the model that it is refused and that the buyer must be told.
@@ -2684,8 +2721,11 @@ mod tests {
         let rule = feedback["repeated_draft"]
             .as_str()
             .expect("repeated draft rule");
-        assert!(rule.contains("an equal draft is refused"), "{rule}");
-        assert!(rule.contains("tell the buyer"), "{rule}");
+        let expected = "create_draft was refused: this draft has the same terms \
+            as the draft of step repeated_tool_call, and an equal draft is refused in a turn, \
+            also when the buyer asked for it. Do not call it again; tell the buyer which drafts \
+            were saved and that the equal draft was not saved.";
+        assert_eq!(rule, expected);
         let read = ContractError::RepeatedCall {
             step: 1,
             tool: "find_offers",
@@ -2943,7 +2983,7 @@ mod tests {
     }
 
     /// A create_draft_ladder result of 15 quarters, 2028-Q1 to 2031-Q3, from 1000
-    /// to 2400 USD, 500 mt each, from the buyer message 13. Each id is a UUID with
+    /// to 2400 USD at a step of 100 USD, 500 mt each, from the buyer message 13. Each id is a UUID with
     /// the digit group 999.
     fn ladder_result() -> Value {
         let rows: Vec<Value> = (0..15u8)
@@ -2963,13 +3003,14 @@ mod tests {
             .collect();
         json!({
             "ladder_id": "0000000b-999b-4000-8000-0000000000bb", "side": "BID", "market_product": "P",
-            "delivery_point": "Busan", "template_order_id": null, "source_message_seq": 13,
+            "delivery_point": "Busan", "template_order_id": null, "price_step_usd": "100",
+            "source_message_seq": 13,
             "draft_count": 15, "rows": rows,
             "total_quantity_mt": "7500", "total_value_usd": "12750000"
         })
     }
     /// A reply about a saved ladder can state the count of saved drafts, the first
-    /// and last window and price, and the totals from the cited ladder result, in
+    /// and last window and price, the step and the totals from the cited ladder result, in
     /// this turn or from a kept history row. A wrong count or a price that is not in
     /// the result is refused.
     #[test]
@@ -2989,7 +3030,7 @@ mod tests {
             field: "rows".to_owned(),
         };
         let true_reply = "I saved 15 drafts from 2028-Q1 at 1,000 USD/mt to 2031-Q3 at 2,400 USD/mt, \
-            500 mt each: 7,500 mt with a total value of 12,750,000 USD.";
+            at a step of 100 USD/mt, 500 mt each: 7,500 mt with a total value of 12,750,000 USD.";
         let chinese = "已保存 15 份草稿：2028-Q1 价格 1000 美元，2031-Q3 价格 2400 美元。";
         for text in [true_reply, chinese] {
             let reply = reply_of(text, vec![cite_step(1)]);

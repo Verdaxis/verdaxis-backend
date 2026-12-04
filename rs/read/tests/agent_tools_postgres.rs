@@ -1034,6 +1034,7 @@ async fn ladder_saves_each_step_in_one_transaction_with_one_ladder_id() {
     assert_eq!(content["draft_count"], 15);
     assert_eq!(content["side"], "BID");
     assert!(content["template_order_id"].is_null());
+    assert_eq!(content["price_step_usd"], "100");
     assert_eq!(content["total_quantity_mt"], "7500");
     assert_eq!(content["total_value_usd"], "12750000");
     let rows = content["rows"].as_array().unwrap();
@@ -1125,9 +1126,11 @@ async fn ladder_above_the_step_limit_saves_nothing() {
 async fn supply_templates_are_the_callers_own_asks_with_full_supplier_data() {
     let f = Fixture::new().await;
     orders_that_are_not_templates(&f).await;
-    let newer = order_copy(&f, "created_at=now()+interval '1 hour'").await;
+    // An own ask in each status can be a template, also a withdrawn one.
+    let newer = order_copy(&f, "created_at=now()+interval '1 hour',status='CANCELLED'").await;
     let (other_id, other_code) = other_product(&f);
-    let other_changes = format!("product_id='{other_id}',created_at=now()+interval '30 minutes'");
+    let other_changes =
+        format!("product_id='{other_id}',created_at=now()+interval '30 minutes',status='EXPIRED'");
     let other = order_copy(&f, &other_changes).await;
     let result = execute(&f.context(), call("list_my_supply_templates", json!({}))).await;
     assert!(result.ok, "{:?}", result.content);
@@ -1138,6 +1141,16 @@ async fn supply_templates_are_the_callers_own_asks_with_full_supplier_data() {
         expected
     );
     assert_eq!(result.content["template_count"], 3);
+    let fixture_status: String =
+        sqlx::query_scalar("SELECT status::text FROM public.orderbook_orders WHERE id=$1")
+            .bind(f.order)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(
+        ids_of(&result.content, "templates", "status"),
+        ["CANCELLED", "EXPIRED", fixture_status.as_str()]
+    );
     let fixture = &result.content["templates"][2];
     assert_eq!(fixture["market_product"], f.product);
     assert_eq!(fixture["delivery_point"], f.point);

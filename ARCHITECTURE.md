@@ -267,16 +267,16 @@ explicit nulls. The source message content is retained separately as text.
 
 `tools/ladder.rs` owns the supply templates and the draft ladder.
 `list_my_supply_templates` reads the caller's own ask orders (same organization
-and owner) that have the full supplier data, newest first, at most 20; an order
-without an owner, such as a generated demo order that the demo prune can delete,
-is never a template. `create_draft_ladder` calculates one draft for each month or
+and owner) that have the full supplier data, newest first, at most 20, in each
+status, and states the status of each; an order without an owner, such as a
+generated demo order that the demo prune can delete, is never a template. `create_draft_ladder` calculates one draft for each month or
 quarter from the first window to the last (at most 24), each price from the first
 price and the step with exact decimals, and saves all drafts with one `ladder_id`
 and their `draft_created` events in one transaction, or none. An ASK ladder needs
 a template of the caller of the same product, stored as `template_order_id`; a
 BID ladder has none. Each draft has the terms digest of the same draft saved by
-`create_draft`. The result states `draft_count`, each row and the totals, so a
-reply can cite them.
+`create_draft`. The result states `draft_count`, `price_step_usd`, each row and
+the totals, so a reply can cite them.
 
 Each execution commits a tool intent before work and records a receipt even
 for a refused operation. Receipts contain only success, safe error code,

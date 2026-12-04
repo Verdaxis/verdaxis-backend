@@ -712,9 +712,12 @@ pub fn catalog() -> Value {
             concat!(
                 "Use it before a supply (ASK) ladder. ",
                 "List the user's own ask orders that have the full supplier data, newest first, at most 20, ",
-                "optionally for one market_product. Each template gives template_order_id, market_product, ",
-                "delivery_point, certification_scheme, specification_standard, feedstock, origin and created_at; ",
-                "template_count is the number of templates returned."
+                "optionally for one market_product; an order of each status can be a template. ",
+                "Each template gives template_order_id, market_product, delivery_point, certification_scheme, ",
+                "specification_standard, feedstock, origin, status and created_at; ",
+                "template_count is the number of templates returned. ",
+                "When a template has the status CANCELLED, tell the user that this order was withdrawn ",
+                "and ask with ask_user before you use that template."
             )
         ),
         entry::<CreateDraftLadderArguments>(
@@ -725,9 +728,9 @@ pub fn catalog() -> Value {
                 "in one call and without creating an order: all drafts are saved or none. ",
                 "The price of the first draft is first_price_usd, and each next draft adds price_step_usd. ",
                 "An ASK ladder needs a template_order_id from list_my_supply_templates. ",
-                "draft_count is the number of saved drafts; rows give each draft_id, availability_window, ",
-                "limit_price_usd, quantity_mt and value_usd; use total_quantity_mt and total_value_usd ",
-                "for the totals; do not calculate these values."
+                "draft_count is the number of saved drafts and price_step_usd is the step of the ladder; ",
+                "rows give each draft_id, availability_window, limit_price_usd, quantity_mt and value_usd; ",
+                "use total_quantity_mt and total_value_usd for the totals; do not calculate these values."
             )
         )
     ])
