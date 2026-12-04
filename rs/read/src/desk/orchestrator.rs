@@ -730,9 +730,11 @@ struct TurnContext {
     memory: Vec<Value>,
     /// Earlier user and assistant messages, oldest first.
     history: Vec<ChatMessage>,
-    /// True when an earlier event of the thread carried forwarded or attached
-    /// text. The model may still read it, in history or in an answer that
-    /// repeats it, even after the event leaves the history window.
+    /// True when an earlier event of the thread carried forwarded text or a
+    /// non-blank attachment. The model may still read it, in history or in an
+    /// answer that repeats it, even after the event leaves the history
+    /// window. A whitespace attachment that an earlier release stored as
+    /// text does not count.
     untrusted_history: bool,
 }
 
@@ -776,7 +778,8 @@ async fn read_context(
             let untrusted_history: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM public.desk_events WHERE thread_id = $1 \
                  AND user_id = $2 AND seq < $3 AND (kind = 'user_forwarded' \
-                 OR content->>'attached_untrusted_text' IS NOT NULL))",
+                 OR btrim(coalesce(content->>'attached_untrusted_text', ''), \
+                 E' \\t\\n\\r') <> ''))",
             )
             .bind(thread_id)
             .bind(actor.user_id)
@@ -1177,11 +1180,17 @@ enum Currency {
 
 impl Currency {
     /// True when a known figure in `self` can verify a reply figure in
-    /// `claimed`. An untagged figure matches any currency; two named
-    /// currencies must be the same, so `760 EUR/MT` never verifies
+    /// `claimed`. A reply figure without a currency matches any currency.
+    /// The desk prices in US dollars, so a known figure without a currency
+    /// verifies a dollar figure, but never a euro or renminbi figure. Two
+    /// named currencies must be the same: `760 EUR/MT` never verifies
     /// `760 USD/MT`.
     fn verifies(self, claimed: Self) -> bool {
-        self == Self::Unknown || claimed == Self::Unknown || self == claimed
+        match claimed {
+            Self::Unknown => true,
+            Self::Usd => matches!(self, Self::Usd | Self::Unknown),
+            Self::Eur | Self::Cny => self == claimed,
+        }
     }
 }
 
@@ -1267,6 +1276,25 @@ const PER_TONNE_TOKENS: [&str; 9] = [
 ];
 /// The trader's "at a price of": `@ 760` is a price per tonne.
 const AT_PRICE: char = '@';
+/// A hyphen-minus and the Unicode minus sign U+2212 before a currency or a
+/// number make the figure negative: `-$760` and `−$760` are `-760`.
+const MINUS_SIGNS: [char; 2] = ['-', '\u{2212}'];
+/// Scale words after a number, in lowercase text, with their multiplier:
+/// `$1.2 million` is `1200000`. A longer token comes before a shorter token
+/// that it starts with. `万` is ten thousand and `亿` is one hundred million.
+const SCALE_TOKENS: [(&str, i64); 11] = [
+    ("thousand", 1_000),
+    ("million", 1_000_000),
+    ("billion", 1_000_000_000),
+    ("bn", 1_000_000_000),
+    ("mn", 1_000_000),
+    ("k", 1_000),
+    ("m", 1_000_000),
+    ("b", 1_000_000_000),
+    ("万", 10_000),
+    ("亿", 100_000_000),
+    ("千", 1_000),
+];
 
 /// Words of a tool field name whose numbers are prices or amounts.
 const MONEY_FIELD_WORDS: [&str; 15] = [
@@ -1297,6 +1325,10 @@ const NON_MONEY_FIELD_WORDS: [&str; 7] = [
     "intensity",
     "co2",
 ];
+/// Words of a tool field name that make it a rate between two currencies,
+/// never a price: `eur_to_usd` and `usd_fx`. A name whose last word is
+/// `rate`, for example `fx_rate`, is a rate too.
+const CONVERSION_FIELD_WORDS: [&str; 2] = ["to", "fx"];
 /// Words of a money field name that make its numbers prices per tonne, for
 /// example `total_compliant_usd_per_mt`. `per_t` also covers `per_tonne`.
 const PER_TONNE_FIELD_WORDS: [&str; 2] = ["per_mt", "per_t"];
@@ -1310,11 +1342,13 @@ const UNIT_PRICE_FIELD_WORDS: [&str; 4] = ["price", "best_ask", "best_bid", "ben
 /// echoes the user's text, which may be a forwarded message.
 const PROSE_FIELDS: [&str; 1] = ["source_text"];
 
+/// An unsigned number. `text_figure` reads its sign, also when the sign
+/// comes before a currency: `-$760`.
 static NUMBER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"-?\d[\d,]*(?:\.\d+)?").expect("reviewed number pattern")
+    Regex::new(r"\d[\d,]*(?:\.\d+)?").expect("reviewed number pattern")
 });
 
-/// Every number in `text`, normalized: `"1,098.50"` is `"1098.5"`.
+/// Every unsigned number in `text`, normalized: `"1,098.50"` is `"1098.5"`.
 fn numbers_in(text: &str) -> Vec<(usize, usize, Decimal)> {
     NUMBER
         .find_iter(text)
@@ -1374,39 +1408,87 @@ fn starts_with_per_tonne(after: &str) -> bool {
         .any(|token| strip_leading_token(after, token).is_some())
 }
 
+/// The multiplier of the scale word at the start of `after`, and the text
+/// after the word. A number without a scale word has multiplier one. A
+/// token must not join a longer word, so `760 mt` and `760 kg` have none.
+fn scale_after(after: &str) -> (Decimal, &str) {
+    let word = after.trim_start_matches(is_marker_gap);
+    SCALE_TOKENS
+        .iter()
+        .find_map(|(token, multiplier)| {
+            strip_leading_token(word, token).map(|rest| (Decimal::from(*multiplier), rest))
+        })
+        .unwrap_or((Decimal::ONE, after))
+}
+
+/// `before`, the text before a currency or a number, without its minus
+/// sign, or `None` when it does not end with a minus sign. A dash is not a sign
+/// when it starts a Markdown list item (`- $760`), when it follows a number
+/// (`$740 - $760`), or when it joins the word before it (`$740/mt-$760/mt`).
+fn strip_minus(before: &str) -> Option<&str> {
+    let signed = before.trim_end_matches(is_marker_gap);
+    let rest = signed.strip_suffix(MINUS_SIGNS)?;
+    let spaced_after = before[signed.len()..].starts_with(char::is_whitespace);
+    let line_before = rest.trim_end_matches([' ', '\t']);
+    let spaced_before = line_before.len() < rest.len();
+    let is_list_item = spaced_after && (line_before.is_empty() || line_before.ends_with('\n'));
+    let follows_number = line_before.ends_with(|character: char| character.is_ascii_digit());
+    let joins_word = !spaced_before
+        && rest.ends_with(|character: char| is_word_char(character) || character == '/');
+    let is_sign = !is_list_item && !follows_number && !joins_word;
+    is_sign.then_some(rest)
+}
+
+/// A figure in text, or `Err` with the written number when its amount
+/// times its scale word has no exact decimal value. The guard never verifies
+/// such a reply figure.
+type TextFigure = Result<PriceFigure, Decimal>;
+
 /// The figure of the number `amount` at `start..end` of the lowercase
 /// `text`, or `None` for a plain number. A currency before or after the
-/// number names its currency. A per-tonne unit after the number or after its
-/// currency, or an `@` before it, makes it a unit price; a figure with a
-/// currency and no unit is a total.
-fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<PriceFigure> {
-    let before = text[..start].trim_end_matches(is_marker_gap);
-    let after = text[end..].trim_start_matches(is_marker_gap);
-    let prefix = currency_before(before);
+/// number names its currency. A scale word right after the number, such as
+/// `million` or `万`, multiplies it, and a minus sign before the number or
+/// its currency makes it negative. A per-tonne unit after the number or
+/// after its currency, or an `@` before it, makes it a unit price; a figure
+/// with a currency and no unit is a total.
+fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<TextFigure> {
+    let (scale, after) = scale_after(&text[end..]);
+    let after = after.trim_start_matches(is_marker_gap);
+    let prefix = currency_before(text[..start].trim_end_matches(is_marker_gap));
     let suffix = currency_after(after);
-    // The text around the number and its currency, for the unit and `@`.
-    let before = prefix.map_or(before, |(_, rest)| rest.trim_end_matches(is_marker_gap));
+    // The text before the currency or the number, for the sign and `@`, and
+    // the text after the number and its currency, for the unit.
+    let before = prefix.map_or(&text[..start], |(_, rest)| rest);
+    let (negative, before) = match strip_minus(before) {
+        Some(rest) => (true, rest),
+        None => (false, before),
+    };
+    let before = before.trim_end_matches(is_marker_gap);
     let after = suffix.map_or(after, |(_, rest)| rest.trim_start_matches(is_marker_gap));
     let currency = prefix.or(suffix).map(|(currency, _)| currency);
     let per_tonne = before.ends_with(AT_PRICE) || starts_with_per_tonne(after);
     if currency.is_none() && !per_tonne {
         return None;
     }
+    let Some(scaled) = amount.checked_mul(scale) else {
+        return Some(Err(amount));
+    };
+    let signed = if negative { -scaled } else { scaled };
     let kind = if per_tonne {
         PriceKind::UnitPrice
     } else {
         PriceKind::Total
     };
-    Some(PriceFigure {
-        amount,
+    Some(Ok(PriceFigure {
+        amount: signed.normalize(),
         currency: currency.unwrap_or(Currency::Unknown),
         kind,
-    })
+    }))
 }
 
 /// The prices and amounts of `text`: its numbers with a currency, a
 /// per-tonne unit or an `@`. "500 MT" is a quantity, not a figure.
-fn text_figures(text: &str) -> Vec<PriceFigure> {
+fn text_figures(text: &str) -> Vec<TextFigure> {
     // Digits do not change case, so the numbers are found in the lowercase
     // text, at indices of that text.
     let lower = text.to_lowercase();
@@ -1462,13 +1544,24 @@ fn field_kind(key: &str) -> Option<PriceKind> {
     }
 }
 
+/// True when the lowercase field name `key` names a rate between two
+/// currencies, such as `eur_to_usd` or `fx_rate`. A rate is never a price.
+fn is_conversion_field(key: &str) -> bool {
+    let converts = key
+        .split('_')
+        .any(|word| CONVERSION_FIELD_WORDS.contains(&word));
+    let is_rate = key.rsplit('_').next() == Some("rate");
+    converts || is_rate
+}
+
 /// The meaning of field `key` inside a field with meaning `parent`, or `None`
 /// when its numbers are not prices or amounts. A field inside a priced object
-/// is priced too, unless its name is a quantity, count or percentage, and it
-/// keeps the parent's currency and kind where its own name states none.
+/// is priced too, unless its name is a quantity, count, percentage or
+/// exchange rate, and it keeps the parent's currency and kind where its own
+/// name states none.
 fn money_field(key: &str, parent: Option<MoneyField>) -> Option<MoneyField> {
     let key = key.to_ascii_lowercase();
-    if NON_MONEY_FIELD_WORDS.iter().any(|word| key.contains(word)) {
+    if NON_MONEY_FIELD_WORDS.iter().any(|word| key.contains(word)) || is_conversion_field(&key) {
         return None;
     }
     if !MONEY_FIELD_WORDS.iter().any(|word| key.contains(word)) {
@@ -1512,9 +1605,10 @@ fn collect_evidence(value: &Value, field: Option<MoneyField>, known: &mut HashSe
 
 /// Check every price or amount in `reply` against the figures of the tool
 /// results and the figures that the user wrote in `trusted_user_text`. A
-/// figure is verified only by the same amount in a matching currency and of
-/// the same kind: "500 MT" never verifies "500 USD/MT", a euro price never
-/// verifies a dollar price, and a total never verifies a unit price. The
+/// figure is verified only by the same signed and scaled amount in a
+/// matching currency and of the same kind: "500 MT" never verifies
+/// "500 USD/MT", a euro price never verifies a dollar price, a total never
+/// verifies a unit price, and "$1.20" never verifies "$1.2 million". The
 /// caller passes no forwarded text. A reply with an unverified figure is
 /// replaced.
 pub fn guard_reply(reply: &str, evidence: &[Value], trusted_user_text: &str) -> GuardedReply {
@@ -1522,11 +1616,15 @@ pub fn guard_reply(reply: &str, evidence: &[Value], trusted_user_text: &str) -> 
     for value in evidence {
         collect_evidence(value, None, &mut known);
     }
-    known.extend(text_figures(trusted_user_text));
+    // A user figure without an exact scaled amount is no evidence.
+    known.extend(text_figures(trusted_user_text).into_iter().flatten());
     let unverified: Vec<String> = text_figures(reply)
         .into_iter()
-        .filter(|claimed| !known.iter().any(|figure| figure.verifies(claimed)))
-        .map(|claimed| claimed.amount.to_string())
+        .filter_map(|claimed| match claimed {
+            Ok(claimed) if known.iter().any(|figure| figure.verifies(&claimed)) => None,
+            Ok(claimed) => Some(claimed.amount.to_string()),
+            Err(written) => Some(written.to_string()),
+        })
         .collect();
     if unverified.is_empty() {
         return GuardedReply {
@@ -1870,6 +1968,116 @@ mod tests {
         );
         assert!(!quoted.replaced, "{quoted:?}");
         assert!(guard_reply("The voyage costs 406,200 USD/MT.", &voyage, "").replaced);
+    }
+
+    #[test]
+    fn an_exchange_rate_never_verifies_a_price() {
+        // The shape of an advisor result: a rate beside a real euro price.
+        let advisor = vec![json!({"assumptions": {
+            "ets_price_eur_per_tonne": "70.00",
+            "eur_to_usd": "1.08",
+            "fueleu_target_gco2_mj": "89.34",
+        }})];
+        let caught = guard_reply("Fuel costs 1.08 USD/MT.", &advisor, "");
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["1.08"]);
+        assert!(guard_reply("The rate adds $1.08.", &advisor, "").replaced);
+        assert!(!guard_reply("Allowances add EUR 70 per tonne.", &advisor, "").replaced);
+        // A rate field is never a price, also inside a priced object.
+        let priced = vec![json!({"price_quote": {
+            "price_usd_per_mt": "731.00",
+            "fx_rate": "1.09",
+            "usd_to_cny": "7.10",
+        }})];
+        assert!(guard_reply("That is 1.09 USD/MT.", &priced, "").replaced);
+        assert!(guard_reply("That is 7.10 USD/MT.", &priced, "").replaced);
+        assert!(!guard_reply("That is 731 USD/MT.", &priced, "").replaced);
+    }
+
+    #[test]
+    fn an_untagged_figure_never_verifies_a_euro_or_renminbi_figure() {
+        let user = typed_input("Bid 500 MT @ 760.");
+        for reply in [
+            "Your limit is 760 EUR/MT.",
+            "Your limit is 760 CNY/MT.",
+            "Your limit is €760 per tonne.",
+            "Your limit is 760元每吨.",
+        ] {
+            let caught = guard_reply(reply, &[], user.trusted_text());
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            assert_eq!(caught.unverified, ["760"]);
+        }
+        // The desk prices in US dollars, so an untagged price verifies a
+        // dollar price and an untagged price.
+        assert!(!guard_reply("Your limit is 760 USD/MT.", &[], user.trusted_text()).replaced);
+        assert!(!guard_reply("Your limit is @ 760.", &[], user.trusted_text()).replaced);
+        // An untagged tool field never verifies a euro figure either.
+        let untagged = vec![json!({"best_ask": "731.00"})];
+        assert!(guard_reply("The best ask is 731 EUR/MT.", &untagged, "").replaced);
+        assert!(!guard_reply("The best ask is 731 USD/MT.", &untagged, "").replaced);
+    }
+
+    #[test]
+    fn a_minus_sign_before_the_currency_is_kept() {
+        let user = typed_input("Bid at $760/mt.");
+        for reply in [
+            "Your limit is -$760/mt.",
+            "Your limit is −$760/mt.",
+            "Your limit is − US$760/mt.",
+            "Your limit is -USD 760 per tonne.",
+            "Your limit is −760 USD/MT.",
+        ] {
+            let caught = guard_reply(reply, &[], user.trusted_text());
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            assert_eq!(caught.unverified, ["-760"]);
+        }
+        // A negative tool figure verifies the same negative figure.
+        let delta = vec![json!({"fueleu_delta_usd_per_mt": "-12.50"})];
+        assert!(!guard_reply("FuelEU saves −$12.50/mt.", &delta, "").replaced);
+        assert!(guard_reply("FuelEU adds $12.50/mt.", &delta, "").replaced);
+        // A list bullet or a range dash is not a sign.
+        let ranged = typed_input("Bid between $740/mt and $760/mt.");
+        for reply in [
+            "Limits:\n- $760/mt\n  - $740/mt",
+            "Your range is $740/mt-$760/mt.",
+            "Your range is $740/mt – $760/mt.",
+            "Your range is 740 - 760 USD/MT.",
+        ] {
+            let passed = guard_reply(reply, &[], ranged.trusted_text());
+            assert!(!passed.replaced, "{reply}: {passed:?}");
+        }
+    }
+
+    #[test]
+    fn a_scale_word_scales_the_amount() {
+        let user = typed_input("My budget is $1.20 in total.");
+        for reply in [
+            "Your budget is $1.2 million.",
+            "Your budget is $1.2m.",
+            "Your budget is US$1.2 Billion.",
+            "Your budget is 1.2bn USD.",
+            "Your budget is 1.2 thousand dollars.",
+            "Your budget is $1.2k.",
+            "Your budget is $1.2mn.",
+        ] {
+            let caught = guard_reply(reply, &[], user.trusted_text());
+            assert!(caught.replaced, "{reply}: {caught:?}");
+        }
+        assert!(!guard_reply("Your budget is $1.20.", &[], user.trusted_text()).replaced);
+        // A scaled figure verifies the same exact amount.
+        let evidence = vec![json!({"total_value_usd": "1200000.00"})];
+        assert!(!guard_reply("The bid totals $1.2 million.", &evidence, "").replaced);
+        assert!(!guard_reply("The bid totals USD 1.2M.", &evidence, "").replaced);
+        assert!(guard_reply("The bid totals $1.2 billion.", &evidence, "").replaced);
+        let yuan = typed_input("预算1.2亿元。");
+        assert!(!guard_reply("预算为120,000,000元。", &[], yuan.trusted_text()).replaced);
+        assert!(guard_reply("预算为1.2元。", &[], yuan.trusted_text()).replaced);
+        // A scale word never joins a unit: `760 MT` is a quantity.
+        let price = vec![json!({"limit_price_usd": "760.00"})];
+        assert!(!guard_reply("Bid 760 USD/MT for 500 MT.", &price, "").replaced);
+        // An amount past the largest decimal is never verified.
+        let huge = guard_reply("That is $79228162514264337593543950 billion.", &[], "");
+        assert!(huge.replaced, "{huge:?}");
     }
 
     #[test]

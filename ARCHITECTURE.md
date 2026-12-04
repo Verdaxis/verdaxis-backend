@@ -311,8 +311,12 @@ in history. A turn cannot save memory when it, or an earlier event of its
 thread, is forwarded or carries non-blank attached text; a blank attachment is
 stored as `null`. The price guard compares typed figures: amount, currency
 (USD, EUR, CNY or untagged) and kind (unit price, total or either). A euro
-figure never verifies a dollar figure, and a total (`$760`,
-`total_value_usd`) never verifies a unit price (`760 USD/MT`, `@ 760`). User
+figure never verifies a dollar figure, an untagged figure (`@ 760`) verifies
+only a dollar or untagged figure, and a total (`$760`, `total_value_usd`)
+never verifies a unit price (`760 USD/MT`, `@ 760`). Reply amounts keep a
+minus sign written before the currency (`−$760`) and apply a scale word
+(`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
+`fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
 text. Tool figures count only from structured money fields; prose fields such
 as `source_text` never count. Proposals belong to the attempt that
@@ -323,7 +327,7 @@ When an attempt fails or loses its lease, its pending proposals become
 `rejected` with one `proposals_withdrawn` audit event, so only the answering
 attempt leaves confirmable cards. The daily budget counts completed and live
 running attempts of the user in the current organization under a per-user
-advisory lock. Proposal quantities and prices use the two-decimal scale of
+advisory lock, from the start of the UTC day of `clock_timestamp()`. Proposal quantities and prices use the two-decimal scale of
 order creation. A card's `executable_market` is true only when real orders
 rest in the slice; `accepts_orders` is true when the read succeeded and the
 slice is not demo-only, so an empty book still takes a resting order.

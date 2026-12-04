@@ -645,6 +645,8 @@ pub async fn ensure_not_paused(conn: &mut PgConnection, actor: &DeskActor) -> Re
 /// user's threads; the caller must insert its attempt in the same
 /// transaction. A lease is live when it ends after `clock_timestamp()`, the
 /// time after the lock was taken, not the time when the transaction began.
+/// The UTC day also starts from `clock_timestamp()`, so a transaction that
+/// began before midnight and took the lock after it counts the new day.
 pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result<(), ApiError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
         .bind(BUDGET_LOCK_SPACE)
@@ -657,7 +659,8 @@ pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result
          WHERE user_id = $1 AND organization_id = $2), $3)::bigint AS budget, \
          (SELECT count(*) FROM public.desk_turn_attempts WHERE user_id = $1 \
          AND organization_id = $2 \
-         AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
+         AND created_at >= date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') \
+         AT TIME ZONE 'UTC' \
          AND (status = 'completed' \
          OR (status = 'running' AND lease_expires_at > clock_timestamp()))) AS turns",
     )

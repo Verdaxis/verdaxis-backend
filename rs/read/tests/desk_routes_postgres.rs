@@ -1830,4 +1830,23 @@ async fn a_blank_attachment_is_not_stored_and_keeps_the_thread_trusted() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(f.model.last_tools().contains(&"save_memory".to_owned()));
+    // A whitespace attachment that an earlier release stored as text keeps
+    // the thread trusted too.
+    let legacy = sqlx::query(
+        "UPDATE public.desk_events \
+         SET content = jsonb_set(content, '{attached_untrusted_text}', to_jsonb($2::text)) \
+         WHERE thread_id = $1 AND kind = 'user_text'",
+    )
+    .bind(thread)
+    .bind(" \n\t ")
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(legacy.rows_affected(), 2);
+    let typed = json!({"text": "And then?", "mode": "type"});
+    let (status, _) = f
+        .turn(f.buyer, thread, typed, vec![text_reply("Ask me.")])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(f.model.last_tools().contains(&"save_memory".to_owned()));
 }
