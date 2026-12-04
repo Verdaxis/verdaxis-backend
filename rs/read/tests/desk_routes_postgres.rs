@@ -2421,8 +2421,10 @@ async fn one_user_holds_one_voice_session_until_it_ends() {
                 reopened = Some(socket);
                 break;
             }
+            // A refused try used its ticket; one hundred tries stay below
+            // the per-user limit of used tickets.
             Err(SocketError::Http(response)) if response.status().as_u16() == 409 => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Err(error) => panic!("{error}"),
         }
