@@ -621,6 +621,9 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut seen_key = None;
             let mut seen_query = None;
+            // The handshake `Callback` trait fixes this error type; it
+            // cannot be boxed.
+            #[allow(clippy::result_large_err)]
             let callback = |request: &Request, response: Response| {
                 seen_key = request
                     .headers()
