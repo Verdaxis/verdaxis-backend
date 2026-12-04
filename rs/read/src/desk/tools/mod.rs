@@ -140,6 +140,24 @@ impl From<sqlx::Error> for ToolError {
     }
 }
 
+/// The tools that a voice call may run. A voice call cannot create a ladder:
+/// one misheard number would change every row, and a ladder needs the user to
+/// read its rows. No desk tool creates a mandate or places, amends or cancels
+/// an order, so none of those can run in a call either.
+pub const VOICE_SAFE_TOOLS: [ToolName; 11] = [
+    ToolName::ListMarkets,
+    ToolName::GetMarketSlice,
+    ToolName::FindOffers,
+    ToolName::CompareSlices,
+    ToolName::GetMarketTrades,
+    ToolName::GetMyOrders,
+    ToolName::GetMyTrades,
+    ToolName::EvaluateCompliantOptions,
+    ToolName::CreateProposal,
+    ToolName::SaveMemory,
+    ToolName::ListSupplyProfiles,
+];
+
 /// Every desk tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolName {
@@ -194,9 +212,9 @@ impl ToolName {
         Self::ALL.into_iter().find(|tool| tool.as_str() == name)
     }
 
-    /// Voice cannot create ladders: a ladder needs the user to read its rows.
+    /// True for a tool in [`VOICE_SAFE_TOOLS`].
     pub fn is_voice_safe(self) -> bool {
-        self != Self::CreateLadderProposal
+        VOICE_SAFE_TOOLS.contains(&self)
     }
 
     /// Supply profiles belong to suppliers only.
@@ -373,6 +391,8 @@ mod tests {
             .collect();
         assert!(supplier_voice.contains(&"list_supply_profiles"));
         assert!(!supplier_voice.contains(&"create_ladder_proposal"));
+        // The voice list is every tool except the ladder tool.
+        assert_eq!(voice.len(), ToolName::ALL.len() - 1);
         let forwarded: Vec<&str> = tools_for(DeskRole::Buyer, false, true)
             .iter()
             .map(|spec| spec.name)

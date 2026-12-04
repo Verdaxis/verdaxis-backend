@@ -1,0 +1,505 @@
+//! Desk voice: a server-side gateway between the browser and a live model.
+//!
+//! The browser opens `GET /api/desk/voice/ws` and sends microphone audio. The
+//! server holds the model connection and the model key; the browser never sees
+//! either. The model's tool calls run in this process through the desk tools,
+//! limited to [`VOICE_SAFE_TOOLS`], and every card that a tool makes goes to the
+//! browser at once. A call stores each turn in the thread; a dictation only
+//! returns the transcript for the user's composer.
+//!
+//! Parts:
+//!
+//! * this module: the browser wire protocol, the live model seam
+//!   ([`VoiceSessionFactory`] and [`LiveVoiceSession`]) and the per-user
+//!   session slots;
+//! * [`gateway`]: admission, the session loop and turn persistence;
+//! * [`gemini`]: the Gemini Live upstream;
+//! * `scripted`: a deterministic upstream for tests.
+//!
+//! The browser protocol (`voiceProtocol.ts` of the frontend):
+//!
+//! * client to server, binary: 16-bit signed little-endian mono PCM at 16 kHz;
+//! * client to server, JSON: `end_turn`, `hangup` and `set_mode`;
+//! * server to client, binary: 16-bit signed little-endian mono PCM at 24 kHz,
+//!   in a call only;
+//! * server to client, JSON: [`ServerFrame`].
+pub mod gateway;
+pub mod gemini;
+#[cfg(any(test, feature = "contract-tests"))]
+pub mod scripted;
+
+use std::{
+    collections::HashSet,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use axum::body::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::artifacts::DeskArtifact;
+use super::llm::ToolSpec;
+
+pub use super::tools::VOICE_SAFE_TOOLS;
+
+/// The most voice sessions that one process holds open. Each holds one live
+/// model connection.
+pub const MAX_VOICE_SESSIONS: usize = 32;
+
+/// A boxed future, so that the voice seams can be trait objects.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// How the user talks to the desk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    /// A spoken conversation: the model answers aloud and may run tools.
+    Call,
+    /// Speech to text for the composer: the model's answers are not used.
+    Dictate,
+}
+
+impl VoiceMode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "call" => Some(Self::Call),
+            "dictate" => Some(Self::Dictate),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Dictate => "dictate",
+        }
+    }
+}
+
+/// The session states that the server reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    Connecting,
+    Listening,
+    Thinking,
+    Speaking,
+    Ended,
+}
+
+/// One JSON frame from the client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    /// The user finished speaking. A dictation then sends its last
+    /// transcript and ends.
+    EndTurn,
+    /// The user ended the session.
+    Hangup,
+    /// Continue the session in another mode.
+    SetMode { mode: VoiceMode },
+}
+
+/// The longest JSON frame that a client may send.
+pub const MAX_CLIENT_JSON_BYTES: usize = 1024;
+
+impl ClientFrame {
+    /// Parse one client text frame, or `None` when it is too long or not one
+    /// of the three frames.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() > MAX_CLIENT_JSON_BYTES {
+            return None;
+        }
+        serde_json::from_str(text).ok()
+    }
+}
+
+/// One JSON frame to the client. A transcript frame carries the whole
+/// utterance so far; `final` closes the utterance.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    State {
+        state: VoiceState,
+    },
+    TranscriptIn {
+        text: String,
+        #[serde(rename = "final")]
+        is_final: bool,
+    },
+    TranscriptOut {
+        text: String,
+        #[serde(rename = "final")]
+        is_final: bool,
+    },
+    Artifact {
+        artifact: Box<DeskArtifact>,
+    },
+    /// The user spoke over the model: the client drops queued speech.
+    BargeIn,
+    /// The session ends after this frame.
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl ServerFrame {
+    pub fn error(code: &str, message: &str) -> Self {
+        Self::Error {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+
+    /// The JSON text of the frame. Serialization of these types cannot fail;
+    /// the fallback keeps the protocol valid if it ever did.
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            r#"{"type":"error","code":"VOICE_ERROR","message":"The voice session failed."}"#
+                .to_owned()
+        })
+    }
+}
+
+/// One tool call of the live model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolInvocation {
+    /// The model's call id; the result must carry it back.
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// The result of one tool call, for the live model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolResult {
+    pub id: String,
+    pub name: String,
+    /// A JSON object: the tool content, or `{"error": ...}`.
+    pub response: Value,
+}
+
+/// What the gateway sends to the live model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpstreamInput {
+    /// 16 kHz 16-bit little-endian mono PCM from the microphone.
+    Audio(Bytes),
+    /// The user stopped speaking: the audio stream ends here.
+    AudioEnd,
+    /// The results of one batch of tool calls, in call order.
+    ToolResults(Vec<ToolResult>),
+}
+
+/// What the live model reports.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpstreamEvent {
+    /// More words of the user's speech. `finished` is true when the model
+    /// marks the end of the phrase.
+    InputTranscript { text: String, finished: bool },
+    /// More words of the model's speech.
+    OutputTranscript { text: String },
+    /// 24 kHz 16-bit little-endian mono PCM of the model's speech.
+    Audio(Bytes),
+    /// The model asks for tool results before it goes on.
+    ToolCalls(Vec<ToolInvocation>),
+    /// The user spoke over the model, and the model stopped its answer.
+    Interrupted,
+    /// The model finished its answer to one user turn.
+    TurnComplete,
+}
+
+/// A failure of the live model connection. Only a bounded code is kept: no
+/// key, address or provider text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpstreamError {
+    /// The model could not be reached or did not answer in time.
+    Unavailable,
+    /// The model refused the setup or the credential.
+    Rejected,
+    /// The model sent a message that this gateway cannot read.
+    Protocol,
+}
+
+impl UpstreamError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unavailable => "VOICE_UPSTREAM_UNAVAILABLE",
+            Self::Rejected => "VOICE_UPSTREAM_REJECTED",
+            Self::Protocol => "VOICE_UPSTREAM_PROTOCOL",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => "The voice model is unavailable. Try again.",
+            Self::Rejected => "The voice model refused the session.",
+            Self::Protocol => "The voice model sent an unexpected message.",
+        }
+    }
+}
+
+/// The setup of one live model session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceSetup {
+    pub mode: VoiceMode,
+    /// The system instruction of a call. A dictation has none.
+    pub instruction: Option<String>,
+    /// The tools that the model may call. A dictation has none.
+    pub tools: Vec<ToolSpec>,
+}
+
+impl VoiceSetup {
+    /// The setup of a dictation: transcription only, no tools.
+    pub fn dictation() -> Self {
+        Self {
+            mode: VoiceMode::Dictate,
+            instruction: None,
+            tools: Vec::new(),
+        }
+    }
+}
+
+/// One open live model session.
+pub trait LiveVoiceSession: Send {
+    /// Send one input to the model.
+    fn send(&mut self, input: UpstreamInput) -> BoxFuture<'_, Result<(), UpstreamError>>;
+
+    /// The next event, or `None` after the model closed the session
+    /// normally. The future must be cancel-safe: the gateway drops it when a
+    /// client frame arrives first, and no event may be lost then.
+    fn next_event(&mut self) -> BoxFuture<'_, Option<Result<UpstreamEvent, UpstreamError>>>;
+}
+
+/// Opens live model sessions. The process holds one factory, and with it the
+/// model credential.
+pub trait VoiceSessionFactory: Send + Sync {
+    /// Open a session and wait until the model accepted `setup`.
+    fn connect(
+        &self,
+        setup: VoiceSetup,
+    ) -> BoxFuture<'_, Result<Box<dyn LiveVoiceSession>, UpstreamError>>;
+
+    /// The model name that stored events record.
+    fn model(&self) -> &str;
+}
+
+/// The voice gateway of one process: the model factory and the session slots.
+#[derive(Clone)]
+pub struct VoiceRuntime {
+    pub(crate) factory: Arc<dyn VoiceSessionFactory>,
+    pub(crate) sessions: Arc<VoiceSessions>,
+}
+
+impl VoiceRuntime {
+    pub fn new(factory: Arc<dyn VoiceSessionFactory>) -> Self {
+        Self {
+            factory,
+            sessions: Arc::new(VoiceSessions::new(MAX_VOICE_SESSIONS)),
+        }
+    }
+}
+
+/// Why a session slot was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotRefusal {
+    /// The user already has an open voice session, for example in another
+    /// tab. One session per user keeps one user from paying twice.
+    UserActive,
+    /// The process holds its most sessions.
+    Full,
+}
+
+/// The users with an open voice session in this process.
+pub struct VoiceSessions {
+    capacity: usize,
+    users: Mutex<HashSet<Uuid>>,
+}
+
+impl VoiceSessions {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            users: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Take the user's one session slot. The slot is released when the
+    /// returned guard is dropped.
+    pub fn claim(self: &Arc<Self>, user_id: Uuid) -> Result<SessionSlot, SlotRefusal> {
+        let mut users = self.users.lock().unwrap_or_else(PoisonError::into_inner);
+        if users.contains(&user_id) {
+            return Err(SlotRefusal::UserActive);
+        }
+        if users.len() >= self.capacity {
+            return Err(SlotRefusal::Full);
+        }
+        users.insert(user_id);
+        Ok(SessionSlot {
+            sessions: Arc::clone(self),
+            user_id,
+        })
+    }
+
+    /// The number of open sessions.
+    pub fn open(&self) -> usize {
+        self.users
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+/// One user's session slot. Dropping it frees the slot.
+pub struct SessionSlot {
+    sessions: Arc<VoiceSessions>,
+    user_id: Uuid,
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        self.sessions
+            .users
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.user_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desk::tools::ToolName;
+    use serde_json::json;
+
+    #[test]
+    fn client_frames_match_the_frontend_protocol() {
+        assert_eq!(
+            ClientFrame::parse(r#"{"type":"end_turn"}"#),
+            Some(ClientFrame::EndTurn)
+        );
+        assert_eq!(
+            ClientFrame::parse(r#"{"type":"hangup"}"#),
+            Some(ClientFrame::Hangup)
+        );
+        assert_eq!(
+            ClientFrame::parse(r#"{"type":"set_mode","mode":"dictate"}"#),
+            Some(ClientFrame::SetMode {
+                mode: VoiceMode::Dictate
+            })
+        );
+        for refused in [
+            r#"{"type":"set_mode","mode":"shout"}"#,
+            r#"{"type":"set_mode"}"#,
+            r#"{"type":"place_order"}"#,
+            r#"["end_turn"]"#,
+            "end_turn",
+        ] {
+            assert_eq!(ClientFrame::parse(refused), None, "{refused}");
+        }
+        let long = format!(
+            r#"{{"type":"hangup","padding":"{}"}}"#,
+            "x".repeat(MAX_CLIENT_JSON_BYTES)
+        );
+        assert_eq!(ClientFrame::parse(&long), None);
+        assert_eq!(VoiceMode::parse("call"), Some(VoiceMode::Call));
+        assert_eq!(VoiceMode::parse("Call"), None);
+    }
+
+    #[test]
+    fn server_frames_match_the_frontend_protocol() {
+        let frames = [
+            (
+                ServerFrame::State {
+                    state: VoiceState::Listening,
+                },
+                json!({"type": "state", "state": "listening"}),
+            ),
+            (
+                ServerFrame::TranscriptIn {
+                    text: "Find offers".to_owned(),
+                    is_final: false,
+                },
+                json!({"type": "transcript_in", "text": "Find offers", "final": false}),
+            ),
+            (
+                ServerFrame::TranscriptOut {
+                    text: "Here they are.".to_owned(),
+                    is_final: true,
+                },
+                json!({"type": "transcript_out", "text": "Here they are.", "final": true}),
+            ),
+            (ServerFrame::BargeIn, json!({"type": "barge_in"})),
+            (
+                ServerFrame::error("VOICE_TIME_LIMIT", "The call reached its limit."),
+                json!({"type": "error", "code": "VOICE_TIME_LIMIT", "message": "The call reached its limit."}),
+            ),
+        ];
+        for (frame, expected) in frames {
+            let encoded: Value = serde_json::from_str(&frame.encode()).unwrap();
+            assert_eq!(encoded, expected);
+        }
+        let card = DeskArtifact::Clarification {
+            artifact_id: Uuid::nil(),
+            question: "Which hub?".to_owned(),
+            options: vec!["Singapore".to_owned()],
+        };
+        let frame = ServerFrame::Artifact {
+            artifact: Box::new(card),
+        };
+        let encoded: Value = serde_json::from_str(&frame.encode()).unwrap();
+        assert_eq!(encoded["type"], "artifact");
+        assert_eq!(encoded["artifact"]["artifact_type"], "clarification");
+        assert_eq!(encoded["artifact"]["artifact_id"], Uuid::nil().to_string());
+    }
+
+    #[test]
+    fn voice_safe_tools_exclude_ladders_and_every_order_action() {
+        let names: Vec<&str> = VOICE_SAFE_TOOLS.iter().map(|tool| tool.as_str()).collect();
+        assert!(!names.contains(&"create_ladder_proposal"));
+        for name in [
+            "list_markets",
+            "get_market_slice",
+            "find_offers",
+            "compare_slices",
+            "get_market_trades",
+            "get_my_orders",
+            "get_my_trades",
+            "evaluate_compliant_options",
+            "create_proposal",
+            "save_memory",
+            "list_supply_profiles",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert!(!ToolName::CreateLadderProposal.is_voice_safe());
+        for name in names {
+            for action in ["mandate", "place", "confirm", "amend", "cancel", "ladder"] {
+                assert!(!name.contains(action), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_session_slot_per_user_and_a_process_cap() {
+        let sessions = Arc::new(VoiceSessions::new(2));
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+        let held = sessions.claim(first).unwrap();
+        assert_eq!(sessions.claim(first).err(), Some(SlotRefusal::UserActive));
+        let other = sessions.claim(second).unwrap();
+        assert_eq!(
+            sessions.claim(Uuid::from_u128(3)).err(),
+            Some(SlotRefusal::Full)
+        );
+        drop(held);
+        assert_eq!(sessions.open(), 1);
+        let again = sessions.claim(first).unwrap();
+        drop(other);
+        drop(again);
+        assert_eq!(sessions.open(), 0);
+    }
+}

@@ -9,7 +9,8 @@
 //! * [`policy`] and [`confirm`]: the human execution gate and order placement;
 //! * [`profile`]: desk profiles, supply compliance profiles, memory and controls;
 //! * [`audit`]: the append-only evidence chain;
-//! * [`routes`]: the `/api/desk/*` and `/api/auth/admin/desk/*` routers.
+//! * [`routes`]: the `/api/desk/*` and `/api/auth/admin/desk/*` routers;
+//! * [`voice`]: the server-side live voice gateway.
 //!
 //! The model has no order-placement tool. An order enters
 //! `crate::market_create` only from [`confirm`], after the user's click.
@@ -23,6 +24,7 @@ pub mod policy;
 pub mod profile;
 pub mod routes;
 pub mod tools;
+pub mod voice;
 
 use axum::http::StatusCode;
 use serde_json::json;

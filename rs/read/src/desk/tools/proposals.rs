@@ -302,11 +302,14 @@ pub async fn ladder_proposals(
     rows.iter().map(stored_from_row).collect()
 }
 
-/// The actor's proposals, newest first, optionally of one effective status.
+/// The actor's proposals, newest first, optionally of one effective status
+/// and of one ladder. The ladder filter finds the rows of a ladder that is
+/// older than the newest page of proposals.
 pub async fn list_proposals(
     conn: &mut PgConnection,
     actor: &DeskActor,
     status: Option<ProposalStatus>,
+    ladder_group_id: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<StoredProposal>, ApiError> {
     let sql = format!(
@@ -314,12 +317,14 @@ pub async fn list_proposals(
          WHERE p.user_id = $1 AND p.organization_id = $2 AND ($3::text IS NULL OR \
          (CASE WHEN p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= now() \
          THEN 'expired' ELSE p.status END) = $3) \
-         ORDER BY p.created_at DESC, p.id DESC LIMIT $4"
+         AND ($4::uuid IS NULL OR p.ladder_group_id = $4) \
+         ORDER BY p.created_at DESC, p.id DESC LIMIT $5"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(actor.user_id)
         .bind(actor.organization_id)
         .bind(status.map(ProposalStatus::as_str))
+        .bind(ladder_group_id)
         .bind(limit)
         .fetch_all(conn)
         .await

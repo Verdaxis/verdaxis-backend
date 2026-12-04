@@ -3,7 +3,8 @@
 //! The deployed environment names are `DESK_V2_ENABLED`, `DESK_V2_VOICE_ENABLED`,
 //! `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`, `DESK_VOICE_MODEL`,
 //! `DESK_VAPID_PUBLIC_KEY`, `DESK_VAPID_PRIVATE_KEY`, `DESK_WEBAUTHN_RP_ID` and
-//! `DESK_WEBAUTHN_ORIGIN`. The voice, proactive, push and passkey settings are
+//! `DESK_WEBAUTHN_ORIGIN`. The voice switch and model mount the voice socket
+//! with `GEMINI_API_KEY`. The proactive, push and passkey settings are
 //! validated now and used by later waves; this release mounts no route for them.
 use std::collections::HashMap;
 

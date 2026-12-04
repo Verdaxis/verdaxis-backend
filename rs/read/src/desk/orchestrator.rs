@@ -53,7 +53,7 @@ const MAX_ATTACHMENT_CHARS: usize = 20_000;
 const HISTORY_EVENTS: i64 = 12;
 /// Memory facts that a turn gives the model.
 const MEMORY_FACTS: usize = 30;
-const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+pub(crate) const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 /// How long a claimed attempt holds its user event. The turn deadline bounds
 /// the tool loop; the extra minute covers the context read and the final
 /// write. After the lease, a repeat of the client turn may claim a new attempt.
@@ -104,6 +104,8 @@ const TOOL_LIMIT_REPLY: &str = "I stopped after the tool limit. The cards below 
 pub struct DeskRuntime {
     pub app: AppState,
     pub model: Arc<dyn DeskModel>,
+    /// The voice gateway, present only while voice is mounted.
+    pub voice: Option<super::voice::VoiceRuntime>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -556,7 +558,7 @@ async fn release_stale_attempts(
 /// before. The caller holds the thread lock, released the stale attempts and
 /// reserved the turn's share of the daily budget in the same transaction.
 /// The partial unique index allows only one running attempt per user event.
-async fn insert_attempt(
+pub(crate) async fn insert_attempt(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
@@ -598,7 +600,10 @@ async fn insert_attempt(
 /// user event. Budget admission stops counting an attempt when its lease
 /// ends, so an attempt past its lease must never complete. The lease is
 /// compared with `clock_timestamp()`, after the caller took the thread lock.
-async fn complete_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<bool, ApiError> {
+pub(crate) async fn complete_attempt(
+    conn: &mut PgConnection,
+    attempt_id: Uuid,
+) -> Result<bool, ApiError> {
     let completed: Option<Uuid> = sqlx::query_scalar(
         "UPDATE public.desk_turn_attempts SET status = 'completed', finished_at = now() \
          WHERE id = $1 AND status = 'running' AND lease_expires_at > clock_timestamp() \
@@ -612,7 +617,10 @@ async fn complete_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<b
 }
 
 /// Mark the attempt failed if it still runs, also after its lease ended.
-async fn fail_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<(), ApiError> {
+pub(crate) async fn fail_attempt(
+    conn: &mut PgConnection,
+    attempt_id: Uuid,
+) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE public.desk_turn_attempts SET status = 'failed', finished_at = now() \
          WHERE id = $1 AND status = 'running'",
@@ -627,7 +635,7 @@ async fn fail_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<(), A
 /// Withdraw the pending proposals of the failed attempts of one user event
 /// and record them with one `proposals_withdrawn` event. Nothing is recorded
 /// when no proposal was pending.
-async fn withdraw_failed_proposals(
+pub(crate) async fn withdraw_failed_proposals(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
@@ -796,20 +804,8 @@ async fn read_context(
                 .iter()
                 .filter_map(|(kind, content)| history_message(kind, content))
                 .collect();
-            // `btrim` with the whitespace of `str::trim`, so an attachment
-            // that an earlier release stored blank keeps the thread trusted.
-            let untrusted_history: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM public.desk_events WHERE thread_id = $1 \
-                 AND user_id = $2 AND seq < $3 AND (kind = 'user_forwarded' \
-                 OR btrim(coalesce(content->>'attached_untrusted_text', ''), $4) <> ''))",
-            )
-            .bind(thread_id)
-            .bind(actor.user_id)
-            .bind(current_seq)
-            .bind(WHITESPACE_CHARS)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|_| ApiError::database())?;
+            let untrusted_history =
+                untrusted_text_before(&mut *conn, &actor, thread_id, current_seq).await?;
             Ok(TurnContext {
                 profile,
                 memory: memory.into_iter().take(MEMORY_FACTS).collect(),
@@ -819,6 +815,30 @@ async fn read_context(
         })
     })
     .await
+}
+
+/// True when an event of the thread before sequence number `before_seq` is
+/// forwarded or carries a non-blank attachment. `btrim` uses the whitespace
+/// of `str::trim`, so an attachment that an earlier release stored blank
+/// keeps the thread trusted.
+pub(crate) async fn untrusted_text_before(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    thread_id: Uuid,
+    before_seq: i32,
+) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.desk_events WHERE thread_id = $1 \
+         AND user_id = $2 AND seq < $3 AND (kind = 'user_forwarded' \
+         OR btrim(coalesce(content->>'attached_untrusted_text', ''), $4) <> ''))",
+    )
+    .bind(thread_id)
+    .bind(actor.user_id)
+    .bind(before_seq)
+    .bind(WHITESPACE_CHARS)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())
 }
 
 /// Any spelling of an untrusted-data tag inside forwarded text.
@@ -1008,7 +1028,7 @@ fn proposal_card(card: &DeskArtifact) -> Option<ProposalCard> {
 /// Add one card to the turn. A repeated proposal call returns the stored
 /// proposal again; its newer card replaces the earlier one in place, so the
 /// turn shows each proposal once.
-fn merge_card(cards: &mut Vec<DeskArtifact>, card: DeskArtifact) {
+pub(crate) fn merge_card(cards: &mut Vec<DeskArtifact>, card: DeskArtifact) {
     if let Some(shown) = proposal_card(&card)
         && let Some(earlier) = cards
             .iter_mut()
@@ -1425,10 +1445,81 @@ fn currency_after(after: &str) -> Option<(Currency, &str)> {
     })
 }
 
-fn starts_with_per_tonne(after: &str) -> bool {
+/// The text after the per-tonne unit at the start of `after`, or `None`
+/// when `after` does not start with one.
+fn per_tonne_after(after: &str) -> Option<&str> {
     PER_TONNE_TOKENS
         .iter()
-        .any(|token| strip_leading_token(after, token).is_some())
+        .find_map(|token| strip_leading_token(after, token))
+}
+
+fn starts_with_per_tonne(after: &str) -> bool {
+    per_tonne_after(after).is_some()
+}
+
+/// The dashes that join the two endpoints of a range: `$740-$760`,
+/// `740 USD – 900`. A hyphen-minus and the minus sign are range dashes too
+/// when a figure comes before them.
+const RANGE_DASHES: [char; 4] = ['-', '\u{2212}', '\u{2013}', '\u{2014}'];
+
+/// Quantity units after a number. A number with one is a quantity, also
+/// after a range dash: in `$740/mt - 900 mt` the 900 is not a price.
+const QUANTITY_TOKENS: [&str; 8] = [
+    "metric tonnes",
+    "metric tons",
+    "tonnes",
+    "tonne",
+    "tons",
+    "ton",
+    "mt",
+    "t",
+];
+
+/// True when `between`, the text from the end of a priced number to the
+/// start of the next number, is only the scale, currency and per-tonne unit
+/// of the first number and then one range dash: `-` in `$740-900`, ` usd - `
+/// in `740 usd - 900` and `/mt-` in `$740/mt-900`.
+fn is_range_gap(between: &str) -> bool {
+    let (_, rest) = scale_after(between);
+    let rest = rest.trim_start_matches(is_marker_gap);
+    let rest = currency_after(rest).map_or(rest, |(_, after)| after);
+    let rest = rest.trim_start_matches(is_marker_gap);
+    let rest = per_tonne_after(rest).unwrap_or(rest);
+    let rest = rest.trim_start_matches(is_marker_gap);
+    rest.strip_prefix(RANGE_DASHES)
+        .is_some_and(|after_dash| after_dash.trim().is_empty())
+}
+
+/// The figure of the untagged upper endpoint of a range whose lower
+/// endpoint is the figure `lower`, which ends at `lower_end`: in
+/// `740 USD-900` the 900 is a USD total, and in `$740/mt-900` it is a USD
+/// unit price. The upper endpoint keeps its own scale word. A number after a
+/// dash that is not a range dash, or with a quantity unit, is no figure.
+fn range_upper_figure(
+    text: &str,
+    lower: PriceFigure,
+    lower_end: usize,
+    number: (usize, usize, Decimal),
+) -> Option<TextFigure> {
+    let (start, end, amount) = number;
+    if !is_range_gap(&text[lower_end..start]) {
+        return None;
+    }
+    let (scale, after) = scale_after(&text[end..]);
+    let after = after.trim_start_matches(is_marker_gap);
+    let is_quantity = QUANTITY_TOKENS
+        .iter()
+        .any(|token| strip_leading_token(after, token).is_some());
+    if is_quantity {
+        return None;
+    }
+    Some(scaled_figure(
+        amount,
+        scale,
+        false,
+        lower.currency,
+        lower.kind,
+    ))
 }
 
 /// The multiplier of the scale word at the start of `after`, and the text
@@ -1472,19 +1563,23 @@ fn split_minus(before: &str) -> (bool, &str) {
 
 /// Whether `before`, the text right before a number, ends with a minus
 /// sign, and `before` without the sign. A dash between a currency code and
-/// the number is a sign, although it joins two words: `usd-760` is `-760`
-/// USD. When a number comes before that currency, the currency belongs to
-/// that number and the dash is a range: `740 usd-760 usd`.
+/// the number is a sign, although it joins two words and also with spaces
+/// around it: `usd-760`, `usd− 760` and `usd - 760` are `-760` USD. When a
+/// number comes before that currency, the currency belongs to that number
+/// and the dash is a range: in `740 usd-760` and `740 usd - 760` the dash
+/// is not a sign, and the currency does not tag the second number.
 fn split_number_minus(before: &str) -> (bool, &str) {
-    if let Some(rest) = before.strip_suffix(MINUS_SIGNS)
-        && let Some((_, before_currency)) = currency_before(rest)
+    let signed = before.trim_end_matches(is_marker_gap);
+    if let Some(rest) = signed.strip_suffix(MINUS_SIGNS)
+        && let Some((_, before_currency)) = currency_before(rest.trim_end_matches(is_marker_gap))
     {
         let after_number = before_currency
             .trim_end_matches(is_marker_gap)
             .ends_with(|character: char| character.is_ascii_digit());
-        if !after_number {
-            return (true, rest);
+        if after_number {
+            return (false, before);
         }
+        return (true, rest);
     }
     split_minus(before)
 }
@@ -1523,32 +1618,63 @@ fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<
     if currency.is_none() && !per_tonne {
         return None;
     }
-    let Some(scaled) = amount.checked_mul(scale) else {
-        return Some(Err(amount));
-    };
-    let signed = if negative { -scaled } else { scaled };
     let kind = if per_tonne {
         PriceKind::UnitPrice
     } else {
         PriceKind::Total
     };
-    Some(Ok(PriceFigure {
-        amount: signed.normalize(),
-        currency: currency.unwrap_or(Currency::Unknown),
+    Some(scaled_figure(
+        amount,
+        scale,
+        negative,
+        currency.unwrap_or(Currency::Unknown),
         kind,
-    }))
+    ))
+}
+
+/// The figure of `amount` times `scale`, or `Err` with the written number
+/// when the product has no exact decimal value.
+fn scaled_figure(
+    amount: Decimal,
+    scale: Decimal,
+    negative: bool,
+    currency: Currency,
+    kind: PriceKind,
+) -> TextFigure {
+    let Some(scaled) = amount.checked_mul(scale) else {
+        return Err(amount);
+    };
+    let signed = if negative { -scaled } else { scaled };
+    Ok(PriceFigure {
+        amount: signed.normalize(),
+        currency,
+        kind,
+    })
 }
 
 /// The prices and amounts of `text`: its numbers with a currency, a
-/// per-tonne unit or an `@`. "500 MT" is a quantity, not a figure.
+/// per-tonne unit or an `@`. "500 MT" is a quantity, not a figure. An
+/// untagged number after a range dash takes the currency and kind of the
+/// figure before the dash: `740 USD-900` has two USD totals.
 fn text_figures(text: &str) -> Vec<TextFigure> {
     // Digits do not change case, so the numbers are found in the lowercase
     // text, at indices of that text.
     let lower = text.to_lowercase();
-    numbers_in(&lower)
-        .into_iter()
-        .filter_map(|(start, end, amount)| text_figure(&lower, start, end, amount))
-        .collect()
+    let mut figures = Vec::new();
+    // The figure of the previous number and the end of that number.
+    let mut previous: Option<(PriceFigure, usize)> = None;
+    for (start, end, amount) in numbers_in(&lower) {
+        let figure = text_figure(&lower, start, end, amount).or_else(|| {
+            let (lower_figure, lower_end) = previous?;
+            range_upper_figure(&lower, lower_figure, lower_end, (start, end, amount))
+        });
+        previous = match &figure {
+            Some(Ok(found)) => Some((*found, end)),
+            _ => None,
+        };
+        figures.extend(figure);
+    }
+    figures
 }
 
 /// What the name of a money field, or of the priced object around it, says
@@ -2139,6 +2265,84 @@ mod tests {
         let ranged = typed_input("Bid between 740 USD and 760 USD in total.");
         let range = guard_reply("Your range is 740 USD-760 USD.", &[], ranged.trusted_text());
         assert!(!range.replaced, "{range:?}");
+    }
+
+    #[test]
+    fn a_minus_sign_with_spaces_after_a_currency_code_is_kept() {
+        for reply in [
+            "The total is USD− 760.",
+            "The total is USD - 760.",
+            "The total is USD − 760.",
+            "The total is EUR -  760.",
+            "The total is rmb − 760.",
+        ] {
+            let caught = guard_reply(reply, &[], "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            assert_eq!(caught.unverified, ["-760"], "{reply}");
+        }
+        // The figure keeps its currency: a negative dollar total verifies
+        // it, a negative euro total does not.
+        let dollars = vec![json!({"total_value_usd": "-760.00"})];
+        assert!(!guard_reply("The total is USD− 760.", &dollars, "").replaced);
+        assert!(!guard_reply("The total is USD - 760.", &dollars, "").replaced);
+        let euros = vec![json!({"total_value_eur": "-760.00"})];
+        assert!(guard_reply("The total is USD - 760.", &euros, "").replaced);
+        // After a number and its currency, a spaced dash is a range, not a
+        // sign, and both endpoints stay positive.
+        let ranged = typed_input("Bid between 740 USD and 760 USD in total.");
+        for reply in [
+            "Your range is 740 USD - 760 USD.",
+            "Your range is 740 USD − 760.",
+        ] {
+            let range = guard_reply(reply, &[], ranged.trusted_text());
+            assert!(!range.replaced, "{reply}: {range:?}");
+        }
+    }
+
+    #[test]
+    fn an_untagged_range_end_takes_the_currency_and_kind_of_its_start() {
+        // The upper endpoint is a USD total like its lower endpoint, so an
+        // invented upper endpoint is caught.
+        let lower_only = vec![json!({"total_value_usd": "740.00"})];
+        for reply in [
+            "Your range is 740 USD-900.",
+            "Your range is 740 USD - 900.",
+            "Your range is $740-900.",
+            "Your range is $740 – 900.",
+        ] {
+            let caught = guard_reply(reply, &lower_only, "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            assert_eq!(caught.unverified, ["900"], "{reply}");
+        }
+        let both = vec![
+            json!({"total_value_usd": "740.00"}),
+            json!({"total_value_usd": "900.00"}),
+        ];
+        assert!(!guard_reply("Your range is 740 USD-900.", &both, "").replaced);
+        // A unit price range: the upper endpoint is a unit price too, so a
+        // total of the same amount never verifies it.
+        let unit_prices = vec![
+            json!({"price_usd_per_mt": "740.00"}),
+            json!({"price_usd_per_mt": "900.00"}),
+        ];
+        assert!(!guard_reply("Bid $740/mt-900.", &unit_prices, "").replaced);
+        let totals = vec![
+            json!({"price_usd_per_mt": "740.00"}),
+            json!({"total_value_usd": "900.00"}),
+        ];
+        let caught = guard_reply("Bid $740/mt-900.", &totals, "");
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["900"]);
+        // A euro start makes a euro end: a dollar figure never verifies it.
+        let dollars = vec![
+            json!({"total_value_eur": "740.00"}),
+            json!({"total_value_usd": "900.00"}),
+        ];
+        assert!(guard_reply("The fee is 740 EUR-900.", &dollars, "").replaced);
+        // A quantity after the dash, or a number after a plain number, is
+        // not a price.
+        assert!(!guard_reply("Bid $740/mt - 900 mt.", &unit_prices, "").replaced);
+        assert!(!guard_reply("Bid $740/mt for 500-900 MT.", &unit_prices, "").replaced);
     }
 
     #[test]

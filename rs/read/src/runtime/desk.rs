@@ -1,4 +1,5 @@
-//! Release-switched desk routes and the process-lifetime desk model client.
+//! Release-switched desk routes, the process-lifetime desk model client and
+//! the live voice model factory.
 use std::sync::Arc;
 
 use axum::{Router, middleware};
@@ -10,6 +11,7 @@ use crate::{
         llm::{DeskModel, mistral::MistralDeskClient},
         orchestrator::DeskRuntime,
         routes::{admin_routes, user_routes},
+        voice::{VoiceRuntime, VoiceSessionFactory, gemini::GeminiLiveFactory},
     },
 };
 
@@ -31,10 +33,33 @@ pub(crate) fn startup_model(options: &DeskOptions) -> Option<Arc<dyn DeskModel>>
     }
 }
 
+/// The voice model factory exists only while `DESK_V2_ENABLED` and
+/// `DESK_V2_VOICE_ENABLED` are true and `GEMINI_API_KEY` is accepted. A
+/// missing or rejected key emits one code-only warning and leaves the voice
+/// socket unmounted. The key is never logged.
+pub(crate) fn startup_voice(options: &DeskOptions) -> Option<Arc<dyn VoiceSessionFactory>> {
+    if !(options.enabled && options.voice_enabled) {
+        return None;
+    }
+    match GeminiLiveFactory::from_environment(&options.voice_model) {
+        Ok(factory) => Some(Arc::new(factory)),
+        Err(code) => {
+            tracing::warn!(error_code = code.as_str(), "desk voice not mounted");
+            None
+        }
+    }
+}
+
 /// The desk routes are mounted only when the switch is on, the model client
 /// started and the Phase 2 token settings exist.
 pub fn mounts(app: &AppState) -> bool {
     app.config.phase2.desk.enabled && app.desk_model.is_some() && app.phase2.is_some()
+}
+
+/// The voice socket is mounted only with the desk, while the voice switch is
+/// on and the voice model factory started.
+pub fn voice_mounts(app: &AppState) -> bool {
+    mounts(app) && app.config.phase2.desk.voice_enabled && app.desk_voice.is_some()
 }
 
 /// The desk user routes and the admin routes behind the shared admin quota.
@@ -42,9 +67,15 @@ pub(crate) fn routes(app: &AppState, limits: SharedLimits) -> Option<Router> {
     if !mounts(app) {
         return None;
     }
+    let voice = if voice_mounts(app) {
+        app.desk_voice.clone().map(VoiceRuntime::new)
+    } else {
+        None
+    };
     let runtime = DeskRuntime {
         app: app.clone(),
         model: app.desk_model.as_ref()?.clone(),
+        voice,
     };
     let admin = admin_routes(runtime.clone()).route_layer(middleware::from_fn_with_state(
         limits,

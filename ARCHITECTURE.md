@@ -295,6 +295,7 @@ off.
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
 | `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
+| `voice/` | Voice socket gateway, Gemini Live upstream and a scripted upstream for tests |
 
 A turn stores its user event and claims one row of `desk_turn_attempts` in one
 transaction under the thread lock. A running attempt has a 240 s lease; a
@@ -316,7 +317,9 @@ figure never verifies a dollar figure, an untagged figure (`@ 760`) verifies
 only a dollar or untagged figure, and a total (`$760`, `total_value_usd`)
 never verifies a unit price (`760 USD/MT`, `@ 760`). Reply amounts keep a
 minus sign written before the currency (`−$760`) or between a currency code
-and the number (`USD-760`), and apply a scale word
+and the number (`USD-760`, also with spaces: `USD - 760`). An untagged range
+end takes the currency and kind of its start (`740 USD-900`, `$740/mt-900`)
+unless a quantity unit follows it. Reply amounts apply a scale word
 (`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
 `fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
@@ -337,7 +340,40 @@ order creation. A card's `executable_market` is true only when real orders
 rest in the slice; `accepts_orders` is true when the read succeeded and the
 slice is not demo-only, so an empty book still takes a resting order.
 Capabilities answer 200 with the pause reason while every other user route
-returns 423 `DESK_PAUSED`.
+returns 423 `DESK_PAUSED`. `GET /api/desk/proposals` also takes
+`ladder_group_id`, so a client can read a ladder older than the newest page.
+
+### Desk voice
+
+`GET /api/desk/voice/ws?thread_id=..&mode=call|dictate` is mounted, and
+capabilities report `voice_enabled: true`, only while the desk is mounted,
+`DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
+(`runtime/desk.rs::voice_mounts`). The server holds the live model
+connection (`DESK_VOICE_MODEL`, default `gemini-4-live`); the key travels only
+in the `x-goog-api-key` handshake header. Admission runs before the upgrade:
+a `stream_token` query value (or a bearer header, never both) verified and
+revalidated as for the trades stream, a trusted browser `Origin` when one is
+sent, the buyer or supplier role, no pause, an open thread of the caller and
+daily budget left. One user holds one session per process (409
+`VOICE_SESSION_ACTIVE`). A session lasts at most 15 minutes and checks the
+account, role, pause, thread and daily budget every minute. The browser sends 16 kHz PCM
+(at most one second per frame and twice real time) and `end_turn`, `hangup`
+and `set_mode`; the server sends 24 kHz PCM in a call, `state`,
+`transcript_in`, `transcript_out`, `artifact`, `barge_in` and `error` frames
+(`voiceProtocol.ts`). A call runs the model's tool calls in process through
+`tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or
+order action), and sends each card at once. The first tool call of a turn
+stores a `user_voice` event and claims a turn attempt; the end of the turn
+completes the attempt and stores the `assistant_turn` event, cards and
+`turn_completed` audit row (`actor_mode = call`) in one transaction. A turn
+without tools gets a completed attempt too, so every call turn counts against
+the daily budget, and a spent budget ends the call. A hangup, timeout or error
+stores the partial turn. A dictation stores no turn
+and no audio: it returns transcript frames, sends a final transcript,
+`state: ended` and close code 1000 after `end_turn`, and the audit chain
+records `voice_session_started` and `voice_session_ended`. The deploy
+projection copies `GEMINI_API_KEY` into the serve file only while
+`AGENT_VOICE_ENABLED` is true, and it does not copy the `DESK_*` keys yet.
 
 A confirm authenticates in its own transaction, reserves one desk confirm slot,
 two read permits and two pool connections, locks the proposal row, checks its
@@ -457,12 +493,15 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires sixty-eight desk library cases, three desk settings
-cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
-requires thirty desk HTTP cases with a scripted model on a migrated database
-with deployed ACLs, including order placement through the real order command,
+`run_desk_unit.sh` requires one hundred and five desk library cases, three
+desk settings cases and six model-client cases against a loopback stub. The
+library cases include the voice protocol, the session loop against a scripted
+live model and a loopback Live socket. `run_desk_postgres.sh` requires
+forty-one desk HTTP cases with a scripted model on a migrated database with
+deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt
-claims and budget reservations.
+claims, budget reservations, the ladder filter and voice sockets on a
+loopback listener with a scripted live model.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
 and instruction cases, one runtime case and ten `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.

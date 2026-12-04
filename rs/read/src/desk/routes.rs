@@ -4,8 +4,9 @@
 //! transaction that locks the user's row, requires the BUYER or SUPPLIER role
 //! (403 `TRADER_REQUIRED`) and, except for capabilities, refuses a paused desk
 //! (423 `DESK_PAUSED`). Admin routes require the administrator role. The
-//! voice, mandate, trigger, feed, push and passkey routes belong to later
-//! releases and are not mounted here.
+//! voice socket (`voice::gateway`) is mounted only while voice is on. The
+//! mandate, trigger, feed, push and passkey routes belong to later releases
+//! and are not mounted here.
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -56,6 +57,7 @@ pub const PROPOSALS: &str = "/api/desk/proposals";
 pub const PROPOSAL_CONFIRM: &str = "/api/desk/proposals/{proposal_id}/confirm";
 pub const PROPOSAL_DISCARD: &str = "/api/desk/proposals/{proposal_id}/discard";
 pub const LADDER_CONFIRM_ALL: &str = "/api/desk/ladders/{ladder_group_id}/confirm-all";
+pub use super::voice::gateway::VOICE_WS;
 pub const ADMIN_CONTROLS: &str = "/api/auth/admin/desk/controls";
 pub const ADMIN_AUDIT: &str = "/api/auth/admin/desk/audit";
 pub const ADMIN_AUDIT_VERIFY: &str = "/api/auth/admin/desk/audit/verify";
@@ -69,7 +71,7 @@ const MAX_PAGE: i64 = 200;
 const CONTROL_LOCK: i64 = i64::from_be_bytes(*b"DESKCTRL");
 
 pub fn user_routes(runtime: DeskRuntime) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route(CAPABILITIES, get(capabilities))
         .route(PROFILE, get(read_profile).put(update_profile))
         .route(
@@ -85,8 +87,13 @@ pub fn user_routes(runtime: DeskRuntime) -> Router {
         .route(PROPOSALS, get(list_proposals))
         .route(PROPOSAL_CONFIRM, post(confirm_proposal))
         .route(PROPOSAL_DISCARD, post(discard_proposal))
-        .route(LADDER_CONFIRM_ALL, post(confirm_ladder))
-        .with_state(runtime)
+        .route(LADDER_CONFIRM_ALL, post(confirm_ladder));
+    let routes = if runtime.voice.is_some() {
+        routes.route(VOICE_WS, get(super::voice::gateway::voice_socket))
+    } else {
+        routes
+    };
+    routes.with_state(runtime)
 }
 
 /// The runtime applies its shared administrator quota to this router.
@@ -101,7 +108,7 @@ pub fn admin_routes(runtime: DeskRuntime) -> Router {
 // ---- shared request handling ----------------------------------------------------
 
 /// Faults never show database text; they read as a temporary outage.
-fn api_response(error: ApiError) -> Response {
+pub(super) fn api_response(error: ApiError) -> Response {
     if matches!(
         error.kind,
         ApiErrorKind::Database | ApiErrorKind::Unexpected
@@ -147,7 +154,7 @@ fn auth_failure(error: AuthenticatedError) -> Response {
 
 /// Check the bearer token. The account is checked in the transaction. The
 /// refusal is boxed because a `Response` is large.
-fn verify_access(
+pub(super) fn verify_access(
     runtime: &DeskRuntime,
     headers: &HeaderMap,
 ) -> Result<VerifiedAccess, Box<Response>> {
@@ -168,7 +175,7 @@ fn verify_access(
 
 /// Who may use a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Gate {
+pub(super) enum Gate {
     /// A buyer or supplier, also while the desk is paused.
     Trader,
     /// A buyer or supplier while the desk is not paused.
@@ -178,7 +185,7 @@ enum Gate {
 
 /// Run `work` in one READ WRITE transaction for the account of `access`,
 /// after the gate's role and pause checks.
-async fn authenticated_as<T, F>(
+pub(super) async fn authenticated_as<T, F>(
     runtime: &DeskRuntime,
     access: VerifiedAccess,
     method: &str,
@@ -295,13 +302,15 @@ fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> AuditEvent 
 /// Every operational `/api/desk/*` route refuses with 423 `DESK_PAUSED`.
 async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
     let enabled = runtime.app.config.phase2.desk.enabled;
+    // True only while the voice socket is mounted.
+    let voice_enabled = runtime.voice.is_some();
     let result = authenticated(
         &runtime,
         &headers,
         "GET",
         CAPABILITIES,
         Gate::Trader,
-        move |tx| Box::pin(capabilities_in(tx, enabled)),
+        move |tx| Box::pin(capabilities_in(tx, enabled, voice_enabled)),
     )
     .await;
     respond(result)
@@ -310,6 +319,7 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
 async fn capabilities_in(
     tx: &mut AuthenticatedTransaction<'_>,
     enabled: bool,
+    voice_enabled: bool,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
     let pause_reason =
@@ -324,10 +334,10 @@ async fn capabilities_in(
     .fetch_one(tx.connection())
     .await
     .map_err(|_| ApiError::database())?;
-    // The voice and proactive routes are not mounted in this release.
+    // The proactive routes are not mounted in this release.
     Ok(json!({
         "enabled": enabled,
-        "voice_enabled": false,
+        "voice_enabled": voice_enabled,
         "proactive_enabled": false,
         "paused": pause_reason.is_some(),
         "pause_reason": pause_reason,
@@ -728,6 +738,8 @@ async fn admit_turn_in(
 #[serde(deny_unknown_fields)]
 struct ProposalQuery {
     status: Option<String>,
+    /// Only the rows of this ladder, for a ladder older than the newest page.
+    ladder_group_id: Option<Uuid>,
     limit: Option<i64>,
 }
 
@@ -763,7 +775,14 @@ async fn list_proposals_in(
             Some(parsed.ok_or_else(|| invalid_request("Use a known proposal status."))?)
         }
     };
-    let stored = proposals::list_proposals(tx.connection(), &actor, status, limit).await?;
+    let stored = proposals::list_proposals(
+        tx.connection(),
+        &actor,
+        status,
+        query.ladder_group_id,
+        limit,
+    )
+    .await?;
     let items: Vec<Value> = stored
         .iter()
         .map(proposals::StoredProposal::to_json)
