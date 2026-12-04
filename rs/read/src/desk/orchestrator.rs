@@ -9,6 +9,12 @@
 //! `desk_turn_attempts`, claimed under the thread lock with an expiring
 //! lease. A repeat claims a new attempt only after the earlier attempt failed
 //! or its lease ended, and it always answers the stored user event.
+//!
+//! Proposals belong to the attempt that stored them. An attempt stores a
+//! proposal and completes only while it holds a live lease. When an attempt
+//! fails or loses its lease, its pending proposals are withdrawn (marked
+//! `rejected`), so only the attempt that answers the user event leaves
+//! confirmable cards, also when a retry chose other terms.
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
@@ -284,6 +290,16 @@ impl TurnInput {
     fn is_untrusted(&self) -> bool {
         self.mode == TurnMode::Forwarded || self.attached_untrusted_text.is_some()
     }
+
+    /// The text whose explicit prices the price guard accepts: the user's
+    /// own typed or dictated text. Forwarded text is a third party's words,
+    /// so it never verifies a price; attached text is never used.
+    fn trusted_text(&self) -> &str {
+        if self.mode == TurnMode::Forwarded {
+            return "";
+        }
+        &self.text
+    }
 }
 
 /// One claimed attempt to answer a user event.
@@ -336,6 +352,13 @@ fn turn_in_progress() -> ApiError {
     conflict(
         "TURN_IN_PROGRESS",
         "This turn is still running. Try again shortly.",
+    )
+}
+
+fn turn_expired() -> ApiError {
+    conflict(
+        "TURN_EXPIRED",
+        "This turn ran past its time, so its answer was not kept. Send it again.",
     )
 }
 
@@ -427,7 +450,9 @@ async fn start_turn(
                 }
             };
             let input = TurnInput::from_event(&user_event).ok_or_else(ApiError::internal)?;
-            let attempt_id = claim_attempt(&mut tx, &actor, thread_id, input.event_id).await?;
+            let mode = input.mode.actor_mode();
+            let attempt_id =
+                claim_attempt(&mut tx, &actor, thread_id, input.event_id, mode).await?;
             tx.commit().await.map_err(|_| ApiError::database())?;
             let attempt = Attempt {
                 id: attempt_id,
@@ -449,12 +474,14 @@ async fn start_turn(
 /// the partial unique index allows only one running attempt per user event.
 /// A running attempt with a live lease refuses the claim with 409
 /// `TURN_IN_PROGRESS`; a running attempt past its lease is marked failed
-/// first. The claim also reserves the turn's share of the daily budget.
+/// first, and the pending proposals of every failed attempt are withdrawn.
+/// The claim also reserves the turn's share of the daily budget.
 async fn claim_attempt(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
     user_event_id: Uuid,
+    mode: ActorMode,
 ) -> Result<Uuid, ApiError> {
     let running: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.desk_turn_attempts WHERE user_event_id = $1 \
@@ -475,6 +502,7 @@ async fn claim_attempt(
     .execute(&mut *conn)
     .await
     .map_err(|_| ApiError::database())?;
+    withdraw_failed_proposals(&mut *conn, actor, thread_id, user_event_id, mode).await?;
     profile::ensure_budget(&mut *conn, actor).await?;
     let attempt_id = Uuid::new_v4();
     sqlx::query(
@@ -502,18 +530,61 @@ async fn claim_attempt(
     Ok(attempt_id)
 }
 
-/// Mark the attempt completed. False when it no longer runs: its lease ended
-/// and a later attempt marked it failed and took over the user event.
+/// Mark the attempt completed. False when it no longer holds a live lease:
+/// its lease ended, or a later attempt marked it failed and took over the
+/// user event. Budget admission stops counting an attempt when its lease
+/// ends, so an attempt past its lease must never complete.
 async fn complete_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<bool, ApiError> {
     let completed: Option<Uuid> = sqlx::query_scalar(
         "UPDATE public.desk_turn_attempts SET status = 'completed', finished_at = now() \
-         WHERE id = $1 AND status = 'running' RETURNING id",
+         WHERE id = $1 AND status = 'running' AND lease_expires_at > now() RETURNING id",
     )
     .bind(attempt_id)
     .fetch_optional(conn)
     .await
     .map_err(|_| ApiError::database())?;
     Ok(completed.is_some())
+}
+
+/// Mark the attempt failed if it still runs, also after its lease ended.
+async fn fail_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE public.desk_turn_attempts SET status = 'failed', finished_at = now() \
+         WHERE id = $1 AND status = 'running'",
+    )
+    .bind(attempt_id)
+    .execute(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    Ok(())
+}
+
+/// Withdraw the pending proposals of the failed attempts of one user event
+/// and record them with one `proposals_withdrawn` event. Nothing is recorded
+/// when no proposal was pending.
+async fn withdraw_failed_proposals(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    thread_id: Uuid,
+    user_event_id: Uuid,
+    mode: ActorMode,
+) -> Result<(), ApiError> {
+    let withdrawn =
+        proposals::withdraw_failed_attempt_proposals(&mut *conn, actor, user_event_id).await?;
+    if withdrawn.is_empty() {
+        return Ok(());
+    }
+    let event = AuditEvent {
+        kind: AuditKind::ProposalsWithdrawn,
+        mode,
+        user_id: Some(actor.user_id),
+        organization_id: Some(actor.organization_id),
+        thread_id: Some(thread_id),
+        payload: json!({"proposal_ids": withdrawn, "user_event_id": user_event_id}),
+    };
+    audit::append(conn, event)
+        .await
+        .map_err(|_| audit_unavailable())
 }
 
 async fn stored_user_event(
@@ -585,10 +656,11 @@ async fn answer_turn(
         actor: attempt.actor,
         thread_id: attempt.thread_id,
         user_event_id: input.event_id,
+        attempt_id: attempt.id,
         source_text: input.text.clone(),
         voice: false,
         mode: input.mode.actor_mode(),
-        untrusted_input: input.is_untrusted(),
+        untrusted_input: carries_untrusted_text(input, &context),
         now: Utc::now(),
     };
     let messages = initial_messages(attempt.actor.role, &context, input, tool_context.now);
@@ -613,6 +685,17 @@ struct TurnContext {
     memory: Vec<Value>,
     /// Earlier user and assistant messages, oldest first.
     history: Vec<ChatMessage>,
+    /// True when an earlier event of the thread carried forwarded or attached
+    /// text. The model may still read it, in history or in an answer that
+    /// repeats it, even after the event leaves the history window.
+    untrusted_history: bool,
+}
+
+/// True when the turn or an earlier event of its thread carries untrusted
+/// text. Such a turn cannot write memory: a third party's words must never
+/// become a remembered fact.
+fn carries_untrusted_text(input: &TurnInput, context: &TurnContext) -> bool {
+    input.is_untrusted() || context.untrusted_history
 }
 
 /// The context of the turn whose user event has `current_seq`. History is
@@ -645,10 +728,22 @@ async fn read_context(
                 .iter()
                 .filter_map(|(kind, content)| history_message(kind, content))
                 .collect();
+            let untrusted_history: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM public.desk_events WHERE thread_id = $1 \
+                 AND user_id = $2 AND seq < $3 AND (kind = 'user_forwarded' \
+                 OR content->>'attached_untrusted_text' IS NOT NULL))",
+            )
+            .bind(thread_id)
+            .bind(actor.user_id)
+            .bind(current_seq)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|_| ApiError::database())?;
             Ok(TurnContext {
                 profile,
                 memory: memory.into_iter().take(MEMORY_FACTS).collect(),
                 history,
+                untrusted_history,
             })
         })
     })
@@ -808,7 +903,9 @@ async fn run_call(context: &ToolContext, call: &ToolCall, outcome: &mut LoopOutc
     }
     outcome.tool_names.push(call.name.clone());
     let output = tools::dispatch(context, &call.name, &call.arguments).await;
-    outcome.artifacts.extend(output.artifacts);
+    for card in output.artifacts {
+        merge_card(&mut outcome.artifacts, card);
+    }
     // A repeated call can return a proposal that this turn already holds.
     for id in output.proposal_ids {
         if !outcome.proposal_ids.contains(&id) {
@@ -820,10 +917,42 @@ async fn run_call(context: &ToolContext, call: &ToolCall, outcome: &mut LoopOutc
     content
 }
 
-/// Release a failed attempt so the same client turn can retry, record the
-/// failure in the evidence chain, and give the route its refusal. Both
-/// writes share one transaction; when it fails, the attempt ends with its
-/// lease instead.
+/// The proposal that a proposal card shows: one order proposal or one ladder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProposalCard {
+    Order(Uuid),
+    Ladder(Uuid),
+}
+
+fn proposal_card(card: &DeskArtifact) -> Option<ProposalCard> {
+    match card {
+        DeskArtifact::OrderProposal { proposal_id, .. } => Some(ProposalCard::Order(*proposal_id)),
+        DeskArtifact::LadderProposal {
+            ladder_group_id, ..
+        } => Some(ProposalCard::Ladder(*ladder_group_id)),
+        _ => None,
+    }
+}
+
+/// Add one card to the turn. A repeated proposal call returns the stored
+/// proposal again; its newer card replaces the earlier one in place, so the
+/// turn shows each proposal once.
+fn merge_card(cards: &mut Vec<DeskArtifact>, card: DeskArtifact) {
+    if let Some(shown) = proposal_card(&card)
+        && let Some(earlier) = cards
+            .iter_mut()
+            .find(|earlier| proposal_card(earlier) == Some(shown))
+    {
+        *earlier = card;
+        return;
+    }
+    cards.push(card);
+}
+
+/// Release a failed attempt so the same client turn can retry, withdraw its
+/// pending proposals, record the failure in the evidence chain, and give the
+/// route its refusal. The writes share one transaction; when it fails, the
+/// attempt ends with its lease instead and the next claim withdraws them.
 async fn record_failure(
     app: &AppState,
     attempt: Attempt,
@@ -831,6 +960,7 @@ async fn record_failure(
     failure: TurnFailure,
 ) -> ApiError {
     let mode = input.mode.actor_mode();
+    let user_event_id = input.event_id;
     let payload = json!({
         "error": failure.code(),
         "user_event_id": input.event_id,
@@ -842,14 +972,10 @@ async fn record_failure(
                 .begin_with(BEGIN_READ_WRITE)
                 .await
                 .map_err(|_| ApiError::database())?;
-            sqlx::query(
-                "UPDATE public.desk_turn_attempts SET status = 'failed', finished_at = now() \
-                 WHERE id = $1 AND status = 'running'",
-            )
-            .bind(attempt.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| ApiError::database())?;
+            fail_attempt(&mut tx, attempt.id).await?;
+            let actor = attempt.actor;
+            withdraw_failed_proposals(&mut tx, &actor, attempt.thread_id, user_event_id, mode)
+                .await?;
             let event = AuditEvent {
                 kind: AuditKind::TurnFailed,
                 mode,
@@ -876,9 +1002,11 @@ async fn record_failure(
 
 /// Complete the attempt, store the assistant's event, link the turn's
 /// proposals to it and append the turn's evidence, in one READ WRITE
-/// transaction under the thread lock. When a later attempt took over the
-/// user event, nothing is stored: the stored answer is returned if it
-/// exists, otherwise 409 `TURN_IN_PROGRESS`.
+/// transaction under the thread lock. When the attempt lost its lease or a
+/// later attempt took over the user event, no answer is stored: the attempt
+/// is marked failed and its pending proposals are withdrawn, then the stored
+/// answer of another attempt is returned if it exists, otherwise 409
+/// `TURN_EXPIRED`.
 async fn finish_turn(
     app: &AppState,
     attempt: Attempt,
@@ -887,7 +1015,7 @@ async fn finish_turn(
     outcome: LoopOutcome,
     model_id: &str,
 ) -> Result<Value, ApiError> {
-    let checked = guard_reply(&outcome.reply, &outcome.evidence, &input.text);
+    let checked = guard_reply(&outcome.reply, &outcome.evidence, input.trusted_text());
     let artifacts = serde_json::to_value(&outcome.artifacts).map_err(|_| ApiError::internal())?;
     let content = json!({
         "reply": checked.reply,
@@ -900,6 +1028,7 @@ async fn finish_turn(
     });
     let mode = input.mode.event_mode();
     let actor_mode = input.mode.actor_mode();
+    let user_event_id = input.event_id;
     let model_id = model_id.to_owned();
     let proposal_ids = outcome.proposal_ids.clone();
     let audit_payload = json!({
@@ -923,8 +1052,12 @@ async fn finish_turn(
                 .map_err(|_| ApiError::database())?;
             lock_open_thread(&mut tx, &actor, thread_id).await?;
             if !complete_attempt(&mut tx, attempt_id).await? {
+                fail_attempt(&mut tx, attempt_id).await?;
+                withdraw_failed_proposals(&mut tx, &actor, thread_id, user_event_id, actor_mode)
+                    .await?;
                 let answered = stored_turn(&mut tx, &actor, &user_event).await?;
-                return answered.ok_or_else(turn_in_progress);
+                tx.commit().await.map_err(|_| ApiError::database())?;
+                return answered.ok_or_else(turn_expired);
             }
             let event = NewEvent {
                 kind: "assistant_turn",
@@ -937,12 +1070,13 @@ async fn finish_turn(
             let assistant_event = append_event(&mut tx, &actor, thread_id, event).await?;
             sqlx::query(
                 "UPDATE public.desk_proposals SET event_id = ($1->>'id')::uuid, updated_at = now() \
-                 WHERE id = ANY($2) AND user_id = $3 AND organization_id = $4",
+                 WHERE id = ANY($2) AND user_id = $3 AND organization_id = $4 AND attempt_id = $5",
             )
             .bind(&assistant_event)
             .bind(&proposal_ids)
             .bind(actor.user_id)
             .bind(actor.organization_id)
+            .bind(attempt_id)
             .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::database())?;
@@ -987,7 +1121,8 @@ pub struct GuardedReply {
 }
 
 /// Currency words right before a number that make it a price or amount.
-const MONEY_PREFIXES: [&str; 4] = ["$", "usd", "eur", "€"];
+/// `$` also covers `US$`; `@` is the trader's "at a price of".
+const MONEY_PREFIXES: [&str; 5] = ["$", "usd", "eur", "€", "@"];
 /// Currency and unit words right after a number that make it a price or amount.
 const MONEY_SUFFIXES: [&str; 9] = [
     "$",
@@ -1123,14 +1258,16 @@ fn is_known(value: Decimal, known: &HashSet<Decimal>) -> bool {
 }
 
 /// Check every price or amount in `reply` against the prices and amounts of
-/// the tool results and the user's own numbers. A reply with an unverified
-/// figure is replaced.
-pub fn guard_reply(reply: &str, evidence: &[Value], user_text: &str) -> GuardedReply {
+/// the tool results and the prices that the user wrote in `trusted_user_text`.
+/// A user number counts only with a currency or price unit: "500 MT" never
+/// verifies "500 USD/MT". The caller passes no forwarded text. A reply with
+/// an unverified figure is replaced.
+pub fn guard_reply(reply: &str, evidence: &[Value], trusted_user_text: &str) -> GuardedReply {
     let mut known: HashSet<Decimal> = HashSet::new();
     evidence
         .iter()
         .for_each(|value| collect_evidence(value, false, &mut known));
-    known.extend(numbers_in(user_text).into_iter().map(|(_, _, value)| value));
+    known.extend(money_numbers_in(trusted_user_text));
     let unverified: Vec<String> = money_numbers_in(reply)
         .into_iter()
         .filter(|value| !is_known(*value, &known))
@@ -1153,6 +1290,7 @@ pub fn guard_reply(reply: &str, evidence: &[Value], user_text: &str) -> GuardedR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desk::artifacts::{ProposalStatus, Side};
 
     #[test]
     fn verified_prices_pass_and_invented_prices_are_replaced() {
@@ -1258,6 +1396,7 @@ mod tests {
         let context = TurnContext {
             profile: json!({}),
             memory: Vec::new(),
+            untrusted_history: false,
             history: vec![
                 history_message("user_forwarded", &json!({"text": "Earlier forwarded"})).unwrap(),
                 history_message("user_text", &json!({"text": "Earlier typed"})).unwrap(),
@@ -1288,6 +1427,161 @@ mod tests {
             messages.last(),
             Some(&ChatMessage::User(typed.text.clone()))
         );
+    }
+
+    fn typed_input(text: &str) -> TurnInput {
+        TurnInput {
+            event_id: Uuid::nil(),
+            seq: 2,
+            text: text.to_owned(),
+            mode: TurnMode::Type,
+            attached_untrusted_text: None,
+        }
+    }
+
+    #[test]
+    fn a_bare_user_quantity_never_verifies_a_price() {
+        let evidence =
+            vec![json!({"offers": [{"price_usd_per_mt": "748.00", "quantity_mt": "500"}]})];
+        let user = typed_input("Bid 500 MT of B100.");
+        let caught = guard_reply("The bid is 500 USD/MT.", &evidence, user.trusted_text());
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["500"]);
+        // A number that the user wrote as a price verifies that price.
+        for text in [
+            "Bid at $760 for 500 MT.",
+            "Bid 500 MT @ 760.",
+            "Bid 500 MT at 760 USD/MT.",
+            "Bid at US$760.",
+            "Bid 500 MT at 760 per mt.",
+        ] {
+            let user = typed_input(text);
+            let passed = guard_reply("Your limit is 760 USD/MT.", &evidence, user.trusted_text());
+            assert!(!passed.replaced, "{text}: {passed:?}");
+        }
+    }
+
+    #[test]
+    fn forwarded_or_attached_numbers_never_verify_a_price() {
+        let forwarded = TurnInput {
+            mode: TurnMode::Forwarded,
+            ..typed_input("Supplier: we offer 999 USD/MT.")
+        };
+        assert_eq!(forwarded.trusted_text(), "");
+        let caught = guard_reply("They offer 999 USD/MT.", &[], forwarded.trusted_text());
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["999"]);
+        let attached = TurnInput {
+            attached_untrusted_text: Some("Supplier: we offer 999 USD/MT.".to_owned()),
+            ..typed_input("Is $990 fair?")
+        };
+        let caught = guard_reply("They offer 999 USD/MT.", &[], attached.trusted_text());
+        assert!(caught.replaced, "{caught:?}");
+        let own = guard_reply("Your limit is $990.", &[], attached.trusted_text());
+        assert!(!own.replaced, "{own:?}");
+    }
+
+    #[test]
+    fn forwarded_text_in_the_thread_blocks_memory_in_later_turns() {
+        let typed = typed_input("Summarize that.");
+        let clean = TurnContext {
+            profile: json!({}),
+            memory: Vec::new(),
+            history: Vec::new(),
+            untrusted_history: false,
+        };
+        assert!(!carries_untrusted_text(&typed, &clean));
+        let after_forward = TurnContext {
+            untrusted_history: true,
+            ..clean
+        };
+        assert!(carries_untrusted_text(&typed, &after_forward));
+        let forwarded = TurnInput {
+            mode: TurnMode::Forwarded,
+            ..typed
+        };
+        let clean = TurnContext {
+            untrusted_history: false,
+            ..after_forward
+        };
+        assert!(carries_untrusted_text(&forwarded, &clean));
+    }
+
+    fn order_card(artifact: u128, proposal: u128) -> DeskArtifact {
+        DeskArtifact::OrderProposal {
+            artifact_id: Uuid::from_u128(artifact),
+            proposal_id: Uuid::from_u128(proposal),
+            side: Side::Bid,
+            market_product: "B100".to_owned(),
+            delivery_point: "Singapore".to_owned(),
+            availability_window: "SPOT".to_owned(),
+            quantity_mt: "250".to_owned(),
+            limit_price_usd: Some("905.25".to_owned()),
+            total_value_usd: Some("226312.50".to_owned()),
+            expires_at: None,
+            compliance_profile_label: None,
+            status: ProposalStatus::Pending,
+            order_id: None,
+            executable_market: true,
+            accepts_orders: true,
+            source_text: "Bid 250 MT.".to_owned(),
+        }
+    }
+
+    fn ladder_card(artifact: u128, group: u128) -> DeskArtifact {
+        DeskArtifact::LadderProposal {
+            artifact_id: Uuid::from_u128(artifact),
+            ladder_group_id: Uuid::from_u128(group),
+            side: Side::Bid,
+            market_product: "B100".to_owned(),
+            delivery_point: "Singapore".to_owned(),
+            price_step_usd: "1.00".to_owned(),
+            draft_count: 0,
+            total_quantity_mt: "0".to_owned(),
+            total_value_usd: "0.00".to_owned(),
+            compliance_profile_label: None,
+            rows: Vec::new(),
+        }
+    }
+
+    fn artifact_ids(cards: &[DeskArtifact]) -> Vec<u128> {
+        cards
+            .iter()
+            .map(|card| {
+                let value = serde_json::to_value(card).unwrap();
+                value["artifact_id"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap()
+                    .as_u128()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_repeated_proposal_card_replaces_its_earlier_card() {
+        let question = |artifact: u128| DeskArtifact::Clarification {
+            artifact_id: Uuid::from_u128(artifact),
+            question: "Which profile?".to_owned(),
+            options: Vec::new(),
+        };
+        let mut cards = Vec::new();
+        for card in [
+            order_card(1, 100),
+            question(2),
+            ladder_card(3, 200),
+            order_card(4, 100),
+            ladder_card(5, 200),
+            question(6),
+            order_card(7, 101),
+            ladder_card(8, 201),
+        ] {
+            merge_card(&mut cards, card);
+        }
+        // One card per proposal and per ladder, in first-seen order, each the
+        // latest copy; other cards are kept as they come.
+        assert_eq!(artifact_ids(&cards), [4, 2, 5, 6, 7, 8]);
     }
 
     #[test]

@@ -158,17 +158,23 @@ CREATE TABLE public.desk_proposals (
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'rejected', 'expired', 'auto_executed')),
     order_id uuid,
     executed_by_mandate_id uuid REFERENCES public.desk_mandates(id),
-    -- The user event of the turn that made the proposal and the proposal's
-    -- key in that turn: a retried turn finds its earlier proposals.
+    -- The user event and the attempt of the turn that made the proposal, and
+    -- the proposal's key in that attempt: a repeated call in one attempt gets
+    -- the stored proposal. A failed attempt's pending proposals are rejected.
     user_event_id uuid REFERENCES public.desk_events(id),
+    attempt_id uuid REFERENCES public.desk_turn_attempts(id),
     proposal_key text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
-    CHECK ((user_event_id IS NULL) = (proposal_key IS NULL))
+    CHECK ((user_event_id IS NULL) = (proposal_key IS NULL)),
+    CHECK ((attempt_id IS NULL) = (proposal_key IS NULL))
 );
-CREATE UNIQUE INDEX desk_proposals_turn_key_idx
-    ON public.desk_proposals(user_event_id, proposal_key)
-    WHERE user_event_id IS NOT NULL;
+CREATE UNIQUE INDEX desk_proposals_attempt_key_idx
+    ON public.desk_proposals(attempt_id, proposal_key)
+    WHERE attempt_id IS NOT NULL;
+CREATE INDEX desk_proposals_turn_pending_idx
+    ON public.desk_proposals(user_event_id)
+    WHERE user_event_id IS NOT NULL AND status = 'pending';
 CREATE INDEX desk_proposals_user_idx ON public.desk_proposals(user_id, created_at DESC);
 CREATE INDEX desk_proposals_ladder_idx ON public.desk_proposals(ladder_group_id, ladder_row_index) WHERE ladder_group_id IS NOT NULL;
 

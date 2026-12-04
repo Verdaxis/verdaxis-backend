@@ -239,7 +239,12 @@ pub enum DeskArtifact {
         compliance_profile_label: Option<String>,
         status: ProposalStatus,
         order_id: Option<Uuid>,
+        /// True only when real orders rest in the slice now (`REAL_ONLY` or
+        /// `MIXED`): the card can claim live executable liquidity.
         executable_market: bool,
+        /// True when the slice read succeeded and is not demo-only, so a
+        /// confirmed order can rest in a real market, also in an empty book.
+        accepts_orders: bool,
         source_text: String,
     },
     LadderProposal {

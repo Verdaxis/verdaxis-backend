@@ -27,18 +27,20 @@ pub struct ToolContext {
     pub app: AppState,
     pub actor: DeskActor,
     pub thread_id: Uuid,
-    /// The stored user event that this turn answers. A proposal is unique per
-    /// user event and terms, so a retried turn finds the proposals that an
-    /// earlier attempt stored.
+    /// The stored user event that this turn answers.
     pub user_event_id: Uuid,
+    /// The claimed attempt of this turn. A proposal belongs to its attempt and
+    /// is stored only while the attempt holds a live lease.
+    pub attempt_id: Uuid,
     /// The user's text of this turn: the source text of a new proposal.
     pub source_text: String,
     /// True for a voice session, which cannot use text-only tools.
     pub voice: bool,
     /// How the user gave this turn; the audit chain records it.
     pub mode: ActorMode,
-    /// True when the turn is forwarded or carries attached text. Such a turn
-    /// cannot write memory: forwarded text must never become a remembered fact.
+    /// True when the turn, or an earlier event of its thread, is forwarded or
+    /// carries attached text. Such a turn cannot write memory: forwarded text
+    /// must never become a remembered fact.
     pub untrusted_input: bool,
     pub now: DateTime<Utc>,
 }
@@ -106,6 +108,14 @@ impl ToolError {
         Self {
             code: "unavailable",
             message: "The data is unavailable. Try again later.".to_owned(),
+        }
+    }
+
+    /// The turn's attempt lost its lease, so the tool stored nothing.
+    pub fn turn_expired() -> Self {
+        Self {
+            code: "turn_expired",
+            message: "This turn ran past its time, so nothing was stored.".to_owned(),
         }
     }
 }

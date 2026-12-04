@@ -10,9 +10,10 @@
 //!    one permit and connection for the locked transaction, one for the order
 //!    command. Under the row lock nothing waits for a permit or a connection.
 //! 3. One READ WRITE transaction with a 3 s lock timeout locks the proposal
-//!    row with the owner filter and checks status, expiry, pause, the terms
-//!    digest and the execution gate (`desk::policy`). If an order already
-//!    holds the proposal's key, only the replay below can prove it.
+//!    row with the owner filter and checks status, expiry, that the turn
+//!    attempt which stored it completed, pause, the terms digest and the
+//!    execution gate (`desk::policy`). If an order already holds the
+//!    proposal's key, only the replay below can prove it.
 //! 4. While the lock is held, `market_create::dispatch_with_permit` places the
 //!    order with the key `desk-proposal-<id>` by [`ORDER_DEADLINE`]. A repeat
 //!    after a crash replays the same order; an order with other terms under
@@ -39,6 +40,7 @@ use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::policy::{self, ExecutionPath};
 use super::tools::proposals::{
     StoredProposal, ladder_artifact, ladder_proposals, lock_owned_proposal, owned_proposal,
+    turn_completed,
 };
 use super::{DeskActor, amounts, audit_unavailable, conflict, not_found, profile, refusal};
 use crate::{
@@ -368,6 +370,14 @@ async fn decide(
     }
     if proposal.past_expiry {
         return Err(conflict("PROPOSAL_EXPIRED", "The proposal has expired."));
+    }
+    // Only the attempt that answers its turn leaves confirmable proposals;
+    // while that attempt runs, the answer is not settled.
+    if !turn_completed(&mut *conn, proposal.id).await? {
+        return Err(conflict(
+            "PROPOSAL_NOT_READY",
+            "The turn that prepared this proposal has not finished.",
+        ));
     }
     profile::ensure_not_paused(&mut *conn, actor).await?;
     if proposal.terms.digest()? != proposal.terms_digest {

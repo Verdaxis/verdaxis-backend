@@ -5,8 +5,11 @@
 //! into an immutable compliance snapshot that is part of its terms digest.
 //! Only the user's confirm (`desk::confirm`) can turn a proposal into an order.
 //!
-//! A proposal is unique per user event and proposal key, so a retried turn
-//! that asks for the same card gets the proposal of its earlier attempt.
+//! A proposal belongs to the turn attempt that stored it and is unique per
+//! attempt and proposal key, so a repeated call in one attempt gets the
+//! stored proposal. An attempt stores proposals only while it holds a live
+//! lease; the pending proposals of a failed attempt are withdrawn, so a retry
+//! that chose other terms never leaves a second confirmable card.
 //! Quantities and prices follow the scale rules of order creation.
 use chrono::{DateTime, Duration, SecondsFormat, SubsecRound, Utc};
 use rust_decimal::Decimal;
@@ -157,7 +160,7 @@ impl StoredProposal {
     }
 
     /// The order proposal card of this proposal.
-    pub fn order_artifact(&self, executable_market: bool) -> DeskArtifact {
+    pub fn order_artifact(&self, market: MarketCheck) -> DeskArtifact {
         let terms = &self.terms;
         DeskArtifact::OrderProposal {
             artifact_id: Uuid::new_v4(),
@@ -175,7 +178,8 @@ impl StoredProposal {
             compliance_profile_label: self.compliance_profile_label(),
             status: self.status(),
             order_id: self.order_id,
-            executable_market,
+            executable_market: market.executable_market,
+            accepts_orders: market.accepts_orders,
             source_text: self.source_text.clone(),
         }
     }
@@ -504,40 +508,59 @@ fn profile_clarification(product: &str, profiles: &[SupplyProfile]) -> ToolOutpu
     ToolOutput::with_artifact(content, artifact)
 }
 
-/// True only when the slice read succeeded and shows more than demo
-/// liquidity. A failed or timed-out read is never executable: a card must
-/// not claim a market that the desk could not check.
-fn is_executable(lookup: &Result<DemoStatus, ToolError>) -> bool {
-    matches!(lookup, Ok(status) if *status != DemoStatus::DemoOnly)
+/// What a proposal card may claim about its market.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketCheck {
+    /// Real orders rest in the slice now.
+    pub executable_market: bool,
+    /// A confirmed order can rest in a real market: the slice is real, mixed
+    /// or empty, not demo-only.
+    pub accepts_orders: bool,
 }
 
-async fn executable_market(
+/// The market claims of one slice read. A failed or timed-out read claims
+/// nothing: a card must not claim a market that the desk could not check.
+/// An empty book takes a resting order but has no live liquidity.
+fn market_check(lookup: &Result<DemoStatus, ToolError>) -> MarketCheck {
+    let Ok(status) = lookup else {
+        return MarketCheck {
+            executable_market: false,
+            accepts_orders: false,
+        };
+    };
+    MarketCheck {
+        executable_market: matches!(status, DemoStatus::RealOnly | DemoStatus::Mixed),
+        accepts_orders: *status != DemoStatus::DemoOnly,
+    }
+}
+
+async fn check_liquidity(
     context: &ToolContext,
     product: &str,
     point: &str,
     window: &str,
-) -> bool {
+) -> MarketCheck {
     let lookup = read_slice(&context.app, product, point, window, context.now)
         .await
         .map(|read| read.summary.demo_status);
-    is_executable(&lookup)
+    market_check(&lookup)
 }
 
 /// One proposal row to insert.
 struct NewProposal {
     id: Uuid,
-    /// Unique within the user event: see [`proposal_key`].
+    /// Unique within the attempt: see [`proposal_key`].
     key: String,
     terms: ProposalTerms,
     compliance_profile_id: Option<Uuid>,
     digest: String,
 }
 
-/// The key of one proposal within its user event: the canonical terms
-/// without the values that change between attempts (the expiry time and the
-/// ladder group id), with the requested expiry length and, for a ladder row,
-/// the whole ladder request. A retried turn that asks for the same card gets
-/// the stored proposal instead of a second one.
+/// The key of one proposal within its attempt: the canonical terms without
+/// the values that change between calls (the expiry time and the ladder group
+/// id), with the requested expiry length and, for a ladder row, the whole
+/// ladder request. A repeated call that asks for the same card gets the
+/// stored proposal instead of a second one.
 fn proposal_key(
     terms: &ProposalTerms,
     expires_in_hours: Option<u32>,
@@ -593,8 +616,8 @@ pub async fn create_proposal(
         terms,
         compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
     };
-    let executable =
-        executable_market(context, &args.market_product, &args.delivery_point, &window).await;
+    let market =
+        check_liquidity(context, &args.market_product, &args.delivery_point, &window).await;
     let stored = insert_proposals(context, vec![new], None).await?;
     let proposal = stored
         .into_iter()
@@ -602,10 +625,11 @@ pub async fn create_proposal(
         .ok_or_else(ToolError::unavailable)?;
     let content = json!({
         "proposal": proposal.to_json(),
-        "executable_market": executable,
+        "executable_market": market.executable_market,
+        "accepts_orders": market.accepts_orders,
         "next_step": "The user must review and confirm the card. No order exists yet.",
     });
-    let artifact = proposal.order_artifact(executable);
+    let artifact = proposal.order_artifact(market);
     Ok(ToolOutput {
         content,
         artifacts: vec![artifact],
@@ -702,7 +726,7 @@ pub async fn create_ladder_proposal(
         });
     }
     let stored = insert_proposals(context, rows, Some(ladder_group_id)).await?;
-    // A retried turn gets the rows, and so the group, of its earlier attempt.
+    // A repeated call gets the rows, and so the group, of its earlier call.
     let ladder_group_id = stored_ladder_group(&stored)?;
     let artifact = ladder_artifact(&stored, ladder_group_id, price_step, &[])?;
     let proposals: Vec<Value> = stored.iter().map(StoredProposal::to_json).collect();
@@ -774,10 +798,12 @@ pub fn ladder_artifact(
     })
 }
 
-/// Store `rows` for the turn's user event and return the stored proposals in
-/// the order of `rows`. A row whose key the user event already has is not
-/// stored again; the earlier proposal is returned. One `proposal_created`
-/// event records the new rows. All of it is one READ WRITE transaction.
+/// Store `rows` for the turn's attempt and return the stored proposals in
+/// the order of `rows`. A row whose key the attempt already has is not stored
+/// again; the earlier proposal is returned. One `proposal_created` event
+/// records the new rows. All of it is one READ WRITE transaction under the
+/// thread lock, and only while the attempt holds a live lease: a stalled
+/// attempt that another attempt replaced gets `turn_expired`.
 async fn insert_proposals(
     context: &ToolContext,
     rows: Vec<NewProposal>,
@@ -785,7 +811,10 @@ async fn insert_proposals(
 ) -> Result<Vec<StoredProposal>, ToolError> {
     let actor = context.actor;
     let thread_id = context.thread_id;
-    let user_event_id = context.user_event_id;
+    let turn = TurnRef {
+        user_event_id: context.user_event_id,
+        attempt_id: context.attempt_id,
+    };
     let mode = context.mode;
     let source = source_text(context);
     let stored = crate::run_admitted(&context.app, move |conn| {
@@ -794,15 +823,21 @@ async fn insert_proposals(
                 .begin_with(BEGIN_READ_WRITE)
                 .await
                 .map_err(|_| ApiError::database())?;
+            // The thread lock orders this write with attempt claims and
+            // completions, which take the same lock first.
+            crate::desk::orchestrator::lock_open_thread(&mut tx, &actor, thread_id).await?;
+            if !holds_live_attempt(&mut tx, &actor, turn).await? {
+                return Ok(None);
+            }
             let mut created: Vec<&NewProposal> = Vec::with_capacity(rows.len());
             for row in &rows {
-                if insert_one(&mut tx, row, thread_id, user_event_id, &source).await? {
+                if insert_one(&mut tx, row, thread_id, turn, &source).await? {
                     created.push(row);
                 }
             }
             let mut stored = Vec::with_capacity(rows.len());
             for row in &rows {
-                let proposal = turn_proposal(&mut tx, &actor, user_event_id, &row.key)
+                let proposal = attempt_proposal(&mut tx, &actor, turn.attempt_id, &row.key)
                     .await?
                     .ok_or_else(ApiError::internal)?;
                 stored.push(proposal);
@@ -820,7 +855,8 @@ async fn insert_proposals(
                         "proposal_ids": ids,
                         "ladder_group_id": ladder_group_id,
                         "terms_digests": digests,
-                        "user_event_id": user_event_id,
+                        "user_event_id": turn.user_event_id,
+                        "attempt_id": turn.attempt_id,
                     }),
                 };
                 audit::append(&mut tx, event)
@@ -828,20 +864,89 @@ async fn insert_proposals(
                     .map_err(|_| crate::desk::audit_unavailable())?;
             }
             tx.commit().await.map_err(|_| ApiError::database())?;
-            Ok(stored)
+            Ok(Some(stored))
         })
     })
     .await?;
-    Ok(stored)
+    stored.ok_or_else(ToolError::turn_expired)
 }
 
-/// Insert one row unless its user event already has a proposal with its
-/// key. True when the row was inserted.
+/// The user event and the attempt of the turn that stores a proposal.
+#[derive(Clone, Copy, Debug)]
+struct TurnRef {
+    user_event_id: Uuid,
+    attempt_id: Uuid,
+}
+
+/// True while the attempt is the running attempt of its user event and its
+/// lease has not ended. The row lock holds that state until the caller's
+/// transaction ends.
+async fn holds_live_attempt(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    turn: TurnRef,
+) -> Result<bool, ApiError> {
+    let live: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM public.desk_turn_attempts WHERE id = $1 AND user_event_id = $2 \
+         AND user_id = $3 AND organization_id = $4 AND status = 'running' \
+         AND lease_expires_at > now() FOR UPDATE",
+    )
+    .bind(turn.attempt_id)
+    .bind(turn.user_event_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    Ok(live.is_some())
+}
+
+/// Withdraw the pending proposals of the failed attempts of one user event:
+/// mark them `rejected` and return their ids. Only the attempt that answers
+/// the user event keeps pending proposals. A proposal that is no longer
+/// pending, for example a confirmed one, keeps its status.
+pub async fn withdraw_failed_attempt_proposals(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    user_event_id: Uuid,
+) -> Result<Vec<Uuid>, ApiError> {
+    sqlx::query_scalar(
+        "UPDATE public.desk_proposals p SET status = 'rejected', updated_at = now() \
+         FROM public.desk_turn_attempts a \
+         WHERE a.id = p.attempt_id AND a.status = 'failed' AND p.user_event_id = $1 \
+         AND p.user_id = $2 AND p.organization_id = $3 AND p.status = 'pending' \
+         RETURNING p.id",
+    )
+    .bind(user_event_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_all(conn)
+    .await
+    .map_err(|_| ApiError::database())
+}
+
+/// True when the turn attempt that stored the proposal completed, or the
+/// proposal has no attempt. A proposal of a running or failed attempt is not
+/// yet, or never, part of an answer, so it cannot be confirmed.
+pub async fn turn_completed(conn: &mut PgConnection, proposal_id: Uuid) -> Result<bool, ApiError> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM public.desk_proposals p \
+         JOIN public.desk_turn_attempts a ON a.id = p.attempt_id \
+         WHERE p.id = $1 AND a.status <> 'completed')",
+    )
+    .bind(proposal_id)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())
+}
+
+/// Insert one row unless its attempt already has a proposal with its key.
+/// True when the row was inserted.
 async fn insert_one(
     conn: &mut PgConnection,
     row: &NewProposal,
     thread_id: Uuid,
-    user_event_id: Uuid,
+    turn: TurnRef,
     source: &str,
 ) -> Result<bool, ApiError> {
     let terms = &row.terms;
@@ -849,9 +954,10 @@ async fn insert_one(
         "INSERT INTO public.desk_proposals (id, thread_id, user_id, organization_id, kind, \
          ladder_group_id, ladder_row_index, side, market_product, delivery_point, availability_window, \
          quantity_mt, limit_price_usd, expires_at, compliance_profile_id, compliance_snapshot, \
-         terms_digest, source_text, user_event_id, proposal_key) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
-         ON CONFLICT (user_event_id, proposal_key) WHERE user_event_id IS NOT NULL DO NOTHING \
+         terms_digest, source_text, user_event_id, attempt_id, proposal_key) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+         $19, $20, $21) \
+         ON CONFLICT (attempt_id, proposal_key) WHERE attempt_id IS NOT NULL DO NOTHING \
          RETURNING id",
     )
     .bind(row.id)
@@ -872,7 +978,8 @@ async fn insert_one(
     .bind(&terms.compliance_snapshot)
     .bind(&row.digest)
     .bind(source)
-    .bind(user_event_id)
+    .bind(turn.user_event_id)
+    .bind(turn.attempt_id)
     .bind(&row.key)
     .fetch_optional(conn)
     .await
@@ -880,20 +987,20 @@ async fn insert_one(
     Ok(inserted.is_some())
 }
 
-/// The actor's proposal of one user event and key, or `None`.
-async fn turn_proposal(
+/// The actor's proposal of one attempt and key, or `None`.
+async fn attempt_proposal(
     conn: &mut PgConnection,
     actor: &DeskActor,
-    user_event_id: Uuid,
+    attempt_id: Uuid,
     key: &str,
 ) -> Result<Option<StoredProposal>, ApiError> {
     let sql = format!(
         "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
-         WHERE p.user_event_id = $1 AND p.proposal_key = $2 AND p.user_id = $3 \
+         WHERE p.attempt_id = $1 AND p.proposal_key = $2 AND p.user_id = $3 \
          AND p.organization_id = $4"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(user_event_id)
+        .bind(attempt_id)
         .bind(key)
         .bind(actor.user_id)
         .bind(actor.organization_id)
@@ -1075,10 +1182,25 @@ mod tests {
 
     #[test]
     fn a_failed_liquidity_lookup_is_never_executable() {
-        assert!(!is_executable(&Err(ToolError::unavailable())));
-        assert!(!is_executable(&Ok(DemoStatus::DemoOnly)));
-        assert!(is_executable(&Ok(DemoStatus::RealOnly)));
-        assert!(is_executable(&Ok(DemoStatus::Mixed)));
+        let closed = MarketCheck {
+            executable_market: false,
+            accepts_orders: false,
+        };
+        assert_eq!(market_check(&Err(ToolError::unavailable())), closed);
+        assert_eq!(market_check(&Ok(DemoStatus::DemoOnly)), closed);
+        let live = MarketCheck {
+            executable_market: true,
+            accepts_orders: true,
+        };
+        assert_eq!(market_check(&Ok(DemoStatus::RealOnly)), live);
+        assert_eq!(market_check(&Ok(DemoStatus::Mixed)), live);
+    }
+
+    #[test]
+    fn an_empty_book_accepts_orders_but_has_no_live_liquidity() {
+        let empty = market_check(&Ok(DemoStatus::Empty));
+        assert!(!empty.executable_market);
+        assert!(empty.accepts_orders);
     }
 
     fn bid_terms(expires_at: Option<DateTime<Utc>>) -> ProposalTerms {

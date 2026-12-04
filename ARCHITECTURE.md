@@ -303,17 +303,28 @@ is live, and claims a new attempt after a failure or an ended lease. Any error
 after the claim marks the attempt failed. Every attempt answers the stored
 text, mode and attachment, and its history has only events with a lower
 sequence number. Forwarded text is quoted as untrusted data in the prompt and
-in history, and such a turn cannot save memory. Proposals are unique per user
-event and proposal key, so a retried turn gets the proposals of its earlier
-attempt. The daily budget counts completed and live running attempts of the
-user in the current organization under a per-user advisory lock. Proposal
-quantities and prices use the two-decimal scale of order creation, and a
-failed liquidity read never marks a card executable. Capabilities answer 200
-with the pause reason while every other user route returns 423 `DESK_PAUSED`.
+in history. A turn cannot save memory when it, or an earlier event of its
+thread, is forwarded or carries attached text. The price guard accepts a user
+number only when the user wrote it as a price (`$`, `USD`, `@`, `/MT` and
+similar), and never from forwarded text. Proposals belong to the attempt that
+stores them and are unique per attempt and proposal key. An attempt stores a
+proposal and completes only under the thread lock while its lease is live;
+otherwise the tool gets `turn_expired` and the turn gets 409 `TURN_EXPIRED`.
+When an attempt fails or loses its lease, its pending proposals become
+`rejected` with one `proposals_withdrawn` audit event, so only the answering
+attempt leaves confirmable cards. The daily budget counts completed and live
+running attempts of the user in the current organization under a per-user
+advisory lock. Proposal quantities and prices use the two-decimal scale of
+order creation. A card's `executable_market` is true only when real orders
+rest in the slice; `accepts_orders` is true when the read succeeded and the
+slice is not demo-only, so an empty book still takes a resting order.
+Capabilities answer 200 with the pause reason while every other user route
+returns 423 `DESK_PAUSED`.
 
 A confirm authenticates in its own transaction, reserves one desk confirm slot,
 two read permits and two pool connections, locks the proposal row, checks its
-status, expiry, pause, terms digest and execution gate, and places the order
+status, expiry, that its turn attempt completed (else 409
+`PROPOSAL_NOT_READY`), pause, terms digest and execution gate, and places the order
 through `market_create::dispatch_with_permit` with the key
 `desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
 the proposal's immutable compliance snapshot. The model has no order tool.
@@ -428,11 +439,12 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires sixty-three desk library cases, three desk settings
+`run_desk_unit.sh` requires sixty-eight desk library cases, three desk settings
 cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
-requires twenty-five desk HTTP cases with a scripted model on a migrated database
+requires thirty desk HTTP cases with a scripted model on a migrated database
 with deployed ACLs, including order placement through the real order command,
-turn retries, concurrent attempt claims and budget reservations.
+turn retries with changed terms, expired attempt leases, concurrent attempt
+claims and budget reservations.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
 and instruction cases, one runtime case and ten `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.

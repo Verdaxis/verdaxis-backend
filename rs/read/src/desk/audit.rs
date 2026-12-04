@@ -55,6 +55,8 @@ pub enum AuditKind {
     ProposalCreated,
     ProposalConfirmed,
     ProposalDiscarded,
+    /// Pending proposals of a failed turn attempt were marked `rejected`.
+    ProposalsWithdrawn,
     LadderConfirmed,
     ProfileUpdated,
     SupplyProfileCreated,
@@ -65,12 +67,13 @@ pub enum AuditKind {
 }
 
 impl AuditKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::TurnCompleted,
         Self::TurnFailed,
         Self::ProposalCreated,
         Self::ProposalConfirmed,
         Self::ProposalDiscarded,
+        Self::ProposalsWithdrawn,
         Self::LadderConfirmed,
         Self::ProfileUpdated,
         Self::SupplyProfileCreated,
@@ -87,6 +90,7 @@ impl AuditKind {
             Self::ProposalCreated => "proposal_created",
             Self::ProposalConfirmed => "proposal_confirmed",
             Self::ProposalDiscarded => "proposal_discarded",
+            Self::ProposalsWithdrawn => "proposals_withdrawn",
             Self::LadderConfirmed => "ladder_confirmed",
             Self::ProfileUpdated => "profile_updated",
             Self::SupplyProfileCreated => "supply_profile_created",

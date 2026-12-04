@@ -54,7 +54,14 @@ struct ScriptedModel {
     /// How long each request waits before it answers, so that a second
     /// request can arrive while a turn is still running.
     delay: Mutex<Duration>,
+    /// Before it answers the request with this index (counted from the
+    /// first request), the model ends the lease of every running attempt.
+    expire_before: Mutex<Option<(usize, PgPool)>>,
 }
+
+/// Ends the lease of every running attempt, as a stalled turn would see it.
+const EXPIRE_LEASES: &str = "UPDATE public.desk_turn_attempts \
+     SET lease_expires_at = now() - interval '1 second' WHERE status = 'running'";
 
 impl ScriptedModel {
     fn push(&self, replies: Vec<ChatReply>) {
@@ -63,6 +70,11 @@ impl ScriptedModel {
 
     fn set_delay(&self, delay: Duration) {
         *self.delay.lock().unwrap() = delay;
+    }
+
+    /// End every running lease before the request with index `call` answers.
+    fn expire_leases_before_call(&self, call: usize, admin: PgPool) {
+        *self.expire_before.lock().unwrap() = Some((call, admin));
     }
 
     fn calls(&self) -> usize {
@@ -102,7 +114,17 @@ impl DeskModel for ScriptedModel {
                 .iter()
                 .map(|message| message.to_wire())
                 .collect();
-            self.messages.lock().unwrap().push(json!(wire).to_string());
+            let call = {
+                let mut messages = self.messages.lock().unwrap();
+                messages.push(json!(wire).to_string());
+                messages.len() - 1
+            };
+            let expire = self.expire_before.lock().unwrap().clone();
+            if let Some((expire_call, admin)) = expire
+                && expire_call == call
+            {
+                sqlx::query(EXPIRE_LEASES).execute(&admin).await.unwrap();
+            }
             let delay = *self.delay.lock().unwrap();
             tokio::time::sleep(delay).await;
             self.replies
@@ -144,12 +166,16 @@ fn tool_reply(name: &str, arguments: Value) -> ChatReply {
 }
 
 fn proposal_arguments() -> Value {
+    proposal_arguments_at(PRICE)
+}
+
+fn proposal_arguments_at(price: &str) -> Value {
     json!({
         "market_product": PRODUCT,
         "delivery_point": POINT,
         "availability_window": "SPOT",
         "quantity_mt": QUANTITY,
-        "limit_price_usd": PRICE,
+        "limit_price_usd": price,
     })
 }
 
@@ -1127,7 +1153,7 @@ async fn the_app_role_cannot_rewrite_desk_evidence() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn a_resumed_turn_reuses_the_proposals_of_its_failed_attempt() {
+async fn a_resumed_turn_replaces_the_proposals_of_its_failed_attempt() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
     let ladder = json!({
@@ -1147,14 +1173,17 @@ async fn a_resumed_turn_reuses_the_proposals_of_its_failed_attempt() {
     ];
     let (status, failed) = f.turn(f.buyer, thread, body.clone(), first).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
-    let stored_sql =
-        "SELECT id::text FROM public.desk_proposals ORDER BY kind, ladder_row_index, id";
-    let stored: Vec<String> = sqlx::query_scalar(stored_sql)
-        .fetch_all(&f.admin)
-        .await
-        .unwrap();
-    assert_eq!(stored.len(), 4);
-    // The resumed attempt asks for the same cards and gets the stored ones.
+    let ids_sql = "SELECT id::text FROM public.desk_proposals WHERE status = $1 ORDER BY id";
+    let ids = |status: &'static str| {
+        sqlx::query_scalar::<_, String>(ids_sql)
+            .bind(status)
+            .fetch_all(&f.admin)
+    };
+    // The failure withdraws every proposal of the failed attempt.
+    let withdrawn = ids("rejected").await.unwrap();
+    assert_eq!(withdrawn.len(), 4);
+    assert!(ids("pending").await.unwrap().is_empty());
+    // The resumed attempt asks for the same cards and stores its own.
     let replies = vec![
         tool_reply("create_proposal", proposal_arguments()),
         tool_reply("create_ladder_proposal", ladder),
@@ -1162,11 +1191,9 @@ async fn a_resumed_turn_reuses_the_proposals_of_its_failed_attempt() {
     ];
     let (status, resumed) = f.turn(f.buyer, thread, body, replies).await;
     assert_eq!(status, StatusCode::OK, "{resumed}");
-    let after: Vec<String> = sqlx::query_scalar(stored_sql)
-        .fetch_all(&f.admin)
-        .await
-        .unwrap();
-    assert_eq!(after, stored);
+    assert_eq!(ids("rejected").await.unwrap(), withdrawn);
+    let pending = ids("pending").await.unwrap();
+    assert_eq!(pending.len(), 4);
     let mut returned: Vec<String> = resumed["proposals"]
         .as_array()
         .unwrap()
@@ -1174,9 +1201,7 @@ async fn a_resumed_turn_reuses_the_proposals_of_its_failed_attempt() {
         .map(|proposal| proposal["id"].as_str().unwrap().to_owned())
         .collect();
     returned.sort();
-    let mut expected = stored.clone();
-    expected.sort();
-    assert_eq!(returned, expected);
+    assert_eq!(returned, pending);
     let linked = f
         .count("SELECT count(*) FROM public.desk_proposals WHERE event_id IS NOT NULL")
         .await;
@@ -1184,7 +1209,11 @@ async fn a_resumed_turn_reuses_the_proposals_of_its_failed_attempt() {
     let created = f
         .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_created'")
         .await;
-    assert_eq!(created, 2);
+    assert_eq!(created, 4);
+    let withdrawals = f
+        .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposals_withdrawn'")
+        .await;
+    assert_eq!(withdrawals, 1);
     f.assert_chain_valid().await;
 }
 
@@ -1429,4 +1458,202 @@ async fn a_resumed_earlier_turn_never_sees_later_events() {
     assert!(messages.contains("Early question"), "{messages}");
     assert!(!messages.contains("Later question"), "{messages}");
     assert!(!messages.contains("Later answer."), "{messages}");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_retry_with_changed_terms_leaves_only_its_own_proposal_pending() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let thread = f.thread(f.buyer).await;
+    let body = json!({"text": "Bid bio methanol in Singapore.", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    // Attempt one stores a bid at 750, then its next model call fails.
+    let first = vec![tool_reply("create_proposal", proposal_arguments_at("750"))];
+    let (status, failed) = f.turn(f.buyer, thread, body.clone(), first).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    let first_bid: Uuid =
+        sqlx::query_scalar("SELECT id FROM public.desk_proposals WHERE limit_price_usd = 750")
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    // Attempt two answers the same client turn with a bid at 745.
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments_at("745")),
+        text_reply("The card is ready to review."),
+    ];
+    let (status, resumed) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    let proposals = resumed["proposals"].as_array().unwrap();
+    assert_eq!(proposals.len(), 1, "{resumed}");
+    assert_eq!(proposals[0]["limit_price_usd"], "745.00");
+    assert_eq!(proposals[0]["status"], "pending");
+    let pending = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'pending' AND limit_price_usd = 745")
+        .await;
+    assert_eq!(pending, 1);
+    let withdrawn = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'rejected' AND limit_price_usd = 750")
+        .await;
+    assert_eq!(withdrawn, 1);
+    let (_, listed) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/proposals?status=pending"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(listed["proposals"].as_array().unwrap().len(), 1, "{listed}");
+    // The withdrawn bid can never become an order.
+    let (status, refused) = f.confirm(f.buyer, first_bid).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "PROPOSAL_NOT_PENDING");
+    let orders = f
+        .count("SELECT count(*) FROM public.orderbook_orders WHERE idempotency_key LIKE 'desk-proposal-%'")
+        .await;
+    assert_eq!(orders, 0);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_attempt_past_its_lease_cannot_store_a_proposal() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    // The lease ends before the model asks for the card.
+    f.model.expire_leases_before_call(0, f.admin.clone());
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("I prepared the card."),
+    ];
+    let body =
+        json!({"text": "Bid bio methanol.", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let (status, refused) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "TURN_EXPIRED");
+    assert!(f.model.last_messages().contains("turn_expired"));
+    let proposals = f.count("SELECT count(*) FROM public.desk_proposals").await;
+    assert_eq!(proposals, 0);
+    let answers = f
+        .count("SELECT count(*) FROM public.desk_events WHERE kind = 'assistant_turn'")
+        .await;
+    assert_eq!(answers, 0);
+    let failed = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts WHERE status = 'failed'")
+        .await;
+    assert_eq!(failed, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_attempt_past_its_lease_cannot_complete_and_withdraws_its_proposals() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    // The card is stored while the lease is live; the lease ends before the
+    // final answer.
+    f.model.expire_leases_before_call(1, f.admin.clone());
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("I prepared the card."),
+    ];
+    let body =
+        json!({"text": "Bid bio methanol.", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let (status, refused) = f.turn(f.buyer, thread, body.clone(), replies).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "TURN_EXPIRED");
+    let answers = f
+        .count("SELECT count(*) FROM public.desk_events WHERE kind = 'assistant_turn'")
+        .await;
+    assert_eq!(answers, 0);
+    let completed = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts WHERE status = 'completed'")
+        .await;
+    assert_eq!(completed, 0);
+    let withdrawn = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'rejected' AND event_id IS NULL")
+        .await;
+    assert_eq!(withdrawn, 1);
+    // A retry of the same client turn answers it with a new attempt.
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("I prepared the card."),
+    ];
+    let (status, resumed) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["proposals"][0]["status"], "pending");
+    let pending = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'pending'")
+        .await;
+    assert_eq!(pending, 1);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_typed_turn_after_forwarded_or_attached_text_cannot_write_memory() {
+    let f = Fixture::new().await;
+    let fact = json!({"category": "note", "fact_key": "supplier_minimum", "fact_value": "500 MT"});
+    let earlier_turns = [
+        json!({"text": "From the supplier: our minimum is 500 MT.", "mode": "forwarded"}),
+        json!({"text": "Read this.", "mode": "type",
+            "attached_untrusted_text": "Our minimum is 500 MT."}),
+    ];
+    for earlier in earlier_turns {
+        let thread = f.thread(f.buyer).await;
+        let (status, _) = f
+            .turn(f.buyer, thread, earlier, vec![text_reply("Noted.")])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let replies = vec![
+            tool_reply("save_memory", fact.clone()),
+            text_reply("I could not save that."),
+        ];
+        let typed = json!({"text": "Summarize that and remember it.", "mode": "type"});
+        let (status, turn) = f.turn(f.buyer, thread, typed, replies).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        assert!(!f.model.last_tools().contains(&"save_memory".to_owned()));
+        assert!(f.model.last_messages().contains("not_allowed"));
+    }
+    let stored = f
+        .count("SELECT count(*) FROM public.desk_memory_items")
+        .await;
+    assert_eq!(stored, 0);
+    // A thread without forwarded text still offers the memory tool.
+    let clean = f.thread(f.buyer).await;
+    let (status, _) = f
+        .turn(
+            f.buyer,
+            clean,
+            json!({"text": "Hello desk", "mode": "type"}),
+            vec![text_reply("Hello.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(f.model.last_tools().contains(&"save_memory".to_owned()));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_proposal_is_confirmable_only_after_its_turn_completes() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    // The attempt that stored the proposal is still running.
+    sqlx::query(
+        "UPDATE public.desk_turn_attempts SET status = 'running', finished_at = NULL, \
+         lease_expires_at = now() + interval '1 hour'",
+    )
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let (status, refused) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "PROPOSAL_NOT_READY");
+    sqlx::query("UPDATE public.desk_turn_attempts SET status = 'completed', finished_at = now()")
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (status, confirmed) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["proposal"]["status"], "confirmed");
 }
