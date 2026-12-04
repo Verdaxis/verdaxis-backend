@@ -12,6 +12,21 @@ fn draft() -> Value {
     let p = policy();
     json!({"side":"BID","market_product":p.products[0].code,"delivery_point":p.points[0].name,"availability_window":"SPOT","quantity_mt":"10.00","limit_price_usd":"100.00","expires_at":"2026-11-12T12:00:00Z","source_message_seq":1})
 }
+/// A BID ladder of 15 quarters, 2028-Q1 to 2031-Q3, from 1000 USD in steps of 100 USD.
+fn ladder() -> Value {
+    let p = policy();
+    json!({"side":"BID","market_product":p.products[0].code,"delivery_point":p.points[0].name,
+        "first_window":"2028-Q1","last_window":"2031-Q3","first_price_usd":"1000",
+        "price_step_usd":"100","quantity_mt":"500","source_message_seq":1})
+}
+/// The refusal message of a ladder call, or None when it is valid.
+fn ladder_refusal(arguments: Value) -> Option<String> {
+    let error = tool("create_draft_ladder", arguments)
+        .validate(&policy(), now())
+        .err()?;
+    assert_eq!(error.code, "INVALID_ARGUMENTS");
+    Some(error.message.into_owned())
+}
 fn tool(name: &str, arguments: Value) -> AgentTool {
     serde_json::from_value(json!({"tool":name,"arguments":arguments})).unwrap()
 }
@@ -46,6 +61,8 @@ fn typed_dispatch_refuses_unknown_tools_and_fields() {
         ("get_my_trades", json!({})),
         ("create_draft", draft()),
         ("ask_user", json!({"question":"Which port?"})),
+        ("list_my_supply_templates", json!({})),
+        ("create_draft_ladder", ladder()),
     ] {
         args["user_id"] = json!("untrusted");
         assert!(
@@ -242,10 +259,12 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         json!({"market_product":"x","availability_window":"SPOT"}),
         json!({"market_product":"x","availability_window":"SPOT","delivery_point_a":"x","delivery_point_b":"y"}),
         json!({"period":"this_week"}),
+        json!({}),
+        ladder(),
     ];
     let catalog = catalog();
     let entries = catalog.as_array().unwrap();
-    assert_eq!(entries.len(), 10);
+    assert_eq!(entries.len(), 12);
     let schema = serde_json::to_value(rmcp::schemars::schema_for!(AgentTool)).unwrap();
     let dispatch_names: std::collections::BTreeSet<_> = schema["oneOf"]
         .as_array()
@@ -274,6 +293,8 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         "find_offers",
         "compare_slices",
         "get_market_trades",
+        "list_my_supply_templates",
+        "create_draft_ladder",
     ];
     for ((entry, name), args) in entries.iter().zip(names).zip(args) {
         assert_eq!(entry["name"], name);
@@ -282,6 +303,132 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         assert!(!entry["description"].as_str().unwrap().contains('\n'));
     }
 }
+const LADDER_WINDOWS: &str = "Use first_window and last_window of the same kind: \
+    both YYYY-MM or both YYYY-Qn, and the last window not before the first.";
+
+#[test]
+fn ladder_windows_are_months_or_quarters_of_one_kind_in_sequence() {
+    assert_eq!(ladder_refusal(ladder()), None);
+    let mut one_step = ladder();
+    one_step["last_window"] = json!("2028-Q1");
+    assert_eq!(ladder_refusal(one_step), None);
+    let mut months = ladder();
+    months["first_window"] = json!("2027-11");
+    months["last_window"] = json!("2028-02");
+    assert_eq!(ladder_refusal(months), None);
+    let refused = [
+        ("2028-Q1", "2028-06"),
+        ("2028-03", "2028-Q4"),
+        ("2028-Q3", "2028-Q2"),
+        ("2028-05", "2028-04"),
+        ("SPOT", "2028-Q2"),
+        ("2028-CAL", "2029-CAL"),
+        ("2028-Q1", "not a window"),
+        ("2028-13", "2029-01"),
+    ];
+    for (first, last) in refused {
+        let mut args = ladder();
+        args["first_window"] = json!(first);
+        args["last_window"] = json!(last);
+        let refusal = ladder_refusal(args);
+        assert_eq!(
+            refusal.as_deref(),
+            Some(LADDER_WINDOWS),
+            "{first} to {last}"
+        );
+    }
+}
+
+#[test]
+fn ladder_steps_and_prices_stay_within_the_limits() {
+    let mut twenty_four = ladder();
+    twenty_four["first_window"] = json!("2028-01");
+    twenty_four["last_window"] = json!("2029-12");
+    assert_eq!(ladder_refusal(twenty_four), None);
+    let mut twenty_five = ladder();
+    twenty_five["first_window"] = json!("2028-01");
+    twenty_five["last_window"] = json!("2030-01");
+    let refusal = ladder_refusal(twenty_five);
+    assert_eq!(
+        refusal.as_deref(),
+        Some("Use at most 24 steps in one ladder.")
+    );
+    for step in ["0", "-50", "-66.6", "0.25"] {
+        let mut args = ladder();
+        args["price_step_usd"] = json!(step);
+        assert_eq!(ladder_refusal(args), None, "step {step}");
+    }
+    // The 15th price would be 1000 - 14 * 71.5 = -1, or 1000 + 14 * 7200 = 101800.
+    for step in ["-71.5", "-100", "7200"] {
+        let mut args = ladder();
+        args["price_step_usd"] = json!(step);
+        let refusal = ladder_refusal(args).unwrap_or_default();
+        assert!(
+            refusal.contains("a step price is zero or less, or above 100000 USD"),
+            "{step}"
+        );
+    }
+    for step in ["1e2", "", "one hundred", "100,0"] {
+        let mut args = ladder();
+        args["price_step_usd"] = json!(step);
+        let refusal = ladder_refusal(args);
+        assert_eq!(
+            refusal.as_deref(),
+            Some("Use exact decimal text for price_step_usd, such as 100, 0 or -25."),
+            "{step}"
+        );
+    }
+    for price in ["0", "-1", "100000.01", "abc"] {
+        let mut args = ladder();
+        args["first_price_usd"] = json!(price);
+        let refusal = ladder_refusal(args).unwrap_or_default();
+        assert!(refusal.contains("first_price_usd"), "{price}");
+    }
+    for quantity in ["0", "100001"] {
+        let mut args = ladder();
+        args["quantity_mt"] = json!(quantity);
+        assert!(
+            ladder_refusal(args)
+                .unwrap_or_default()
+                .contains("quantity_mt")
+        );
+    }
+    let mut args = ladder();
+    args["source_message_seq"] = json!(0);
+    assert!(ladder_refusal(args).is_some());
+}
+
+#[test]
+fn ask_ladder_needs_a_template_and_bid_ladder_takes_none() {
+    let mut ask = ladder();
+    ask["side"] = json!("ASK");
+    assert_eq!(
+        ladder_refusal(ask.clone()).as_deref(),
+        Some("Choose a supply template first: call list_my_supply_templates.")
+    );
+    let unknown = "Use a template_order_id from list_my_supply_templates for this market_product.";
+    let mut not_an_id = ask.clone();
+    not_an_id["template_order_id"] = json!("the latest ask");
+    assert_eq!(ladder_refusal(not_an_id).as_deref(), Some(unknown));
+    let mut named = ask;
+    named["template_order_id"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(ladder_refusal(named), None);
+    let mut bid_with_template = ladder();
+    bid_with_template["template_order_id"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        ladder_refusal(bid_with_template).as_deref(),
+        Some("Use template_order_id only for an ASK ladder.")
+    );
+    assert!(valid(
+        "list_my_supply_templates",
+        json!({"market_product": policy().products[0].code})
+    ));
+    assert!(!valid(
+        "list_my_supply_templates",
+        json!({"market_product": "unknown"})
+    ));
+}
+
 #[test]
 fn canonical_draft_digest_covers_each_field_and_normalizes_values() {
     let original = draft();

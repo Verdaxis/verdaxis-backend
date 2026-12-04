@@ -762,6 +762,20 @@ fn voice_draft_arguments() -> Value {
     })
 }
 
+/// A ladder call as a voice model could send it, without the source message.
+fn voice_ladder_arguments() -> Value {
+    json!({
+        "side": "BID",
+        "market_product": DRAFT_PRODUCT,
+        "delivery_point": DRAFT_POINT,
+        "first_window": "2028-Q1",
+        "last_window": "2028-Q3",
+        "first_price_usd": DRAFT_PRICE,
+        "price_step_usd": "100",
+        "quantity_mt": DRAFT_QUANTITY,
+    })
+}
+
 fn policy() -> MarketPolicy {
     serde_json::from_str(include_str!("../../../deploy/rust/market-policy.json")).unwrap()
 }
@@ -2839,6 +2853,9 @@ async fn voice_tool_calls_get_the_refusals_of_the_text_turn() {
         ("confirm_draft", json!({})),
         ("place_order", voice_draft_arguments()),
         ("list_markets", json!([])),
+        // The supplier tools are for the text assistant only.
+        ("list_my_supply_templates", json!({})),
+        ("create_draft_ladder", voice_ladder_arguments()),
     ];
     for (index, (tool, arguments)) in refused.into_iter().enumerate() {
         let call_id = format!("call-refused-{index}");

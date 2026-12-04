@@ -930,3 +930,283 @@ async fn create_draft_refuses_a_quantity_below_the_minimum_lot() {
     assert!(saved.ok, "{:?}", saved.content);
     assert_eq!(f.count("drafts").await, 1);
 }
+
+// Supply templates and draft ladders.
+
+/// A BID ladder of the fixture market from `first` to `last`, from 1000 USD in
+/// steps of 100 USD, 500 mt for each step.
+fn ladder_call(f: &Fixture, first: &str, last: &str) -> Value {
+    json!({
+        "side": "BID", "market_product": f.product, "delivery_point": f.point,
+        "first_window": first, "last_window": last, "first_price_usd": "1000",
+        "price_step_usd": "100", "quantity_mt": "500", "source_message_seq": 1
+    })
+}
+
+/// A copy of the fixture ask order with `changes` (SQL assignments), made with
+/// the triggers off as the fixture functions do. Returns its id.
+async fn order_copy(f: &Fixture, changes: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("SELECT effect_fixture_insert_order($1,$2)")
+        .bind(f.order)
+        .bind(id)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let sql = format!(
+        "BEGIN; SET LOCAL session_replication_role=replica; \
+         UPDATE public.orderbook_orders SET {changes} WHERE id='{id}'; COMMIT;"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    id
+}
+
+/// A scalar order book product of the catalog other than the fixture product.
+fn other_product(f: &Fixture) -> (Uuid, String) {
+    let policy: verdaxis_read::MarketPolicy =
+        serde_json::from_str(include_str!("../../../deploy/rust/market-policy.json")).unwrap();
+    let product = policy
+        .products
+        .iter()
+        .find(|p| {
+            p.code != f.product
+                && p.qualification_profile == "scalar"
+                && p.execution_mode == "ORDERBOOK"
+        })
+        .unwrap();
+    (product.id, product.code.clone())
+}
+
+/// The orders of the fixture organization and others that are not the caller's
+/// supply templates: of another organization, of another member, without an
+/// owner (a generated demo order that the demo prune can delete), without the
+/// full supplier data, and a bid.
+async fn orders_that_are_not_templates(f: &Fixture) -> Vec<(&'static str, Uuid)> {
+    let foreign = format!(
+        "organization_id=(SELECT organization_id FROM public.users WHERE id='{0}'),\
+         owner_user_id='{0}',created_by_actor_user_id='{0}'",
+        f.foreign_user
+    );
+    let member = format!(
+        "owner_user_id='{0}',created_by_actor_user_id='{0}'",
+        f.member
+    );
+    let ownerless = "owner_user_id=NULL,created_by_actor_user_id=NULL,\
+        creation_method='LEGACY_UNKNOWN',provenance='DEMO',status='EXPIRED'";
+    vec![
+        ("foreign", order_copy(f, &foreign).await),
+        ("member", order_copy(f, &member).await),
+        ("ownerless demo", order_copy(f, ownerless).await),
+        ("no feedstock", order_copy(f, "feedstock=NULL").await),
+        (
+            "no certification",
+            order_copy(f, "certification_declared=false").await,
+        ),
+        ("bid", order_copy(f, "side='BID'").await),
+    ]
+}
+
+fn ids_of(content: &Value, list: &str, field: &str) -> Vec<String> {
+    content[list]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn ladder_saves_each_step_in_one_transaction_with_one_ladder_id() {
+    let f = Fixture::new().await;
+    let orders = f.count("orders").await;
+    let result = execute(
+        &f.context(),
+        call("create_draft_ladder", ladder_call(&f, "2028-Q1", "2031-Q3")),
+    )
+    .await;
+    assert!(result.ok, "{:?}", result.content);
+    assert_eq!(result.provenance, ToolProvenance::UserData);
+    let content = &result.content;
+    assert_eq!(content["draft_count"], 15);
+    assert_eq!(content["side"], "BID");
+    assert!(content["template_order_id"].is_null());
+    assert_eq!(content["total_quantity_mt"], "7500");
+    assert_eq!(content["total_value_usd"], "12750000");
+    let rows = content["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 15);
+    let first = json!([
+        rows[0]["availability_window"],
+        rows[0]["limit_price_usd"],
+        rows[0]["value_usd"]
+    ]);
+    assert_eq!(first, json!(["2028-Q1", "1000", "500000"]));
+    let last = json!([
+        rows[14]["availability_window"],
+        rows[14]["limit_price_usd"],
+        rows[14]["quantity_mt"]
+    ]);
+    assert_eq!(last, json!(["2031-Q3", "2400", "500"]));
+    assert!(rows.iter().all(|row| row["status"] == "draft"));
+    assert_eq!(f.count("orders").await, orders);
+    let ladder_id: Uuid = content["ladder_id"].as_str().unwrap().parse().unwrap();
+    let stored: Vec<(Uuid, String, String, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT id,availability_window,limit_price_usd::text,template_order_id,terms_digest \
+         FROM public.order_drafts WHERE ladder_id=$1 ORDER BY limit_price_usd",
+    )
+    .bind(ladder_id)
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 15);
+    assert_eq!(f.count("drafts").await, 15);
+    let stored_ids: Vec<String> = stored.iter().map(|row| row.0.to_string()).collect();
+    assert_eq!(stored_ids, ids_of(content, "rows", "draft_id"));
+    assert!(stored.iter().all(|row| row.3.is_none()));
+    assert_eq!(
+        (stored[14].1.as_str(), stored[14].2.as_str()),
+        ("2031-Q3", "2400")
+    );
+    // Each digest is the digest of the same draft saved by create_draft, which confirm checks.
+    let draft = CreateDraftArguments {
+        side: DraftSide::Bid,
+        market_product: f.product.clone(),
+        delivery_point: f.point.clone(),
+        availability_window: "2028-Q1".into(),
+        quantity_mt: "500".into(),
+        limit_price_usd: Some("1000".into()),
+        expires_at: None,
+        source_message_seq: 1,
+    };
+    let terms = draft
+        .canonical_terms(&f.state.policy, chrono::Utc::now())
+        .unwrap();
+    let digest = verdaxis_read::market::terms::digest_terms(&terms).unwrap();
+    assert_eq!(stored[0].4, digest);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.agent_audit_events WHERE kind='draft_created' AND payload->>'ladder_id'=$1",
+    )
+    .bind(ladder_id.to_string())
+    .fetch_one(&f.app)
+    .await
+    .unwrap();
+    assert_eq!(events, 15);
+    let report = verify_chain(&f.app, None, None).await.unwrap();
+    assert_eq!(report.checked, 17);
+    assert_eq!(report.first_broken_id, None);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn ladder_above_the_step_limit_saves_nothing() {
+    let f = Fixture::new().await;
+    let result = execute(
+        &f.context(),
+        call("create_draft_ladder", ladder_call(&f, "2028-01", "2030-01")),
+    )
+    .await;
+    assert!(!result.ok);
+    assert_eq!(
+        result.content,
+        json!({"error_code": "INVALID_ARGUMENTS", "message": "Use at most 24 steps in one ladder."})
+    );
+    let mut falling = ladder_call(&f, "2028-Q1", "2031-Q3");
+    falling["price_step_usd"] = json!("-100");
+    let result = execute(&f.context(), call("create_draft_ladder", falling)).await;
+    assert!(!result.ok);
+    assert_eq!(f.count("drafts").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn supply_templates_are_the_callers_own_asks_with_full_supplier_data() {
+    let f = Fixture::new().await;
+    orders_that_are_not_templates(&f).await;
+    let newer = order_copy(&f, "created_at=now()+interval '1 hour'").await;
+    let (other_id, other_code) = other_product(&f);
+    let other_changes = format!("product_id='{other_id}',created_at=now()+interval '30 minutes'");
+    let other = order_copy(&f, &other_changes).await;
+    let result = execute(&f.context(), call("list_my_supply_templates", json!({}))).await;
+    assert!(result.ok, "{:?}", result.content);
+    assert_eq!(result.provenance, ToolProvenance::UserData);
+    let expected = [newer, other, f.order].map(|id| id.to_string());
+    assert_eq!(
+        ids_of(&result.content, "templates", "template_order_id"),
+        expected
+    );
+    assert_eq!(result.content["template_count"], 3);
+    let fixture = &result.content["templates"][2];
+    assert_eq!(fixture["market_product"], f.product);
+    assert_eq!(fixture["delivery_point"], f.point);
+    assert_eq!(fixture["certification_scheme"], "ISCC EU");
+    assert_eq!(fixture["feedstock"], "residue");
+    assert_eq!(fixture["origin"], "NL");
+    assert!(fixture["created_at"].is_string());
+    let filtered = execute(
+        &f.context(),
+        call(
+            "list_my_supply_templates",
+            json!({"market_product": other_code}),
+        ),
+    )
+    .await;
+    assert!(filtered.ok, "{:?}", filtered.content);
+    assert_eq!(
+        ids_of(&filtered.content, "templates", "template_order_id"),
+        [other.to_string()]
+    );
+    assert_eq!(filtered.content["template_count"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn ask_ladder_needs_an_owned_template_of_its_product() {
+    let f = Fixture::new().await;
+    let mut ask = ladder_call(&f, "2028-Q1", "2028-Q3");
+    ask["side"] = json!("ASK");
+    let result = execute(&f.context(), call("create_draft_ladder", ask.clone())).await;
+    assert_eq!(
+        result.content["message"],
+        "Choose a supply template first: call list_my_supply_templates."
+    );
+    let (other_id, _) = other_product(&f);
+    let mut refused = orders_that_are_not_templates(&f).await;
+    let other = order_copy(&f, &format!("product_id='{other_id}'")).await;
+    refused.push(("other product", other));
+    refused.push(("unknown", Uuid::new_v4()));
+    for (name, template) in refused {
+        let mut args = ask.clone();
+        args["template_order_id"] = json!(template.to_string());
+        let result = execute(&f.context(), call("create_draft_ladder", args)).await;
+        assert!(!result.ok, "{name}");
+        assert_eq!(
+            result.content,
+            json!({
+                "error_code": "INVALID_ARGUMENTS",
+                "message": "Use a template_order_id from list_my_supply_templates for this market_product."
+            }),
+            "{name}"
+        );
+    }
+    assert_eq!(f.count("drafts").await, 0);
+    let mut owned = ask;
+    owned["template_order_id"] = json!(f.order.to_string());
+    let result = execute(&f.context(), call("create_draft_ladder", owned)).await;
+    assert!(result.ok, "{:?}", result.content);
+    assert_eq!(result.content["draft_count"], 3);
+    assert_eq!(result.content["template_order_id"], f.order.to_string());
+    let stored: Vec<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT side,template_order_id FROM public.order_drafts")
+            .fetch_all(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 3);
+    assert!(
+        stored
+            .iter()
+            .all(|row| row.0 == "ASK" && row.1 == Some(f.order))
+    );
+}

@@ -2022,3 +2022,98 @@ async fn recent_draft_row_shows_the_current_draft_status() {
     assert!(text.contains("&quot;status&quot;:&quot;confirmed&quot;"));
     assert!(!text.contains("&quot;status&quot;:&quot;draft&quot;"));
 }
+
+/// One create_draft_ladder call saves every draft of the ladder in the turn, and
+/// the outcome lists each draft with its ladder_id. In a later turn the ladder
+/// row is kept after twelve later rows, shows the current status of each of its
+/// drafts, and a reply that states the saved count, the first and last window
+/// and price with a citation of that row is accepted.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL runner"]
+async fn ladder_row_is_kept_with_the_current_status_of_each_draft() {
+    let f = Fixture::new().await;
+    let ladder = json!({
+        "side": "BID", "market_product": f.product, "delivery_point": f.point,
+        "first_window": "2028-Q1", "last_window": "2028-Q3", "first_price_usd": "1000",
+        "price_step_usd": "100", "quantity_mt": "10", "source_message_seq": 1
+    });
+    let first_turn = f.model(vec![
+        decision("create_draft_ladder", ladder),
+        reply("I saved 3 drafts.", &[(1, "draft_count")]),
+    ]);
+    let buyer_request = "Bids for 2028-Q1 to 2028-Q3, ten tonnes, from 1000 up 100 each quarter.";
+    let outcome = run_turn(&deps(first_turn), f.context(), buyer_request.into(), vec![])
+        .await
+        .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(outcome.reply, "I saved 3 drafts.");
+    assert_eq!(outcome.drafts.len(), 3);
+    assert_eq!(f.draft_count().await, 3);
+    let ladder_ids: Vec<&Value> = outcome
+        .drafts
+        .iter()
+        .map(|draft| &draft.content["ladder_id"])
+        .collect();
+    assert!(
+        ladder_ids
+            .iter()
+            .all(|id| id.is_string() && *id == ladder_ids[0])
+    );
+    let windows: Vec<&Value> = outcome
+        .drafts
+        .iter()
+        .map(|draft| &draft.content["terms"]["availability_window"])
+        .collect();
+    assert_eq!(
+        windows,
+        [&json!("2028-Q1"), &json!("2028-Q2"), &json!("2028-Q3")]
+    );
+    let rows = f.messages().await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].2["call"]["tool"], "create_draft_ladder");
+    sqlx::query(
+        "UPDATE public.order_drafts SET status='confirmed' \
+         WHERE conversation_id=$1 AND availability_window='2028-Q1'",
+    )
+    .bind(f.conversation)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    insert_plain_rows(&f, f.conversation, 4..=17).await;
+    let cited = json!({
+        "reply": "You saved 3 drafts, from 2028-Q1 at 1000 USD/mt to 2028-Q3 at 1200 USD/mt.",
+        "citations": [{"message_seq": 2, "field": "rows"}]
+    });
+    let later_turn = f.model(vec![ScriptStep::Text(cited.to_string())]);
+    let outcome = run_turn(
+        &deps(later_turn.clone()),
+        f.context(),
+        "Which drafts did I save?".into(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert!(outcome.stopped.is_none());
+    assert_eq!(later_turn.calls(), 1);
+    assert_eq!(
+        outcome.reply,
+        "You saved 3 drafts, from 2028-Q1 at 1000 USD/mt to 2028-Q3 at 1200 USD/mt."
+    );
+    let request = later_turn.request(0);
+    let observation = first_observation(&request);
+    assert_eq!(observation["citable_message_seqs"], json!([2]));
+    let text = request_text(&request);
+    assert!(
+        text.contains(buyer_request),
+        "the buyer message of the ladder"
+    );
+    assert_eq!(
+        text.matches("&quot;status&quot;:&quot;confirmed&quot;")
+            .count(),
+        1
+    );
+    assert_eq!(
+        text.matches("&quot;status&quot;:&quot;draft&quot;").count(),
+        2
+    );
+}
