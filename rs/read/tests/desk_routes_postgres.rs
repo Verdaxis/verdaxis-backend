@@ -2200,6 +2200,39 @@ async fn a_paused_desk_refuses_voice_with_423() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_user_who_started_the_daily_voice_sessions_is_refused_a_new_one() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    // Twenty-four session starts today, as the audit chain records them. The
+    // rows stand in for real sessions; this case does not check the chain.
+    sqlx::query(
+        "INSERT INTO public.desk_audit_events (user_id, organization_id, kind, actor_mode, \
+         payload, prev_hash, hash) SELECT $1, $2, 'voice_session_started', 'dictate', '{}', \
+         'fixture', 'fixture' FROM generate_series(1, 24)",
+    )
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let own = stream_token(f.buyer, f.buyer_organization);
+    let (status, body) =
+        refused_voice(voice_url(address, thread, "dictate", Some(&own)).as_str()).await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_DAILY_LIMIT");
+    assert!(f.voice.setups().is_empty());
+    // Another user of the organization keeps a session.
+    let other_thread = f.thread(f.other_buyer).await;
+    let other = stream_token(f.other_buyer, f.buyer_organization);
+    let mut socket =
+        open_voice(voice_url(address, other_thread, "dictate", Some(&other)).as_str()).await;
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn one_user_holds_one_voice_session_until_it_ends() {
     let f = Fixture::new().await;
     let address = f.serve().await;

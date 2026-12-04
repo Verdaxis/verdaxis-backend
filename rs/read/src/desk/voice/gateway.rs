@@ -11,8 +11,9 @@
 //!   again, as for the trades stream;
 //! * only a buyer or supplier may talk (403 `TRADER_REQUIRED`), not while the
 //!   desk is paused (423 `DESK_PAUSED`), only in an open thread of the
-//!   caller's organization (404 `THREAD_NOT_FOUND`) and only with daily budget
-//!   left (429);
+//!   caller's organization (404 `THREAD_NOT_FOUND`), only with daily budget
+//!   left (429) and below the daily cap of voice sessions (429
+//!   `VOICE_DAILY_LIMIT`);
 //! * one user holds one voice session in this process (409
 //!   `VOICE_SESSION_ACTIVE`), so a second tab cannot pay twice.
 //!
@@ -98,6 +99,9 @@ const MAX_AUDIO_BYTES_PER_WINDOW: usize = 64_000;
 const AUDIO_WINDOW: Duration = Duration::from_secs(1);
 /// The largest WebSocket message that the server reads from a client.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
+/// The most voice sessions that one user may start in one UTC day: with the
+/// 15-minute limit, at most six hours of live model time a day.
+const MAX_DAILY_VOICE_SESSIONS: i64 = 24;
 /// The most tool calls that one call turn runs.
 const MAX_TOOL_CALLS_PER_TURN: usize = 12;
 /// The most characters of one side of a turn that are stored.
@@ -233,14 +237,25 @@ fn credential(
     }
 }
 
+/// What an access check covers besides the credential, role, pause and
+/// thread. Both cover the daily budget, so a spent budget also ends an open
+/// call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// A new session: also the daily cap on voice sessions.
+    NewSession,
+    /// The minute check of an open session.
+    OpenSession,
+}
+
 /// The desk actor of an admitted credential: a buyer or supplier of the
 /// token's organization, while the desk is not paused, in an open thread of
-/// that organization. A new session also needs daily budget left.
+/// that organization, with daily budget left.
 async fn admit(
     runtime: &DeskRuntime,
     credential: &Credential,
     thread_id: Uuid,
-    check_budget: bool,
+    check: Check,
 ) -> Result<DeskActor, Box<Response>> {
     match credential {
         Credential::Stream(principal) => {
@@ -255,7 +270,7 @@ async fn admit(
                     user_id,
                     organization_id,
                     thread_id,
-                    check_budget,
+                    check,
                 ))
             })
             .await
@@ -267,7 +282,7 @@ async fn admit(
             "GET",
             VOICE_WS,
             Gate::ActiveTrader,
-            move |tx| Box::pin(admit_bearer_in(tx, thread_id, check_budget)),
+            move |tx| Box::pin(admit_bearer_in(tx, thread_id, check)),
         )
         .await
         .map_err(Box::new),
@@ -279,10 +294,10 @@ async fn admit(
 async fn admit_bearer_in(
     tx: &mut AuthenticatedTransaction<'_>,
     thread_id: Uuid,
-    check_budget: bool,
+    check: Check,
 ) -> Result<DeskActor, ApiError> {
     let actor = DeskActor::from_current(tx.actor())?;
-    admit_thread(tx.connection(), &actor, thread_id, check_budget).await?;
+    admit_thread(tx.connection(), &actor, thread_id, check).await?;
     Ok(actor)
 }
 
@@ -293,7 +308,7 @@ async fn admit_stream_in(
     user_id: Uuid,
     organization_id: Uuid,
     thread_id: Uuid,
-    check_budget: bool,
+    check: Check,
 ) -> Result<DeskActor, ApiError> {
     let mut tx = conn
         .begin_with(BEGIN_READ_ONLY)
@@ -317,18 +332,19 @@ async fn admit_stream_in(
         email_verified: true,
     })?;
     profile::ensure_not_paused(&mut tx, &actor).await?;
-    admit_thread(&mut tx, &actor, thread_id, check_budget).await?;
+    admit_thread(&mut tx, &actor, thread_id, check).await?;
     tx.commit().await.map_err(|_| ApiError::database())?;
     Ok(actor)
 }
 
 /// 404 unless the thread is an open thread of the actor in the actor's
-/// organization; 429 when a new session would pass the daily budget.
+/// organization; 429 when one more turn would pass the daily budget, or when
+/// a new session would pass the daily session cap.
 async fn admit_thread(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
-    check_budget: bool,
+    check: Check,
 ) -> Result<(), ApiError> {
     let open: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.desk_threads WHERE id = $1 AND user_id = $2 \
@@ -343,8 +359,36 @@ async fn admit_thread(
     if !open {
         return Err(not_found("THREAD_NOT_FOUND", "The thread was not found."));
     }
-    if check_budget {
-        profile::ensure_budget(conn, actor).await?;
+    if check == Check::NewSession {
+        ensure_session_allowance(&mut *conn, actor).await?;
+    }
+    profile::ensure_budget(conn, actor).await?;
+    Ok(())
+}
+
+/// 429 `VOICE_DAILY_LIMIT` when the user started the most voice sessions of
+/// one UTC day. With the 15-minute limit this bounds one user's live model
+/// time, also for dictation, which stores no turn. The audit chain records
+/// every session start.
+async fn ensure_session_allowance(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+) -> Result<(), ApiError> {
+    let started: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.desk_audit_events WHERE user_id = $1 AND kind = $2 \
+         AND at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+    )
+    .bind(actor.user_id)
+    .bind(AuditKind::VoiceSessionStarted.as_str())
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    if started >= MAX_DAILY_VOICE_SESSIONS {
+        return Err(refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "VOICE_DAILY_LIMIT",
+            "The daily voice session limit is reached.",
+        ));
     }
     Ok(())
 }
@@ -391,7 +435,7 @@ pub async fn voice_socket(
         Ok(credential) => credential,
         Err(response) => return *response,
     };
-    let actor = match admit(&runtime, &credential, query.thread_id, true).await {
+    let actor = match admit(&runtime, &credential, query.thread_id, Check::NewSession).await {
         Ok(actor) => actor,
         Err(response) => return *response,
     };
@@ -1699,10 +1743,23 @@ impl VoiceDesk for PgVoiceDesk {
 
     fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>> {
         Box::pin(async move {
+            // A bearer session ends with its access token. A stream token
+            // only admits the session: it lives one minute, so the account
+            // and its revocation cutoffs are read again instead.
+            if let Credential::Bearer(access) = &self.credential
+                && Utc::now() >= access.expires_at
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
             // The budget is checked again too: a spent budget ends the call.
-            let actor = admit(&self.runtime, &self.credential, self.thread_id, true)
-                .await
-                .map_err(|response| response.status())?;
+            let actor = admit(
+                &self.runtime,
+                &self.credential,
+                self.thread_id,
+                Check::OpenSession,
+            )
+            .await
+            .map_err(|response| response.status())?;
             // A changed role or organization ends the session.
             if actor == self.actor {
                 Ok(())

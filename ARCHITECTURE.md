@@ -353,10 +353,14 @@ connection (`DESK_VOICE_MODEL`, default `gemini-4-live`); the key travels only
 in the `x-goog-api-key` handshake header. Admission runs before the upgrade:
 a `stream_token` query value (or a bearer header, never both) verified and
 revalidated as for the trades stream, a trusted browser `Origin` when one is
-sent, the buyer or supplier role, no pause, an open thread of the caller and
-daily budget left. One user holds one session per process (409
+sent, the buyer or supplier role, no pause, an open thread of the caller,
+daily budget left and fewer than 24 voice sessions started that UTC day (429
+`VOICE_DAILY_LIMIT`). One user holds one session per process (409
 `VOICE_SESSION_ACTIVE`). A session lasts at most 15 minutes and checks the
-account, role, pause, thread and daily budget every minute. The browser sends 16 kHz PCM
+account, role, pause, thread and daily budget every minute; a bearer session
+also ends with its access token. A stream token lives one minute, so it only
+admits the session, and the minute check reads the account and its
+revocation cutoffs again. The browser sends 16 kHz PCM
 (at most one second per frame and twice real time) and `end_turn`, `hangup`
 and `set_mode`; the server sends 24 kHz PCM in a call, `state`,
 `transcript_in`, `transcript_out`, `artifact`, `barge_in` and `error` frames
@@ -497,7 +501,7 @@ lock, rate limit and audit, and voice call sessions, tool calls and turns.
 desk settings cases and six model-client cases against a loopback stub. The
 library cases include the voice protocol, the session loop against a scripted
 live model and a loopback Live socket. `run_desk_postgres.sh` requires
-forty-one desk HTTP cases with a scripted model on a migrated database with
+forty-two desk HTTP cases with a scripted model on a migrated database with
 deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt
 claims, budget reservations, the ladder filter and voice sockets on a
