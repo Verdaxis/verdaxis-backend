@@ -36,6 +36,7 @@ INSERT INTO app_table_policy (table_name, privileges) VALUES
     ('desk_proposals', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_push_subscriptions', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_threads', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_turn_attempts', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_webauthn_challenges', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_webauthn_credentials', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('supply_compliance_profiles', ARRAY['SELECT', 'INSERT', 'UPDATE']),

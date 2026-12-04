@@ -213,11 +213,12 @@ const SQLX_4_ROWS: &str = "INSERT INTO public.organizations (id, name, type) VAL
      10.5, 905.25, 'digest', 'source');";
 
 /// The tables that the desk migration adds.
-const DESK_TABLES: [&str; 13] = [
+const DESK_TABLES: [&str; 14] = [
     "trader_desk_profiles",
     "supply_compliance_profiles",
     "desk_threads",
     "desk_events",
+    "desk_turn_attempts",
     "desk_memory_items",
     "desk_mandates",
     "desk_proposals",

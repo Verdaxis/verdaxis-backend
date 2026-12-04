@@ -28,6 +28,12 @@ pub fn parse_bounded(text: &str, minimum_exclusive: Decimal, maximum: Decimal) -
     parse_exact(text).filter(|value| *value > minimum_exclusive && *value <= maximum)
 }
 
+/// True when `value` has at most two decimal places after trailing zeros
+/// are removed: `748.120` has cent scale and `748.125` has not.
+pub fn has_cent_scale(value: Decimal) -> bool {
+    value.normalize().scale() <= MONEY_SCALE
+}
+
 /// A value as its shortest exact text: `748.50` is `"748.5"`.
 pub fn plain_text(value: Decimal) -> String {
     value.normalize().to_string()

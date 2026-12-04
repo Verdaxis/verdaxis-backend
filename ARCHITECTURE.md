@@ -293,8 +293,23 @@ off.
 | `policy.rs` | Execution gate and the proposal terms digest |
 | `confirm.rs` | Row-locked confirm, ladder confirm-all and discard |
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
-| `orchestrator.rs` | Role-scoped prompts, tool loop, price guard, event persistence |
+| `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
 | `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
+
+A turn stores its user event and claims one row of `desk_turn_attempts` in one
+transaction under the thread lock. A running attempt has a 240 s lease; a
+repeat of the same `client_turn_id` gets 409 `TURN_IN_PROGRESS` while the lease
+is live, and claims a new attempt after a failure or an ended lease. Any error
+after the claim marks the attempt failed. Every attempt answers the stored
+text, mode and attachment, and its history has only events with a lower
+sequence number. Forwarded text is quoted as untrusted data in the prompt and
+in history, and such a turn cannot save memory. Proposals are unique per user
+event and proposal key, so a retried turn gets the proposals of its earlier
+attempt. The daily budget counts completed and live running attempts of the
+user in the current organization under a per-user advisory lock. Proposal
+quantities and prices use the two-decimal scale of order creation, and a
+failed liquidity read never marks a card executable. Capabilities answer 200
+with the pause reason while every other user route returns 423 `DESK_PAUSED`.
 
 A confirm authenticates in its own transaction, reserves one desk confirm slot,
 two read permits and two pool connections, locks the proposal row, checks its
@@ -313,7 +328,7 @@ Migration `4` adds the nullable draft columns `ladder_id` (a ladder group, with 
 partial index) and `template_order_id` (a reference to the supply template, an
 existing ask order). Migration `5` (`sqlx_5`) adds the Desk v2 tables: desk
 profiles, supply compliance profiles, threads, events, memory, mandates,
-proposals, proactive triggers, push subscriptions, WebAuthn credentials and
+turn attempts, proposals, proactive triggers, push subscriptions, WebAuthn credentials and
 challenges, the desk audit chain and desk controls. Runtime admission accepts
 only `sqlx_5` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
@@ -413,10 +428,11 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires fifty-seven desk library cases, three desk settings
+`run_desk_unit.sh` requires sixty-three desk library cases, three desk settings
 cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
-requires seventeen desk HTTP cases with a scripted model on a migrated database
-with deployed ACLs, including order placement through the real order command.
+requires twenty-five desk HTTP cases with a scripted model on a migrated database
+with deployed ACLs, including order placement through the real order command,
+turn retries, concurrent attempt claims and budget reservations.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
 and instruction cases, one runtime case and ten `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.

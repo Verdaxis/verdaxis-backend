@@ -289,6 +289,10 @@ fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> AuditEvent 
 
 // ---- capabilities and profile ------------------------------------------------------
 
+/// `GET /api/desk/capabilities` uses the `Trader` gate, not `ActiveTrader`:
+/// while a pause applies it still answers 200 with `paused: true` and the
+/// operator's `pause_reason`, so the app can show why the desk is paused.
+/// Every operational `/api/desk/*` route refuses with 423 `DESK_PAUSED`.
 async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
     let enabled = runtime.app.config.phase2.desk.enabled;
     let result = authenticated(

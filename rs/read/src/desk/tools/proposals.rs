@@ -4,6 +4,10 @@
 //! buyers bid and suppliers ask. An ASK copies one supply compliance profile
 //! into an immutable compliance snapshot that is part of its terms digest.
 //! Only the user's confirm (`desk::confirm`) can turn a proposal into an order.
+//!
+//! A proposal is unique per user event and proposal key, so a retried turn
+//! that asks for the same card gets the proposal of its earlier attempt.
+//! Quantities and prices follow the scale rules of order creation.
 use chrono::{DateTime, Duration, SecondsFormat, SubsecRound, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -18,6 +22,8 @@ use crate::desk::audit::{self, AuditEvent, AuditKind};
 use crate::desk::policy::{ProposalKind, ProposalTerms};
 use crate::desk::profile::{self, MemoryFact, SupplyProfile};
 use crate::desk::{DeskActor, amounts};
+use crate::market::terms::digest_terms;
+use crate::order_write::{OrderQuantity, Price};
 use crate::{ApiError, AppState, MarketPolicy};
 
 /// The most rows of one ladder.
@@ -364,16 +370,39 @@ fn check_market(policy: &MarketPolicy, product: &str, point: &str) -> Result<(),
     Ok(())
 }
 
+/// A quantity in the desk bound and in the scale of order creation
+/// (`OrderQuantity`: two decimal places), so its confirm never fails on
+/// scale. Trailing zeros do not count: confirm sends the shortest text.
 fn checked_quantity(text: &str) -> Result<Decimal, ToolError> {
-    amounts::parse_bounded(text, Decimal::ZERO, amounts::MAX_QUANTITY_MT).ok_or_else(|| {
-        ToolError::invalid("Use exact decimal text above 0 and at most 100000 for the quantity.")
-    })
+    let quantity = amounts::parse_bounded(text, Decimal::ZERO, amounts::MAX_QUANTITY_MT)
+        .ok_or_else(|| {
+            ToolError::invalid(
+                "Use exact decimal text above 0 and at most 100000 for the quantity.",
+            )
+        })?;
+    OrderQuantity::checked(quantity.normalize())
+        .map_err(|_| ToolError::invalid("Use at most two decimal places for the quantity."))?;
+    Ok(quantity)
 }
 
+/// A limit price in the desk bound and in the scale of order creation
+/// (`Price`: two decimal places).
 fn checked_price(value: Decimal) -> Result<Decimal, ToolError> {
     if value <= Decimal::ZERO || value > amounts::MAX_PRICE_USD {
         return Err(ToolError::invalid(
             "Each limit price must be above 0 and at most 100000 USD.",
+        ));
+    }
+    Price::checked(value.normalize())
+        .map_err(|_| ToolError::invalid("Use at most two decimal places for each limit price."))?;
+    Ok(value)
+}
+
+/// A ladder price step in whole cents, as every row price must be.
+fn checked_price_step(value: Decimal) -> Result<Decimal, ToolError> {
+    if !amounts::has_cent_scale(value) {
+        return Err(ToolError::invalid(
+            "Use at most two decimal places for price_step_usd.",
         ));
     }
     Ok(value)
@@ -475,25 +504,51 @@ fn profile_clarification(product: &str, profiles: &[SupplyProfile]) -> ToolOutpu
     ToolOutput::with_artifact(content, artifact)
 }
 
-/// True unless the slice shows only demo liquidity.
+/// True only when the slice read succeeded and shows more than demo
+/// liquidity. A failed or timed-out read is never executable: a card must
+/// not claim a market that the desk could not check.
+fn is_executable(lookup: &Result<DemoStatus, ToolError>) -> bool {
+    matches!(lookup, Ok(status) if *status != DemoStatus::DemoOnly)
+}
+
 async fn executable_market(
     context: &ToolContext,
     product: &str,
     point: &str,
     window: &str,
 ) -> bool {
-    match read_slice(&context.app, product, point, window, context.now).await {
-        Ok(read) => read.summary.demo_status != DemoStatus::DemoOnly,
-        Err(_) => true,
-    }
+    let lookup = read_slice(&context.app, product, point, window, context.now)
+        .await
+        .map(|read| read.summary.demo_status);
+    is_executable(&lookup)
 }
 
 /// One proposal row to insert.
 struct NewProposal {
     id: Uuid,
+    /// Unique within the user event: see [`proposal_key`].
+    key: String,
     terms: ProposalTerms,
     compliance_profile_id: Option<Uuid>,
     digest: String,
+}
+
+/// The key of one proposal within its user event: the canonical terms
+/// without the values that change between attempts (the expiry time and the
+/// ladder group id), with the requested expiry length and, for a ladder row,
+/// the whole ladder request. A retried turn that asks for the same card gets
+/// the stored proposal instead of a second one.
+fn proposal_key(
+    terms: &ProposalTerms,
+    expires_in_hours: Option<u32>,
+    ladder: Option<&Value>,
+) -> Result<String, ToolError> {
+    let mut stable = terms.canonical();
+    stable["expires_at"] = Value::Null;
+    stable["ladder_group_id"] = Value::Null;
+    stable["expires_in_hours"] = json!(expires_in_hours);
+    stable["ladder"] = ladder.cloned().unwrap_or(Value::Null);
+    digest_terms(&stable).map_err(|_| ToolError::unavailable())
 }
 
 pub async fn create_proposal(
@@ -533,6 +588,7 @@ pub async fn create_proposal(
     };
     let new = NewProposal {
         id: Uuid::new_v4(),
+        key: proposal_key(&terms, args.expires_in_hours, None)?,
         digest: terms.digest()?,
         terms,
         compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
@@ -599,8 +655,15 @@ pub async fn create_ladder_proposal(
     let start_price = amounts::parse_exact(&args.start_price_usd)
         .ok_or_else(|| ToolError::invalid("Use exact decimal text for start_price_usd."))?;
     let price_step = amounts::parse_exact(&args.price_step_usd)
-        .ok_or_else(|| ToolError::invalid("Use exact decimal text for price_step_usd."))?;
+        .ok_or_else(|| ToolError::invalid("Use exact decimal text for price_step_usd."))
+        .and_then(checked_price_step)?;
     let steps = ladder_steps(&args.windows, start_price, price_step, context.now)?;
+    let ladder_windows: Vec<&str> = steps.iter().map(|(window, _)| window.as_str()).collect();
+    let ladder_request = json!({
+        "windows": ladder_windows,
+        "start_price_usd": amounts::plain_text(start_price),
+        "price_step_usd": amounts::plain_text(price_step),
+    });
     let expires_at = expiry(context.now, args.expires_in_hours)?;
     let supply_profile =
         match choose_profile(context, &args.market_product, args.supply_profile_id).await? {
@@ -632,12 +695,15 @@ pub async fn create_ladder_proposal(
         };
         rows.push(NewProposal {
             id: Uuid::new_v4(),
+            key: proposal_key(&terms, args.expires_in_hours, Some(&ladder_request))?,
             digest: terms.digest()?,
             terms,
             compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
         });
     }
     let stored = insert_proposals(context, rows, Some(ladder_group_id)).await?;
+    // A retried turn gets the rows, and so the group, of its earlier attempt.
+    let ladder_group_id = stored_ladder_group(&stored)?;
     let artifact = ladder_artifact(&stored, ladder_group_id, price_step, &[])?;
     let proposals: Vec<Value> = stored.iter().map(StoredProposal::to_json).collect();
     let content = json!({
@@ -650,6 +716,21 @@ pub async fn create_ladder_proposal(
         artifacts: vec![artifact],
         proposal_ids: stored.iter().map(|item| item.id).collect(),
     })
+}
+
+/// The one ladder group of stored ladder rows.
+fn stored_ladder_group(rows: &[StoredProposal]) -> Result<Uuid, ToolError> {
+    let group = rows
+        .first()
+        .and_then(|row| row.terms.ladder_group_id)
+        .ok_or_else(ToolError::unavailable)?;
+    if rows
+        .iter()
+        .any(|row| row.terms.ladder_group_id != Some(group))
+    {
+        return Err(ToolError::unavailable());
+    }
+    Ok(group)
 }
 
 /// The ladder card of `rows`. `errors` gives a row's error message by id.
@@ -693,8 +774,10 @@ pub fn ladder_artifact(
     })
 }
 
-/// Insert `rows` and one `proposal_created` event in one READ WRITE
-/// transaction, and return the stored proposals.
+/// Store `rows` for the turn's user event and return the stored proposals in
+/// the order of `rows`. A row whose key the user event already has is not
+/// stored again; the earlier proposal is returned. One `proposal_created`
+/// event records the new rows. All of it is one READ WRITE transaction.
 async fn insert_proposals(
     context: &ToolContext,
     rows: Vec<NewProposal>,
@@ -702,6 +785,7 @@ async fn insert_proposals(
 ) -> Result<Vec<StoredProposal>, ToolError> {
     let actor = context.actor;
     let thread_id = context.thread_id;
+    let user_event_id = context.user_event_id;
     let mode = context.mode;
     let source = source_text(context);
     let stored = crate::run_admitted(&context.app, move |conn| {
@@ -710,33 +794,39 @@ async fn insert_proposals(
                 .begin_with(BEGIN_READ_WRITE)
                 .await
                 .map_err(|_| ApiError::database())?;
+            let mut created: Vec<&NewProposal> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if insert_one(&mut tx, row, thread_id, user_event_id, &source).await? {
+                    created.push(row);
+                }
+            }
             let mut stored = Vec::with_capacity(rows.len());
             for row in &rows {
-                insert_one(&mut tx, row, thread_id, &source).await?;
-            }
-            for row in &rows {
-                let proposal = owned_proposal(&mut tx, &actor, row.id)
+                let proposal = turn_proposal(&mut tx, &actor, user_event_id, &row.key)
                     .await?
                     .ok_or_else(ApiError::internal)?;
                 stored.push(proposal);
             }
-            let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
-            let digests: Vec<&str> = rows.iter().map(|row| row.digest.as_str()).collect();
-            let event = AuditEvent {
-                kind: AuditKind::ProposalCreated,
-                mode,
-                user_id: Some(actor.user_id),
-                organization_id: Some(actor.organization_id),
-                thread_id: Some(thread_id),
-                payload: json!({
-                    "proposal_ids": ids,
-                    "ladder_group_id": ladder_group_id,
-                    "terms_digests": digests,
-                }),
-            };
-            audit::append(&mut tx, event)
-                .await
-                .map_err(|_| crate::desk::audit_unavailable())?;
+            if !created.is_empty() {
+                let ids: Vec<Uuid> = created.iter().map(|row| row.id).collect();
+                let digests: Vec<&str> = created.iter().map(|row| row.digest.as_str()).collect();
+                let event = AuditEvent {
+                    kind: AuditKind::ProposalCreated,
+                    mode,
+                    user_id: Some(actor.user_id),
+                    organization_id: Some(actor.organization_id),
+                    thread_id: Some(thread_id),
+                    payload: json!({
+                        "proposal_ids": ids,
+                        "ladder_group_id": ladder_group_id,
+                        "terms_digests": digests,
+                        "user_event_id": user_event_id,
+                    }),
+                };
+                audit::append(&mut tx, event)
+                    .await
+                    .map_err(|_| crate::desk::audit_unavailable())?;
+            }
             tx.commit().await.map_err(|_| ApiError::database())?;
             Ok(stored)
         })
@@ -745,19 +835,24 @@ async fn insert_proposals(
     Ok(stored)
 }
 
+/// Insert one row unless its user event already has a proposal with its
+/// key. True when the row was inserted.
 async fn insert_one(
     conn: &mut PgConnection,
     row: &NewProposal,
     thread_id: Uuid,
+    user_event_id: Uuid,
     source: &str,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let terms = &row.terms;
-    sqlx::query(
+    let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO public.desk_proposals (id, thread_id, user_id, organization_id, kind, \
          ladder_group_id, ladder_row_index, side, market_product, delivery_point, availability_window, \
          quantity_mt, limit_price_usd, expires_at, compliance_profile_id, compliance_snapshot, \
-         terms_digest, source_text) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+         terms_digest, source_text, user_event_id, proposal_key) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) \
+         ON CONFLICT (user_event_id, proposal_key) WHERE user_event_id IS NOT NULL DO NOTHING \
+         RETURNING id",
     )
     .bind(row.id)
     .bind(thread_id)
@@ -777,10 +872,35 @@ async fn insert_one(
     .bind(&terms.compliance_snapshot)
     .bind(&row.digest)
     .bind(source)
-    .execute(conn)
+    .bind(user_event_id)
+    .bind(&row.key)
+    .fetch_optional(conn)
     .await
     .map_err(|_| ApiError::database())?;
-    Ok(())
+    Ok(inserted.is_some())
+}
+
+/// The actor's proposal of one user event and key, or `None`.
+async fn turn_proposal(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    user_event_id: Uuid,
+    key: &str,
+) -> Result<Option<StoredProposal>, ApiError> {
+    let sql = format!(
+        "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
+         WHERE p.user_event_id = $1 AND p.proposal_key = $2 AND p.user_id = $3 \
+         AND p.organization_id = $4"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(user_event_id)
+        .bind(key)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    row.as_ref().map(stored_from_row).transpose()
 }
 
 // ---- supply profiles and memory ------------------------------------------------
@@ -806,6 +926,13 @@ pub async fn list_supply_profiles(
 }
 
 pub async fn save_memory(context: &ToolContext, fact: MemoryFact) -> Result<ToolOutput, ToolError> {
+    // The dispatcher already hides this tool on such turns; this check keeps
+    // forwarded text out of memory even if a call reaches the tool.
+    if context.untrusted_input {
+        return Err(ToolError::forbidden(
+            "Forwarded text cannot be saved to memory.",
+        ));
+    }
     fact.validate()?;
     let saved = save_memory_fact(
         &context.app,
@@ -919,6 +1046,84 @@ mod tests {
         assert!(expiry(now(), Some(0)).is_err());
         assert!(expiry(now(), Some(721)).is_err());
         assert_eq!(expiry(now(), None).unwrap(), None);
+    }
+
+    fn decimal(text: &str) -> Decimal {
+        Decimal::from_str_exact(text).unwrap()
+    }
+
+    #[test]
+    fn over_precise_quantities_and_prices_are_refused_like_order_creation() {
+        assert!(checked_quantity("250.125").is_err());
+        assert_eq!(checked_quantity("250.50").unwrap(), decimal("250.50"));
+        assert!(checked_price(decimal("748.125")).is_err());
+        // Trailing zeros do not count: confirm sends "748.12".
+        assert_eq!(
+            checked_price(decimal("748.120")).unwrap(),
+            decimal("748.120")
+        );
+        assert!(checked_price_step(decimal("0.005")).is_err());
+        assert!(checked_price_step(decimal("-1.25")).is_ok());
+        let stepped = ladder_steps(
+            &windows(&["2027-01", "2027-02"]),
+            decimal("900.50"),
+            decimal("0.005"),
+            now(),
+        );
+        assert!(stepped.is_err());
+    }
+
+    #[test]
+    fn a_failed_liquidity_lookup_is_never_executable() {
+        assert!(!is_executable(&Err(ToolError::unavailable())));
+        assert!(!is_executable(&Ok(DemoStatus::DemoOnly)));
+        assert!(is_executable(&Ok(DemoStatus::RealOnly)));
+        assert!(is_executable(&Ok(DemoStatus::Mixed)));
+    }
+
+    fn bid_terms(expires_at: Option<DateTime<Utc>>) -> ProposalTerms {
+        ProposalTerms {
+            kind: ProposalKind::OrderLadder,
+            user_id: Uuid::nil(),
+            organization_id: Uuid::nil(),
+            side: Side::Bid,
+            market_product: "fuel".to_owned(),
+            delivery_point: "port".to_owned(),
+            availability_window: "2027-01".to_owned(),
+            quantity_mt: decimal("250.5"),
+            limit_price_usd: decimal("905.25"),
+            expires_at,
+            ladder_group_id: Some(Uuid::new_v4()),
+            ladder_row_index: Some(0),
+            compliance_snapshot: None,
+        }
+    }
+
+    #[test]
+    fn proposal_keys_ignore_the_attempt_time_and_bind_the_terms() {
+        let ladder = json!({"windows": ["2027-01", "2027-02"], "price_step_usd": "-1.25"});
+        let first = bid_terms(expiry(now(), Some(24)).unwrap());
+        let retried = bid_terms(expiry(now() + Duration::minutes(3), Some(24)).unwrap());
+        assert_ne!(first.digest().unwrap(), retried.digest().unwrap());
+        let key = proposal_key(&first, Some(24), Some(&ladder)).unwrap();
+        assert_eq!(
+            proposal_key(&retried, Some(24), Some(&ladder)).unwrap(),
+            key
+        );
+        let other_price = ProposalTerms {
+            limit_price_usd: decimal("905.30"),
+            ..first.clone()
+        };
+        assert_ne!(
+            proposal_key(&other_price, Some(24), Some(&ladder)).unwrap(),
+            key
+        );
+        assert_ne!(proposal_key(&first, Some(48), Some(&ladder)).unwrap(), key);
+        let other_ladder = json!({"windows": ["2027-01"], "price_step_usd": "-1.25"});
+        assert_ne!(
+            proposal_key(&first, Some(24), Some(&other_ladder)).unwrap(),
+            key
+        );
     }
 
     #[test]

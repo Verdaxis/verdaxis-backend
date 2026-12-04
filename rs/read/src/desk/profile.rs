@@ -17,9 +17,12 @@ use crate::{ApiError, MarketPolicy};
 pub const DEFAULT_DAILY_BUDGET_CENTS: i32 = 500;
 /// The schema bound of `daily_budget_cents`.
 pub const MAX_DAILY_BUDGET_CENTS: i32 = 50_000;
-/// Each completed model turn is charged this many cents against the daily
-/// allowance: the default allowance gives 250 turns per UTC day.
+/// Each completed or running model turn is charged this many cents against
+/// the daily allowance: the default allowance gives 250 turns per UTC day.
 pub const TURN_COST_CENTS: i64 = 2;
+/// ASCII `DSKB`: the key space of the per-user budget lock. The two-key
+/// advisory lock form never shares keys with the one-key form.
+const BUDGET_LOCK_SPACE: i32 = i32::from_be_bytes(*b"DSKB");
 /// The most preferred hubs or products in one profile.
 const MAX_PREFERENCES: usize = 8;
 /// The largest JSON object in one profile setting.
@@ -634,14 +637,27 @@ pub async fn ensure_not_paused(conn: &mut PgConnection, actor: &DeskActor) -> Re
     Err(paused)
 }
 
-/// 429 `DESK_DAILY_BUDGET_EXCEEDED` when today's completed turns have used
-/// the actor's daily allowance.
+/// 429 `DESK_DAILY_BUDGET_EXCEEDED` when one more turn would pass the
+/// actor's daily allowance. Today's turns of the actor in the actor's
+/// current organization count: completed attempts, and running attempts
+/// whose lease is live, so a running turn holds its share. The per-user lock
+/// serializes this check with the caller's attempt insert across all of the
+/// user's threads; the caller must insert its attempt in the same
+/// transaction.
 pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+        .bind(BUDGET_LOCK_SPACE)
+        .bind(actor.user_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(database)?;
     let row = sqlx::query(
         "SELECT coalesce((SELECT daily_budget_cents FROM public.trader_desk_profiles \
          WHERE user_id = $1 AND organization_id = $2), $3)::bigint AS budget, \
-         (SELECT count(*) FROM public.desk_events WHERE user_id = $1 AND kind = 'assistant_turn' \
-         AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS turns",
+         (SELECT count(*) FROM public.desk_turn_attempts WHERE user_id = $1 \
+         AND organization_id = $2 \
+         AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
+         AND (status = 'completed' OR (status = 'running' AND lease_expires_at > now()))) AS turns",
     )
     .bind(actor.user_id)
     .bind(actor.organization_id)

@@ -27,14 +27,18 @@ pub struct ToolContext {
     pub app: AppState,
     pub actor: DeskActor,
     pub thread_id: Uuid,
+    /// The stored user event that this turn answers. A proposal is unique per
+    /// user event and terms, so a retried turn finds the proposals that an
+    /// earlier attempt stored.
+    pub user_event_id: Uuid,
     /// The user's text of this turn: the source text of a new proposal.
     pub source_text: String,
     /// True for a voice session, which cannot use text-only tools.
     pub voice: bool,
     /// How the user gave this turn; the audit chain records it.
     pub mode: ActorMode,
-    /// True when the turn carries forwarded text. Such a turn cannot write
-    /// memory: forwarded text must never become a remembered fact.
+    /// True when the turn is forwarded or carries attached text. Such a turn
+    /// cannot write memory: forwarded text must never become a remembered fact.
     pub untrusted_input: bool,
     pub now: DateTime<Utc>,
 }

@@ -73,6 +73,29 @@ CREATE UNIQUE INDEX desk_events_client_turn_idx
     WHERE client_turn_id IS NOT NULL;
 CREATE INDEX desk_events_user_recent_idx ON public.desk_events(user_id, created_at DESC);
 
+-- One try to answer one user event. A claim runs under the thread lock; a
+-- running attempt holds its user event until its lease ends. Completed and
+-- live running attempts count against the daily budget.
+CREATE TABLE public.desk_turn_attempts (
+    id uuid PRIMARY KEY,
+    user_event_id uuid NOT NULL REFERENCES public.desk_events(id),
+    thread_id uuid NOT NULL REFERENCES public.desk_threads(id),
+    user_id uuid NOT NULL REFERENCES public.users(id),
+    organization_id uuid NOT NULL REFERENCES public.organizations(id),
+    attempt integer NOT NULL CHECK (attempt > 0),
+    status text NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'failed', 'completed')),
+    lease_expires_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz,
+    CHECK ((status = 'running') = (finished_at IS NULL)),
+    UNIQUE (user_event_id, attempt)
+);
+CREATE UNIQUE INDEX desk_turn_attempts_running_idx
+    ON public.desk_turn_attempts(user_event_id)
+    WHERE status = 'running';
+CREATE INDEX desk_turn_attempts_budget_idx
+    ON public.desk_turn_attempts(user_id, organization_id, created_at DESC);
+
 CREATE TABLE public.desk_memory_items (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES public.users(id),
@@ -135,9 +158,17 @@ CREATE TABLE public.desk_proposals (
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'rejected', 'expired', 'auto_executed')),
     order_id uuid,
     executed_by_mandate_id uuid REFERENCES public.desk_mandates(id),
+    -- The user event of the turn that made the proposal and the proposal's
+    -- key in that turn: a retried turn finds its earlier proposals.
+    user_event_id uuid REFERENCES public.desk_events(id),
+    proposal_key text,
     created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK ((user_event_id IS NULL) = (proposal_key IS NULL))
 );
+CREATE UNIQUE INDEX desk_proposals_turn_key_idx
+    ON public.desk_proposals(user_event_id, proposal_key)
+    WHERE user_event_id IS NOT NULL;
 CREATE INDEX desk_proposals_user_idx ON public.desk_proposals(user_id, created_at DESC);
 CREATE INDEX desk_proposals_ladder_idx ON public.desk_proposals(ladder_group_id, ladder_row_index) WHERE ladder_group_id IS NOT NULL;
 
