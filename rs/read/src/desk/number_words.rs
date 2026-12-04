@@ -10,7 +10,9 @@
 //! * `six fifty` and `seven forty-eight` are 650 and 748: a number below
 //!   twenty directly before a tens or teens word names hundreds;
 //! * `point` and digit words add decimals: `seven forty point two five` is
-//!   740.25.
+//!   740.25;
+//! * `minus` or `negative` right before a run makes it negative: `minus
+//!   seven hundred` is -700.
 //!
 //! Words that do not continue the run end it, so `seven four` is two numbers
 //! and `one moment` is the number 1 before a word. Only whitespace and
@@ -20,10 +22,13 @@
 //! the guard reads as a scale (`1.5 million`).
 use rust_decimal::Decimal;
 
+/// Words right before a run of number words that make it negative.
+const SIGN_WORDS: [&str; 2] = ["minus", "negative"];
+
 /// One run of number words in a text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpokenNumber {
-    /// The byte range of the run in the text.
+    /// The byte range of the run in the text, with its sign word.
     pub start: usize,
     pub end: usize,
     pub value: Decimal,
@@ -308,8 +313,17 @@ pub(crate) fn spoken_numbers(text: &str) -> Vec<SpokenNumber> {
                 last = cursor - 1;
             }
         }
+        // A sign word joined to the run makes it negative and is part of it.
+        let signed = index > 0
+            && joined(index)
+            && SIGN_WORDS.contains(&words[index - 1].text.to_ascii_lowercase().as_str());
+        let (start, value) = if signed {
+            (words[index - 1].start, -value)
+        } else {
+            (words[index].start, value)
+        };
         found.push(SpokenNumber {
-            start: words[index].start,
+            start,
             end: words[last].end,
             value: value.normalize(),
         });
@@ -363,5 +377,18 @@ mod tests {
         assert_eq!(values("at one point we had two ports"), ["1", "2"]);
         assert_eq!(values("someone listened"), Vec::<String>::new());
         assert_eq!(values("forty forty"), ["40", "40"]);
+    }
+
+    #[test]
+    fn a_spoken_sign_makes_the_run_negative() {
+        let text = "The spread is minus seven hundred dollars per tonne.";
+        let found = spoken_numbers(text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].value.to_string(), "-700");
+        assert_eq!(&text[found[0].start..found[0].end], "minus seven hundred");
+        assert_eq!(values("Negative fifty"), ["-50"]);
+        // A sign word that does not touch the run, or no run, stays text.
+        assert_eq!(values("minus, seven"), ["7"]);
+        assert_eq!(values("minus the fee"), Vec::<String>::new());
     }
 }

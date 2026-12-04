@@ -672,8 +672,8 @@ async fn thread_events(
 ///   attempt, which may be only the start of a phrase. Its answer stores the
 ///   final transcript as `heard`, and the feed gets that as `content.text`.
 ///
-/// The final transcript comes from [`FINAL_SPEECH_JOIN`], so it is found also
-/// when the answer is on a later page.
+/// The final transcript comes from the `final_speech` set of
+/// [`FEED_PAGE_CTE`], so it is found also when the answer is on a later page.
 const FEED_EVENT_JSON: &str = "jsonb_build_object('id', e.id, 'thread_id', e.thread_id, \
      'seq', e.seq, 'kind', e.kind, 'mode', e.mode, 'client_turn_id', e.client_turn_id, \
      'content', CASE \
@@ -684,14 +684,28 @@ const FEED_EVENT_JSON: &str = "jsonb_build_object('id', e.id, 'thread_id', e.thr
          ELSE e.content END, \
      'artifacts', e.artifacts, 'model_id', e.model_id, 'created_at', e.created_at)";
 
-/// The final transcript of a `user_voice` event `e`: the non-blank `heard`
-/// of the newest answer of the same thread and user that replies to it.
-const FINAL_SPEECH_JOIN: &str = "LEFT JOIN LATERAL (SELECT a.content->>'heard' AS heard \
-     FROM public.desk_events a WHERE e.kind = 'user_voice' AND a.thread_id = e.thread_id \
-     AND a.user_id = e.user_id AND a.kind = 'assistant_turn' \
-     AND a.content->>'reply_to' = e.id::text \
-     AND btrim(coalesce(a.content->>'heard', '')) <> '' \
-     ORDER BY a.seq DESC LIMIT 1) final_speech ON true";
+/// One page of a thread's feed: the events of user `$2` in thread `$1`
+/// after `seq` `$3`, at most `$4`, as `page`, and the final transcripts of
+/// the page's `user_voice` events as `final_speech`. A final transcript is
+/// the non-blank `heard` of the newest answer of the same thread and user
+/// that replies to the event. The transcripts of the whole page come from
+/// one set-based lookup: an answer comes after its user event, so one range
+/// scan of the thread's events after the page's first voice event, on the
+/// `(thread_id, seq)` index, finds them all, instead of one lookup for each
+/// voice event.
+const FEED_PAGE_CTE: &str = "WITH page AS ( \
+         SELECT e.* FROM public.desk_events e \
+         WHERE e.thread_id = $1 AND e.user_id = $2 AND e.seq > $3 ORDER BY e.seq LIMIT $4), \
+     voice AS (SELECT id::text AS id, seq FROM page WHERE kind = 'user_voice'), \
+     final_speech AS ( \
+         SELECT DISTINCT ON (a.content->>'reply_to') \
+             a.content->>'reply_to' AS reply_to, a.content->>'heard' AS heard \
+         FROM public.desk_events a \
+         WHERE a.thread_id = $1 AND a.user_id = $2 AND a.kind = 'assistant_turn' \
+             AND a.seq > (SELECT min(seq) FROM voice) \
+             AND a.content->>'reply_to' IN (SELECT id FROM voice) \
+             AND btrim(coalesce(a.content->>'heard', '')) <> '' \
+         ORDER BY a.content->>'reply_to', a.seq DESC)";
 
 async fn thread_events_in(
     tx: &mut AuthenticatedTransaction<'_>,
@@ -715,8 +729,8 @@ async fn thread_events_in(
     let thread =
         thread.ok_or_else(|| not_found("THREAD_NOT_FOUND", "The thread was not found."))?;
     let events_sql = format!(
-        "SELECT {FEED_EVENT_JSON} FROM public.desk_events e {FINAL_SPEECH_JOIN} \
-         WHERE e.thread_id = $1 AND e.user_id = $2 AND e.seq > $3 ORDER BY e.seq LIMIT $4"
+        "{FEED_PAGE_CTE} SELECT {FEED_EVENT_JSON} FROM page e \
+         LEFT JOIN final_speech ON final_speech.reply_to = e.id::text ORDER BY e.seq"
     );
     let events: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(events_sql))
         .bind(thread_id)

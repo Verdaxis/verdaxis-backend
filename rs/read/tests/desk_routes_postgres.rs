@@ -2518,11 +2518,11 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
         }),
         Step::Event(UpstreamEvent::ToolCalls(calls)),
         Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
         Step::Event(UpstreamEvent::OutputTranscript {
             text: "I prepared the bid card.".to_owned(),
             finished: true,
         }),
-        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     let url = f.voice_url_for(address, f.buyer, thread, "call").await;
@@ -2682,8 +2682,8 @@ async fn a_call_releases_speech_only_for_a_checked_answer() {
     // An invented price.
     f.script_turn(vec![
         heard("What is the best ask?"),
-        said("The best ask is 731.20 USD/mt."),
         speech(),
+        said("The best ask is 731.20 USD/mt."),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     // Speech without a transcript.
@@ -2704,8 +2704,8 @@ async fn a_call_releases_speech_only_for_a_checked_answer() {
         }])),
         Step::AwaitToolResults,
         heard(" for bio methanol."),
-        said(&format!("I prepared a bid at {PRICE} USD/MT.")),
         speech(),
+        said(&format!("I prepared a bid at {PRICE} USD/MT.")),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     // Words that the model never marked finished: the speech may say more.
@@ -2721,8 +2721,8 @@ async fn a_call_releases_speech_only_for_a_checked_answer() {
     // A price in words that no tool returned.
     f.script_turn(vec![
         heard("What is the best ask now?"),
-        said("The best ask is seven hundred dollars per tonne."),
         speech(),
+        said("The best ask is seven hundred dollars per tonne."),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     let url = f.voice_url_for(address, f.buyer, thread, "call").await;
@@ -2804,11 +2804,11 @@ async fn a_spent_budget_stops_the_call_before_the_second_answer() {
     f.set_daily_budget(f.buyer, 2).await;
     let answer = |said: &str| {
         vec![
+            Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
             Step::Event(UpstreamEvent::OutputTranscript {
                 text: said.to_owned(),
                 finished: true,
             }),
-            Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
             Step::Event(UpstreamEvent::TurnComplete),
         ]
     };
@@ -3263,6 +3263,87 @@ async fn a_session_end_rolls_back_a_proposal_write_that_waits_for_a_lock() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_shutdown_after_a_hangup_rolls_back_a_proposal_write_that_waits_for_a_lock() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: "Prepare a bid for bio methanol.".to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "bid".to_owned(),
+            name: "create_proposal".to_owned(),
+            arguments: proposal_arguments(),
+        }])),
+        Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: "I prepared the bid card.".to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut monitor = admin_connection().await;
+    // A conflicting lock on the proposals holds the write before its commit.
+    let mut lock = f.admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE public.desk_proposals IN EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let mut socket = open_voice(url.as_str()).await;
+    send_silence(&mut socket).await;
+    send_json(&mut socket, json!({"type": "end_turn"})).await;
+    wait_for_lock_waiters(&mut monitor, 1).await;
+    // The user's hangup keeps the write that the user asked for, so it still
+    // waits for the lock.
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lock_waiters(&mut monitor).await, 1);
+    // A shutdown while the write still waits withdraws it at once. Its lock
+    // limit of 3 s alone would end the wait only after this check.
+    f.state.shutdown.begin();
+    let mut cancelled = false;
+    for _ in 0..60 {
+        if lock_waiters(&mut monitor).await == 0 {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(cancelled, "the proposal write still waits for the lock");
+    // A write that was not rolled back would commit now.
+    lock.commit().await.unwrap();
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    f.wait_for_count(
+        "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_ended' \
+         AND payload->>'ending' = 'hangup'",
+        1,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let proposals = f.count("SELECT count(*) FROM public.desk_proposals").await;
+    assert_eq!(proposals, 0);
+    let created = f
+        .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_created'")
+        .await;
+    assert_eq!(created, 0);
+    let (stopped, linked): (Value, Value) = sqlx::query_as(
+        "SELECT content->'stopped', content->'proposal_ids' FROM public.desk_events \
+         WHERE thread_id = $1 AND kind = 'assistant_turn'",
+    )
+    .bind(thread)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(stopped, json!("hangup"));
+    assert_eq!(linked, json!([]));
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_reloaded_voice_thread_shows_the_final_speech_and_every_answer_text() {
     let f = Fixture::new().await;
     let address = f.serve().await;
@@ -3291,15 +3372,15 @@ async fn a_reloaded_voice_thread_shows_the_final_speech_and_every_answer_text() 
         }])),
         Step::AwaitToolResults,
         heard(" for bio methanol."),
-        said(&bid),
         speech(),
+        said(&bid),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     // A completed turn without cards.
     f.script_turn(vec![
         heard("Thanks"),
-        said("You are welcome."),
         speech(),
+        said("You are welcome."),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     let url = f.voice_url_for(address, f.buyer, thread, "call").await;
@@ -3390,22 +3471,41 @@ async fn an_expired_voice_attempt_releases_no_answer_and_stores_its_card_withdra
         Step::AwaitToolResults,
         // Time for the test to end the attempt's lease.
         Step::Wait(Duration::from_millis(1_500)),
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
         Step::Event(UpstreamEvent::OutputTranscript {
             text: bid.clone(),
             finished: true,
         }),
-        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
     let url = f.voice_url_for(address, f.buyer, thread, "call").await;
     let mut socket = open_voice(url.as_str()).await;
     send_silence(&mut socket).await;
     send_json(&mut socket, json!({"type": "end_turn"})).await;
-    frames_until(&mut socket, |frame| frame["type"] == "artifact").await;
+    let (before_expiry, _) = frames_until(&mut socket, |frame| frame["type"] == "artifact").await;
+    let pending = before_expiry.last().unwrap()["artifact"].clone();
+    assert_eq!(pending["status"], "pending", "{pending}");
     sqlx::query(EXPIRE_LEASES).execute(&f.admin).await.unwrap();
     let (frames, audio) =
         frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
     assert_eq!(audio, 0, "{frames:?}");
+    // The client gets the same card again, rejected, before the reply, so
+    // the card that it shows last is not pending.
+    let card_at = frames
+        .iter()
+        .position(|frame| frame["type"] == "artifact")
+        .expect("the withdrawn card");
+    let reply_at = frames
+        .iter()
+        .position(|frame| frame["type"] == "transcript_out")
+        .expect("the expiry reply");
+    assert!(card_at < reply_at, "{frames:?}");
+    let withdrawn = &frames[card_at]["artifact"];
+    assert_eq!(
+        withdrawn["artifact_id"], pending["artifact_id"],
+        "{withdrawn}"
+    );
+    assert_eq!(withdrawn["status"], "rejected", "{withdrawn}");
     let replies = spoken_reply(&frames);
     assert_eq!(replies.len(), 1, "{frames:?}");
     assert!(!replies[0].contains(PRICE), "{frames:?}");

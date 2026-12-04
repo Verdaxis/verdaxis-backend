@@ -327,9 +327,13 @@ unless a quantity unit follows it. Reply amounts apply a scale word
 `fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
 text. Amounts in English words count as figures on both sides ("seven
-hundred dollars per tonne" is `700 USD/MT`); an untagged spoken amount of at
-least 100 after a price word (`price`, `bid`, `offer`, `ask`, `quote`) or
-`at` is a price per tonne, as `@ 700`. Tool figures count only from structured money fields; prose fields such
+hundred dollars per tonne" is `700 USD/MT`, "minus seven hundred" is `-700`,
+and "a tonne" is a per-tonne unit like "per tonne"). An untagged amount, typed
+or spoken, after a price word (`price`, `bid`, `offer`, `ask`, `quote`) with
+at most two link words (`the best ask is 700`, `the price is ninety-nine`) is
+a price per tonne of any size, as `@ 700`; an amount followed by `of`, `%` or
+`percent` stays prose. A spoken amount after `at` alone is a price only from
+100 up (`at one point` stays prose). Tool figures count only from structured money fields; prose fields such
 as `source_text` never count. Proposals belong to the attempt that
 stores them and are unique per attempt and proposal key. An attempt stores a
 proposal and completes only under the thread lock while its lease is live;
@@ -401,9 +405,13 @@ the model's words and speech of a turn (at most 4 MiB of speech) until the
 turn is complete; then the price guard checks the whole answer against the
 turn's tool results and the user's words. Only an answer whose transcript the
 model marked finished (`outputTranscription.finished`) and that the guard
-accepts unchanged is released with its speech; an unverified figure, speech
-without a finished transcript or a held answer past its limit releases only
-the safe text and no audio, and a barge-in drops the held answer. Each turn claims one
+accepts unchanged is released with its speech. Speech that comes after the
+last end mark clears it until a new end mark covers it, so an unverified
+figure, speech without a finished transcript, speech after the last end mark
+or a held answer past its limit releases only the safe text and no audio, and
+a barge-in drops the held answer. While a frame of the answer is sent the
+socket is still read (`ClientChannel::halves`): a hangup or a closed socket
+stops a send that waits for a slow client at once. Each turn claims one
 turn attempt, which holds its share of the daily budget, before its first tool
 runs or before its answer is released; a refused claim ends the call without
 the answer. The claim stores a `user_voice` event; the end of the turn
@@ -413,18 +421,24 @@ transcript as `heard`, which later typed turns read in place of a partial
 `turn_completed` audit row (`actor_mode = call`) in one transaction, before
 the answer is released. An attempt that lost its lease is marked failed in
 that transaction, its proposals are withdrawn, its stored event keeps the
-safe expiry reply and its proposal cards as `rejected`, and only that reply
-is sent. `GET /api/desk/threads/{id}/events` projects, without changing the
+safe expiry reply and its proposal cards as `rejected`, and the client gets
+each card that it got as pending again, `rejected` with the same artifact ID,
+then only that reply. `GET /api/desk/threads/{id}/events` projects, without changing the
 stored rows, `content.reply` of an `assistant_turn` as `content.text` and the
 final `heard` transcript of a call answer as `content.text` of its
-`user_voice` event. A tool write (`create_proposal`, `save_memory`) bounds
+`user_voice` event; the page's transcripts come from one set-based lookup
+(one range scan of the thread's answers after the page's first voice event),
+not one lookup per event. A tool write (`create_proposal`, `save_memory`) bounds
 its transaction by `SET LOCAL statement_timeout` and `lock_timeout` from its
 deadline and commits only before it, so it is never cut off from outside and
 cannot commit after its retryable "Try again" refusal. An ending other than
 the user's hangup withdraws a write that has not committed: its next step and
 commit refuse, and the statement that it runs, for example a lock wait, is
 cancelled with `pg_cancel_backend` from a second connection while the write
-still holds its own; a commit that won the race is kept. A hangup, timeout,
+still holds its own; a commit that won the race is kept. After a hangup the
+session stops reading the client but still watches the shutdown, the time
+limit, the bearer expiry and the minute check while the kept write waits, and
+withdraws it when one of them ends access. A hangup, timeout,
 error or shutdown stores the partial turn with every proposal that its tools
 stored. A dictation stores no turn
 and no audio: it returns transcript frames, sends a final transcript,

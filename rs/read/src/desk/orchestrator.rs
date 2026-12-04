@@ -1342,8 +1342,9 @@ const CURRENCY_TOKENS: [(&str, Currency); 17] = [
     ("元", Currency::Cny),
 ];
 /// Per-tonne units after a number or after its currency, in lowercase text.
-/// A longer token comes before a shorter token that it starts with.
-const PER_TONNE_TOKENS: [&str; 9] = [
+/// Speech says `a tonne` for `per tonne`: `six fifty dollars a tonne`. A
+/// longer token comes before a shorter token that it starts with.
+const PER_TONNE_TOKENS: [&str; 13] = [
     "/tonne",
     "/ton",
     "/mt",
@@ -1353,6 +1354,10 @@ const PER_TONNE_TOKENS: [&str; 9] = [
     "per tonne",
     "per ton",
     "per mt",
+    "a metric tonne",
+    "a metric ton",
+    "a tonne",
+    "a ton",
 ];
 /// The trader's "at a price of": `@ 760` is a price per tonne.
 const AT_PRICE: char = '@';
@@ -1689,72 +1694,128 @@ fn scaled_figure(
     })
 }
 
-/// Words before a spoken amount that make it a price: `the ask is seven
-/// hundred`, `bid at six fifty`.
+/// Words before an amount that make it a price: `the ask is seven hundred`,
+/// `the best bid is 700`, `quoted at 650`.
 const PRICE_WORDS: [&str; 13] = [
     "price", "prices", "priced", "quote", "quoted", "bid", "bids", "offer", "offers", "offered",
     "ask", "asks", "asking",
 ];
 /// Words that may stand between a price word and its amount: `the price is
-/// about seven hundred`. `at` alone before an amount is a price too.
+/// about seven hundred`. `at` alone before an amount may be a price too.
 const PRICE_LINK_WORDS: [&str; 9] = [
     "is", "was", "of", "at", "around", "about", "to", "now", "be",
 ];
-/// The smallest spoken amount without a currency or unit that a price word
-/// or `at` makes a price per tonne. Marine fuels cost hundreds of dollars a
-/// tonne, while a smaller number there is mostly a count or a phrase:
-/// `the ask is one of the lowest`, `at one point`.
-const SPOKEN_PRICE_MINIMUM: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
 /// The most words between a price word and its amount.
 const MAX_PRICE_LINK_WORDS: usize = 2;
+/// The smallest spoken amount that `at` alone makes a price per tonne.
+/// Marine fuels cost hundreds of dollars a tonne, while a smaller number
+/// after `at` is mostly a phrase: `at one point`. A price word needs no
+/// minimum: `the price is ninety-nine` is a price claim.
+const BARE_AT_PRICE_MINIMUM: Decimal = Decimal::from_parts(100, 0, 0, false, 0);
+/// Words or signs right after an amount that make it prose, not a price,
+/// also after a price word: `the ask was one of the lowest`, `the offer is
+/// 3% lower`.
+const PROSE_AFTER_AMOUNT: [&str; 3] = ["of", "%", "percent"];
 
-/// True when a spoken amount of `value` between `before` and `after`, in
-/// lowercase text, is a price per tonne by its words alone: it has no
-/// currency, unit or quantity unit after it, and a price word, optionally
-/// with up to two link words, or `at` comes right before it in the same
-/// sentence.
-fn is_untagged_spoken_price(before: &str, after: &str, value: Decimal) -> bool {
-    let after = after.trim_start_matches(is_marker_gap);
-    let tagged = currency_after(after).is_some()
-        || starts_with_per_tonne(after)
-        || QUANTITY_TOKENS
-            .iter()
-            .any(|token| strip_leading_token(after, token).is_some());
-    if tagged || value < SPOKEN_PRICE_MINIMUM {
-        return false;
-    }
+/// How the words right before an untagged amount make it a price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriceContext {
+    /// A price word, optionally with up to two link words, in the same
+    /// sentence: `the best ask is`, `a price of`, `bid at`.
+    Named,
+    /// Only link words with `at`, and no price word: `at`, `at about`.
+    BareAt,
+}
+
+/// The price context at the end of `before`, the lowercase text right
+/// before an amount and its sign, or `None` when its words do not make the
+/// amount a price. Punctuation around a word is skipped; a word with a digit
+/// or another sign, such as an earlier figure, ends the search.
+fn price_context(before: &str) -> Option<PriceContext> {
     let sentence = before
         .rsplit(['.', '!', '?', ';', '\n'])
         .next()
         .unwrap_or(before);
     let mut words = sentence
-        .split(|character: char| !character.is_ascii_alphabetic())
-        .filter(|word| !word.is_empty())
-        .rev();
+        .split_whitespace()
+        .rev()
+        .map(|token| token.trim_matches(|character: char| !character.is_ascii_alphanumeric()))
+        .filter(|word| !word.is_empty());
+    let mut saw_at = false;
     for _ in 0..=MAX_PRICE_LINK_WORDS {
-        match words.next() {
-            Some(word) if PRICE_WORDS.contains(&word) => return true,
-            Some("at") => return true,
-            Some(word) if PRICE_LINK_WORDS.contains(&word) => {}
-            _ => return false,
+        let Some(word) = words.next() else { break };
+        if !word
+            .chars()
+            .all(|character| character.is_ascii_alphabetic())
+        {
+            break;
         }
+        if PRICE_WORDS.contains(&word) {
+            return Some(PriceContext::Named);
+        }
+        if !PRICE_LINK_WORDS.contains(&word) {
+            break;
+        }
+        saw_at |= word == "at";
     }
-    false
+    saw_at.then_some(PriceContext::BareAt)
+}
+
+/// True when an amount between `before`, without its sign, and `after`
+/// already carries the marks that `text_figure` reads: an `@` or a currency
+/// before it, or a scale word followed by a currency, a per-tonne unit or a
+/// quantity unit after it. Such an amount needs no `@`.
+fn is_tagged_amount(before: &str, after: &str) -> bool {
+    let before = before.trim_end_matches(is_marker_gap);
+    if before.ends_with(AT_PRICE) || currency_before(before).is_some() {
+        return true;
+    }
+    let (_, after) = scale_after(after);
+    let after = after.trim_start_matches(is_marker_gap);
+    currency_after(after).is_some()
+        || starts_with_per_tonne(after)
+        || QUANTITY_TOKENS
+            .iter()
+            .any(|token| strip_leading_token(after, token).is_some())
+}
+
+/// True when `after`, the text right after an amount, makes it prose (see
+/// [`PROSE_AFTER_AMOUNT`]).
+fn is_prose_amount(after: &str) -> bool {
+    let after = after.trim_start();
+    PROSE_AFTER_AMOUNT
+        .iter()
+        .any(|token| strip_leading_token(after, token).is_some())
+}
+
+/// The context of an untagged price at `before`/`after`, or `None` when
+/// the amount is tagged, prose or not in a price context.
+fn untagged_price(before: &str, after: &str) -> Option<PriceContext> {
+    if is_tagged_amount(before, after) || is_prose_amount(after) {
+        return None;
+    }
+    price_context(before)
 }
 
 /// `text` in lowercase, with every spoken amount written in digits, so the
 /// figures of a speech transcript are read as typed figures: `seven hundred
-/// dollars per tonne` is `700 dollars per tonne`. An untagged spoken price
-/// (see [`is_untagged_spoken_price`]) gets the trader's `@`: `the ask is
-/// seven hundred` is `the ask is @ 700`.
+/// dollars per tonne` is `700 dollars per tonne`, and `minus seven hundred`
+/// is `-700` (see [`number_words::spoken_numbers`]). A spoken amount of at
+/// least [`BARE_AT_PRICE_MINIMUM`] after `at` alone gets the trader's `@`:
+/// `bought at seven hundred` is `bought at @ 700`. A price word before an
+/// amount is read later, for typed and spoken amounts alike (see
+/// [`with_named_prices`]).
 fn with_spoken_amounts(text: &str) -> String {
     let lower = text.to_lowercase();
     let mut written = String::with_capacity(lower.len());
     let mut copied = 0;
     for number in number_words::spoken_numbers(&lower) {
         let before = &lower[..number.start];
+        let after = &lower[number.end..];
         written.push_str(&lower[copied..number.start]);
-        if is_untagged_spoken_price(before, &lower[number.end..], number.value) {
+        let bare_at = untagged_price(before, after) == Some(PriceContext::BareAt)
+            && number.value.abs() >= BARE_AT_PRICE_MINIMUM;
+        if bare_at {
             written.push_str("@ ");
         }
         written.push_str(&number.value.to_string());
@@ -1762,6 +1823,33 @@ fn with_spoken_amounts(text: &str) -> String {
     }
     written.push_str(&lower[copied..]);
     written
+}
+
+/// The lowercase `text` with the trader's `@` before every untagged amount
+/// that a price word names, whatever its size: `the best ask is 700` and
+/// `the price is 99` are `the best ask is @ 700` and `the price is @ 99`.
+/// The `@` goes before the amount's sign: `the bid is @ -5`.
+fn with_named_prices(text: &str) -> String {
+    let mut written = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, end, _) in numbers_in(text) {
+        let before = &text[..start];
+        let unsigned = before.strip_suffix(MINUS_SIGNS).unwrap_or(before);
+        if untagged_price(unsigned, &text[end..]) == Some(PriceContext::Named) {
+            written.push_str(&text[copied..unsigned.len()]);
+            written.push_str("@ ");
+            copied = unsigned.len();
+        }
+    }
+    written.push_str(&text[copied..]);
+    written
+}
+
+/// `text` as the guard reads its figures: in lowercase, with spoken amounts
+/// in digits and an `@` before every untagged price (see
+/// [`with_spoken_amounts`] and [`with_named_prices`]).
+fn price_text(text: &str) -> String {
+    with_named_prices(&with_spoken_amounts(text))
 }
 
 /// The prices and amounts of `text`: its numbers with a currency, a
@@ -1911,11 +1999,11 @@ pub fn guard_reply(reply: &str, evidence: &[Value], trusted_user_text: &str) -> 
     // A user figure without an exact scaled amount is no evidence. Spoken
     // amounts count as written ones, on both sides.
     known.extend(
-        text_figures(&with_spoken_amounts(trusted_user_text))
+        text_figures(&price_text(trusted_user_text))
             .into_iter()
             .flatten(),
     );
-    let unverified: Vec<String> = text_figures(&with_spoken_amounts(reply))
+    let unverified: Vec<String> = text_figures(&price_text(reply))
         .into_iter()
         .filter_map(|claimed| match claimed {
             Ok(claimed) if known.iter().any(|figure| figure.verifies(&claimed)) => None,
@@ -1994,6 +2082,70 @@ mod tests {
             "One moment, I am checking two ports.",
             "At one point the ask was one of the lowest.",
             "I found three offers for five hundred tonnes.",
+        ] {
+            let guarded = guard_reply(prose, &[], "");
+            assert!(!guarded.replaced, "{prose}: {guarded:?}");
+        }
+    }
+
+    #[test]
+    fn a_spoken_minus_keeps_the_sign_of_the_price() {
+        let spoken = "The spread is minus seven hundred dollars per tonne.";
+        let positive = vec![json!({"spread_usd_per_mt": "700.00"})];
+        let guarded = guard_reply(spoken, &positive, "");
+        assert!(guarded.replaced, "{guarded:?}");
+        assert_eq!(guarded.unverified, ["-700"]);
+        let negative = vec![json!({"spread_usd_per_mt": "-700.00"})];
+        let guarded = guard_reply(spoken, &negative, "");
+        assert!(!guarded.replaced, "{guarded:?}");
+        // A spoken sign after a price word is read before the `@`.
+        let guarded = guard_reply("The bid is negative seven hundred.", &positive, "");
+        assert!(guarded.replaced, "{guarded:?}");
+        assert!(!guard_reply("The bid is negative seven hundred.", &negative, "").replaced);
+    }
+
+    #[test]
+    fn a_spoken_price_a_tonne_is_a_unit_price() {
+        let spoken = "Six fifty dollars a tonne is the bid.";
+        let total_only = vec![json!({"total_value_usd": "650.00"})];
+        let guarded = guard_reply(spoken, &total_only, "");
+        assert!(guarded.replaced, "{guarded:?}");
+        assert_eq!(guarded.unverified, ["650"]);
+        let unit_price = vec![json!({"limit_price_usd_per_mt": "650.00"})];
+        assert!(!guard_reply(spoken, &unit_price, "").replaced);
+        for unit in ["a ton", "a metric tonne", "per metric ton"] {
+            let text = format!("The bid is $650 {unit}.");
+            assert!(guard_reply(&text, &total_only, "").replaced, "{text}");
+            assert!(!guard_reply(&text, &unit_price, "").replaced, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_price_word_makes_any_untagged_amount_a_price() {
+        for invented in [
+            "The price is ninety-nine.",
+            "The best ask is 700.",
+            "The best ask is seven hundred.",
+            "The best bid is 12.",
+            "We were quoted at 640 this morning.",
+            "The offer is at -5.",
+        ] {
+            let guarded = guard_reply(invented, &[], "What is the best ask?");
+            assert!(guarded.replaced, "{invented}: {guarded:?}");
+        }
+        let evidence = vec![json!({"best_ask_usd_per_mt": "700.00"})];
+        for grounded in ["The best ask is 700.", "The best ask is seven hundred."] {
+            let guarded = guard_reply(grounded, &evidence, "");
+            assert!(!guarded.replaced, "{grounded}: {guarded:?}");
+        }
+        // Prose after a price word stays prose, and `at` alone needs an
+        // amount of a marine fuel price.
+        for prose in [
+            "At one point the ask was one of the lowest.",
+            "The offer is 3% lower than last week.",
+            "The best offer is for 500 tonnes.",
+            "We meet at 10 tomorrow.",
+            "One moment, I am checking two ports.",
         ] {
             let guarded = guard_reply(prose, &[], "");
             assert!(!guarded.replaced, "{prose}: {guarded:?}");

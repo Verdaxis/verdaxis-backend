@@ -74,7 +74,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
-use futures_util::FutureExt;
+use futures_util::{
+    FutureExt, SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
@@ -134,6 +137,10 @@ const MAX_AUDIO_BYTES_PER_WINDOW: usize = 64_000;
 const AUDIO_WINDOW: Duration = Duration::from_secs(1);
 /// The largest WebSocket message that the server reads from a client.
 const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
+/// The most client messages that wait while one frame of an answer is sent.
+/// A client sends only a few control frames; audio past this bound is
+/// dropped, as audio past the rate limit is.
+const MAX_HELD_CLIENT_MESSAGES: usize = 64;
 /// The most voice sessions that one user may start in one UTC day: with the
 /// 15-minute limit, at most six hours of live model time a day.
 const MAX_DAILY_VOICE_SESSIONS: i64 = 24;
@@ -728,7 +735,7 @@ fn instant_at(at: DateTime<Utc>) -> Instant {
 /// Run one admitted session and record its end. Admission recorded its
 /// start.
 async fn serve(socket: WebSocket, voice: VoiceRuntime, desk: PgVoiceDesk, mode: VoiceMode) {
-    let mut client = SocketClient { socket };
+    let mut client = SocketClient::new(socket);
     let started = Instant::now();
     let ends = Ends {
         access_expiry: desk.credential.expires_at().map(instant_at),
@@ -781,34 +788,87 @@ pub(crate) enum ClientMessage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClientGone;
 
-/// The browser side of a session.
-pub(crate) trait ClientChannel: Send {
+/// The receiving half of the browser side of a session.
+pub(crate) trait ClientSource: Send {
     /// The next message. The future must be cancel-safe.
     fn recv(&mut self) -> BoxFuture<'_, ClientMessage>;
+}
+
+/// The sending half of the browser side of a session.
+pub(crate) trait ClientSink: Send {
     fn send_frame(&mut self, frame: ServerFrame) -> BoxFuture<'_, Result<(), ClientGone>>;
     fn send_audio(&mut self, audio: Bytes) -> BoxFuture<'_, Result<(), ClientGone>>;
+}
+
+/// The browser side of a session. Its two halves work at the same time, so
+/// the client's hangup can stop a send that waits for a slow client (see
+/// `Session::deliver`).
+pub(crate) trait ClientChannel: Send {
+    fn halves(&mut self) -> (&mut dyn ClientSink, &mut dyn ClientSource);
     /// Send a normal close and wait briefly for the client's reply.
     fn close(&mut self) -> BoxFuture<'_, ()>;
+
+    /// The next message. The future is cancel-safe.
+    fn recv(&mut self) -> BoxFuture<'_, ClientMessage> {
+        let (_, source) = self.halves();
+        source.recv()
+    }
+
+    fn send_frame(&mut self, frame: ServerFrame) -> BoxFuture<'_, Result<(), ClientGone>> {
+        let (sink, _) = self.halves();
+        sink.send_frame(frame)
+    }
+
+    fn send_audio(&mut self, audio: Bytes) -> BoxFuture<'_, Result<(), ClientGone>> {
+        let (sink, _) = self.halves();
+        sink.send_audio(audio)
+    }
 }
 
+/// The client socket, split in its two halves.
 struct SocketClient {
-    socket: WebSocket,
+    sink: SocketSink,
+    source: SocketSource,
 }
+
+struct SocketSink(SplitSink<WebSocket, Message>);
+
+struct SocketSource(SplitStream<WebSocket>);
 
 impl SocketClient {
+    fn new(socket: WebSocket) -> Self {
+        let (sink, source) = socket.split();
+        Self {
+            sink: SocketSink(sink),
+            source: SocketSource(source),
+        }
+    }
+}
+
+impl SocketSink {
     async fn send(&mut self, message: Message) -> Result<(), ClientGone> {
-        match timeout(CLIENT_SEND_DEADLINE, self.socket.send(message)).await {
+        match timeout(CLIENT_SEND_DEADLINE, self.0.send(message)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(ClientGone),
         }
     }
 }
 
-impl ClientChannel for SocketClient {
+impl ClientSink for SocketSink {
+    fn send_frame(&mut self, frame: ServerFrame) -> BoxFuture<'_, Result<(), ClientGone>> {
+        Box::pin(async move { self.send(Message::Text(frame.encode().into())).await })
+    }
+
+    fn send_audio(&mut self, audio: Bytes) -> BoxFuture<'_, Result<(), ClientGone>> {
+        Box::pin(async move { self.send(Message::Binary(audio)).await })
+    }
+}
+
+impl ClientSource for SocketSource {
     fn recv(&mut self) -> BoxFuture<'_, ClientMessage> {
         Box::pin(async move {
             loop {
-                match self.socket.recv().await {
+                match self.0.next().await {
                     Some(Ok(Message::Binary(audio))) => return ClientMessage::Audio(audio),
                     Some(Ok(Message::Text(text))) => {
                         return ClientMessage::Text(text.as_str().to_owned());
@@ -820,13 +880,11 @@ impl ClientChannel for SocketClient {
             }
         })
     }
+}
 
-    fn send_frame(&mut self, frame: ServerFrame) -> BoxFuture<'_, Result<(), ClientGone>> {
-        Box::pin(async move { self.send(Message::Text(frame.encode().into())).await })
-    }
-
-    fn send_audio(&mut self, audio: Bytes) -> BoxFuture<'_, Result<(), ClientGone>> {
-        Box::pin(async move { self.send(Message::Binary(audio)).await })
+impl ClientChannel for SocketClient {
+    fn halves(&mut self) -> (&mut dyn ClientSink, &mut dyn ClientSource) {
+        (&mut self.sink, &mut self.source)
     }
 
     fn close(&mut self) -> BoxFuture<'_, ()> {
@@ -835,12 +893,12 @@ impl ClientChannel for SocketClient {
                 code: NORMAL_CLOSE,
                 reason: Utf8Bytes::from_static(""),
             };
-            if self.send(Message::Close(Some(frame))).await.is_err() {
+            if self.sink.send(Message::Close(Some(frame))).await.is_err() {
                 return;
             }
             // Wait for the client's close, so the client sees a clean close.
             let _ = timeout(CLOSE_DRAIN, async {
-                while let Some(Ok(message)) = self.socket.recv().await {
+                while let Some(Ok(message)) = self.source.0.next().await {
                     if matches!(message, Message::Close(_)) {
                         break;
                     }
@@ -924,6 +982,19 @@ fn withdraw_card(card: &mut DeskArtifact) {
         }
         _ => {}
     }
+}
+
+/// The cards of `artifacts` that a withdrawal changes, as it leaves them:
+/// every card with a pending proposal, now `rejected`.
+fn withdrawn_cards(artifacts: &[DeskArtifact]) -> Vec<DeskArtifact> {
+    artifacts
+        .iter()
+        .filter_map(|card| {
+            let mut withdrawn = card.clone();
+            withdraw_card(&mut withdrawn);
+            (withdrawn != *card).then_some(withdrawn)
+        })
+        .collect()
 }
 
 /// The desk side of a session: setup, turn persistence, tools and the
@@ -1122,6 +1193,43 @@ enum Wake {
     Upstream(Option<Result<UpstreamEvent, UpstreamError>>),
 }
 
+/// How a stored turn ended, for the client.
+enum Stored {
+    Completed,
+    /// The attempt had lost its lease (see
+    /// [`TurnFinishOutcome::AttemptExpired`]). `withdrawn` holds the cards
+    /// that the client got as pending, now `rejected`.
+    Expired {
+        withdrawn: Vec<DeskArtifact>,
+    },
+}
+
+/// Keep a client message that came while a frame was sent, to handle it
+/// after the send. A hangup or a closed socket ends the session at once and
+/// stops the send. At most `MAX_HELD_CLIENT_MESSAGES` messages wait: more
+/// microphone audio is dropped, as audio past the rate limit is, and more
+/// frames end the session.
+fn hold_during_send(held: &mut Vec<ClientMessage>, message: ClientMessage) -> Result<(), Ending> {
+    let full = held.len() >= MAX_HELD_CLIENT_MESSAGES;
+    match message {
+        ClientMessage::Closed => Err(Ending::ClientGone),
+        ClientMessage::Text(text)
+            if matches!(ClientFrame::parse(&text), Some(ClientFrame::Hangup)) =>
+        {
+            Err(Ending::Hangup)
+        }
+        ClientMessage::Audio(_) if full => Ok(()),
+        ClientMessage::Text(_) if full => Err(Ending::failed(
+            "VOICE_FRAME_INVALID",
+            "The voice session got more frames than it accepts.",
+        )),
+        message => {
+            held.push(message);
+            Ok(())
+        }
+    }
+}
+
 /// One frame of a released answer.
 enum Outgoing {
     Frame(ServerFrame),
@@ -1242,7 +1350,7 @@ struct CallTurn {
     /// answer cannot be checked.
     said_cut: bool,
     /// True when the model marked the transcript in `said` finished, and no
-    /// words came after the mark.
+    /// words or speech came after the mark: the mark covers all held speech.
     said_finished: bool,
     /// The model's 24 kHz speech of this turn, held until the guard accepts
     /// its words.
@@ -1282,9 +1390,12 @@ impl CallTurn {
     }
 
     /// Hold one chunk of the model's speech. Speech past the limit fails
-    /// closed: all of it is discarded and none is released.
+    /// closed: all of it is discarded and none is released. Speech after an
+    /// end mark may say words that the marked transcript lacks, so the
+    /// transcript is not finished again until a new end mark covers it.
     fn hold_speech(&mut self, audio: Bytes) {
         self.spoke = true;
+        self.said_finished = false;
         if self.speech_cut {
             return;
         }
@@ -1355,8 +1466,9 @@ impl CallTurn {
     }
 
     /// The answer of a complete turn, which may be released: words that the
-    /// model did not mark finished may lack the end of the speech, which the
-    /// guard then never saw, so they and the speech are replaced.
+    /// model did not mark finished, or speech after the last end mark, may
+    /// say more than the guard saw, so the words and all the speech are
+    /// replaced.
     fn complete_answer(&self) -> GuardedReply {
         if has_words(&self.said) && !self.said_finished {
             return unchecked_reply();
@@ -1806,7 +1918,8 @@ impl<C: ClientChannel> Session<'_, C> {
                 // The held answer was never released: it is dropped.
                 self.send(ServerFrame::BargeIn).await?;
                 self.finish_input().await?;
-                self.store_partial_turn(None).await?;
+                let withdrawn = self.store_partial_turn(None).await?;
+                self.show_withdrawn(withdrawn).await?;
                 self.set_state(VoiceState::Listening).await?;
             }
             UpstreamEvent::TurnComplete => self.complete_turn().await?,
@@ -1881,14 +1994,12 @@ impl<C: ClientChannel> Session<'_, C> {
             Ok(output) => output,
             Err(ending) => {
                 // A read is left to end on its own. A write is never left
-                // running: an ending that withdraws access withdraws the
-                // write too, and its outcome is awaited either way, so a
-                // proposal that committed first is part of the partial turn.
+                // running, and its outcome is awaited, so a proposal that
+                // committed first is part of the partial turn.
                 if tool.writes() {
-                    if ending.cancels_writes() {
-                        withdraw_write.send_modify(|withdrawn| *withdrawn = true);
-                    }
-                    let output = work.await;
+                    let output = self
+                        .drain_write(&mut work, &withdraw_write, ending.cancels_writes())
+                        .await;
                     self.turn.record(&output);
                 }
                 return Err(ending);
@@ -1902,6 +2013,43 @@ impl<C: ClientChannel> Session<'_, C> {
             self.send(frame).await?;
         }
         Ok(output.content)
+    }
+
+    /// Await the outcome of a write after the session ended. An ending that
+    /// withdraws access (`withdraw_now`) withdraws the write at once. After
+    /// the user's own hangup or a closed socket the write is kept, but the
+    /// client is no longer read, and a shutdown, the time limit, the bearer
+    /// expiry or a refused access check that comes while the write still
+    /// waits, for example for a row lock, withdraws it then. Either way the
+    /// write ends with its commit or its rollback.
+    async fn drain_write(
+        &mut self,
+        work: &mut BoxFuture<'_, ToolOutput>,
+        withdraw: &watch::Sender<bool>,
+        withdraw_now: bool,
+    ) -> ToolOutput {
+        if !withdraw_now {
+            let access_end = self.access_end;
+            let session_end = self.session_end;
+            let desk = self.desk;
+            loop {
+                let withdraws = tokio::select! {
+                    biased;
+                    output = &mut *work => return output,
+                    () = stopped(&mut self.shutdown) => true,
+                    () = sleep_until(session_end) => true,
+                    () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
+                        true
+                    }
+                    _ = self.revalidation.tick() => desk.revalidate().await.is_err(),
+                };
+                if withdraws {
+                    break;
+                }
+            }
+        }
+        withdraw.send_modify(|withdrawn| *withdrawn = true);
+        work.await
     }
 
     /// The turn's attempt, claimed now if the turn has none: before its
@@ -1927,35 +2075,60 @@ impl<C: ClientChannel> Session<'_, C> {
         &mut self,
         answer: GuardedReply,
         stopped: Option<String>,
-    ) -> Result<TurnFinishOutcome, Ending> {
+    ) -> Result<Stored, Ending> {
         let opened = self.open_turn().await?;
         let turn = std::mem::take(&mut self.turn);
+        let withdrawn = withdrawn_cards(&turn.artifacts);
         self.turns = self.turns.saturating_add(1);
-        self.desk
+        let outcome = self
+            .desk
             .finish_turn(turn.finished(opened, answer, stopped))
             .await
-            .map_err(|_| Ending::turn_not_saved())
+            .map_err(|_| Ending::turn_not_saved())?;
+        Ok(match outcome {
+            TurnFinishOutcome::Completed => Stored::Completed,
+            TurnFinishOutcome::AttemptExpired => Stored::Expired { withdrawn },
+        })
     }
 
     /// Store the turn in progress without releasing its answer: the user
-    /// heard none of it.
-    async fn store_partial_turn(&mut self, stopped: Option<String>) -> Result<(), Ending> {
+    /// heard none of it. The result holds the cards that an expired attempt
+    /// withdrew, for a client that is still connected.
+    async fn store_partial_turn(
+        &mut self,
+        stopped: Option<String>,
+    ) -> Result<Vec<DeskArtifact>, Ending> {
         if self.turn.is_empty() {
             self.turn = CallTurn::default();
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.turn.interrupted = true;
         let answer = self.turn.checked_answer();
-        // Nothing of a partial turn is released, so an expired attempt
-        // changes nothing here.
-        self.store_turn(answer, stopped).await.map(|_| ())
+        match self.store_turn(answer, stopped).await? {
+            Stored::Completed => Ok(Vec::new()),
+            Stored::Expired { withdrawn } => Ok(withdrawn),
+        }
+    }
+
+    /// Send again each card that the client got as pending and that an
+    /// expired attempt withdrew, with the same artifact ID and its new
+    /// status, so the client shows no pending proposal that cannot be
+    /// confirmed.
+    async fn show_withdrawn(&mut self, withdrawn: Vec<DeskArtifact>) -> Result<(), Ending> {
+        for card in withdrawn {
+            let frame = ServerFrame::Artifact {
+                artifact: Box::new(card),
+            };
+            self.deliver(Outgoing::Frame(frame)).await?;
+        }
+        Ok(())
     }
 
     /// `turn_complete`: check the whole answer, claim the attempt, store the
     /// turn, and only then release the answer. Only a finished answer that
     /// the guard accepts unchanged is released with its speech; otherwise
     /// the user gets only the safe text. An attempt that lost its lease
-    /// releases only the expiry reply.
+    /// releases only its withdrawn cards and the expiry reply.
     async fn complete_turn(&mut self) -> Result<(), Ending> {
         self.finish_input().await?;
         if !self.turn.is_empty() {
@@ -1966,8 +2139,9 @@ impl<C: ClientChannel> Session<'_, C> {
                 std::mem::take(&mut self.turn.speech)
             };
             match self.store_turn(answer.clone(), None).await? {
-                TurnFinishOutcome::Completed => self.release(&answer.reply, speech).await?,
-                TurnFinishOutcome::AttemptExpired => {
+                Stored::Completed => self.release(&answer.reply, speech).await?,
+                Stored::Expired { withdrawn } => {
+                    self.show_withdrawn(withdrawn).await?;
                     self.release(TURN_EXPIRED_REPLY, Vec::new()).await?;
                 }
             }
@@ -2001,8 +2175,10 @@ impl<C: ClientChannel> Session<'_, C> {
     /// A slow client cannot hold the answer past the bearer expiry, the
     /// session limit or a shutdown: the send is dropped at that moment. A
     /// minute check that comes due runs during the send, and a refused check
-    /// ends the session. Before each frame the client's messages that are
-    /// already queued are handled, so a hangup stops the rest.
+    /// ends the session. The client is read during the send too: its hangup
+    /// or a closed socket stops the send at once, and its other messages are
+    /// handled after the send (see [`hold_during_send`]). Before each frame
+    /// the client's messages that are already queued are handled.
     async fn deliver(&mut self, outgoing: Outgoing) -> Result<(), Ending> {
         while let Some(message) = self.client.recv().now_or_never() {
             if let Next::Switch(mode) = self.on_client(message).await? {
@@ -2012,32 +2188,46 @@ impl<C: ClientChannel> Session<'_, C> {
         let access_end = self.access_end;
         let session_end = self.session_end;
         let desk = self.desk;
-        let mut send = match outgoing {
-            Outgoing::Frame(frame) => self.client.send_frame(frame),
-            Outgoing::Audio(audio) => self.client.send_audio(audio),
+        let mut held = Vec::new();
+        let sent = {
+            let (sink, source) = self.client.halves();
+            let mut send = match outgoing {
+                Outgoing::Frame(frame) => sink.send_frame(frame),
+                Outgoing::Audio(audio) => sink.send_audio(audio),
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stopped(&mut self.shutdown) => return Err(Ending::shutdown()),
+                    () = sleep_until(session_end) => return Err(Ending::time_limit()),
+                    () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
+                        return Err(Ending::access_expired());
+                    }
+                    _ = self.revalidation.tick() => {
+                        desk.revalidate().await.map_err(Ending::refused)?;
+                    }
+                    sent = &mut send => break sent,
+                    message = source.recv() => hold_during_send(&mut held, message)?,
+                }
+            }
         };
-        loop {
-            tokio::select! {
-                biased;
-                () = stopped(&mut self.shutdown) => return Err(Ending::shutdown()),
-                () = sleep_until(session_end) => return Err(Ending::time_limit()),
-                () = sleep_until(access_end.unwrap_or(session_end)), if access_end.is_some() => {
-                    return Err(Ending::access_expired());
-                }
-                _ = self.revalidation.tick() => {
-                    desk.revalidate().await.map_err(Ending::refused)?;
-                }
-                sent = &mut send => return sent.map_err(|ClientGone| Ending::ClientGone),
+        sent.map_err(|ClientGone| Ending::ClientGone)?;
+        for message in held {
+            if let Next::Switch(mode) = self.on_client(message).await? {
+                self.pending_switch = Some(mode);
             }
         }
+        Ok(())
     }
 
     /// Close the old mode, then open the model session of `mode`.
     async fn switch_mode(&mut self, mode: VoiceMode) -> Result<(), Ending> {
         self.finish_input().await?;
         if self.mode == VoiceMode::Call {
-            self.store_partial_turn(Some("mode_changed".to_owned()))
+            let withdrawn = self
+                .store_partial_turn(Some("mode_changed".to_owned()))
                 .await?;
+            self.show_withdrawn(withdrawn).await?;
         }
         self.mode = mode;
         self.audio_closed = false;
@@ -2481,7 +2671,15 @@ mod tests {
     }
 
     struct FakeClient {
+        sink: FakeSink,
+        source: FakeSource,
+    }
+
+    struct FakeSource {
         inbound: mpsc::UnboundedReceiver<ClientMessage>,
+    }
+
+    struct FakeSink {
         outbound: mpsc::UnboundedSender<Sent>,
         /// Fail every card send, as a socket that closed at that moment.
         refuse_cards: bool,
@@ -2489,11 +2687,13 @@ mod tests {
         audio_delay: Duration,
     }
 
-    impl ClientChannel for FakeClient {
+    impl ClientSource for FakeSource {
         fn recv(&mut self) -> BoxFuture<'_, ClientMessage> {
             Box::pin(async move { self.inbound.recv().await.unwrap_or(ClientMessage::Closed) })
         }
+    }
 
+    impl ClientSink for FakeSink {
         fn send_frame(&mut self, frame: ServerFrame) -> BoxFuture<'_, Result<(), ClientGone>> {
             let sent = if self.refuse_cards && matches!(frame, ServerFrame::Artifact { .. }) {
                 Err(ClientGone)
@@ -2515,9 +2715,15 @@ mod tests {
                 outbound.send(Sent::Audio(audio)).map_err(|_| ClientGone)
             })
         }
+    }
+
+    impl ClientChannel for FakeClient {
+        fn halves(&mut self) -> (&mut dyn ClientSink, &mut dyn ClientSource) {
+            (&mut self.sink, &mut self.source)
+        }
 
         fn close(&mut self) -> BoxFuture<'_, ()> {
-            let _ = self.outbound.send(Sent::Close);
+            let _ = self.sink.outbound.send(Sent::Close);
             Box::pin(async {})
         }
     }
@@ -2738,10 +2944,12 @@ mod tests {
         };
         let session = tokio::spawn(async move {
             let mut client = FakeClient {
-                inbound,
-                outbound,
-                refuse_cards,
-                audio_delay,
+                sink: FakeSink {
+                    outbound,
+                    refuse_cards,
+                    audio_delay,
+                },
+                source: FakeSource { inbound },
             };
             run_session(
                 &mut client,
@@ -3097,8 +3305,8 @@ mod tests {
             Trigger::AudioEnd,
             vec![
                 input("What is the best ask"),
-                output_end("The best ask is 731.20 USD/mt."),
                 speech(SPEECH),
+                output_end("The best ask is 731.20 USD/mt."),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -3283,8 +3491,8 @@ mod tests {
                 calls(&["find_offers"]),
                 Step::AwaitToolResults,
                 Step::Wait(REVALIDATE_EVERY + Duration::from_secs(1)),
-                output_end("Hello."),
                 speech(SPEECH),
+                output_end("Hello."),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -3292,8 +3500,8 @@ mod tests {
             Trigger::AudioEnd,
             vec![
                 input("Again"),
-                output_end("Hello again."),
                 speech(SPEECH),
+                output_end("Hello again."),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -3610,8 +3818,8 @@ mod tests {
             Trigger::AudioEnd,
             vec![
                 input("What is the best ask"),
-                output_end("The best ask is seven hundred dollars per tonne."),
                 speech(SPEECH),
+                output_end("The best ask is seven hundred dollars per tonne."),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -3678,10 +3886,10 @@ mod tests {
             Trigger::AudioEnd,
             vec![
                 input("Hello"),
+                speech(SPEECH),
+                speech(SPEECH),
+                speech(SPEECH),
                 output_end("Hello."),
-                speech(SPEECH),
-                speech(SPEECH),
-                speech(SPEECH),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -3713,8 +3921,8 @@ mod tests {
                 input("Prepare a bid"),
                 calls(&["create_proposal"]),
                 Step::AwaitToolResults,
-                output_end("I prepared a bid at $748 per tonne."),
                 speech(SPEECH),
+                output_end("I prepared a bid at $748 per tonne."),
                 event(UpstreamEvent::TurnComplete),
             ],
         );
@@ -3727,9 +3935,25 @@ mod tests {
         harness.until(&state(VoiceState::Listening)).await;
         let sent = harness.until(&state(VoiceState::Listening)).await;
         assert_eq!(audio_sent(&sent), 0, "{sent:?}");
-        assert!(sent.contains(&said(TURN_EXPIRED_REPLY)), "{sent:?}");
         assert!(!sent.contains(&said("I prepared a bid at $748 per tonne.")));
         assert!(!sent.contains(&state(VoiceState::Speaking)));
+        // The client got the card as pending, then the same card rejected,
+        // before the expiry reply: the last card that it shows is rejected.
+        let mut withdrawn = proposal_card();
+        withdraw_card(&mut withdrawn);
+        let card_frame = |card: DeskArtifact| {
+            Sent::Frame(ServerFrame::Artifact {
+                artifact: Box::new(card),
+            })
+        };
+        let position = |item: &Sent| sent.iter().position(|sent_item| sent_item == item);
+        let pending_at = position(&card_frame(proposal_card())).expect("the pending card");
+        let rejected_at = position(&card_frame(withdrawn.clone())).expect("the rejected card");
+        let reply_at = position(&said(TURN_EXPIRED_REPLY)).expect("the expiry reply");
+        assert!(
+            pending_at < rejected_at && rejected_at < reply_at,
+            "{sent:?}"
+        );
         harness.send_text(HANGUP);
         let (_, _, _, desk) = harness.finish().await;
         let stored = desk.finished();
@@ -3737,8 +3961,6 @@ mod tests {
         assert_eq!(stored[0].answer.reply, TURN_EXPIRED_REPLY);
         assert!(stored[0].proposal_ids.is_empty());
         assert_eq!(stored[0].stopped.as_deref(), Some(TURN_EXPIRED));
-        let mut withdrawn = proposal_card();
-        withdraw_card(&mut withdrawn);
         assert_eq!(stored[0].artifacts, vec![withdrawn]);
         assert!(matches!(
             &stored[0].artifacts[0],
@@ -3747,5 +3969,165 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn speech_after_the_last_end_mark_releases_no_audio() {
+        // The first phrase is marked finished and checked; the speech after
+        // it may say a second phrase that no transcript showed.
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Find offers"),
+                calls(&["find_offers"]),
+                Step::AwaitToolResults,
+                speech(SPEECH),
+                output_end("The best offer is $748 per tonne."),
+                speech(SPEECH),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(audio_sent(&sent), 0, "{sent:?}");
+        assert!(sent.contains(&said(UNCHECKED_REPLY)), "{sent:?}");
+        assert!(!sent.contains(&said("The best offer is $748 per tonne.")));
+        assert!(!sent.contains(&state(VoiceState::Speaking)));
+        harness.send_text(HANGUP);
+        let (_, _, _, desk) = harness.finish().await;
+        let stored = desk.finished();
+        assert_eq!(stored[0].answer.reply, UNCHECKED_REPLY);
+        assert!(stored[0].answer.replaced);
+    }
+
+    #[tokio::test]
+    async fn a_new_end_mark_after_more_speech_releases_all_of_it() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Find offers"),
+                calls(&["find_offers"]),
+                Step::AwaitToolResults,
+                speech(SPEECH),
+                output_end("The best offer is $748 per tonne."),
+                speech(SPEECH),
+                output_end(" Shall I prepare a bid?"),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(audio_sent(&sent), 2 * SPEECH.len(), "{sent:?}");
+        assert!(
+            sent.contains(&said(
+                "The best offer is $748 per tonne. Shall I prepare a bid?"
+            )),
+            "{sent:?}"
+        );
+        harness.send_text(HANGUP);
+        harness.finish().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hangup_stops_a_speech_send_that_waits_for_a_slow_client() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Hello"),
+                speech(SPEECH),
+                speech(SPEECH),
+                output_end("Hello."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        // Each audio frame waits far longer than the socket's send limit.
+        let send_waits = 10 * CLIENT_SEND_DEADLINE;
+        let options = Options {
+            audio_delay: send_waits,
+            ..Options::default()
+        };
+        let mut harness = start_with(VoiceMode::Call, vec![turn], FakeDesk::new(), options);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.until(&said("Hello.")).await;
+        // The first audio frame is now on its way and waits.
+        let started = Instant::now();
+        harness.send_text(HANGUP);
+        let (rest, summary, _, _) = harness.finish().await;
+        let lasted = Instant::now() - started;
+        assert!(lasted < Duration::from_secs(1), "{lasted:?}");
+        assert_eq!(summary.ending, Ending::Hangup);
+        assert_eq!(audio_sent(&rest), 0, "{rest:?}");
+        assert_eq!(rest, vec![Sent::Close]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_after_a_hangup_withdraws_a_write_that_still_waits() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+                output_end("I prepared the bid."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        // The write waits, as for a row lock, longer than this test.
+        let desk = FakeDesk {
+            tool_delay: Duration::from_secs(25),
+            ..FakeDesk::new()
+        };
+        let mut harness = start(VoiceMode::Call, vec![turn], desk);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Thinking)).await;
+        let started = Instant::now();
+        harness.send_text(HANGUP);
+        // The hangup is handled first; the write is kept and still waits.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*harness.desk.writes_withdrawn.lock().unwrap(), 0);
+        harness.shutdown.send(true).unwrap();
+        let (_, summary, voice, desk) = harness.finish().await;
+        let lasted = Instant::now() - started;
+        assert!(lasted < Duration::from_secs(25), "{lasted:?}");
+        assert_eq!(summary.ending, Ending::Hangup);
+        assert_eq!(*desk.writes_withdrawn.lock().unwrap(), 1);
+        assert!(voice.tool_results().is_empty());
+        let stored = desk.finished();
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].proposal_ids.is_empty());
+        assert!(stored[0].artifacts.is_empty());
+        assert_eq!(stored[0].stopped.as_deref(), Some("hangup"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hangup_keeps_a_write_that_commits_while_it_drains() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Prepare a bid"),
+                calls(&["create_proposal"]),
+                Step::AwaitToolResults,
+            ],
+        );
+        let desk = FakeDesk {
+            tool_delay: Duration::from_secs(5),
+            ..FakeDesk::new()
+        };
+        let mut harness = start(VoiceMode::Call, vec![turn], desk);
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Thinking)).await;
+        harness.send_text(HANGUP);
+        let (_, summary, _, desk) = harness.finish().await;
+        assert_eq!(summary.ending, Ending::Hangup);
+        assert_eq!(*desk.writes_withdrawn.lock().unwrap(), 0);
+        let stored = desk.finished();
+        assert_eq!(stored[0].proposal_ids, vec![PROPOSAL]);
+        assert_eq!(stored[0].stopped.as_deref(), Some("hangup"));
     }
 }
