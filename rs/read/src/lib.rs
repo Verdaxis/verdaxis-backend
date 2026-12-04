@@ -7,6 +7,7 @@ pub mod case_reference;
 pub mod cli;
 pub mod compliance;
 pub mod crud;
+pub mod desk;
 pub mod kyc;
 pub mod market;
 pub mod mcp;
@@ -117,6 +118,14 @@ pub struct AppState {
     /// One short-life token issuer for this process, absent while voice is off
     /// or the Gemini key cannot be accepted.
     pub(crate) agent_voice: Option<std::sync::Arc<dyn agent::voice::VoiceTokenIssuer>>,
+    /// One desk model transport for this process, absent while the desk is
+    /// off or the startup credential cannot be accepted.
+    pub(crate) desk_model: Option<std::sync::Arc<dyn desk::llm::DeskModel>>,
+    /// Bounded desk turn capacity; a turn holds one slot while it runs.
+    pub(crate) desk_turn_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Slots for desk confirms, the only desk requests that hold a proposal
+    /// row lock. See `desk::confirm::confirm_slot_capacity`.
+    pub(crate) desk_confirm_slots: std::sync::Arc<tokio::sync::Semaphore>,
     pub reference_cache:
         std::sync::Arc<runtime::cache::ReferenceCache<runtime::cache::ReferenceKey>>,
     /// Verified Phase 2 settings; `None` means this composition does not mount
@@ -171,6 +180,14 @@ impl AppState {
         ));
         let agent_model = runtime::agent::startup_model(&config.phase2.agent);
         let agent_voice = runtime::agent::startup_voice(&config.phase2.agent);
+        config.phase2.desk.validate()?;
+        let desk_model = runtime::desk::startup_model(&config.phase2.desk);
+        let desk_turn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            desk_turn_slot_capacity(config.read_admission_slots),
+        ));
+        let desk_confirm_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            desk::confirm::confirm_slot_capacity(config.read_admission_slots),
+        ));
         let phase2 = runtime::phase2::Phase2Settings::from_options(&config.phase2)?;
         let phase3 = runtime::phase3::Phase3Settings::from_options(&config.phase2)?;
         let host_policy = runtime::host::HostPolicy::parse(config.phase2.allowed_hosts.as_deref())?;
@@ -206,6 +223,9 @@ impl AppState {
             agent_voice_requests: std::sync::Arc::default(),
             agent_model,
             agent_voice,
+            desk_model,
+            desk_turn_slots,
+            desk_confirm_slots,
             reference_cache,
             phase2,
             streams: None,
@@ -238,6 +258,12 @@ impl AppState {
             }
         });
     }
+}
+
+/// Desk turns hold at most a quarter of the read admission slots, and at
+/// least one, so turns never starve the marketplace reads.
+fn desk_turn_slot_capacity(read_admission_slots: u32) -> usize {
+    (read_admission_slots / 4).max(1) as usize
 }
 
 /// The reviewed switch: one budgeted listener slot in the signed prepared
@@ -354,6 +380,9 @@ pub struct Phase2Options {
     /// off, no router mounts any of these routes (see `runtime::offboarding`).
     pub offboarding_enabled: bool,
     pub agent: runtime::agent_config::AgentOptions,
+    /// `DESK_V2_*`: the desk switches and settings. Off unless the runtime
+    /// environment turns them on; see `runtime::desk_config`.
+    pub desk: runtime::desk_config::DeskOptions,
 }
 
 fn read_admission_default() -> u32 {

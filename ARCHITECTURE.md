@@ -272,6 +272,82 @@ labelled DEMO, real-only slices LIVE, and empty slices BENCHMARK. Static
 catalogs, questions and voyage estimates are CALCULATED; private data and
 drafts are USER_DATA. The catalog schemas are generated from argument types.
 
+## Desk v2
+
+`rs/read/src/desk/` is a separate desk for buyers and suppliers. It does not
+import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
+`DESK_V2_VOICE_ENABLED`, `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`,
+`DESK_VOICE_MODEL`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
+default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
+`MISTRAL_API_KEY` is accepted and the Phase 2 token settings exist. The deploy
+runtime projection does not copy the `DESK_*` keys yet, so hosts keep the desk
+off.
+
+| Module | Owns |
+|---|---|
+| `artifacts.rs` | Typed cards; numbers are exact decimal text with a provenance tag |
+| `amounts.rs` | Exact decimal parsing and money text |
+| `audit.rs` | Append-only SHA-256 chain over `desk_audit_events` |
+| `profile.rs` | Desk profiles, supply compliance profiles, memory, controls, daily budget |
+| `tools/` | Market, account, advisor and proposal tools; no tool places an order |
+| `policy.rs` | Execution gate and the proposal terms digest |
+| `confirm.rs` | Row-locked confirm, ladder confirm-all and discard |
+| `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
+| `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
+| `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
+
+A turn stores its user event and claims one row of `desk_turn_attempts` in one
+transaction under the thread lock. A running attempt has a 240 s lease; a
+repeat of the same `client_turn_id` gets 409 `TURN_IN_PROGRESS` while the lease
+is live, and claims a new attempt after a failure or an ended lease. Every
+lease check runs after its lock and compares with `clock_timestamp()`, because
+`now()` is the time when the transaction began, before the lock wait. A repeat
+that the daily budget refuses still commits the release of a stale attempt and
+the withdrawal of its proposals. Any error after the claim marks the attempt
+failed. Every attempt answers the stored
+text, mode and attachment, and its history has only events with a lower
+sequence number. Forwarded text is quoted as untrusted data in the prompt and
+in history. A turn cannot save memory when it, or an earlier event of its
+thread, is forwarded or carries non-blank attached text; a blank attachment is
+stored as `null`. Blank means only Unicode whitespace, as `str::trim` removes
+it, also for attachments that an earlier release stored as text. The price guard compares typed figures: amount, currency
+(USD, EUR, CNY or untagged) and kind (unit price, total or either). A euro
+figure never verifies a dollar figure, an untagged figure (`@ 760`) verifies
+only a dollar or untagged figure, and a total (`$760`, `total_value_usd`)
+never verifies a unit price (`760 USD/MT`, `@ 760`). Reply amounts keep a
+minus sign written before the currency (`−$760`) or between a currency code
+and the number (`USD-760`), and apply a scale word
+(`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
+`fx_rate` are never figures. User
+figures count only when the user wrote them as a price, never from forwarded
+text. Tool figures count only from structured money fields; prose fields such
+as `source_text` never count. Proposals belong to the attempt that
+stores them and are unique per attempt and proposal key. An attempt stores a
+proposal and completes only under the thread lock while its lease is live;
+otherwise the tool gets `turn_expired` and the turn gets 409 `TURN_EXPIRED`.
+When an attempt fails or loses its lease, its pending proposals become
+`rejected` with one `proposals_withdrawn` audit event, so only the answering
+attempt leaves confirmable cards. The daily budget counts completed and live
+running attempts of the user in the current organization under a per-user
+advisory lock, from the start of the UTC day of the admission time:
+`clock_timestamp()` after that lock. The attempt is dated at the same admission
+time and its lease starts then, so it counts on the day that admitted it.
+Proposal quantities and prices use the two-decimal scale of
+order creation. A card's `executable_market` is true only when real orders
+rest in the slice; `accepts_orders` is true when the read succeeded and the
+slice is not demo-only, so an empty book still takes a resting order.
+Capabilities answer 200 with the pause reason while every other user route
+returns 423 `DESK_PAUSED`.
+
+A confirm authenticates in its own transaction, reserves one desk confirm slot,
+two read permits and two pool connections, locks the proposal row, checks its
+status, expiry, that its turn attempt completed (else 409
+`PROPOSAL_NOT_READY`), pause, terms digest and execution gate, and places the order
+through `market_create::dispatch_with_permit` with the key
+`desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
+the proposal's immutable compliance snapshot. The model has no order tool.
+Voice, proactive, mandate, push and passkey routes are later releases.
+
 ## Schema and runtime identity
 
 `rs/read/migrations/1_baseline.sql` is the native migration baseline.
@@ -279,7 +355,11 @@ Migration `2` removes the retired history table. Migration `3` adds agent
 conversations, messages, order drafts, audit events and scoped controls.
 Migration `4` adds the nullable draft columns `ladder_id` (a ladder group, with a
 partial index) and `template_order_id` (a reference to the supply template, an
-existing ask order). Runtime admission accepts only `sqlx_4` and binds the environment, full source SHA and
+existing ask order). Migration `5` (`sqlx_5`) adds the Desk v2 tables: desk
+profiles, supply compliance profiles, threads, events, memory, mandates,
+turn attempts, proposals, proactive triggers, push subscriptions, WebAuthn credentials and
+challenges, the desk audit chain and desk controls. Runtime admission accepts
+only `sqlx_5` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.
@@ -377,6 +457,12 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
+`run_desk_unit.sh` requires sixty-eight desk library cases, three desk settings
+cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
+requires thirty desk HTTP cases with a scripted model on a migrated database
+with deployed ACLs, including order placement through the real order command,
+turn retries with changed terms, expired attempt leases, concurrent attempt
+claims and budget reservations.
 `run_agent_llm.sh` requires sixteen library transport cases, twelve voice token
 and instruction cases, one runtime case and ten `serve_env_` projection cases.
 `run_abilities.sh` requires nine ability cases.

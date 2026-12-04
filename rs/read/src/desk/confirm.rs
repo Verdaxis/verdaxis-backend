@@ -1,0 +1,875 @@
+//! Turn one pending proposal into an order, after the user's click.
+//!
+//! A confirm runs in this order:
+//!
+//! 1. The route authenticates the user in its own transaction, which ends
+//!    before any proposal lock. The order command later locks the user's
+//!    `users` row, so the confirm never holds that row itself.
+//! 2. [`reserve`] takes one desk confirm slot, two read admission permits and
+//!    two read pool connections, or answers 503 `DESK_CONFIRM_BUSY` at once:
+//!    one permit and connection for the locked transaction, one for the order
+//!    command. Under the row lock nothing waits for a permit or a connection.
+//! 3. One READ WRITE transaction with a 3 s lock timeout locks the proposal
+//!    row with the owner filter and checks status, expiry, that the turn
+//!    attempt which stored it completed, pause, the terms digest and the
+//!    execution gate (`desk::policy`). If an order already holds the
+//!    proposal's key, only the replay below can prove it.
+//! 4. While the lock is held, `market_create::dispatch_with_permit` places the
+//!    order with the key `desk-proposal-<id>` by [`ORDER_DEADLINE`]. A repeat
+//!    after a crash replays the same order; an order with other terms under
+//!    the key gives `PROPOSAL_ORDER_MISMATCH`. An ASK copies its compliance
+//!    terms from the proposal's immutable snapshot.
+//! 5. The same transaction marks the proposal `confirmed`, appends one
+//!    `proposal_confirmed` audit event and commits.
+//!
+//! A discard locks the same row, so a confirm and a discard never both win.
+use std::{net::IpAddr, time::Duration};
+
+use axum::http::{HeaderMap, StatusCode};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, Postgres, SqlSafeStr, Transaction, pool::PoolConnection};
+use tokio::{
+    sync::OwnedSemaphorePermit,
+    time::{Instant, timeout_at},
+};
+use uuid::Uuid;
+
+use super::artifacts::{DeskArtifact, ExecutedVia, ProposalStatus, Side};
+use super::audit::{self, ActorMode, AuditEvent, AuditKind};
+use super::policy::{self, ExecutionPath};
+use super::tools::proposals::{
+    StoredProposal, ladder_artifact, ladder_proposals, lock_owned_proposal, owned_proposal,
+    turn_completed,
+};
+use super::{DeskActor, amounts, audit_unavailable, conflict, not_found, profile, refusal};
+use crate::{
+    ApiError, AppState, MarketPolicy,
+    auth::VerifiedAccess,
+    market_create::{AuditContext, CreateRequest, MarketErrorCode, MarketWriteError},
+    routes::market_write::order_create::CreateInput,
+};
+
+/// The longest time that the order command of a confirm may run.
+///
+/// The locked transaction is idle while the order command runs, and the read
+/// pool ends a transaction that is idle for 60 s. No attempt starts and no
+/// commit is sent after this deadline; a commit sent before it ends within the
+/// command's 5 s statement timeout. So the order commits by 45 s, while the
+/// row lock is still held.
+pub const ORDER_DEADLINE: Duration = Duration::from_secs(40);
+/// The longest time that a confirm waits for its slot, permits and connections.
+const RESERVE_WAIT: Duration = Duration::from_millis(500);
+/// A request that waits longer than this for the proposal row lock gets 503.
+const SET_LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '3s'";
+/// The PostgreSQL error code of a lock timeout.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// The most desk confirm slots in one process.
+const MAX_CONFIRM_SLOTS: u32 = 2;
+const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+/// The seconds after which a busy client can try again.
+const RETRY_AFTER_SECONDS: u32 = 1;
+
+/// The order idempotency key of a proposal.
+pub fn order_key(proposal_id: Uuid) -> String {
+    format!("desk-proposal-{proposal_id}")
+}
+
+/// The number of confirm slots for `read_admission_slots` permits. A slot
+/// holds two permits, so the slots hold fewer than half of the permits and
+/// confirms never hold every permit.
+pub fn confirm_slot_capacity(read_admission_slots: u32) -> usize {
+    let below_half = read_admission_slots.saturating_sub(1) / 2;
+    below_half.min(MAX_CONFIRM_SLOTS) as usize
+}
+
+/// The request metadata that the order command stores in its audit columns.
+pub fn audit_context(peer: Option<IpAddr>, headers: &HeaderMap) -> Result<AuditContext, ApiError> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let ip = crate::runtime::http::client_ip(peer, header("x-forwarded-for"));
+    let request_id = crate::runtime::logging::request_id(header("x-request-id"));
+    AuditContext::new(Some(ip), Some(request_id))
+        .map_err(|_| super::invalid_request("The request metadata is invalid."))
+}
+
+/// `VerifiedAccess` is not `Clone`; a ladder confirm needs one per row.
+pub fn copy_access(access: &VerifiedAccess) -> VerifiedAccess {
+    VerifiedAccess {
+        subject: access.subject,
+        expires_at: access.expires_at,
+        issued_at: access.issued_at,
+        issuance_out_of_range: access.issuance_out_of_range,
+    }
+}
+
+fn busy(code: &str, message: &str) -> ApiError {
+    let mut error = refusal(StatusCode::SERVICE_UNAVAILABLE, code, message);
+    error.retry_after = Some(RETRY_AFTER_SECONDS);
+    error
+}
+
+fn confirm_busy() -> ApiError {
+    busy(
+        "DESK_CONFIRM_BUSY",
+        "Too many confirms are running. Try again.",
+    )
+}
+
+fn proposal_busy() -> ApiError {
+    busy(
+        "PROPOSAL_BUSY",
+        "Another request is using this proposal. Try again.",
+    )
+}
+
+fn proposal_not_found() -> ApiError {
+    not_found("PROPOSAL_NOT_FOUND", "The proposal was not found.")
+}
+
+fn lock_error(error: sqlx::Error) -> ApiError {
+    let code = error.as_database_error().and_then(|error| error.code());
+    if code.is_some_and(|code| code == LOCK_NOT_AVAILABLE) {
+        return proposal_busy();
+    }
+    ApiError::database()
+}
+
+fn order_unavailable() -> ApiError {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ORDER_UNAVAILABLE",
+        "The order service is unavailable.",
+    )
+}
+
+/// A refusal of the order command keeps its code and message. A server fault
+/// is not a refusal: the order may exist, and the next confirm replays it.
+fn order_refused(error: MarketWriteError) -> ApiError {
+    if !error.status.is_client_error() {
+        return order_unavailable();
+    }
+    if error.code == MarketErrorCode::IdempotencyConflict {
+        return conflict(
+            "PROPOSAL_ORDER_MISMATCH",
+            "An order with this proposal's key exists but does not have its terms.",
+        );
+    }
+    let mut result = refusal(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "ORDER_REFUSED",
+        "The order was refused.",
+    );
+    result.detail["order_error"] = json!({"code": error.code.as_str(), "message": error.message});
+    result
+}
+
+// ---- reservation ----------------------------------------------------------------
+
+/// The permit and connection of the order command.
+struct OrderLane {
+    permit: OwnedSemaphorePermit,
+    connection: PoolConnection<Postgres>,
+}
+
+/// Everything that a confirm takes before the row lock.
+struct Reservation {
+    slot: OwnedSemaphorePermit,
+    transaction_permit: OwnedSemaphorePermit,
+    transaction_connection: PoolConnection<Postgres>,
+    order_lane: OrderLane,
+}
+
+async fn reserve(app: &AppState) -> Result<Reservation, ApiError> {
+    let deadline = Instant::now() + RESERVE_WAIT;
+    let slot = timeout_at(deadline, app.desk_confirm_slots.clone().acquire_owned())
+        .await
+        .map_err(|_| confirm_busy())?
+        .map_err(|_| ApiError::internal())?;
+    // Both permits at once, so the confirm never holds one while it waits.
+    let mut transaction_permit = timeout_at(deadline, app.reads.clone().acquire_many_owned(2))
+        .await
+        .map_err(|_| confirm_busy())?
+        .map_err(|_| ApiError::internal())?;
+    let order_permit = transaction_permit.split(1).ok_or_else(ApiError::internal)?;
+    let transaction_connection = reserve_connection(app, deadline).await?;
+    let order_connection = reserve_connection(app, deadline).await?;
+    Ok(Reservation {
+        slot,
+        transaction_permit,
+        transaction_connection,
+        order_lane: OrderLane {
+            permit: order_permit,
+            connection: order_connection,
+        },
+    })
+}
+
+async fn reserve_connection(
+    app: &AppState,
+    deadline: Instant,
+) -> Result<PoolConnection<Postgres>, ApiError> {
+    timeout_at(deadline, app.pools.read.acquire())
+        .await
+        .map_err(|_| confirm_busy())?
+        .map_err(|_| ApiError::database())
+}
+
+/// The locked READ WRITE transaction. It keeps the slot and the permit
+/// until it ends; the transaction is declared first, so it ends first.
+struct LockedTransaction {
+    tx: Transaction<'static, Postgres>,
+    _transaction_permit: OwnedSemaphorePermit,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl LockedTransaction {
+    async fn begin(
+        connection: PoolConnection<Postgres>,
+        transaction_permit: OwnedSemaphorePermit,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<Self, ApiError> {
+        let begin = BEGIN_READ_WRITE.into_sql_str();
+        let mut tx = Transaction::<'static, Postgres>::begin(connection, Some(begin))
+            .await
+            .map_err(|_| ApiError::database())?;
+        sqlx::query(SET_LOCK_TIMEOUT)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::database())?;
+        Ok(Self {
+            tx,
+            _transaction_permit: transaction_permit,
+            _slot: slot,
+        })
+    }
+
+    async fn commit(self) -> Result<(), ApiError> {
+        self.tx.commit().await.map_err(|_| ApiError::database())
+    }
+}
+
+// ---- confirm -------------------------------------------------------------------
+
+/// What one confirm needs besides the proposal.
+pub struct ConfirmRequest {
+    /// The order command authenticates the account again with this access.
+    pub access: VerifiedAccess,
+    pub actor: DeskActor,
+    pub audit: AuditContext,
+    pub now: DateTime<Utc>,
+}
+
+/// Confirm one proposal and return the proposal, its order and its receipt.
+/// The work runs in a task of its own: a client that goes away cannot stop it
+/// between placing the order and marking the proposal.
+pub async fn confirm_proposal(
+    app: &AppState,
+    request: ConfirmRequest,
+    proposal_id: Uuid,
+) -> Result<Value, ApiError> {
+    let app = app.clone();
+    match tokio::spawn(run_confirm(app, request, proposal_id)).await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::internal()),
+    }
+}
+
+/// The decision under the row lock.
+enum Decision {
+    /// The proposal is confirmed already; return its stored result.
+    AlreadyConfirmed,
+    /// Place (or replay) the order.
+    Place,
+}
+
+async fn run_confirm(
+    app: AppState,
+    request: ConfirmRequest,
+    proposal_id: Uuid,
+) -> Result<Value, ApiError> {
+    let ConfirmRequest {
+        access,
+        actor,
+        audit,
+        now,
+    } = request;
+    let reservation = reserve(&app).await?;
+    let Reservation {
+        slot,
+        transaction_permit,
+        transaction_connection,
+        order_lane,
+    } = reservation;
+    let mut locked =
+        LockedTransaction::begin(transaction_connection, transaction_permit, slot).await?;
+    let found = lock_owned_proposal(&mut locked.tx, &actor, proposal_id)
+        .await
+        .map_err(lock_error)?;
+    if !found {
+        return Err(proposal_not_found());
+    }
+    let proposal = owned_proposal(&mut locked.tx, &actor, proposal_id)
+        .await?
+        .ok_or_else(proposal_not_found)?;
+    let decision = decide(&mut locked.tx, &actor, &proposal).await?;
+    if let Decision::AlreadyConfirmed = decision {
+        let result = confirmed_result(&mut locked.tx, &proposal).await?;
+        locked.commit().await?;
+        return Ok(result);
+    }
+    let placed = place_order(&app, access, audit, now, order_lane, &proposal).await?;
+    record_confirmation(&mut locked.tx, &actor, &proposal, &placed).await?;
+    let confirmed = owned_proposal(&mut locked.tx, &actor, proposal_id)
+        .await?
+        .ok_or_else(ApiError::internal)?;
+    let result = confirmed_result(&mut locked.tx, &confirmed).await?;
+    locked.commit().await?;
+    Ok(result)
+}
+
+/// The order under the proposal's key that the proposal's user owns and
+/// created, if any. Another member can use the same key on the public route.
+async fn order_under_key(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    proposal_id: Uuid,
+) -> Result<Option<(Uuid, String)>, ApiError> {
+    sqlx::query_as(
+        "SELECT o.id, o.status::text FROM public.orderbook_orders o \
+         WHERE o.idempotency_operation = 'order.create' AND o.idempotency_key = $1 \
+         AND o.organization_id = $2 AND o.owner_user_id = $3 AND o.created_by_actor_user_id = $3",
+    )
+    .bind(order_key(proposal_id))
+    .bind(actor.organization_id)
+    .bind(actor.user_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| ApiError::database())
+}
+
+/// Step 3 under the row lock. A proposal with an order under its key skips
+/// the checks that only stop a new order: the replay proves its terms.
+async fn decide(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    proposal: &StoredProposal,
+) -> Result<Decision, ApiError> {
+    if proposal.stored_status == ProposalStatus::Confirmed {
+        return Ok(Decision::AlreadyConfirmed);
+    }
+    if order_under_key(&mut *conn, actor, proposal.id)
+        .await?
+        .is_some()
+    {
+        return Ok(Decision::Place);
+    }
+    if proposal.stored_status != ProposalStatus::Pending {
+        let mut error = conflict("PROPOSAL_NOT_PENDING", "The proposal is not pending.");
+        error.detail["status"] = json!(proposal.stored_status);
+        return Err(error);
+    }
+    if proposal.past_expiry {
+        return Err(conflict("PROPOSAL_EXPIRED", "The proposal has expired."));
+    }
+    // Only the attempt that answers its turn leaves confirmable proposals;
+    // while that attempt runs, the answer is not settled.
+    if !turn_completed(&mut *conn, proposal.id).await? {
+        return Err(conflict(
+            "PROPOSAL_NOT_READY",
+            "The turn that prepared this proposal has not finished.",
+        ));
+    }
+    profile::ensure_not_paused(&mut *conn, actor).await?;
+    if proposal.terms.digest()? != proposal.terms_digest {
+        return Err(conflict(
+            "PROPOSAL_CHANGED",
+            "The proposal terms have changed.",
+        ));
+    }
+    policy::check_execution(actor, &proposal.terms, ExecutionPath::HumanConfirm).map_err(
+        |refused| {
+            let status = match refused {
+                policy::GateRefusal::NotOwner => StatusCode::NOT_FOUND,
+                policy::GateRefusal::WrongSide => StatusCode::FORBIDDEN,
+                _ => StatusCode::CONFLICT,
+            };
+            refusal(status, refused.code(), refused.message())
+        },
+    )?;
+    Ok(Decision::Place)
+}
+
+struct PlacedOrder {
+    order_id: Uuid,
+    replayed: bool,
+}
+
+/// Step 4: the order command with its own checks and transaction, on the
+/// reserved permit and connection, by the deadline.
+async fn place_order(
+    app: &AppState,
+    access: VerifiedAccess,
+    audit: AuditContext,
+    now: DateTime<Utc>,
+    lane: OrderLane,
+    proposal: &StoredProposal,
+) -> Result<PlacedOrder, ApiError> {
+    let settings = app.market_write.as_ref().ok_or_else(order_unavailable)?;
+    let body = order_body(&app.policy, proposal)?;
+    let input = CreateInput::parse(body, now).map_err(order_refused)?;
+    let request = CreateRequest {
+        input,
+        context: None,
+        raw_key: Some(order_key(proposal.id)),
+        audit,
+        settings: settings.create(),
+        now,
+    };
+    let deadline = Instant::now() + ORDER_DEADLINE;
+    let committed = crate::market_create::dispatch_with_permit(
+        app.clone(),
+        access,
+        request,
+        lane.permit,
+        lane.connection,
+        deadline,
+    )
+    .await
+    .map_err(order_refused)?;
+    let order_id = committed.response_body["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(ApiError::internal)?;
+    Ok(PlacedOrder {
+        order_id,
+        replayed: committed.replayed,
+    })
+}
+
+/// The order request body: the proposal's terms, anonymous like every order.
+/// An ASK adds the supplier terms of its compliance snapshot.
+pub fn order_body(policy: &MarketPolicy, proposal: &StoredProposal) -> Result<Value, ApiError> {
+    let terms = &proposal.terms;
+    let changed = || conflict("PROPOSAL_CHANGED", "The proposal terms have changed.");
+    let product = policy
+        .products
+        .iter()
+        .find(|product| product.code == terms.market_product)
+        .ok_or_else(changed)?;
+    let point = policy
+        .points
+        .iter()
+        .find(|point| point.name == terms.delivery_point)
+        .ok_or_else(changed)?;
+    let mut body = json!({
+        "side": terms.side.as_str(),
+        "product_id": product.id,
+        "delivery_point_id": point.id,
+        "quantity_mt": amounts::plain_text(terms.quantity_mt),
+        "price_per_mt_usd": amounts::plain_text(terms.limit_price_usd),
+        "availability_window": terms.availability_window,
+        "is_anonymous": true,
+    });
+    if let Some(expires_at) = terms.expires_at {
+        body["expires_at"] = json!(expires_at.to_rfc3339_opts(SecondsFormat::Secs, true));
+    }
+    if terms.side == Side::Ask {
+        let snapshot = terms.compliance_snapshot.as_ref().ok_or_else(changed)?;
+        for key in [
+            "certification_declared",
+            "certification_scheme",
+            "specification_standard",
+            "feedstock",
+            "origin",
+            "carbon_intensity_gco2_mj",
+            "msds_available",
+        ] {
+            body[key] = snapshot[key].clone();
+        }
+    }
+    Ok(body)
+}
+
+/// Step 5: mark the proposal and append the evidence in the locked transaction.
+async fn record_confirmation(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    proposal: &StoredProposal,
+    placed: &PlacedOrder,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE public.desk_proposals SET status = 'confirmed', order_id = $2, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(proposal.id)
+    .bind(placed.order_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    let event = AuditEvent {
+        kind: AuditKind::ProposalConfirmed,
+        mode: ActorMode::UserClick,
+        user_id: Some(actor.user_id),
+        organization_id: Some(actor.organization_id),
+        thread_id: Some(proposal.thread_id),
+        payload: json!({
+            "proposal_id": proposal.id,
+            "terms_digest": proposal.terms_digest,
+            "order_id": placed.order_id,
+            "replayed": placed.replayed,
+            "ladder_group_id": proposal.terms.ladder_group_id,
+        }),
+    };
+    audit::append(conn, event)
+        .await
+        .map_err(|_| audit_unavailable())?;
+    Ok(())
+}
+
+/// The stored result of a confirmed proposal: the proposal, its order and
+/// the execution receipt card.
+async fn confirmed_result(
+    conn: &mut PgConnection,
+    proposal: &StoredProposal,
+) -> Result<Value, ApiError> {
+    let order = match proposal.order_id {
+        Some(order_id) => {
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT status::text FROM public.orderbook_orders WHERE id = $1",
+            )
+            .bind(order_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(|_| ApiError::database())?;
+            json!({"id": order_id, "status": status})
+        }
+        None => Value::Null,
+    };
+    let receipt = proposal
+        .order_id
+        .map(|order_id| execution_receipt(proposal, order_id));
+    Ok(json!({
+        "proposal": proposal.to_json(),
+        "order": order,
+        "receipt": receipt,
+    }))
+}
+
+pub fn execution_receipt(proposal: &StoredProposal, order_id: Uuid) -> DeskArtifact {
+    let terms = &proposal.terms;
+    DeskArtifact::ExecutionReceipt {
+        artifact_id: Uuid::new_v4(),
+        order_id,
+        side: terms.side,
+        market_product: terms.market_product.clone(),
+        delivery_point: terms.delivery_point.clone(),
+        availability_window: terms.availability_window.clone(),
+        quantity_mt: amounts::plain_text(terms.quantity_mt),
+        price_usd_per_mt: amounts::money_text(terms.limit_price_usd),
+        executed_via: ExecutedVia::HumanConfirm,
+    }
+}
+
+// ---- ladders -------------------------------------------------------------------
+
+/// Confirm every pending row of one ladder in row order. A failed row does not
+/// stop the rows after it; each row keeps its own result.
+pub async fn confirm_ladder(
+    app: &AppState,
+    request: ConfirmRequest,
+    ladder_group_id: Uuid,
+) -> Result<Value, ApiError> {
+    let actor = request.actor;
+    let rows = read_ladder(app, actor, ladder_group_id).await?;
+    if rows.is_empty() {
+        return Err(not_found("LADDER_NOT_FOUND", "The ladder was not found."));
+    }
+    let mut results = Vec::with_capacity(rows.len());
+    let mut errors: Vec<(Uuid, String)> = Vec::new();
+    let mut confirmed_count = 0_u32;
+    let mut failed_count = 0_u32;
+    for row in rows
+        .iter()
+        .filter(|row| row.status() == ProposalStatus::Pending)
+    {
+        let row_request = ConfirmRequest {
+            access: copy_access(&request.access),
+            actor,
+            audit: request.audit.clone(),
+            now: Utc::now(),
+        };
+        match confirm_proposal(app, row_request, row.id).await {
+            Ok(result) => {
+                confirmed_count += 1;
+                results.push(json!({
+                    "proposal_id": row.id,
+                    "status": "confirmed",
+                    "order_id": result["order"]["id"],
+                    "error_code": null,
+                    "error_message": null,
+                }));
+            }
+            Err(error) => {
+                failed_count += 1;
+                let code = error.detail["code"]
+                    .as_str()
+                    .unwrap_or("ORDER_UNAVAILABLE")
+                    .to_owned();
+                let message = error.detail["message"]
+                    .as_str()
+                    .unwrap_or("The row could not be confirmed.")
+                    .to_owned();
+                errors.push((row.id, message.clone()));
+                results.push(json!({
+                    "proposal_id": row.id,
+                    "status": "failed",
+                    "order_id": null,
+                    "error_code": code,
+                    "error_message": message,
+                }));
+            }
+        }
+    }
+    let after = read_ladder(app, actor, ladder_group_id).await?;
+    let price_step = ladder_price_step(&after);
+    let artifact = ladder_artifact(&after, ladder_group_id, price_step, &errors)
+        .map_err(|_| ApiError::internal())?;
+    record_ladder_summary(app, actor, &after, confirmed_count, failed_count).await?;
+    Ok(json!({
+        "ladder_group_id": ladder_group_id,
+        "confirmed_count": confirmed_count,
+        "failed_count": failed_count,
+        "rows": results,
+        "artifact": artifact,
+    }))
+}
+
+/// The price change between the first two rows; zero for one row.
+fn ladder_price_step(rows: &[StoredProposal]) -> rust_decimal::Decimal {
+    match rows {
+        [first, second, ..] => second
+            .terms
+            .limit_price_usd
+            .checked_sub(first.terms.limit_price_usd)
+            .unwrap_or_default(),
+        _ => rust_decimal::Decimal::ZERO,
+    }
+}
+
+async fn read_ladder(
+    app: &AppState,
+    actor: DeskActor,
+    ladder_group_id: Uuid,
+) -> Result<Vec<StoredProposal>, ApiError> {
+    crate::run_admitted(app, move |conn| {
+        Box::pin(async move { ladder_proposals(conn, &actor, ladder_group_id).await })
+    })
+    .await
+}
+
+async fn record_ladder_summary(
+    app: &AppState,
+    actor: DeskActor,
+    rows: &[StoredProposal],
+    confirmed_count: u32,
+    failed_count: u32,
+) -> Result<(), ApiError> {
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let thread_id = first.thread_id;
+    let payload = json!({
+        "ladder_group_id": first.terms.ladder_group_id,
+        "confirmed_count": confirmed_count,
+        "failed_count": failed_count,
+    });
+    crate::run_admitted(app, move |conn| {
+        Box::pin(async move {
+            let mut tx = conn
+                .begin_with(BEGIN_READ_WRITE)
+                .await
+                .map_err(|_| ApiError::database())?;
+            let event = AuditEvent {
+                kind: AuditKind::LadderConfirmed,
+                mode: ActorMode::UserClick,
+                user_id: Some(actor.user_id),
+                organization_id: Some(actor.organization_id),
+                thread_id: Some(thread_id),
+                payload,
+            };
+            audit::append(&mut tx, event)
+                .await
+                .map_err(|_| audit_unavailable())?;
+            tx.commit().await.map_err(|_| ApiError::database())
+        })
+    })
+    .await
+}
+
+// ---- discard -------------------------------------------------------------------
+
+/// Mark one pending proposal `rejected` under its row lock. A proposal with an
+/// order under its key is refused: its order is live, and the next confirm
+/// marks it confirmed.
+pub async fn discard_proposal(
+    app: &AppState,
+    actor: DeskActor,
+    proposal_id: Uuid,
+) -> Result<Value, ApiError> {
+    crate::run_admitted(app, move |conn| {
+        Box::pin(async move {
+            let mut tx = conn
+                .begin_with(BEGIN_READ_WRITE)
+                .await
+                .map_err(|_| ApiError::database())?;
+            sqlx::query(SET_LOCK_TIMEOUT)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| ApiError::database())?;
+            let found = lock_owned_proposal(&mut tx, &actor, proposal_id)
+                .await
+                .map_err(lock_error)?;
+            if !found {
+                return Err(proposal_not_found());
+            }
+            let proposal = owned_proposal(&mut tx, &actor, proposal_id)
+                .await?
+                .ok_or_else(proposal_not_found)?;
+            if proposal.stored_status == ProposalStatus::Rejected {
+                tx.commit().await.map_err(|_| ApiError::database())?;
+                return Ok(json!({"proposal": proposal.to_json()}));
+            }
+            if proposal.status() != ProposalStatus::Pending {
+                let mut error = conflict("PROPOSAL_NOT_PENDING", "The proposal is not pending.");
+                error.detail["status"] = json!(proposal.status());
+                return Err(error);
+            }
+            if order_under_key(&mut tx, &actor, proposal_id)
+                .await?
+                .is_some()
+            {
+                return Err(conflict(
+                    "PROPOSAL_HAS_ORDER",
+                    "An order was placed for this proposal. Confirm it to record the order.",
+                ));
+            }
+            profile::ensure_not_paused(&mut tx, &actor).await?;
+            sqlx::query(
+                "UPDATE public.desk_proposals SET status = 'rejected', updated_at = now() \
+                 WHERE id = $1 AND status = 'pending'",
+            )
+            .bind(proposal_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::database())?;
+            let event = AuditEvent {
+                kind: AuditKind::ProposalDiscarded,
+                mode: ActorMode::UserClick,
+                user_id: Some(actor.user_id),
+                organization_id: Some(actor.organization_id),
+                thread_id: Some(proposal.thread_id),
+                payload: json!({"proposal_id": proposal_id, "terms_digest": proposal.terms_digest}),
+            };
+            audit::append(&mut tx, event)
+                .await
+                .map_err(|_| audit_unavailable())?;
+            let discarded = owned_proposal(&mut tx, &actor, proposal_id)
+                .await?
+                .ok_or_else(ApiError::internal)?;
+            tx.commit().await.map_err(|_| ApiError::database())?;
+            Ok(json!({"proposal": discarded.to_json()}))
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desk::policy::{ProposalKind, ProposalTerms};
+    use rust_decimal::Decimal;
+
+    fn policy() -> MarketPolicy {
+        serde_json::from_str(include_str!("../../../../deploy/rust/market-policy.json")).unwrap()
+    }
+
+    fn stored(side: Side, snapshot: Option<Value>) -> StoredProposal {
+        let now = Utc::now();
+        StoredProposal {
+            id: Uuid::from_u128(7),
+            thread_id: Uuid::from_u128(8),
+            event_id: None,
+            terms: ProposalTerms {
+                kind: ProposalKind::SingleOrder,
+                user_id: Uuid::from_u128(1),
+                organization_id: Uuid::from_u128(2),
+                side,
+                market_product: "B100".to_owned(),
+                delivery_point: "Singapore".to_owned(),
+                availability_window: "SPOT".to_owned(),
+                quantity_mt: Decimal::new(2505, 1),
+                limit_price_usd: Decimal::new(90525, 2),
+                expires_at: None,
+                ladder_group_id: None,
+                ladder_row_index: None,
+                compliance_snapshot: snapshot,
+            },
+            compliance_profile_id: None,
+            terms_digest: String::new(),
+            source_text: "Bid 250.5 tonnes.".to_owned(),
+            stored_status: ProposalStatus::Pending,
+            past_expiry: false,
+            order_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn the_idempotency_key_names_the_proposal() {
+        assert_eq!(
+            order_key(Uuid::from_u128(7)),
+            "desk-proposal-00000000-0000-0000-0000-000000000007"
+        );
+        assert_eq!(ORDER_DEADLINE, Duration::from_secs(40));
+    }
+
+    #[test]
+    fn confirm_slots_hold_fewer_than_half_of_the_read_permits() {
+        for (read_slots, expected) in [(16, 2), (6, 2), (4, 1), (3, 1), (2, 0)] {
+            assert_eq!(confirm_slot_capacity(read_slots), expected, "{read_slots}");
+        }
+    }
+
+    #[test]
+    fn a_bid_body_has_no_supplier_terms() {
+        let body = order_body(&policy(), &stored(Side::Bid, None)).unwrap();
+        assert_eq!(body["side"], "BID");
+        assert_eq!(body["quantity_mt"], "250.5");
+        assert_eq!(body["price_per_mt_usd"], "905.25");
+        assert_eq!(body["is_anonymous"], true);
+        assert!(body.get("feedstock").is_none());
+    }
+
+    #[test]
+    fn an_ask_body_copies_the_compliance_snapshot() {
+        let snapshot = json!({
+            "label": "Singapore methanol",
+            "certification_declared": true,
+            "certification_scheme": "ISCC EU",
+            "specification_standard": "IMPCA",
+            "feedstock": "Biogas",
+            "origin": "Singapore",
+            "carbon_intensity_gco2_mj": "18.4",
+            "msds_available": true,
+        });
+        let body = order_body(&policy(), &stored(Side::Ask, Some(snapshot))).unwrap();
+        assert_eq!(body["side"], "ASK");
+        assert_eq!(body["certification_scheme"], "ISCC EU");
+        assert_eq!(body["carbon_intensity_gco2_mj"], "18.4");
+        assert_eq!(body["msds_available"], true);
+        assert!(body.get("label").is_none());
+        let missing = order_body(&policy(), &stored(Side::Ask, None));
+        assert_eq!(missing.unwrap_err().status, StatusCode::CONFLICT);
+    }
+}

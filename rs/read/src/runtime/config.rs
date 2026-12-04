@@ -7,7 +7,7 @@ use std::net::IpAddr;
 /// The release starts only at the head sqlx revision. A rollback restores the
 /// complete previous release bundle, not an older pin in this binary's startup
 /// list.
-pub const PRODUCTION_REVISIONS: &[&str] = &["sqlx_4"];
+pub const PRODUCTION_REVISIONS: &[&str] = &["sqlx_5"];
 
 pub fn check_revision(actual: &str, allowed: &[String]) -> Result<(), String> {
     if allowed.iter().any(|value| value == actual) {
@@ -230,6 +230,7 @@ pub fn config_from_deployed_environment(
             market_write,
             offboarding_enabled: deployed_bool(environment, super::offboarding::SWITCH, false)?,
             agent: deployed_agent_options(environment)?,
+            desk: super::desk_config::DeskOptions::from_environment(environment)?,
         },
     };
     // Refuse an unknown status or an over-long message before serving, like
