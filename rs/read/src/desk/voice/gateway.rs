@@ -26,7 +26,9 @@
 //!   `VOICE_SESSION_ACTIVE`), so a second tab cannot pay twice;
 //! * the daily cap of voice sessions (429 `VOICE_DAILY_LIMIT`) is checked and
 //!   the session start is recorded in one transaction under a per-user lock,
-//!   so parallel admissions cannot pass the cap.
+//!   so parallel admissions cannot pass the cap. The start records the
+//!   ticket's `jti`, so a ticket cannot open a socket in a second process
+//!   either.
 //!
 //! After the upgrade the session lasts at most fifteen minutes and ends at
 //! once when a bearer token expires or the server shuts down. The account,
@@ -522,23 +524,36 @@ async fn admit_thread(
     Ok(())
 }
 
-/// 429 `VOICE_DAILY_LIMIT` when the user started the most voice sessions of
-/// one UTC day. With the 15-minute limit this bounds one user's live model
-/// time, also for dictation, which stores no turn. The caller holds the
-/// per-user session lock and records the start in the same transaction.
+/// 401 `VOICE_TICKET_USED` when a session start of any process already
+/// recorded the ticket's `jti`, and 429 `VOICE_DAILY_LIMIT` when the user
+/// started the most voice sessions of one UTC day. With the 15-minute limit
+/// the cap bounds one user's live model time, also for dictation, which
+/// stores no turn. The caller holds the per-user session lock and records
+/// the start in the same transaction.
 async fn ensure_session_allowance(
     conn: &mut PgConnection,
     actor: &DeskActor,
+    ticket_jti: Option<Uuid>,
 ) -> Result<(), ApiError> {
-    let started: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public.desk_audit_events WHERE user_id = $1 AND kind = $2 \
-         AND at >= date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'",
+    // A ticket lives one minute, so starts of the last two minutes cover
+    // every start that a live ticket could have made.
+    let (started, ticket_used): (i64, bool) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE at >= date_trunc('day', clock_timestamp() \
+         AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), \
+         coalesce(bool_or(payload->>'ticket_jti' = $3), false) \
+         FROM public.desk_audit_events WHERE user_id = $1 AND kind = $2 \
+         AND at >= least(date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') \
+         AT TIME ZONE 'UTC', clock_timestamp() - interval '2 minutes')",
     )
     .bind(actor.user_id)
     .bind(AuditKind::VoiceSessionStarted.as_str())
+    .bind(ticket_jti.map(|jti| jti.to_string()))
     .fetch_one(conn)
     .await
     .map_err(|_| ApiError::database())?;
+    if ticket_used {
+        return Err(ticket_refusal(TicketRefusal::Used));
+    }
     if started >= MAX_DAILY_VOICE_SESSIONS {
         return Err(refusal(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1844,11 +1859,17 @@ struct PgVoiceDesk {
 impl PgVoiceDesk {
     /// Check the daily session cap and record the session start in one
     /// transaction under the user's session lock, so parallel admissions,
-    /// also in other processes, cannot pass the cap.
+    /// also in other processes, cannot pass the cap. A ticket's `jti` is
+    /// recorded with the start, so another process cannot admit the ticket
+    /// again.
     async fn reserve_session_start(&self, mode: VoiceMode) -> Result<(), ApiError> {
         let actor = self.actor;
         let thread_id = self.thread_id;
-        let payload = json!({"mode": mode.as_str(), "model": self.model});
+        let ticket_jti = match &self.credential {
+            Credential::Ticket(ticket) => Some(ticket.jti),
+            Credential::Bearer(_) => None,
+        };
+        let payload = json!({"mode": mode.as_str(), "model": self.model, "ticket_jti": ticket_jti});
         crate::run_admitted(&self.runtime.app, move |conn| {
             Box::pin(async move {
                 let mut tx = conn
@@ -1861,7 +1882,7 @@ impl PgVoiceDesk {
                     .execute(&mut *tx)
                     .await
                     .map_err(|_| ApiError::database())?;
-                ensure_session_allowance(&mut tx, &actor).await?;
+                ensure_session_allowance(&mut tx, &actor, ticket_jti).await?;
                 let event = AuditEvent {
                     kind: AuditKind::VoiceSessionStarted,
                     mode: actor_mode(mode),

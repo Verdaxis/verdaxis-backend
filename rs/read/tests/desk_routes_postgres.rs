@@ -2244,6 +2244,13 @@ async fn voice_admission_needs_a_ticket_a_trader_and_an_owned_open_thread() {
     let (status, body) = refused_voice(replay.as_str()).await;
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["detail"]["code"], "VOICE_TICKET_USED");
+    // Another process, with its own memory of used tickets, refuses it too:
+    // the session start recorded the ticket.
+    let other_process = f.serve_another_process().await;
+    let elsewhere = voice_url(other_process, thread, "call", Some(&ticket));
+    let (status, body) = refused_voice(elsewhere.as_str()).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"]["code"], "VOICE_TICKET_USED");
     send_json(&mut socket, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
     let (status, body) = refused_voice(replay.as_str()).await;

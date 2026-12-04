@@ -369,7 +369,10 @@ pause, an open thread of the caller and daily budget left. One user holds one
 session per process (409 `VOICE_SESSION_ACTIVE`). The cap of 24 voice
 sessions per UTC day (429 `VOICE_DAILY_LIMIT`) is checked and the
 `voice_session_started` row written in one transaction under a per-user
-advisory lock, so parallel admissions in several processes cannot pass it. A
+advisory lock, so parallel admissions in several processes cannot pass it.
+That row records the ticket's `jti`, and a start refuses a `jti` that a start
+of the last two minutes recorded, so a ticket opens one socket across
+processes too (401 `VOICE_TICKET_USED`). A
 session lasts at most 15 minutes and checks the account, role, pause, thread
 and daily budget every minute; a bearer session ends at the token's signed
 expiry by its own timer, and the expiry of a ticket does not end an open call.
