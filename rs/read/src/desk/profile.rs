@@ -643,7 +643,8 @@ pub async fn ensure_not_paused(conn: &mut PgConnection, actor: &DeskActor) -> Re
 /// whose lease is live, so a running turn holds its share. The per-user lock
 /// serializes this check with the caller's attempt insert across all of the
 /// user's threads; the caller must insert its attempt in the same
-/// transaction.
+/// transaction. A lease is live when it ends after `clock_timestamp()`, the
+/// time after the lock was taken, not the time when the transaction began.
 pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result<(), ApiError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
         .bind(BUDGET_LOCK_SPACE)
@@ -657,7 +658,8 @@ pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result
          (SELECT count(*) FROM public.desk_turn_attempts WHERE user_id = $1 \
          AND organization_id = $2 \
          AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
-         AND (status = 'completed' OR (status = 'running' AND lease_expires_at > now()))) AS turns",
+         AND (status = 'completed' \
+         OR (status = 'running' AND lease_expires_at > clock_timestamp()))) AS turns",
     )
     .bind(actor.user_id)
     .bind(actor.organization_id)

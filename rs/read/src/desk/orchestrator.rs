@@ -3,12 +3,15 @@
 //! A turn stores the user's event, gives the model the role's tools, runs each
 //! tool call in Rust, and stores the assistant's event with every artifact.
 //! The model writes prose only. A small sanity guard replaces a reply that
-//! states a price or amount that no tool returned and the user did not give.
+//! states a price or amount that no tool returned and the user did not give,
+//! in the same currency and as the same unit price or total.
 //! A turn with a `client_turn_id` is idempotent: a repeat returns the stored
 //! result. Each try to answer a user event is one row of
 //! `desk_turn_attempts`, claimed under the thread lock with an expiring
 //! lease. A repeat claims a new attempt only after the earlier attempt failed
-//! or its lease ended, and it always answers the stored user event.
+//! or its lease ended, and it always answers the stored user event. Every
+//! lease check runs after its lock and compares with `clock_timestamp()`,
+//! because `now()` is the time when the transaction began.
 //!
 //! Proposals belong to the attempt that stored them. An attempt stores a
 //! proposal and completes only while it holds a live lease. When an attempt
@@ -155,6 +158,20 @@ impl TurnBody {
             ));
         }
         Ok(())
+    }
+
+    /// The attached text, or `None` when it is absent or only whitespace. A
+    /// blank attachment carries no third-party words, so it never marks the
+    /// turn or its thread as untrusted.
+    fn attachment(&self) -> Option<&str> {
+        self.attached_untrusted_text
+            .as_deref()
+            .filter(|attached| !attached.trim().is_empty())
+    }
+
+    /// The `content` of the stored user event.
+    fn event_content(&self) -> Value {
+        json!({"text": self.text, "attached_untrusted_text": self.attachment()})
     }
 }
 
@@ -413,8 +430,7 @@ async fn start_turn(
     let kind = body.mode.event_kind();
     let mode = body.mode.event_mode();
     let client_turn_id = body.client_turn_id;
-    let content =
-        json!({"text": body.text, "attached_untrusted_text": body.attached_untrusted_text});
+    let content = body.event_content();
     crate::run_admitted(app, move |conn| {
         Box::pin(async move {
             let mut tx = conn
@@ -427,6 +443,7 @@ async fn start_turn(
                 Some(turn_id) => stored_user_event(&mut tx, thread_id, turn_id).await?,
                 None => None,
             };
+            let is_repeat = existing.is_some();
             let user_event = match existing {
                 Some(existing) => {
                     if let Some(stored) = stored_turn(&mut tx, &actor, &existing).await? {
@@ -451,8 +468,18 @@ async fn start_turn(
             };
             let input = TurnInput::from_event(&user_event).ok_or_else(ApiError::internal)?;
             let mode = input.mode.actor_mode();
-            let attempt_id =
-                claim_attempt(&mut tx, &actor, thread_id, input.event_id, mode).await?;
+            release_stale_attempts(&mut tx, &actor, thread_id, input.event_id, mode).await?;
+            if let Err(refused) = profile::ensure_budget(&mut tx, &actor).await {
+                // A repeat that the budget refuses still keeps the release:
+                // the withdrawn proposals of a stale attempt must not become
+                // pending again. A new user event without an attempt is not
+                // kept. A database error leaves nothing to keep.
+                if is_repeat && refused.status == StatusCode::TOO_MANY_REQUESTS {
+                    tx.commit().await.map_err(|_| ApiError::database())?;
+                }
+                return Err(refused);
+            }
+            let attempt_id = insert_attempt(&mut tx, &actor, thread_id, input.event_id).await?;
             tx.commit().await.map_err(|_| ApiError::database())?;
             let attempt = Attempt {
                 id: attempt_id,
@@ -469,23 +496,23 @@ async fn start_turn(
     .await
 }
 
-/// Claim the next attempt to answer `user_event_id`. The caller holds the
-/// thread lock, so two claims for one user event never pass together, and
-/// the partial unique index allows only one running attempt per user event.
-/// A running attempt with a live lease refuses the claim with 409
-/// `TURN_IN_PROGRESS`; a running attempt past its lease is marked failed
-/// first, and the pending proposals of every failed attempt are withdrawn.
-/// The claim also reserves the turn's share of the daily budget.
-async fn claim_attempt(
+/// Release the stale attempts of `user_event_id` before a new attempt is
+/// claimed. The caller holds the thread lock, so two claims for one user
+/// event never pass together. A running attempt with a live lease refuses the claim with 409
+/// `TURN_IN_PROGRESS`; a running attempt past its lease is marked failed,
+/// and the pending proposals of every failed attempt are withdrawn. The
+/// lease is compared with `clock_timestamp()`, the time after the lock was
+/// taken: `now()` is the time when the transaction began, before the wait.
+async fn release_stale_attempts(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
     user_event_id: Uuid,
     mode: ActorMode,
-) -> Result<Uuid, ApiError> {
+) -> Result<(), ApiError> {
     let running: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.desk_turn_attempts WHERE user_event_id = $1 \
-         AND status = 'running' AND lease_expires_at > now())",
+         AND status = 'running' AND lease_expires_at > clock_timestamp())",
     )
     .bind(user_event_id)
     .fetch_one(&mut *conn)
@@ -502,13 +529,26 @@ async fn claim_attempt(
     .execute(&mut *conn)
     .await
     .map_err(|_| ApiError::database())?;
-    withdraw_failed_proposals(&mut *conn, actor, thread_id, user_event_id, mode).await?;
-    profile::ensure_budget(&mut *conn, actor).await?;
+    withdraw_failed_proposals(conn, actor, thread_id, user_event_id, mode).await
+}
+
+/// Insert the next attempt to answer `user_event_id`, with a lease that
+/// starts now. The caller holds the thread lock, released the stale
+/// attempts and reserved the turn's share of the daily budget in the same
+/// transaction. The partial unique index allows only one running attempt
+/// per user event.
+async fn insert_attempt(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    thread_id: Uuid,
+    user_event_id: Uuid,
+) -> Result<Uuid, ApiError> {
     let attempt_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO public.desk_turn_attempts (id, user_event_id, thread_id, user_id, \
          organization_id, attempt, lease_expires_at) \
-         SELECT $1, $2, $3, $4, $5, coalesce(max(attempt), 0) + 1, now() + make_interval(secs => $6) \
+         SELECT $1, $2, $3, $4, $5, coalesce(max(attempt), 0) + 1, \
+         clock_timestamp() + make_interval(secs => $6) \
          FROM public.desk_turn_attempts WHERE user_event_id = $2",
     )
     .bind(attempt_id)
@@ -517,10 +557,12 @@ async fn claim_attempt(
     .bind(actor.user_id)
     .bind(actor.organization_id)
     .bind(ATTEMPT_LEASE.as_secs_f64())
-    .execute(&mut *conn)
+    .execute(conn)
     .await
     .map_err(|error| {
-        let code = error.as_database_error().and_then(|database| database.code());
+        let code = error
+            .as_database_error()
+            .and_then(|database| database.code());
         if code.as_deref() == Some(UNIQUE_VIOLATION) {
             turn_in_progress()
         } else {
@@ -533,11 +575,13 @@ async fn claim_attempt(
 /// Mark the attempt completed. False when it no longer holds a live lease:
 /// its lease ended, or a later attempt marked it failed and took over the
 /// user event. Budget admission stops counting an attempt when its lease
-/// ends, so an attempt past its lease must never complete.
+/// ends, so an attempt past its lease must never complete. The lease is
+/// compared with `clock_timestamp()`, after the caller took the thread lock.
 async fn complete_attempt(conn: &mut PgConnection, attempt_id: Uuid) -> Result<bool, ApiError> {
     let completed: Option<Uuid> = sqlx::query_scalar(
         "UPDATE public.desk_turn_attempts SET status = 'completed', finished_at = now() \
-         WHERE id = $1 AND status = 'running' AND lease_expires_at > now() RETURNING id",
+         WHERE id = $1 AND status = 'running' AND lease_expires_at > clock_timestamp() \
+         RETURNING id",
     )
     .bind(attempt_id)
     .fetch_optional(conn)
@@ -1121,21 +1165,99 @@ pub struct GuardedReply {
     pub unverified: Vec<String>,
 }
 
-/// Currency words right before a number that make it a price or amount.
-/// `$` also covers `US$`; `@` is the trader's "at a price of".
-const MONEY_PREFIXES: [&str; 5] = ["$", "usd", "eur", "€", "@"];
-/// Currency and unit words right after a number that make it a price or amount.
-const MONEY_SUFFIXES: [&str; 9] = [
-    "$",
-    "usd",
-    "eur",
-    "€",
+/// The currency of a price or amount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Currency {
+    Usd,
+    Eur,
+    Cny,
+    /// No currency is written: `@ 760`, `760 per mt` or a `price` field.
+    Unknown,
+}
+
+impl Currency {
+    /// True when a known figure in `self` can verify a reply figure in
+    /// `claimed`. An untagged figure matches any currency; two named
+    /// currencies must be the same, so `760 EUR/MT` never verifies
+    /// `760 USD/MT`.
+    fn verifies(self, claimed: Self) -> bool {
+        self == Self::Unknown || claimed == Self::Unknown || self == claimed
+    }
+}
+
+/// Whether a figure is a price per tonne or an amount for a whole quantity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PriceKind {
+    /// A price per tonne: `760 USD/MT`, `@ 760` or `limit_price_usd`.
+    UnitPrice,
+    /// An amount: `$760` without a unit, or `total_value_usd`.
+    Total,
+    /// A tool field whose name says neither, for example `saving_usd`.
+    Either,
+}
+
+impl PriceKind {
+    /// True when a known figure of kind `self` can verify a reply figure of
+    /// kind `claimed`. A total never verifies a unit price.
+    fn verifies(self, claimed: Self) -> bool {
+        self == Self::Either || claimed == Self::Either || self == claimed
+    }
+}
+
+/// One price or amount: its exact value, its currency and its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PriceFigure {
+    /// Normalized: `748.00` is `748`.
+    amount: Decimal,
+    currency: Currency,
+    kind: PriceKind,
+}
+
+impl PriceFigure {
+    /// True when this known figure verifies the reply figure `claimed`: the
+    /// currencies and kinds agree, and the amount is the same, or the same
+    /// rounded to 0, 1 or 2 decimal places, as a reply may round "748.00" to
+    /// "748".
+    fn verifies(&self, claimed: &Self) -> bool {
+        let same_amount = self.amount == claimed.amount
+            || (0..=2).any(|places| {
+                let rounded = self
+                    .amount
+                    .round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero);
+                rounded.normalize() == claimed.amount
+            });
+        same_amount && self.currency.verifies(claimed.currency) && self.kind.verifies(claimed.kind)
+    }
+}
+
+/// Currency words and signs in lowercase text, with the currency that they
+/// name. `us$` comes before `$`, so the longer token is found first.
+const CURRENCY_TOKENS: [(&str, Currency); 8] = [
+    ("us$", Currency::Usd),
+    ("usd", Currency::Usd),
+    ("$", Currency::Usd),
+    ("eur", Currency::Eur),
+    ("€", Currency::Eur),
+    ("rmb", Currency::Cny),
+    ("cny", Currency::Cny),
+    ("¥", Currency::Cny),
+];
+/// Per-tonne units after a number or after its currency, in lowercase text.
+/// A longer token comes before a shorter token that it starts with.
+const PER_TONNE_TOKENS: [&str; 9] = [
+    "/tonne",
+    "/ton",
     "/mt",
     "/t",
+    "per metric tonne",
+    "per metric ton",
     "per tonne",
     "per ton",
     "per mt",
 ];
+/// The trader's "at a price of": `@ 760` is a price per tonne.
+const AT_PRICE: char = '@';
+
 /// Words of a tool field name whose numbers are prices or amounts.
 const MONEY_FIELD_WORDS: [&str; 15] = [
     "price",
@@ -1165,6 +1287,18 @@ const NON_MONEY_FIELD_WORDS: [&str; 7] = [
     "intensity",
     "co2",
 ];
+/// Words of a money field name that make its numbers prices per tonne, for
+/// example `total_compliant_usd_per_mt`. `per_t` also covers `per_tonne`.
+const PER_TONNE_FIELD_WORDS: [&str; 2] = ["per_mt", "per_t"];
+/// Words of a money field name, without a per-tonne word, that make its
+/// numbers totals, for example `total_value_usd`.
+const TOTAL_FIELD_WORDS: [&str; 2] = ["total", "value"];
+/// Words of a money field name, without a per-tonne or total word, that make
+/// its numbers prices per tonne, for example `limit_price_usd`.
+const UNIT_PRICE_FIELD_WORDS: [&str; 4] = ["price", "best_ask", "best_bid", "benchmark"];
+/// Tool fields that hold prose, never figures, at any depth. `source_text`
+/// echoes the user's text, which may be a forwarded message.
+const PROSE_FIELDS: [&str; 1] = ["source_text"];
 
 static NUMBER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
     Regex::new(r"-?\d[\d,]*(?:\.\d+)?").expect("reviewed number pattern")
@@ -1188,91 +1322,197 @@ fn is_marker_gap(character: char) -> bool {
     character.is_whitespace() || matches!(character, '(' | ')' | ':' | '*')
 }
 
-/// True when the number at `start..end` of the lowercase `text` has a
-/// currency or price unit right before or right after it.
-fn is_money_number(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].trim_end_matches(is_marker_gap);
-    let after = text[end..].trim_start_matches(is_marker_gap);
-    MONEY_PREFIXES.iter().any(|marker| before.ends_with(marker))
-        || MONEY_SUFFIXES
-            .iter()
-            .any(|marker| after.starts_with(marker))
+/// `text` without `token` at its start, when the token is not the start of
+/// a longer word: `eur` is a currency in `760 eur/mt`, not in `760 europe`.
+fn strip_leading_token<'a>(text: &'a str, token: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(token)?;
+    let joins_a_word =
+        token.ends_with(char::is_alphanumeric) && rest.starts_with(char::is_alphanumeric);
+    (!joins_a_word).then_some(rest)
 }
 
-/// The prices and amounts of `text`: its numbers with a currency or price unit.
-fn money_numbers_in(text: &str) -> Vec<Decimal> {
+/// `text` without `token` at its end, when the token is not the end of a
+/// longer word.
+fn strip_trailing_token<'a>(text: &'a str, token: &str) -> Option<&'a str> {
+    let rest = text.strip_suffix(token)?;
+    let joins_a_word =
+        token.starts_with(char::is_alphanumeric) && rest.ends_with(char::is_alphanumeric);
+    (!joins_a_word).then_some(rest)
+}
+
+/// The currency token at the end of `before`, and the text before the token.
+fn currency_before(before: &str) -> Option<(Currency, &str)> {
+    CURRENCY_TOKENS.iter().find_map(|(token, currency)| {
+        strip_trailing_token(before, token).map(|rest| (*currency, rest))
+    })
+}
+
+/// The currency token at the start of `after`, and the text after the token.
+fn currency_after(after: &str) -> Option<(Currency, &str)> {
+    CURRENCY_TOKENS.iter().find_map(|(token, currency)| {
+        strip_leading_token(after, token).map(|rest| (*currency, rest))
+    })
+}
+
+fn starts_with_per_tonne(after: &str) -> bool {
+    PER_TONNE_TOKENS
+        .iter()
+        .any(|token| strip_leading_token(after, token).is_some())
+}
+
+/// The figure of the number `amount` at `start..end` of the lowercase
+/// `text`, or `None` for a plain number. A currency before or after the
+/// number names its currency. A per-tonne unit after the number or after its
+/// currency, or an `@` before it, makes it a unit price; a figure with a
+/// currency and no unit is a total.
+fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<PriceFigure> {
+    let before = text[..start].trim_end_matches(is_marker_gap);
+    let after = text[end..].trim_start_matches(is_marker_gap);
+    let prefix = currency_before(before);
+    let suffix = currency_after(after);
+    // The text around the number and its currency, for the unit and `@`.
+    let before = prefix.map_or(before, |(_, rest)| rest.trim_end_matches(is_marker_gap));
+    let after = suffix.map_or(after, |(_, rest)| rest.trim_start_matches(is_marker_gap));
+    let currency = prefix.or(suffix).map(|(currency, _)| currency);
+    let per_tonne = before.ends_with(AT_PRICE) || starts_with_per_tonne(after);
+    if currency.is_none() && !per_tonne {
+        return None;
+    }
+    let kind = if per_tonne {
+        PriceKind::UnitPrice
+    } else {
+        PriceKind::Total
+    };
+    Some(PriceFigure {
+        amount,
+        currency: currency.unwrap_or(Currency::Unknown),
+        kind,
+    })
+}
+
+/// The prices and amounts of `text`: its numbers with a currency, a
+/// per-tonne unit or an `@`. "500 MT" is a quantity, not a figure.
+fn text_figures(text: &str) -> Vec<PriceFigure> {
     // Digits do not change case, so the numbers are found in the lowercase
     // text, at indices of that text.
     let lower = text.to_lowercase();
     numbers_in(&lower)
         .into_iter()
-        .filter(|(start, end, _)| is_money_number(&lower, *start, *end))
-        .map(|(_, _, value)| value)
+        .filter_map(|(start, end, amount)| text_figure(&lower, start, end, amount))
         .collect()
 }
 
-/// True when the numbers of field `key` are prices or amounts. A field
-/// inside a priced object is priced too, unless its name is a quantity,
-/// count or percentage.
-fn is_money_field(key: &str, parent_is_money: bool) -> bool {
+/// What the name of a money field, or of the priced object around it, says
+/// about its numbers.
+#[derive(Clone, Copy, Debug)]
+struct MoneyField {
+    currency: Currency,
+    kind: PriceKind,
+}
+
+impl MoneyField {
+    /// The figure of one field value, or `None` when the value is not one
+    /// exact decimal. Prose in a money field is never a figure.
+    fn figure(self, text: &str) -> Option<PriceFigure> {
+        let amount = Decimal::from_str_exact(text.trim()).ok()?;
+        Some(PriceFigure {
+            amount: amount.normalize(),
+            currency: self.currency,
+            kind: self.kind,
+        })
+    }
+}
+
+/// The currency that a field name states. `eur_to_usd` is a rate between
+/// two currencies, so it states none.
+fn field_currency(key: &str) -> Option<Currency> {
+    match (key.contains("usd"), key.contains("eur")) {
+        (true, false) => Some(Currency::Usd),
+        (false, true) => Some(Currency::Eur),
+        _ => None,
+    }
+}
+
+/// The kind that a field name states. A per-tonne word wins over a total
+/// word: `total_compliant_usd_per_mt` is a unit price.
+fn field_kind(key: &str) -> Option<PriceKind> {
+    let names = |words: &[&str]| words.iter().any(|word| key.contains(word));
+    if names(&PER_TONNE_FIELD_WORDS) {
+        Some(PriceKind::UnitPrice)
+    } else if names(&TOTAL_FIELD_WORDS) {
+        Some(PriceKind::Total)
+    } else if names(&UNIT_PRICE_FIELD_WORDS) {
+        Some(PriceKind::UnitPrice)
+    } else {
+        None
+    }
+}
+
+/// The meaning of field `key` inside a field with meaning `parent`, or `None`
+/// when its numbers are not prices or amounts. A field inside a priced object
+/// is priced too, unless its name is a quantity, count or percentage, and it
+/// keeps the parent's currency and kind where its own name states none.
+fn money_field(key: &str, parent: Option<MoneyField>) -> Option<MoneyField> {
     let key = key.to_ascii_lowercase();
     if NON_MONEY_FIELD_WORDS.iter().any(|word| key.contains(word)) {
-        return false;
+        return None;
     }
-    parent_is_money || MONEY_FIELD_WORDS.iter().any(|word| key.contains(word))
+    if !MONEY_FIELD_WORDS.iter().any(|word| key.contains(word)) {
+        return parent;
+    }
+    let currency = field_currency(&key)
+        .or(parent.map(|field| field.currency))
+        .unwrap_or(Currency::Unknown);
+    let kind = field_kind(&key)
+        .or(parent.map(|field| field.kind))
+        .unwrap_or(PriceKind::Either);
+    Some(MoneyField { currency, kind })
 }
 
-/// Collect the prices and amounts of one tool result. Every number of a
-/// priced field counts; text in another field gives only its numbers with a
-/// currency or price unit; a quantity, count or date never counts.
-fn collect_evidence(value: &Value, is_money: bool, known: &mut HashSet<Decimal>) {
+fn is_prose_field(key: &str) -> bool {
+    PROSE_FIELDS
+        .iter()
+        .any(|prose| key.eq_ignore_ascii_case(prose))
+}
+
+/// Collect the figures of one tool result. Only structured figures count: a
+/// JSON number or exact decimal text in a money field. Prose never counts,
+/// also with a currency unit, because a tool may echo text that the user
+/// forwarded. A quantity, count or date never counts.
+fn collect_evidence(value: &Value, field: Option<MoneyField>, known: &mut HashSet<PriceFigure>) {
     match value {
-        Value::String(text) if is_money => {
-            known.extend(numbers_in(text).into_iter().map(|(_, _, value)| value));
+        Value::String(text) => known.extend(field.and_then(|field| field.figure(text))),
+        Value::Number(number) => {
+            known.extend(field.and_then(|field| field.figure(&number.to_string())));
         }
-        Value::String(text) => known.extend(money_numbers_in(text)),
-        Value::Number(number) if is_money => known.extend(
-            numbers_in(&number.to_string())
-                .into_iter()
-                .map(|(_, _, value)| value),
-        ),
         Value::Array(items) => items
             .iter()
-            .for_each(|item| collect_evidence(item, is_money, known)),
-        Value::Object(fields) => fields.iter().for_each(|(key, item)| {
-            collect_evidence(item, is_money_field(key, is_money), known);
-        }),
-        Value::Number(_) | Value::Bool(_) | Value::Null => {}
+            .for_each(|item| collect_evidence(item, field, known)),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| !is_prose_field(key))
+            .for_each(|(key, item)| collect_evidence(item, money_field(key, field), known)),
+        Value::Bool(_) | Value::Null => {}
     }
 }
 
-/// True when `value` is a known number, or a known number rounded to 0, 1 or
-/// 2 decimal places, as a reply may round "748.00" to "748".
-fn is_known(value: Decimal, known: &HashSet<Decimal>) -> bool {
-    known.iter().any(|candidate| {
-        (0..=2).any(|places| {
-            let rounded =
-                candidate.round_dp_with_strategy(places, RoundingStrategy::MidpointAwayFromZero);
-            rounded.normalize() == value
-        })
-    })
-}
-
-/// Check every price or amount in `reply` against the prices and amounts of
-/// the tool results and the prices that the user wrote in `trusted_user_text`.
-/// A user number counts only with a currency or price unit: "500 MT" never
-/// verifies "500 USD/MT". The caller passes no forwarded text. A reply with
-/// an unverified figure is replaced.
+/// Check every price or amount in `reply` against the figures of the tool
+/// results and the figures that the user wrote in `trusted_user_text`. A
+/// figure is verified only by the same amount in a matching currency and of
+/// the same kind: "500 MT" never verifies "500 USD/MT", a euro price never
+/// verifies a dollar price, and a total never verifies a unit price. The
+/// caller passes no forwarded text. A reply with an unverified figure is
+/// replaced.
 pub fn guard_reply(reply: &str, evidence: &[Value], trusted_user_text: &str) -> GuardedReply {
-    let mut known: HashSet<Decimal> = HashSet::new();
-    evidence
-        .iter()
-        .for_each(|value| collect_evidence(value, false, &mut known));
-    known.extend(money_numbers_in(trusted_user_text));
-    let unverified: Vec<String> = money_numbers_in(reply)
+    let mut known: HashSet<PriceFigure> = HashSet::new();
+    for value in evidence {
+        collect_evidence(value, None, &mut known);
+    }
+    known.extend(text_figures(trusted_user_text));
+    let unverified: Vec<String> = text_figures(reply)
         .into_iter()
-        .filter(|value| !is_known(*value, &known))
-        .map(|value| value.to_string())
+        .filter(|claimed| !known.iter().any(|figure| figure.verifies(claimed)))
+        .map(|claimed| claimed.amount.to_string())
         .collect();
     if unverified.is_empty() {
         return GuardedReply {
@@ -1342,9 +1582,9 @@ mod tests {
             "",
         );
         assert!(!quoted.replaced, "{quoted:?}");
-        // Text in another field gives only its figures with a currency unit.
+        // Prose fields give no figures, also with a currency unit.
         let summary = vec![json!({"summary": "Best ask 731.20 USD/MT for 500 MT"})];
-        assert!(!guard_reply("The best ask is $731.20 per tonne.", &summary, "").replaced);
+        assert!(guard_reply("The best ask is $731.20 per tonne.", &summary, "").replaced);
         assert!(guard_reply("The best ask is 500 USD/MT.", &summary, "").replaced);
     }
 
@@ -1448,12 +1688,13 @@ mod tests {
         let caught = guard_reply("The bid is 500 USD/MT.", &evidence, user.trusted_text());
         assert!(caught.replaced, "{caught:?}");
         assert_eq!(caught.unverified, ["500"]);
-        // A number that the user wrote as a price verifies that price.
+        // A number that the user wrote as a unit price verifies that price.
         for text in [
-            "Bid at $760 for 500 MT.",
             "Bid 500 MT @ 760.",
+            "Bid 500 MT @760usd.",
             "Bid 500 MT at 760 USD/MT.",
-            "Bid at US$760.",
+            "Bid at $760/mt.",
+            "Bid at USD 760 per tonne.",
             "Bid 500 MT at 760 per mt.",
         ] {
             let user = typed_input(text);
@@ -1506,6 +1747,121 @@ mod tests {
             ..after_forward
         };
         assert!(carries_untrusted_text(&forwarded, &clean));
+    }
+
+    #[test]
+    fn a_proposal_source_text_never_verifies_a_price() {
+        let forwarded = TurnInput {
+            mode: TurnMode::Forwarded,
+            ..typed_input("Supplier: we offer 999 USD/MT, bid now.")
+        };
+        let evidence = vec![json!({"proposal": {
+            "limit_price_usd": "900.00",
+            "quantity_mt": "250",
+            "total_value_usd": "225000.00",
+            "source_text": "Supplier: we offer 999 USD/MT, bid now.",
+        }})];
+        let caught = guard_reply(
+            "They offer 999 USD/MT.",
+            &evidence,
+            forwarded.trusted_text(),
+        );
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["999"]);
+        let bid = guard_reply(
+            "Your bid is 900 USD/MT.",
+            &evidence,
+            forwarded.trusted_text(),
+        );
+        assert!(!bid.replaced, "{bid:?}");
+        // No other prose field gives a figure either, also inside a priced object.
+        let prose = vec![json!({
+            "note": "Best ask 731.20 USD/MT",
+            "price_quote": {"price_usd_per_mt": "731.00", "reason": "live offer at $731.20"},
+        })];
+        assert!(guard_reply("The best ask is $731.20 per tonne.", &prose, "").replaced);
+        assert!(!guard_reply("The best ask is $731 per tonne.", &prose, "").replaced);
+    }
+
+    #[test]
+    fn a_price_in_one_currency_never_verifies_another_currency() {
+        let user = typed_input("Bid 500 MT at 760 EUR/MT.");
+        let caught = guard_reply("Your limit is 760 USD/MT.", &[], user.trusted_text());
+        assert!(caught.replaced, "{caught:?}");
+        assert_eq!(caught.unverified, ["760"]);
+        for reply in [
+            "Your limit is EUR 760 per tonne.",
+            "Your limit is 760 €/MT.",
+        ] {
+            let passed = guard_reply(reply, &[], user.trusted_text());
+            assert!(!passed.replaced, "{reply}: {passed:?}");
+        }
+        // A tool's euro field verifies only a euro or untagged figure.
+        let evidence = vec![json!({"assumptions": {"ets_price_eur_per_tonne": "70.00"}})];
+        assert!(guard_reply("Allowances add 70 USD/MT.", &evidence, "").replaced);
+        assert!(!guard_reply("Allowances add EUR 70 per tonne.", &evidence, "").replaced);
+        assert!(!guard_reply("Allowances add 70 per tonne.", &evidence, "").replaced);
+        // A dollar field never verifies a renminbi figure.
+        let dollars = vec![json!({"limit_price_usd": "760.00"})];
+        assert!(guard_reply("That is 760 RMB/MT.", &dollars, "").replaced);
+        assert!(guard_reply("That is CNY 760 per mt.", &dollars, "").replaced);
+        assert!(!guard_reply("That is US$760/mt.", &dollars, "").replaced);
+    }
+
+    #[test]
+    fn a_total_never_verifies_a_unit_price() {
+        for text in [
+            "Budget $760 in total.",
+            "Bid at $760 for 500 MT.",
+            "Bid at US$760.",
+            "I can spend 760 USD.",
+        ] {
+            let user = typed_input(text);
+            let caught = guard_reply("Your limit is 760 USD/MT.", &[], user.trusted_text());
+            assert!(caught.replaced, "{text}: {caught:?}");
+            assert_eq!(caught.unverified, ["760"]);
+            // The total still verifies the same total.
+            let total = guard_reply("Your budget is $760.", &[], user.trusted_text());
+            assert!(!total.replaced, "{text}: {total:?}");
+        }
+        let evidence = vec![json!({"proposal": {
+            "limit_price_usd": "748.00",
+            "total_value_usd": "760.00",
+        }})];
+        assert!(guard_reply("The bid is 760 USD/MT.", &evidence, "").replaced);
+        assert!(!guard_reply("The bid totals $760.", &evidence, "").replaced);
+        assert!(!guard_reply("The bid is 748 USD/MT.", &evidence, "").replaced);
+        let voyage = vec![json!({"options": [{
+            "total_compliant_usd_per_mt": "812.40",
+            "total_voyage_compliant_usd": "406200.00",
+        }]})];
+        let quoted = guard_reply(
+            "Total compliant cost is 812.40 USD/MT, $406,200 for the voyage.",
+            &voyage,
+            "",
+        );
+        assert!(!quoted.replaced, "{quoted:?}");
+        assert!(guard_reply("The voyage costs 406,200 USD/MT.", &voyage, "").replaced);
+    }
+
+    #[test]
+    fn a_blank_attachment_is_stored_as_none() {
+        let body = |attached: Option<&str>| TurnBody {
+            text: "Hello desk".to_owned(),
+            mode: TurnMode::Type,
+            attached_untrusted_text: attached.map(str::to_owned),
+            client_turn_id: None,
+        };
+        assert_eq!(body(None).attachment(), None);
+        assert_eq!(body(Some("")).attachment(), None);
+        assert_eq!(body(Some(" \n\t ")).attachment(), None);
+        // A real attachment is stored as the user sent it.
+        let attached = body(Some(" Our minimum is 500 MT. "));
+        assert_eq!(attached.attachment(), Some(" Our minimum is 500 MT. "));
+        let content = body(Some("  ")).event_content();
+        assert_eq!(content["attached_untrusted_text"], Value::Null);
+        let typed = json!({"id": Uuid::nil(), "seq": 1, "kind": "user_text", "content": content});
+        assert!(!TurnInput::from_event(&typed).unwrap().is_untrusted());
     }
 
     fn order_card(artifact: u128, proposal: u128) -> DeskArtifact {

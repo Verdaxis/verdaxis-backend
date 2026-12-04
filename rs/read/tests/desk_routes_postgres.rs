@@ -57,11 +57,41 @@ struct ScriptedModel {
     /// Before it answers the request with this index (counted from the
     /// first request), the model ends the lease of every running attempt.
     expire_before: Mutex<Option<(usize, PgPool)>>,
+    /// Before it answers the request with this index, the model takes every
+    /// thread lock and ends the running leases while it holds the lock.
+    lock_before: Mutex<Option<(usize, PgPool)>>,
 }
 
 /// Ends the lease of every running attempt, as a stalled turn would see it.
 const EXPIRE_LEASES: &str = "UPDATE public.desk_turn_attempts \
      SET lease_expires_at = now() - interval '1 second' WHERE status = 'running'";
+
+/// How long after the lock the running leases end. A transaction that
+/// begins in this time sees the lease live at its start.
+const LEASE_END_AFTER_LOCK: &str = "UPDATE public.desk_turn_attempts \
+     SET lease_expires_at = clock_timestamp() + interval '1 second' WHERE status = 'running'";
+/// How long the lock is held: past the lease end, and below the 3 s
+/// `lock_timeout` of the app pool.
+const LOCK_HOLD: Duration = Duration::from_millis(2_000);
+
+/// Take every thread lock, end the running leases one second later, and
+/// release the lock after the leases ended. The turn's next write begins its
+/// transaction while the lease is still live and waits for the lock.
+async fn hold_thread_locks_past_the_lease(admin: PgPool) {
+    let mut tx = admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.desk_threads FOR UPDATE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(LEASE_END_AFTER_LOCK)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(LOCK_HOLD).await;
+        tx.commit().await.unwrap();
+    });
+}
 
 impl ScriptedModel {
     fn push(&self, replies: Vec<ChatReply>) {
@@ -75,6 +105,12 @@ impl ScriptedModel {
     /// End every running lease before the request with index `call` answers.
     fn expire_leases_before_call(&self, call: usize, admin: PgPool) {
         *self.expire_before.lock().unwrap() = Some((call, admin));
+    }
+
+    /// Hold every thread lock while the leases end, from before the request
+    /// with index `call` answers.
+    fn hold_locks_before_call(&self, call: usize, admin: PgPool) {
+        *self.lock_before.lock().unwrap() = Some((call, admin));
     }
 
     fn calls(&self) -> usize {
@@ -124,6 +160,12 @@ impl DeskModel for ScriptedModel {
                 && expire_call == call
             {
                 sqlx::query(EXPIRE_LEASES).execute(&admin).await.unwrap();
+            }
+            let hold = self.lock_before.lock().unwrap().clone();
+            if let Some((hold_call, admin)) = hold
+                && hold_call == call
+            {
+                hold_thread_locks_past_the_lease(admin).await;
             }
             let delay = *self.delay.lock().unwrap();
             tokio::time::sleep(delay).await;
@@ -1656,4 +1698,136 @@ async fn a_proposal_is_confirmable_only_after_its_turn_completes() {
     let (status, confirmed) = f.confirm(f.buyer, proposal).await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["proposal"]["status"], "confirmed");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_lease_that_ends_while_the_completion_waits_for_the_thread_lock_expires_the_turn() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    // The completion begins while the lease is live, then waits for the
+    // thread lock until the lease ended. The lease is checked after the lock.
+    f.model.hold_locks_before_call(0, f.admin.clone());
+    let body = json!({"text": "Hello desk", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let (status, refused) = f
+        .turn(f.buyer, thread, body, vec![text_reply("Hello.")])
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "TURN_EXPIRED");
+    let answers = f
+        .count("SELECT count(*) FROM public.desk_events WHERE kind = 'assistant_turn'")
+        .await;
+    assert_eq!(answers, 0);
+    let completed = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts WHERE status = 'completed'")
+        .await;
+    assert_eq!(completed, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_lease_that_ends_while_a_proposal_waits_for_the_thread_lock_stores_nothing() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    // The proposal write begins while the lease is live, then waits for the
+    // thread lock until the lease ended.
+    f.model.hold_locks_before_call(0, f.admin.clone());
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("I prepared the card."),
+    ];
+    let body =
+        json!({"text": "Bid bio methanol.", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let (status, refused) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "TURN_EXPIRED");
+    assert!(f.model.last_messages().contains("turn_expired"));
+    let proposals = f.count("SELECT count(*) FROM public.desk_proposals").await;
+    assert_eq!(proposals, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_budget_refused_retry_still_withdraws_the_proposals_of_an_expired_attempt() {
+    let f = Fixture::new().await;
+    // A budget of two cents allows exactly one turn today.
+    f.set_daily_budget(f.buyer, 2).await;
+    let thread = f.thread(f.buyer).await;
+    let body =
+        json!({"text": "Bid bio methanol.", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("I prepared the card."),
+    ];
+    let (status, answered) = f.turn(f.buyer, thread, body.clone(), replies).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    // The attempt stalls before its answer: it still runs, its lease ended
+    // and its card is pending without an answer.
+    sqlx::raw_sql(
+        "UPDATE public.desk_proposals SET event_id = NULL; \
+         DELETE FROM public.desk_events WHERE kind = 'assistant_turn'; \
+         UPDATE public.desk_turn_attempts SET status = 'running', finished_at = NULL, \
+         lease_expires_at = now() - interval '1 second';",
+    )
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    // Another turn uses today's budget.
+    let other = f.thread(f.buyer).await;
+    let (status, _) = f
+        .turn(
+            f.buyer,
+            other,
+            json!({"text": "Hello desk", "mode": "type"}),
+            vec![text_reply("Hello.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // The retry is refused by the budget, but the stalled attempt is
+    // released and its card withdrawn all the same.
+    let (status, refused) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_DAILY_BUDGET_EXCEEDED");
+    let pending = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'pending'")
+        .await;
+    assert_eq!(pending, 0);
+    let withdrawn = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'rejected'")
+        .await;
+    assert_eq!(withdrawn, 1);
+    let running = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts WHERE status = 'running'")
+        .await;
+    assert_eq!(running, 0);
+    let recorded = f
+        .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposals_withdrawn'")
+        .await;
+    assert_eq!(recorded, 1);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_blank_attachment_is_not_stored_and_keeps_the_thread_trusted() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let blank = json!({"text": "Hello desk", "mode": "type", "attached_untrusted_text": " \n\t "});
+    let (status, turn) = f
+        .turn(f.buyer, thread, blank, vec![text_reply("Hello.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(
+        turn["user_event"]["content"]["attached_untrusted_text"],
+        Value::Null,
+        "{turn}"
+    );
+    assert!(f.model.last_tools().contains(&"save_memory".to_owned()));
+    // A later typed turn of the thread may still write memory.
+    let typed = json!({"text": "What next?", "mode": "type"});
+    let (status, _) = f
+        .turn(f.buyer, thread, typed, vec![text_reply("Ask me.")])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(f.model.last_tools().contains(&"save_memory".to_owned()));
 }

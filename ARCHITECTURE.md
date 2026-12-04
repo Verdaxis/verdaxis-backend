@@ -299,14 +299,23 @@ off.
 A turn stores its user event and claims one row of `desk_turn_attempts` in one
 transaction under the thread lock. A running attempt has a 240 s lease; a
 repeat of the same `client_turn_id` gets 409 `TURN_IN_PROGRESS` while the lease
-is live, and claims a new attempt after a failure or an ended lease. Any error
-after the claim marks the attempt failed. Every attempt answers the stored
+is live, and claims a new attempt after a failure or an ended lease. Every
+lease check runs after its lock and compares with `clock_timestamp()`, because
+`now()` is the time when the transaction began, before the lock wait. A repeat
+that the daily budget refuses still commits the release of a stale attempt and
+the withdrawal of its proposals. Any error after the claim marks the attempt
+failed. Every attempt answers the stored
 text, mode and attachment, and its history has only events with a lower
 sequence number. Forwarded text is quoted as untrusted data in the prompt and
 in history. A turn cannot save memory when it, or an earlier event of its
-thread, is forwarded or carries attached text. The price guard accepts a user
-number only when the user wrote it as a price (`$`, `USD`, `@`, `/MT` and
-similar), and never from forwarded text. Proposals belong to the attempt that
+thread, is forwarded or carries non-blank attached text; a blank attachment is
+stored as `null`. The price guard compares typed figures: amount, currency
+(USD, EUR, CNY or untagged) and kind (unit price, total or either). A euro
+figure never verifies a dollar figure, and a total (`$760`,
+`total_value_usd`) never verifies a unit price (`760 USD/MT`, `@ 760`). User
+figures count only when the user wrote them as a price, never from forwarded
+text. Tool figures count only from structured money fields; prose fields such
+as `source_text` never count. Proposals belong to the attempt that
 stores them and are unique per attempt and proposal key. An attempt stores a
 proposal and completes only under the thread lock while its lease is live;
 otherwise the tool gets `turn_expired` and the turn gets 409 `TURN_EXPIRED`.

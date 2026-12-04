@@ -880,7 +880,9 @@ struct TurnRef {
 
 /// True while the attempt is the running attempt of its user event and its
 /// lease has not ended. The row lock holds that state until the caller's
-/// transaction ends.
+/// transaction ends. The lease is compared with `clock_timestamp()`, the
+/// time after the thread lock was taken: `now()` is the time when the
+/// transaction began, before a wait for the lock.
 async fn holds_live_attempt(
     conn: &mut PgConnection,
     actor: &DeskActor,
@@ -889,7 +891,7 @@ async fn holds_live_attempt(
     let live: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM public.desk_turn_attempts WHERE id = $1 AND user_event_id = $2 \
          AND user_id = $3 AND organization_id = $4 AND status = 'running' \
-         AND lease_expires_at > now() FOR UPDATE",
+         AND lease_expires_at > clock_timestamp() FOR UPDATE",
     )
     .bind(turn.attempt_id)
     .bind(turn.user_event_id)
