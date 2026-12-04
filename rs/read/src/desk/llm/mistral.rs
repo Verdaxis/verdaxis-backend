@@ -231,7 +231,11 @@ fn parse_reply(bytes: &[u8]) -> Result<Attempt, ModelError> {
         completion_tokens: value["usage"]["completion_tokens"].as_u64().unwrap_or(0),
     };
     let (content, had_control_text) = strip_control_text(&raw_content);
-    let leaked_tool_text = had_control_text && tool_calls.is_empty();
+    // DSML markup without a native call is a tool call written as text; a
+    // reply with nothing visible left is no answer. A thinking token after a
+    // normal answer is only removed.
+    let wrote_tool_call_as_text = raw_content.contains(DSML_MARKER) || content.is_empty();
+    let leaked_tool_text = had_control_text && tool_calls.is_empty() && wrote_tool_call_as_text;
     let reply = ChatReply {
         content,
         tool_calls,
@@ -383,6 +387,16 @@ mod tests {
             reply_after_second_leak(second, 2),
             Err(ModelError::ControlText)
         );
+    }
+
+    #[test]
+    fn a_thinking_token_after_an_answer_is_removed_without_a_retry() {
+        let answer = json!("Best ask is 748.00.<｜end▁of▁thinking｜>");
+        let parsed = parse_reply(&response(answer, Value::Null)).unwrap();
+        let Attempt::Clean(reply) = parsed else {
+            panic!("visible text with a thinking token is a clean reply");
+        };
+        assert_eq!(reply.content, "Best ask is 748.00.");
     }
 
     #[test]

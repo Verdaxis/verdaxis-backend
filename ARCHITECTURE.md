@@ -413,7 +413,7 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires fifty-six desk library cases, three desk settings
+`run_desk_unit.sh` requires fifty-seven desk library cases, three desk settings
 cases and six model-client cases against a loopback stub. `run_desk_postgres.sh`
 requires seventeen desk HTTP cases with a scripted model on a migrated database
 with deployed ACLs, including order placement through the real order command.
