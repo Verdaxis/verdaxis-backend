@@ -625,13 +625,24 @@ pub async fn voice_socket(
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
     };
+    // A ticket that these checks refuse opened no socket, so a retry may
+    // use it again.
+    let release_ticket = || {
+        if let Credential::Ticket(ticket) = &credential {
+            voice.sessions.release_ticket(ticket.jti);
+        }
+    };
     // A stopping server takes no new session.
     let Some(shutdown_hold) = runtime.app.shutdown.hold() else {
+        release_ticket();
         return restarting();
     };
     let slot = match voice.sessions.claim(actor.user_id) {
         Ok(slot) => slot,
-        Err(refused) => return slot_refusal(refused),
+        Err(refused) => {
+            release_ticket();
+            return slot_refusal(refused);
+        }
     };
     let desk = PgVoiceDesk {
         model: voice.factory.model().to_owned(),

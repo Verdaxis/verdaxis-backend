@@ -349,6 +349,11 @@ impl VoiceSessions {
         self.tickets.consume(ticket, now)
     }
 
+    /// Release a consumed ticket that admitted no socket.
+    pub fn release_ticket(&self, jti: Uuid) {
+        self.tickets.release(jti);
+    }
+
     /// Take the user's one session slot. The slot is released when the
     /// returned guard is dropped.
     pub fn claim(self: &Arc<Self>, user_id: Uuid) -> Result<SessionSlot, SlotRefusal> {

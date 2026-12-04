@@ -41,11 +41,11 @@ pub const MAX_TICKET_BYTES: usize = 4 * 1024;
 /// far above normal use. When it is full, new tickets are refused (fail
 /// closed) until old ones expire.
 const MAX_CONSUMED_TICKETS: usize = 4096;
-/// The most unexpired consumed tickets of one user: two a second, also for a
-/// client that retries while its other session ends, and far below the whole
-/// set. One user can therefore never fill the set and refuse the tickets of
-/// other users.
-const MAX_CONSUMED_TICKETS_PER_USER: usize = 120;
+/// The most unexpired consumed tickets of one user: sixteen sockets a minute,
+/// far above the one session that a user holds. A ticket that a full session
+/// slot refused is released, so retries do not count. One user can therefore
+/// never fill the whole set and refuse the tickets of other users.
+const MAX_CONSUMED_TICKETS_PER_USER: usize = 16;
 
 /// What one ticket admits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +223,15 @@ impl ConsumedTickets {
         Ok(())
     }
 
+    /// Forget a consumed ticket that admitted no socket, for example one
+    /// that a busy session slot refused, so a retry may use it.
+    pub fn release(&self, jti: Uuid) {
+        self.by_jti
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&jti);
+    }
+
     /// The number of remembered tickets.
     pub fn len(&self) -> usize {
         self.by_jti
@@ -340,6 +349,10 @@ mod tests {
         assert_eq!(consumed.consume(&ticket, now), Err(TicketRefusal::Used));
         let other = verify(&signer.issue(grant(), now).ticket, &settings(), "test", now).unwrap();
         assert_ne!(other.jti, ticket.jti);
+        assert_eq!(consumed.consume(&other, now), Ok(()));
+        assert_eq!(consumed.len(), 2);
+        // A released ticket can be used again.
+        consumed.release(other.jti);
         assert_eq!(consumed.consume(&other, now), Ok(()));
         assert_eq!(consumed.len(), 2);
         // After the expiry the entries are pruned.

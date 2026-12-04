@@ -2411,18 +2411,17 @@ async fn one_user_holds_one_voice_session_until_it_ends() {
     assert_eq!(body["detail"]["code"], "VOICE_SESSION_ACTIVE");
     send_json(&mut first, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut first).await, Some(1000));
-    // The slot is free once the first session ended. Each try uses a new
-    // ticket: a refused try used its ticket.
+    // The slot is free once the first session ended. A ticket that the busy
+    // slot refused opened no socket, so the same ticket opens it then.
+    let retried = f.voice_ticket(f.buyer, thread, "dictate").await;
     let mut reopened = None;
     for _ in 0..100 {
-        let url = f.voice_url_for(address, f.buyer, thread, "dictate").await;
+        let url = voice_url(address, thread, "dictate", Some(&retried));
         match tokio_tungstenite::connect_async(url.as_str()).await {
             Ok((socket, _)) => {
                 reopened = Some(socket);
                 break;
             }
-            // A refused try used its ticket; one hundred tries stay below
-            // the per-user limit of used tickets.
             Err(SocketError::Http(response)) if response.status().as_u16() == 409 => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
