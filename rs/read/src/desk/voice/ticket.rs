@@ -238,7 +238,6 @@ impl ConsumedTickets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::verify_access;
 
     const SECRET: &str = "voice-ticket-test-secret-at-least-32-characters";
     const ISSUER: &str = "voice-ticket-test";
@@ -317,7 +316,7 @@ mod tests {
             .unwrap()
             .issue(grant(), now)
             .ticket;
-        assert!(verify_access(&ticket, &settings(), now).is_err());
+        assert!(verify_token(&ticket, &settings(), TokenType::Access, now).is_err());
         assert!(verify_token(&ticket, &settings(), TokenType::Stream, now).is_err());
         let issuer = crate::auth::TokenIssuer::new(SECRET, ISSUER, ISSUER);
         let access = issuer.access(Uuid::from_u128(1), now, None);
