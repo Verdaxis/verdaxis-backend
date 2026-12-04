@@ -818,11 +818,6 @@ pub(crate) trait ClientChannel: Send {
         let (sink, _) = self.halves();
         sink.send_frame(frame)
     }
-
-    fn send_audio(&mut self, audio: Bytes) -> BoxFuture<'_, Result<(), ClientGone>> {
-        let (sink, _) = self.halves();
-        sink.send_audio(audio)
-    }
 }
 
 /// The client socket, split in its two halves.
