@@ -31,6 +31,7 @@ pub fn schema_has_streams(revision: &str) -> bool {
             | "sqlx_1"
             | "sqlx_2"
             | "sqlx_3"
+            | "sqlx_4"
     )
 }
 const RESTART_COOLDOWN: Duration = Duration::from_secs(30);

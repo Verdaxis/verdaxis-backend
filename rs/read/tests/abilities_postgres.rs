@@ -541,7 +541,7 @@ async fn use_agent_follows_mount_role_and_scoped_pauses() {
     let user = Uuid::new_v4();
     sqlx::query("INSERT INTO organizations(id,name,type,verification_status,provenance,created_at) VALUES($1,'Agent buyer','SHIP_OPERATOR','APPROVED','REAL',now())")
         .bind(org).execute(&mut admin).await.unwrap();
-    sqlx::query("INSERT INTO users(id,email,password_hash,role,status,email_verified,organization_id) VALUES($1,'agent-ability@example.test','unused','SUPPLIER','APPROVED',true,$2)")
+    sqlx::query("INSERT INTO users(id,email,password_hash,role,status,email_verified,organization_id) VALUES($1,'agent-ability@example.test','unused','ADMIN','APPROVED',true,$2)")
         .bind(user).bind(org).execute(&mut admin).await.unwrap();
     let bearer = token(user);
     async fn check(app: &Router, bearer: &str, expected: Option<(&str, &str)>) {
@@ -580,10 +580,13 @@ async fn use_agent_follows_mount_role_and_scoped_pauses() {
             check(
                 &app,
                 &bearer,
-                Some(("BUYER_REQUIRED", "Only buyer accounts can do this.")),
+                Some((
+                    "TRADER_REQUIRED",
+                    "Only buyer and supplier accounts can do this.",
+                )),
             )
             .await;
-            sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+            sqlx::query("UPDATE users SET role='SUPPLIER' WHERE id=$1")
                 .bind(user)
                 .execute(&mut admin)
                 .await
@@ -601,6 +604,12 @@ async fn use_agent_follows_mount_role_and_scoped_pauses() {
             .await
             .unwrap();
     }
+    check(&app, &bearer, None).await;
+    sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+        .bind(user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
     check(&app, &bearer, None).await;
     read.close().await;
     health.close().await;
@@ -623,7 +632,7 @@ async fn use_agent_voice_follows_the_voice_switch_then_use_agent() {
     .unwrap();
     sqlx::query(
         "INSERT INTO users(id,email,password_hash,role,status,email_verified,organization_id) \
-        VALUES($1,'voice-ability@example.test','unused','SUPPLIER','APPROVED',true,$2)",
+        VALUES($1,'voice-ability@example.test','unused','ADMIN','APPROVED',true,$2)",
     )
     .bind(user)
     .bind(org)
@@ -657,9 +666,12 @@ async fn use_agent_voice_follows_the_voice_switch_then_use_agent() {
         application_with_voice(&db.runtime_url, false, false, true, true).await;
     assert_eq!(
         voice_row(&app, &bearer).await,
-        denied("BUYER_REQUIRED", "Only buyer accounts can do this.")
+        denied(
+            "TRADER_REQUIRED",
+            "Only buyer and supplier accounts can do this."
+        )
     );
-    sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+    sqlx::query("UPDATE users SET role='SUPPLIER' WHERE id=$1")
         .bind(user)
         .execute(&mut admin)
         .await
@@ -680,10 +692,15 @@ async fn use_agent_voice_follows_the_voice_switch_then_use_agent() {
         .execute(&mut admin)
         .await
         .unwrap();
-    assert_eq!(
-        voice_row(&app, &bearer).await,
-        json!({"action":"use_agent_voice","allowed":true,"reason_code":null,"reason":null})
-    );
+    let allowed =
+        json!({"action":"use_agent_voice","allowed":true,"reason_code":null,"reason":null});
+    assert_eq!(voice_row(&app, &bearer).await, allowed);
+    sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+        .bind(user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(voice_row(&app, &bearer).await, allowed);
     read.close().await;
     health.close().await;
 }
