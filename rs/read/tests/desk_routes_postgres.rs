@@ -1439,6 +1439,48 @@ async fn the_last_turn_of_the_daily_budget_is_reserved_against_a_concurrent_turn
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_attempt_is_dated_at_its_admission_after_the_locks() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    f.model.push(vec![text_reply("Hello.")]);
+    // The turn begins its transaction while the thread lock is held, then
+    // waits. Its attempt must carry the time of its budget admission, after
+    // the wait, not the time when its transaction began: near UTC midnight
+    // those two times fall on different days.
+    let mut holder = f.admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.desk_threads FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let release = async move {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let released_at: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+        released_at
+    };
+    let body = json!({"text": "Hello desk", "mode": "type"});
+    let ((status, turn), released_at) = tokio::join!(f.post_turn(f.buyer, thread, body), release);
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let (created_at, lease_seconds): (chrono::DateTime<Utc>, f64) = sqlx::query_as(
+        "SELECT created_at, extract(epoch FROM lease_expires_at - created_at)::float8 \
+         FROM public.desk_turn_attempts",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert!(
+        created_at >= released_at,
+        "{created_at} is before {released_at}"
+    );
+    // The lease starts at the same admission time: 240 seconds.
+    assert_eq!(lease_seconds, 240.0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn the_daily_budget_counts_only_turns_of_the_current_organization() {
     let f = Fixture::new().await;
     f.set_daily_budget(f.buyer, 2).await;
@@ -1831,14 +1873,15 @@ async fn a_blank_attachment_is_not_stored_and_keeps_the_thread_trusted() {
     assert_eq!(status, StatusCode::OK);
     assert!(f.model.last_tools().contains(&"save_memory".to_owned()));
     // A whitespace attachment that an earlier release stored as text keeps
-    // the thread trusted too.
+    // the thread trusted too. Unicode spaces count as whitespace, as in
+    // `str::trim` at turn ingress.
     let legacy = sqlx::query(
         "UPDATE public.desk_events \
          SET content = jsonb_set(content, '{attached_untrusted_text}', to_jsonb($2::text)) \
          WHERE thread_id = $1 AND kind = 'user_text'",
     )
     .bind(thread)
-    .bind(" \n\t ")
+    .bind(" \u{00A0}\n\t\u{2003}\u{3000} ")
     .execute(&f.admin)
     .await
     .unwrap();

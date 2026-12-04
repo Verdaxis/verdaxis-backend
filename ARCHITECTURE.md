@@ -309,12 +309,14 @@ text, mode and attachment, and its history has only events with a lower
 sequence number. Forwarded text is quoted as untrusted data in the prompt and
 in history. A turn cannot save memory when it, or an earlier event of its
 thread, is forwarded or carries non-blank attached text; a blank attachment is
-stored as `null`. The price guard compares typed figures: amount, currency
+stored as `null`. Blank means only Unicode whitespace, as `str::trim` removes
+it, also for attachments that an earlier release stored as text. The price guard compares typed figures: amount, currency
 (USD, EUR, CNY or untagged) and kind (unit price, total or either). A euro
 figure never verifies a dollar figure, an untagged figure (`@ 760`) verifies
 only a dollar or untagged figure, and a total (`$760`, `total_value_usd`)
 never verifies a unit price (`760 USD/MT`, `@ 760`). Reply amounts keep a
-minus sign written before the currency (`−$760`) and apply a scale word
+minus sign written before the currency (`−$760`) or between a currency code
+and the number (`USD-760`), and apply a scale word
 (`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
 `fx_rate` are never figures. User
 figures count only when the user wrote them as a price, never from forwarded
@@ -327,7 +329,10 @@ When an attempt fails or loses its lease, its pending proposals become
 `rejected` with one `proposals_withdrawn` audit event, so only the answering
 attempt leaves confirmable cards. The daily budget counts completed and live
 running attempts of the user in the current organization under a per-user
-advisory lock, from the start of the UTC day of `clock_timestamp()`. Proposal quantities and prices use the two-decimal scale of
+advisory lock, from the start of the UTC day of the admission time:
+`clock_timestamp()` after that lock. The attempt is dated at the same admission
+time and its lease starts then, so it counts on the day that admitted it.
+Proposal quantities and prices use the two-decimal scale of
 order creation. A card's `executable_market` is true only when real orders
 rest in the slice; `accepts_orders` is true when the read succeeded and the
 slice is not demo-only, so an empty book still takes a resting order.

@@ -62,6 +62,17 @@ const UNIQUE_VIOLATION: &str = "23505";
 /// The quote around forwarded text in the model's messages.
 const UNTRUSTED_OPEN: &str = "<untrusted_forwarded_data>";
 const UNTRUSTED_CLOSE: &str = "</untrusted_forwarded_data>";
+/// Every character of the Unicode `White_Space` property, which
+/// `str::trim` removes. SQL `btrim` with these characters gives the same
+/// blank test for stored text as `has_text` gives at turn ingress.
+const WHITESPACE_CHARS: &str = "\t\n\u{000B}\u{000C}\r \u{0085}\u{00A0}\u{1680}\
+\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\
+\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}";
+
+/// Whether `text` has a character other than whitespace.
+fn has_text(text: &str) -> bool {
+    !text.trim().is_empty()
+}
 
 const BUYER_PROMPT: &str = "You are the Verdaxis buyer desk for one signed-in buyer of marine \
 fuels. Reply briefly in the user's language. Use tools for every market fact and every number. \
@@ -166,7 +177,7 @@ impl TurnBody {
     fn attachment(&self) -> Option<&str> {
         self.attached_untrusted_text
             .as_deref()
-            .filter(|attached| !attached.trim().is_empty())
+            .filter(|attached| has_text(attached))
     }
 
     /// The `content` of the stored user event.
@@ -296,8 +307,10 @@ impl TurnInput {
             seq: i32::try_from(event["seq"].as_i64()?).ok()?,
             text: content["text"].as_str()?.to_owned(),
             mode,
+            // An earlier release stored blank attachments as text.
             attached_untrusted_text: content["attached_untrusted_text"]
                 .as_str()
+                .filter(|attached| has_text(attached))
                 .map(str::to_owned),
         })
     }
@@ -469,17 +482,21 @@ async fn start_turn(
             let input = TurnInput::from_event(&user_event).ok_or_else(ApiError::internal)?;
             let mode = input.mode.actor_mode();
             release_stale_attempts(&mut tx, &actor, thread_id, input.event_id, mode).await?;
-            if let Err(refused) = profile::ensure_budget(&mut tx, &actor).await {
-                // A repeat that the budget refuses still keeps the release:
-                // the withdrawn proposals of a stale attempt must not become
-                // pending again. A new user event without an attempt is not
-                // kept. A database error leaves nothing to keep.
-                if is_repeat && refused.status == StatusCode::TOO_MANY_REQUESTS {
-                    tx.commit().await.map_err(|_| ApiError::database())?;
+            let admitted_at = match profile::ensure_budget(&mut tx, &actor).await {
+                Ok(admitted_at) => admitted_at,
+                Err(refused) => {
+                    // A repeat that the budget refuses still keeps the release:
+                    // the withdrawn proposals of a stale attempt must not become
+                    // pending again. A new user event without an attempt is not
+                    // kept. A database error leaves nothing to keep.
+                    if is_repeat && refused.status == StatusCode::TOO_MANY_REQUESTS {
+                        tx.commit().await.map_err(|_| ApiError::database())?;
+                    }
+                    return Err(refused);
                 }
-                return Err(refused);
-            }
-            let attempt_id = insert_attempt(&mut tx, &actor, thread_id, input.event_id).await?;
+            };
+            let attempt_id =
+                insert_attempt(&mut tx, &actor, thread_id, input.event_id, admitted_at).await?;
             tx.commit().await.map_err(|_| ApiError::database())?;
             let attempt = Attempt {
                 id: attempt_id,
@@ -532,23 +549,26 @@ async fn release_stale_attempts(
     withdraw_failed_proposals(conn, actor, thread_id, user_event_id, mode).await
 }
 
-/// Insert the next attempt to answer `user_event_id`, with a lease that
-/// starts now. The caller holds the thread lock, released the stale
-/// attempts and reserved the turn's share of the daily budget in the same
-/// transaction. The partial unique index allows only one running attempt
-/// per user event.
+/// Insert the next attempt to answer `user_event_id`. The attempt is dated
+/// at `admitted_at`, the time when `profile::ensure_budget` admitted it
+/// after the locks, and its lease starts then. So the budget counts it on
+/// the UTC day that admitted it, also when the transaction began on the day
+/// before. The caller holds the thread lock, released the stale attempts and
+/// reserved the turn's share of the daily budget in the same transaction.
+/// The partial unique index allows only one running attempt per user event.
 async fn insert_attempt(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
     user_event_id: Uuid,
+    admitted_at: DateTime<Utc>,
 ) -> Result<Uuid, ApiError> {
     let attempt_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO public.desk_turn_attempts (id, user_event_id, thread_id, user_id, \
-         organization_id, attempt, lease_expires_at) \
+         organization_id, attempt, created_at, lease_expires_at) \
          SELECT $1, $2, $3, $4, $5, coalesce(max(attempt), 0) + 1, \
-         clock_timestamp() + make_interval(secs => $6) \
+         $7, $7 + make_interval(secs => $6) \
          FROM public.desk_turn_attempts WHERE user_event_id = $2",
     )
     .bind(attempt_id)
@@ -557,6 +577,7 @@ async fn insert_attempt(
     .bind(actor.user_id)
     .bind(actor.organization_id)
     .bind(ATTEMPT_LEASE.as_secs_f64())
+    .bind(admitted_at)
     .execute(conn)
     .await
     .map_err(|error| {
@@ -775,15 +796,17 @@ async fn read_context(
                 .iter()
                 .filter_map(|(kind, content)| history_message(kind, content))
                 .collect();
+            // `btrim` with the whitespace of `str::trim`, so an attachment
+            // that an earlier release stored blank keeps the thread trusted.
             let untrusted_history: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM public.desk_events WHERE thread_id = $1 \
                  AND user_id = $2 AND seq < $3 AND (kind = 'user_forwarded' \
-                 OR btrim(coalesce(content->>'attached_untrusted_text', ''), \
-                 E' \\t\\n\\r') <> ''))",
+                 OR btrim(coalesce(content->>'attached_untrusted_text', ''), $4) <> ''))",
             )
             .bind(thread_id)
             .bind(actor.user_id)
             .bind(current_seq)
+            .bind(WHITESPACE_CHARS)
             .fetch_one(&mut *conn)
             .await
             .map_err(|_| ApiError::database())?;
@@ -1447,6 +1470,25 @@ fn split_minus(before: &str) -> (bool, &str) {
     }
 }
 
+/// Whether `before`, the text right before a number, ends with a minus
+/// sign, and `before` without the sign. A dash between a currency code and
+/// the number is a sign, although it joins two words: `usd-760` is `-760`
+/// USD. When a number comes before that currency, the currency belongs to
+/// that number and the dash is a range: `740 usd-760 usd`.
+fn split_number_minus(before: &str) -> (bool, &str) {
+    if let Some(rest) = before.strip_suffix(MINUS_SIGNS)
+        && let Some((_, before_currency)) = currency_before(rest)
+    {
+        let after_number = before_currency
+            .trim_end_matches(is_marker_gap)
+            .ends_with(|character: char| character.is_ascii_digit());
+        if !after_number {
+            return (true, rest);
+        }
+    }
+    split_minus(before)
+}
+
 /// A figure in text, or `Err` with the written number when its amount
 /// times its scale word has no exact decimal value. The guard never verifies
 /// such a reply figure.
@@ -1463,9 +1505,9 @@ fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<
     let (scale, after) = scale_after(&text[end..]);
     let after = after.trim_start_matches(is_marker_gap);
     let suffix = currency_after(after);
-    // A sign may come right before the number (`$-760`) or before its
-    // currency (`-$760`).
-    let (signed_number, before) = split_minus(&text[..start]);
+    // A sign may come right before the number (`$-760`, `usd-760`) or
+    // before its currency (`-$760`).
+    let (signed_number, before) = split_number_minus(&text[..start]);
     let prefix = currency_before(before.trim_end_matches(is_marker_gap));
     let (signed_currency, before) = match prefix {
         Some((_, rest)) => split_minus(rest),
@@ -2074,6 +2116,45 @@ mod tests {
             let passed = guard_reply(reply, &[], ranged.trusted_text());
             assert!(!passed.replaced, "{reply}: {passed:?}");
         }
+    }
+
+    #[test]
+    fn a_minus_sign_between_a_currency_code_and_the_number_is_kept() {
+        for reply in [
+            "The total is USD-760.",
+            "The total is EUR−760.",
+            "The total is rmb-760.",
+            "The total is CNY−760.",
+        ] {
+            let caught = guard_reply(reply, &[], "");
+            assert!(caught.replaced, "{reply}: {caught:?}");
+            assert_eq!(caught.unverified, ["-760"], "{reply}");
+        }
+        // Only the same negative total verifies it.
+        let positive = vec![json!({"total_value_usd": "760.00"})];
+        assert!(guard_reply("The total is USD-760.", &positive, "").replaced);
+        let negative = vec![json!({"total_value_usd": "-760.00"})];
+        assert!(!guard_reply("The total is USD-760.", &negative, "").replaced);
+        // A dash after a number and its currency is still a range.
+        let ranged = typed_input("Bid between 740 USD and 760 USD in total.");
+        let range = guard_reply("Your range is 740 USD-760 USD.", &[], ranged.trusted_text());
+        assert!(!range.replaced, "{range:?}");
+    }
+
+    #[test]
+    fn the_sql_whitespace_set_is_the_whitespace_of_str_trim() {
+        for character in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            assert_eq!(
+                WHITESPACE_CHARS.contains(character),
+                character.is_whitespace(),
+                "U+{:04X}",
+                u32::from(character)
+            );
+        }
+        // A stored attachment of Unicode spaces is blank, as at ingress.
+        let content = json!({"text": "Hello", "attached_untrusted_text": "\u{00A0}\u{3000}"});
+        let stored = json!({"id": Uuid::nil(), "seq": 1, "kind": "user_text", "content": content});
+        assert!(!TurnInput::from_event(&stored).unwrap().is_untrusted());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! must run inside the caller's `BEGIN ... READ WRITE` transaction. Every
 //! query filters by the actor's user and organization.
 use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -643,15 +644,25 @@ pub async fn ensure_not_paused(conn: &mut PgConnection, actor: &DeskActor) -> Re
 /// whose lease is live, so a running turn holds its share. The per-user lock
 /// serializes this check with the caller's attempt insert across all of the
 /// user's threads; the caller must insert its attempt in the same
-/// transaction. A lease is live when it ends after `clock_timestamp()`, the
-/// time after the lock was taken, not the time when the transaction began.
-/// The UTC day also starts from `clock_timestamp()`, so a transaction that
-/// began before midnight and took the lock after it counts the new day.
-pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result<(), ApiError> {
+/// transaction. Returns the admission time, `clock_timestamp()` after the
+/// lock was taken, not `now()`, the time when the transaction began. A lease
+/// is live when it ends after the admission time, and the UTC day starts
+/// from it, so a transaction that began before midnight and took the lock
+/// after it counts the new day. The caller dates its attempt and starts its
+/// lease at the same admission time, so the attempt counts on the day that
+/// admitted it.
+pub async fn ensure_budget(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+) -> Result<DateTime<Utc>, ApiError> {
     sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
         .bind(BUDGET_LOCK_SPACE)
         .bind(actor.user_id)
         .execute(&mut *conn)
+        .await
+        .map_err(database)?;
+    let admitted_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *conn)
         .await
         .map_err(database)?;
     let row = sqlx::query(
@@ -659,14 +670,14 @@ pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result
          WHERE user_id = $1 AND organization_id = $2), $3)::bigint AS budget, \
          (SELECT count(*) FROM public.desk_turn_attempts WHERE user_id = $1 \
          AND organization_id = $2 \
-         AND created_at >= date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') \
-         AT TIME ZONE 'UTC' \
+         AND created_at >= date_trunc('day', $4 AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
          AND (status = 'completed' \
-         OR (status = 'running' AND lease_expires_at > clock_timestamp()))) AS turns",
+         OR (status = 'running' AND lease_expires_at > $4))) AS turns",
     )
     .bind(actor.user_id)
     .bind(actor.organization_id)
     .bind(DEFAULT_DAILY_BUDGET_CENTS)
+    .bind(admitted_at)
     .fetch_one(conn)
     .await
     .map_err(database)?;
@@ -680,7 +691,7 @@ pub async fn ensure_budget(conn: &mut PgConnection, actor: &DeskActor) -> Result
             "The daily desk allowance is used up.",
         ));
     }
-    Ok(())
+    Ok(admitted_at)
 }
 
 /// One control change by an administrator.
