@@ -1,0 +1,933 @@
+//! Proposal, supply-profile and memory tools, and the stored proposal model.
+//!
+//! A proposal is a pending order card. Its side follows the user's role:
+//! buyers bid and suppliers ask. An ASK copies one supply compliance profile
+//! into an immutable compliance snapshot that is part of its terms digest.
+//! Only the user's confirm (`desk::confirm`) can turn a proposal into an order.
+use chrono::{DateTime, Duration, SecondsFormat, SubsecRound, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, Row};
+use uuid::Uuid;
+
+use super::market::{canonical_window, read_slice};
+use super::{ToolContext, ToolError, ToolOutput};
+use crate::desk::artifacts::{DemoStatus, DeskArtifact, LadderRow, ProposalStatus, Side};
+use crate::desk::audit::{self, AuditEvent, AuditKind};
+use crate::desk::policy::{ProposalKind, ProposalTerms};
+use crate::desk::profile::{self, MemoryFact, SupplyProfile};
+use crate::desk::{DeskActor, amounts};
+use crate::{ApiError, AppState, MarketPolicy};
+
+/// The most rows of one ladder.
+pub const MAX_LADDER_STEPS: usize = 24;
+/// The longest proposal expiry that the model may set, in hours (30 days).
+const MAX_EXPIRY_HOURS: u32 = 720;
+/// The longest source text that a proposal keeps, in characters.
+const MAX_SOURCE_CHARS: usize = 4_000;
+const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+
+pub const CREATE_PROPOSAL: (&str, &str) = (
+    "Prepare one order proposal card for the user to confirm. Buyers bid and suppliers offer; \
+     the side follows the user's role. This places no order.",
+    r#"{"type":"object","properties":{
+        "market_product":{"type":"string"},
+        "delivery_point":{"type":"string"},
+        "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
+        "quantity_mt":{"type":"string","description":"Exact decimal text above 0, at most 100000."},
+        "limit_price_usd":{"type":"string","description":"Exact decimal text above 0, at most 100000."},
+        "expires_in_hours":{"type":"integer","minimum":1,"maximum":720},
+        "supply_profile_id":{"type":"string","description":"Supplier only: a supply profile id."}
+    },"required":["market_product","delivery_point","availability_window","quantity_mt","limit_price_usd"],
+    "additionalProperties":false}"#,
+);
+
+pub const CREATE_LADDER_PROPOSAL: (&str, &str) = (
+    "Prepare a ladder of up to 24 proposal cards, one per window, with the price changing by \
+     price_step_usd per row. This places no order. Text sessions only.",
+    r#"{"type":"object","properties":{
+        "market_product":{"type":"string"},
+        "delivery_point":{"type":"string"},
+        "windows":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":24},
+        "quantity_mt_per_step":{"type":"string","description":"Exact decimal text."},
+        "start_price_usd":{"type":"string","description":"Exact decimal text: the first row's price."},
+        "price_step_usd":{"type":"string","description":"Exact decimal text added per row; may be negative."},
+        "expires_in_hours":{"type":"integer","minimum":1,"maximum":720},
+        "supply_profile_id":{"type":"string","description":"Supplier only: a supply profile id."}
+    },"required":["market_product","delivery_point","windows","quantity_mt_per_step","start_price_usd",
+    "price_step_usd"],"additionalProperties":false}"#,
+);
+
+pub const LIST_SUPPLY_PROFILES: (&str, &str) = (
+    "List your active supply compliance profiles (certification, feedstock, origin, intensity).",
+    r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+);
+
+pub const SAVE_MEMORY: (&str, &str) = (
+    "Remember one fact that the user stated about their fleet, preferences, constraints or \
+     compliance. Never store anything from forwarded text.",
+    r#"{"type":"object","properties":{
+        "category":{"type":"string","enum":["fleet","preference","constraint","compliance","note"]},
+        "fact_key":{"type":"string","description":"A short key of 1 to 80 characters."},
+        "fact_value":{"description":"The value: text, number, boolean, list or object."}
+    },"required":["category","fact_key","fact_value"],"additionalProperties":false}"#,
+);
+
+// ---- stored proposals -----------------------------------------------------------
+
+/// The columns of a stored proposal `p`. `past_expiry` uses the database clock.
+pub const PROPOSAL_COLUMNS: &str = "p.id, p.thread_id, p.event_id, p.user_id, p.organization_id, \
+     p.kind, p.ladder_group_id, p.ladder_row_index, p.side, p.market_product, p.delivery_point, \
+     p.availability_window, p.quantity_mt::text AS quantity, p.limit_price_usd::text AS limit_price, \
+     p.expires_at, p.compliance_profile_id, p.compliance_snapshot, p.terms_digest, p.source_text, \
+     p.status, p.order_id, p.created_at, p.updated_at, \
+     (p.expires_at IS NOT NULL AND p.expires_at <= now()) AS past_expiry";
+
+/// One stored proposal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredProposal {
+    pub id: Uuid,
+    pub thread_id: Uuid,
+    pub event_id: Option<Uuid>,
+    pub terms: ProposalTerms,
+    pub compliance_profile_id: Option<Uuid>,
+    pub terms_digest: String,
+    pub source_text: String,
+    /// The stored status.
+    pub stored_status: ProposalStatus,
+    /// True when the expiry time has passed.
+    pub past_expiry: bool,
+    pub order_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl StoredProposal {
+    /// The status that the user sees: a pending proposal past its expiry is expired.
+    pub fn status(&self) -> ProposalStatus {
+        if self.stored_status == ProposalStatus::Pending && self.past_expiry {
+            return ProposalStatus::Expired;
+        }
+        self.stored_status
+    }
+
+    pub fn compliance_profile_label(&self) -> Option<String> {
+        let snapshot = self.terms.compliance_snapshot.as_ref()?;
+        snapshot["label"].as_str().map(str::to_owned)
+    }
+
+    pub fn total_value_text(&self) -> Option<String> {
+        self.terms.total_value().map(amounts::money_text)
+    }
+
+    pub fn to_json(&self) -> Value {
+        let terms = &self.terms;
+        json!({
+            "id": self.id,
+            "thread_id": self.thread_id,
+            "event_id": self.event_id,
+            "kind": terms.kind.as_str(),
+            "ladder_group_id": terms.ladder_group_id,
+            "ladder_row_index": terms.ladder_row_index,
+            "side": terms.side,
+            "market_product": terms.market_product,
+            "delivery_point": terms.delivery_point,
+            "availability_window": terms.availability_window,
+            "quantity_mt": amounts::plain_text(terms.quantity_mt),
+            "limit_price_usd": amounts::money_text(terms.limit_price_usd),
+            "total_value_usd": self.total_value_text(),
+            "expires_at": terms.expires_at.map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            "compliance_profile_id": self.compliance_profile_id,
+            "compliance_profile_label": self.compliance_profile_label(),
+            "compliance_snapshot": terms.compliance_snapshot,
+            "terms_digest": self.terms_digest,
+            "source_text": self.source_text,
+            "status": self.status(),
+            "order_id": self.order_id,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        })
+    }
+
+    /// The order proposal card of this proposal.
+    pub fn order_artifact(&self, executable_market: bool) -> DeskArtifact {
+        let terms = &self.terms;
+        DeskArtifact::OrderProposal {
+            artifact_id: Uuid::new_v4(),
+            proposal_id: self.id,
+            side: terms.side,
+            market_product: terms.market_product.clone(),
+            delivery_point: terms.delivery_point.clone(),
+            availability_window: terms.availability_window.clone(),
+            quantity_mt: amounts::plain_text(terms.quantity_mt),
+            limit_price_usd: Some(amounts::money_text(terms.limit_price_usd)),
+            total_value_usd: self.total_value_text(),
+            expires_at: terms
+                .expires_at
+                .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            compliance_profile_label: self.compliance_profile_label(),
+            status: self.status(),
+            order_id: self.order_id,
+            executable_market,
+            source_text: self.source_text.clone(),
+        }
+    }
+
+    /// One row of a ladder card.
+    pub fn ladder_row(&self, error_message: Option<String>) -> LadderRow {
+        LadderRow {
+            proposal_id: self.id,
+            availability_window: self.terms.availability_window.clone(),
+            quantity_mt: amounts::plain_text(self.terms.quantity_mt),
+            limit_price_usd: amounts::money_text(self.terms.limit_price_usd),
+            value_usd: self.total_value_text().unwrap_or_default(),
+            status: self.status(),
+            order_id: self.order_id,
+            error_message,
+        }
+    }
+}
+
+pub fn stored_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredProposal, ApiError> {
+    let read = |_| ApiError::database();
+    let kind: String = row.try_get("kind").map_err(read)?;
+    let side: String = row.try_get("side").map_err(read)?;
+    let status: String = row.try_get("status").map_err(read)?;
+    let quantity: String = row.try_get("quantity").map_err(read)?;
+    let limit_price: Option<String> = row.try_get("limit_price").map_err(read)?;
+    let limit_price = limit_price
+        .as_deref()
+        .and_then(amounts::parse_exact)
+        .ok_or_else(ApiError::internal)?;
+    let terms = ProposalTerms {
+        kind: ProposalKind::parse(&kind).ok_or_else(ApiError::internal)?,
+        user_id: row.try_get("user_id").map_err(read)?,
+        organization_id: row.try_get("organization_id").map_err(read)?,
+        side: Side::parse(&side).ok_or_else(ApiError::internal)?,
+        market_product: row.try_get("market_product").map_err(read)?,
+        delivery_point: row.try_get("delivery_point").map_err(read)?,
+        availability_window: row.try_get("availability_window").map_err(read)?,
+        quantity_mt: amounts::parse_exact(&quantity).ok_or_else(ApiError::internal)?,
+        limit_price_usd: limit_price,
+        expires_at: row.try_get("expires_at").map_err(read)?,
+        ladder_group_id: row.try_get("ladder_group_id").map_err(read)?,
+        ladder_row_index: row.try_get("ladder_row_index").map_err(read)?,
+        compliance_snapshot: row.try_get("compliance_snapshot").map_err(read)?,
+    };
+    Ok(StoredProposal {
+        id: row.try_get("id").map_err(read)?,
+        thread_id: row.try_get("thread_id").map_err(read)?,
+        event_id: row.try_get("event_id").map_err(read)?,
+        terms,
+        compliance_profile_id: row.try_get("compliance_profile_id").map_err(read)?,
+        terms_digest: row.try_get("terms_digest").map_err(read)?,
+        source_text: row.try_get("source_text").map_err(read)?,
+        stored_status: ProposalStatus::parse(&status).ok_or_else(ApiError::internal)?,
+        past_expiry: row.try_get("past_expiry").map_err(read)?,
+        order_id: row.try_get("order_id").map_err(read)?,
+        created_at: row.try_get("created_at").map_err(read)?,
+        updated_at: row.try_get("updated_at").map_err(read)?,
+    })
+}
+
+/// One proposal of the actor, or `None`.
+pub async fn owned_proposal(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    id: Uuid,
+) -> Result<Option<StoredProposal>, ApiError> {
+    let sql = format!(
+        "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
+         WHERE p.id = $1 AND p.user_id = $2 AND p.organization_id = $3"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    row.as_ref().map(stored_from_row).transpose()
+}
+
+/// Lock the row of one proposal of the actor until the caller's transaction
+/// ends. False when the actor has no such proposal. The error is returned
+/// as it is, so the caller can tell a lock timeout from other failures.
+pub async fn lock_owned_proposal(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let locked: Option<Uuid> = sqlx::query_scalar(
+        "SELECT p.id FROM public.desk_proposals p \
+         WHERE p.id = $1 AND p.user_id = $2 AND p.organization_id = $3 FOR UPDATE OF p",
+    )
+    .bind(id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(locked.is_some())
+}
+
+/// The proposals of one ladder of the actor, in row order.
+pub async fn ladder_proposals(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    ladder_group_id: Uuid,
+) -> Result<Vec<StoredProposal>, ApiError> {
+    let sql = format!(
+        "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
+         WHERE p.ladder_group_id = $1 AND p.user_id = $2 AND p.organization_id = $3 \
+         ORDER BY p.ladder_row_index, p.id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ladder_group_id)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .fetch_all(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    rows.iter().map(stored_from_row).collect()
+}
+
+/// The actor's proposals, newest first, optionally of one effective status.
+pub async fn list_proposals(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    status: Option<ProposalStatus>,
+    limit: i64,
+) -> Result<Vec<StoredProposal>, ApiError> {
+    let sql = format!(
+        "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
+         WHERE p.user_id = $1 AND p.organization_id = $2 AND ($3::text IS NULL OR \
+         (CASE WHEN p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= now() \
+         THEN 'expired' ELSE p.status END) = $3) \
+         ORDER BY p.created_at DESC, p.id DESC LIMIT $4"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .bind(status.map(ProposalStatus::as_str))
+        .bind(limit)
+        .fetch_all(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    rows.iter().map(stored_from_row).collect()
+}
+
+// ---- creating proposals ------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProposalArguments {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub availability_window: String,
+    pub quantity_mt: String,
+    pub limit_price_usd: String,
+    pub expires_in_hours: Option<u32>,
+    pub supply_profile_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateLadderArguments {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub windows: Vec<String>,
+    pub quantity_mt_per_step: String,
+    pub start_price_usd: String,
+    pub price_step_usd: String,
+    pub expires_in_hours: Option<u32>,
+    pub supply_profile_id: Option<Uuid>,
+}
+
+/// The checked market of one request.
+fn check_market(policy: &MarketPolicy, product: &str, point: &str) -> Result<(), ToolError> {
+    let product = policy
+        .products
+        .iter()
+        .find(|item| item.code == product)
+        .ok_or_else(|| ToolError::invalid("Use a market product code from list_markets."))?;
+    let point = policy
+        .points
+        .iter()
+        .find(|item| item.name == point)
+        .ok_or_else(|| ToolError::invalid("Use a delivery point name from list_markets."))?;
+    if !product.lanes.contains(&point.id) {
+        return Err(ToolError::invalid(
+            "The product is not traded at that delivery point.",
+        ));
+    }
+    Ok(())
+}
+
+fn checked_quantity(text: &str) -> Result<Decimal, ToolError> {
+    amounts::parse_bounded(text, Decimal::ZERO, amounts::MAX_QUANTITY_MT).ok_or_else(|| {
+        ToolError::invalid("Use exact decimal text above 0 and at most 100000 for the quantity.")
+    })
+}
+
+fn checked_price(value: Decimal) -> Result<Decimal, ToolError> {
+    if value <= Decimal::ZERO || value > amounts::MAX_PRICE_USD {
+        return Err(ToolError::invalid(
+            "Each limit price must be above 0 and at most 100000 USD.",
+        ));
+    }
+    Ok(value)
+}
+
+/// The expiry in whole seconds, `hours` after `now`.
+fn expiry(now: DateTime<Utc>, hours: Option<u32>) -> Result<Option<DateTime<Utc>>, ToolError> {
+    let Some(hours) = hours else {
+        return Ok(None);
+    };
+    if !(1..=MAX_EXPIRY_HOURS).contains(&hours) {
+        return Err(ToolError::invalid("Use expires_in_hours from 1 to 720."));
+    }
+    Ok(Some(
+        (now + Duration::hours(i64::from(hours))).trunc_subsecs(0),
+    ))
+}
+
+fn source_text(context: &ToolContext) -> String {
+    context.source_text.chars().take(MAX_SOURCE_CHARS).collect()
+}
+
+/// The supply profile of an ASK, or the clarification to ask for one.
+enum ProfileChoice {
+    NotNeeded,
+    Chosen(SupplyProfile),
+    Ask(ToolOutput),
+}
+
+async fn choose_profile(
+    context: &ToolContext,
+    product: &str,
+    requested: Option<Uuid>,
+) -> Result<ProfileChoice, ToolError> {
+    if context.actor.role.proposal_side() != Side::Ask {
+        if requested.is_some() {
+            return Err(ToolError::invalid(
+                "Only a supplier offer uses a supply profile.",
+            ));
+        }
+        return Ok(ProfileChoice::NotNeeded);
+    }
+    let actor = context.actor;
+    let profiles = crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move { profile::list_supply_profiles(conn, &actor).await })
+    })
+    .await?;
+    let matching: Vec<SupplyProfile> = profiles
+        .into_iter()
+        .filter(|item| item.market_product == product)
+        .collect();
+    if let Some(id) = requested {
+        let chosen = matching
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| ToolError::invalid("Use an active supply profile of this product."))?;
+        return Ok(ProfileChoice::Chosen(chosen));
+    }
+    if matching.len() == 1 {
+        let only = matching
+            .into_iter()
+            .next()
+            .ok_or_else(ToolError::unavailable)?;
+        return Ok(ProfileChoice::Chosen(only));
+    }
+    Ok(ProfileChoice::Ask(profile_clarification(
+        product, &matching,
+    )))
+}
+
+/// Ask which supply profile an offer uses; with none, ask the user to add one.
+fn profile_clarification(product: &str, profiles: &[SupplyProfile]) -> ToolOutput {
+    let question = if profiles.is_empty() {
+        format!(
+            "You have no active supply profile for {product}. Add one in Profile, then ask again."
+        )
+    } else {
+        format!("Which supply profile should this {product} offer use?")
+    };
+    let options: Vec<String> = profiles
+        .iter()
+        .take(6)
+        .map(|item| item.label.clone())
+        .collect();
+    let choices: Vec<Value> = profiles
+        .iter()
+        .map(|item| json!({"id": item.id, "label": item.label}))
+        .collect();
+    let content = json!({
+        "needs_clarification": true,
+        "question": question,
+        "supply_profiles": choices,
+    });
+    let artifact = DeskArtifact::Clarification {
+        artifact_id: Uuid::new_v4(),
+        question,
+        options,
+    };
+    ToolOutput::with_artifact(content, artifact)
+}
+
+/// True unless the slice shows only demo liquidity.
+async fn executable_market(
+    context: &ToolContext,
+    product: &str,
+    point: &str,
+    window: &str,
+) -> bool {
+    match read_slice(&context.app, product, point, window, context.now).await {
+        Ok(read) => read.summary.demo_status != DemoStatus::DemoOnly,
+        Err(_) => true,
+    }
+}
+
+/// One proposal row to insert.
+struct NewProposal {
+    id: Uuid,
+    terms: ProposalTerms,
+    compliance_profile_id: Option<Uuid>,
+    digest: String,
+}
+
+pub async fn create_proposal(
+    context: &ToolContext,
+    args: CreateProposalArguments,
+) -> Result<ToolOutput, ToolError> {
+    let policy = &context.app.policy;
+    check_market(policy, &args.market_product, &args.delivery_point)?;
+    let window = canonical_window(&args.availability_window, context.now)?;
+    let quantity_mt = checked_quantity(&args.quantity_mt)?;
+    let limit_price = amounts::parse_exact(&args.limit_price_usd)
+        .ok_or_else(|| ToolError::invalid("Use exact decimal text for limit_price_usd."))
+        .and_then(checked_price)?;
+    let expires_at = expiry(context.now, args.expires_in_hours)?;
+    let supply_profile =
+        match choose_profile(context, &args.market_product, args.supply_profile_id).await? {
+            ProfileChoice::Ask(clarification) => return Ok(clarification),
+            ProfileChoice::Chosen(chosen) => Some(chosen),
+            ProfileChoice::NotNeeded => None,
+        };
+    let terms = ProposalTerms {
+        kind: ProposalKind::SingleOrder,
+        user_id: context.actor.user_id,
+        organization_id: context.actor.organization_id,
+        side: context.actor.role.proposal_side(),
+        market_product: args.market_product.clone(),
+        delivery_point: args.delivery_point.clone(),
+        availability_window: window.clone(),
+        quantity_mt,
+        limit_price_usd: limit_price,
+        expires_at,
+        ladder_group_id: None,
+        ladder_row_index: None,
+        compliance_snapshot: supply_profile
+            .as_ref()
+            .map(SupplyProfile::compliance_snapshot),
+    };
+    let new = NewProposal {
+        id: Uuid::new_v4(),
+        digest: terms.digest()?,
+        terms,
+        compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
+    };
+    let executable =
+        executable_market(context, &args.market_product, &args.delivery_point, &window).await;
+    let stored = insert_proposals(context, vec![new], None).await?;
+    let proposal = stored
+        .into_iter()
+        .next()
+        .ok_or_else(ToolError::unavailable)?;
+    let content = json!({
+        "proposal": proposal.to_json(),
+        "executable_market": executable,
+        "next_step": "The user must review and confirm the card. No order exists yet.",
+    });
+    let artifact = proposal.order_artifact(executable);
+    Ok(ToolOutput {
+        content,
+        artifacts: vec![artifact],
+        proposal_ids: vec![proposal.id],
+    })
+}
+
+/// The checked rows of one ladder: canonical windows and exact prices.
+pub fn ladder_steps(
+    windows: &[String],
+    start_price: Decimal,
+    step: Decimal,
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, Decimal)>, ToolError> {
+    if windows.is_empty() || windows.len() > MAX_LADDER_STEPS {
+        return Err(ToolError::invalid("A ladder has 1 to 24 windows."));
+    }
+    let mut steps: Vec<(String, Decimal)> = Vec::with_capacity(windows.len());
+    let mut row_price = start_price;
+    for (index, text) in windows.iter().enumerate() {
+        let window = canonical_window(text, now)?;
+        if steps.iter().any(|(existing, _)| *existing == window) {
+            return Err(ToolError::invalid("Each ladder window must be different."));
+        }
+        if index > 0 {
+            row_price = row_price
+                .checked_add(step)
+                .ok_or_else(ToolError::unavailable)?;
+        }
+        steps.push((window, checked_price(row_price)?));
+    }
+    Ok(steps)
+}
+
+pub async fn create_ladder_proposal(
+    context: &ToolContext,
+    args: CreateLadderArguments,
+) -> Result<ToolOutput, ToolError> {
+    if context.voice {
+        return Err(ToolError::forbidden(
+            "Ladders can only be prepared in text.",
+        ));
+    }
+    let policy = &context.app.policy;
+    check_market(policy, &args.market_product, &args.delivery_point)?;
+    let step_quantity = checked_quantity(&args.quantity_mt_per_step)?;
+    let start_price = amounts::parse_exact(&args.start_price_usd)
+        .ok_or_else(|| ToolError::invalid("Use exact decimal text for start_price_usd."))?;
+    let price_step = amounts::parse_exact(&args.price_step_usd)
+        .ok_or_else(|| ToolError::invalid("Use exact decimal text for price_step_usd."))?;
+    let steps = ladder_steps(&args.windows, start_price, price_step, context.now)?;
+    let expires_at = expiry(context.now, args.expires_in_hours)?;
+    let supply_profile =
+        match choose_profile(context, &args.market_product, args.supply_profile_id).await? {
+            ProfileChoice::Ask(clarification) => return Ok(clarification),
+            ProfileChoice::Chosen(chosen) => Some(chosen),
+            ProfileChoice::NotNeeded => None,
+        };
+    let ladder_group_id = Uuid::new_v4();
+    let snapshot = supply_profile
+        .as_ref()
+        .map(SupplyProfile::compliance_snapshot);
+    let mut rows = Vec::with_capacity(steps.len());
+    for (index, (window, row_price)) in steps.into_iter().enumerate() {
+        let row_index = i32::try_from(index).map_err(|_| ToolError::unavailable())?;
+        let terms = ProposalTerms {
+            kind: ProposalKind::OrderLadder,
+            user_id: context.actor.user_id,
+            organization_id: context.actor.organization_id,
+            side: context.actor.role.proposal_side(),
+            market_product: args.market_product.clone(),
+            delivery_point: args.delivery_point.clone(),
+            availability_window: window,
+            quantity_mt: step_quantity,
+            limit_price_usd: row_price,
+            expires_at,
+            ladder_group_id: Some(ladder_group_id),
+            ladder_row_index: Some(row_index),
+            compliance_snapshot: snapshot.clone(),
+        };
+        rows.push(NewProposal {
+            id: Uuid::new_v4(),
+            digest: terms.digest()?,
+            terms,
+            compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
+        });
+    }
+    let stored = insert_proposals(context, rows, Some(ladder_group_id)).await?;
+    let artifact = ladder_artifact(&stored, ladder_group_id, price_step, &[])?;
+    let proposals: Vec<Value> = stored.iter().map(StoredProposal::to_json).collect();
+    let content = json!({
+        "ladder_group_id": ladder_group_id,
+        "proposals": proposals,
+        "next_step": "The user must review the ladder and confirm the rows. No order exists yet.",
+    });
+    Ok(ToolOutput {
+        content,
+        artifacts: vec![artifact],
+        proposal_ids: stored.iter().map(|item| item.id).collect(),
+    })
+}
+
+/// The ladder card of `rows`. `errors` gives a row's error message by id.
+pub fn ladder_artifact(
+    rows: &[StoredProposal],
+    ladder_group_id: Uuid,
+    price_step: Decimal,
+    errors: &[(Uuid, String)],
+) -> Result<DeskArtifact, ToolError> {
+    let first = rows.first().ok_or_else(ToolError::unavailable)?;
+    let quantities = rows.iter().map(|row| row.terms.quantity_mt);
+    let total_quantity = amounts::sum(quantities).ok_or_else(ToolError::unavailable)?;
+    let values = rows
+        .iter()
+        .map(|row| row.terms.total_value().ok_or_else(ToolError::unavailable))
+        .collect::<Result<Vec<_>, _>>()?;
+    let total_value = amounts::sum(values).ok_or_else(ToolError::unavailable)?;
+    let ladder_rows = rows
+        .iter()
+        .map(|row| {
+            let error = errors
+                .iter()
+                .find(|(id, _)| *id == row.id)
+                .map(|(_, message)| message.clone());
+            row.ladder_row(error)
+        })
+        .collect();
+    let draft_count = u32::try_from(rows.len()).map_err(|_| ToolError::unavailable())?;
+    Ok(DeskArtifact::LadderProposal {
+        artifact_id: Uuid::new_v4(),
+        ladder_group_id,
+        side: first.terms.side,
+        market_product: first.terms.market_product.clone(),
+        delivery_point: first.terms.delivery_point.clone(),
+        price_step_usd: amounts::money_text(price_step),
+        draft_count,
+        total_quantity_mt: amounts::plain_text(total_quantity),
+        total_value_usd: amounts::money_text(total_value),
+        compliance_profile_label: first.compliance_profile_label(),
+        rows: ladder_rows,
+    })
+}
+
+/// Insert `rows` and one `proposal_created` event in one READ WRITE
+/// transaction, and return the stored proposals.
+async fn insert_proposals(
+    context: &ToolContext,
+    rows: Vec<NewProposal>,
+    ladder_group_id: Option<Uuid>,
+) -> Result<Vec<StoredProposal>, ToolError> {
+    let actor = context.actor;
+    let thread_id = context.thread_id;
+    let mode = context.mode;
+    let source = source_text(context);
+    let stored = crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move {
+            let mut tx = conn
+                .begin_with(BEGIN_READ_WRITE)
+                .await
+                .map_err(|_| ApiError::database())?;
+            let mut stored = Vec::with_capacity(rows.len());
+            for row in &rows {
+                insert_one(&mut tx, row, thread_id, &source).await?;
+            }
+            for row in &rows {
+                let proposal = owned_proposal(&mut tx, &actor, row.id)
+                    .await?
+                    .ok_or_else(ApiError::internal)?;
+                stored.push(proposal);
+            }
+            let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+            let digests: Vec<&str> = rows.iter().map(|row| row.digest.as_str()).collect();
+            let event = AuditEvent {
+                kind: AuditKind::ProposalCreated,
+                mode,
+                user_id: Some(actor.user_id),
+                organization_id: Some(actor.organization_id),
+                thread_id: Some(thread_id),
+                payload: json!({
+                    "proposal_ids": ids,
+                    "ladder_group_id": ladder_group_id,
+                    "terms_digests": digests,
+                }),
+            };
+            audit::append(&mut tx, event)
+                .await
+                .map_err(|_| crate::desk::audit_unavailable())?;
+            tx.commit().await.map_err(|_| ApiError::database())?;
+            Ok(stored)
+        })
+    })
+    .await?;
+    Ok(stored)
+}
+
+async fn insert_one(
+    conn: &mut PgConnection,
+    row: &NewProposal,
+    thread_id: Uuid,
+    source: &str,
+) -> Result<(), ApiError> {
+    let terms = &row.terms;
+    sqlx::query(
+        "INSERT INTO public.desk_proposals (id, thread_id, user_id, organization_id, kind, \
+         ladder_group_id, ladder_row_index, side, market_product, delivery_point, availability_window, \
+         quantity_mt, limit_price_usd, expires_at, compliance_profile_id, compliance_snapshot, \
+         terms_digest, source_text) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+    )
+    .bind(row.id)
+    .bind(thread_id)
+    .bind(terms.user_id)
+    .bind(terms.organization_id)
+    .bind(terms.kind.as_str())
+    .bind(terms.ladder_group_id)
+    .bind(terms.ladder_row_index)
+    .bind(terms.side.as_str())
+    .bind(&terms.market_product)
+    .bind(&terms.delivery_point)
+    .bind(&terms.availability_window)
+    .bind(terms.quantity_mt)
+    .bind(terms.limit_price_usd)
+    .bind(terms.expires_at)
+    .bind(row.compliance_profile_id)
+    .bind(&terms.compliance_snapshot)
+    .bind(&row.digest)
+    .bind(source)
+    .execute(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    Ok(())
+}
+
+// ---- supply profiles and memory ------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSupplyProfilesArguments {}
+
+pub async fn list_supply_profiles(
+    context: &ToolContext,
+    _: ListSupplyProfilesArguments,
+) -> Result<ToolOutput, ToolError> {
+    let actor = context.actor;
+    let profiles = crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move { profile::list_supply_profiles(conn, &actor).await })
+    })
+    .await?;
+    let profiles: Vec<Value> = profiles.iter().map(SupplyProfile::to_json).collect();
+    Ok(ToolOutput::content(json!({
+        "profile_count": profiles.len(),
+        "supply_profiles": profiles,
+    })))
+}
+
+pub async fn save_memory(context: &ToolContext, fact: MemoryFact) -> Result<ToolOutput, ToolError> {
+    fact.validate()?;
+    let saved = save_memory_fact(
+        &context.app,
+        context.actor,
+        context.thread_id,
+        context.mode,
+        fact,
+    )
+    .await?;
+    Ok(ToolOutput::content(json!({"saved": saved})))
+}
+
+/// Store one fact and its `memory_saved` event in one READ WRITE transaction.
+pub async fn save_memory_fact(
+    app: &AppState,
+    actor: DeskActor,
+    thread_id: Uuid,
+    mode: audit::ActorMode,
+    fact: MemoryFact,
+) -> Result<Value, ApiError> {
+    crate::run_admitted(app, move |conn| {
+        Box::pin(async move {
+            let mut tx = conn
+                .begin_with(BEGIN_READ_WRITE)
+                .await
+                .map_err(|_| ApiError::database())?;
+            let saved = profile::save_memory(&mut tx, &actor, &fact, None).await?;
+            let event = AuditEvent {
+                kind: AuditKind::MemorySaved,
+                mode,
+                user_id: Some(actor.user_id),
+                organization_id: Some(actor.organization_id),
+                thread_id: Some(thread_id),
+                payload: json!({"memory_id": saved["id"], "category": fact.category.as_str()}),
+            };
+            audit::append(&mut tx, event)
+                .await
+                .map_err(|_| crate::desk::audit_unavailable())?;
+            tx.commit().await.map_err(|_| ApiError::database())?;
+            Ok(saved)
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 3, 10, 30, 15).unwrap()
+    }
+
+    fn windows(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn ladder_prices_step_exactly_per_row() {
+        let steps = ladder_steps(
+            &windows(&["2027-01", "2027-02", "2027-03"]),
+            Decimal::new(90050, 2),
+            Decimal::new(-125, 2),
+            now(),
+        )
+        .unwrap();
+        let prices: Vec<String> = steps
+            .iter()
+            .map(|(_, value)| amounts::money_text(*value))
+            .collect();
+        assert_eq!(prices, ["900.50", "899.25", "898.00"]);
+        assert_eq!(steps[2].0, "2027-03");
+    }
+
+    #[test]
+    fn ladders_refuse_repeats_bad_prices_and_too_many_rows() {
+        let repeated = ladder_steps(
+            &windows(&["2027-01", "2027-01"]),
+            Decimal::ONE,
+            Decimal::ZERO,
+            now(),
+        );
+        assert!(repeated.is_err());
+        let below_zero = ladder_steps(
+            &windows(&["2027-01", "2027-02"]),
+            Decimal::ONE,
+            Decimal::NEGATIVE_ONE,
+            now(),
+        );
+        assert!(below_zero.is_err());
+        let names: Vec<String> = (1..=25)
+            .map(|month| format!("{}-{:02}", 2027 + (month - 1) / 12, (month - 1) % 12 + 1))
+            .collect();
+        assert!(ladder_steps(&names, Decimal::ONE, Decimal::ZERO, now()).is_err());
+        assert_eq!(
+            ladder_steps(&names[..24], Decimal::ONE, Decimal::ZERO, now())
+                .unwrap()
+                .len(),
+            24
+        );
+    }
+
+    #[test]
+    fn expiry_is_whole_seconds_and_bounded() {
+        let expires = expiry(now(), Some(2)).unwrap().unwrap();
+        assert_eq!(
+            expires,
+            Utc.with_ymd_and_hms(2026, 12, 3, 12, 30, 15).unwrap()
+        );
+        assert!(expiry(now(), Some(0)).is_err());
+        assert!(expiry(now(), Some(721)).is_err());
+        assert_eq!(expiry(now(), None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_missing_supply_profile_asks_a_question() {
+        let output = profile_clarification("BIO_METHANOL", &[]);
+        assert_eq!(output.content["needs_clarification"], true);
+        assert!(matches!(
+            output.artifacts[0],
+            DeskArtifact::Clarification { .. }
+        ));
+    }
+}

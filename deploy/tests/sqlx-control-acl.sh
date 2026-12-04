@@ -69,6 +69,7 @@ adopted_database() {
   as_role verdaxis_migrator "$database" < rs/read/migrations/2_drop_alembic_version.sql > /dev/null
   as_role verdaxis_migrator "$database" < rs/read/migrations/3_agent_foundation.sql > /dev/null
   as_role verdaxis_migrator "$database" < rs/read/migrations/4_agent_ladders.sql > /dev/null
+  as_role verdaxis_migrator "$database" < rs/read/migrations/5_desk_v2.sql > /dev/null
   as_role verdaxis_migrator "$database" <<'SQL'
 CREATE TABLE public._sqlx_migrations (
     version BIGINT PRIMARY KEY, description TEXT NOT NULL,

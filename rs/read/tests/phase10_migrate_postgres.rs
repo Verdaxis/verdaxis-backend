@@ -153,7 +153,7 @@ async fn ladder_migration_moves_sqlx_3_to_sqlx_4_and_keeps_old_drafts_readable()
         expected
     );
     assert_ladder_columns(&mut connection).await;
-    let fresh = migrated_database("ladder_fresh").await;
+    let fresh = database_at("ladder_fresh", 4).await;
     assert_eq!(
         fingerprint(&mut connection)
             .await
@@ -195,6 +195,150 @@ async fn assert_ladder_columns(connection: &mut PgConnection) {
          WHERE (ladder_id IS NOT NULL)"
     );
     assert!(valid);
+}
+
+/// Rows that a `sqlx_4` host holds before the desk migration: an organization,
+/// a user, a conversation and one open draft.
+const SQLX_4_ROWS: &str = "INSERT INTO public.organizations (id, name, type) VALUES \
+     ('00000000-0000-0000-0000-000000000020', 'Desk upgrade', 'SHIP_OPERATOR'); \
+     INSERT INTO public.users (id, email, password_hash, organization_id) VALUES \
+     ('00000000-0000-0000-0000-000000000021', 'desk@example.invalid', 'unused', \
+     '00000000-0000-0000-0000-000000000020'); \
+     INSERT INTO public.agent_conversations (id, user_id) VALUES \
+     ('00000000-0000-0000-0000-000000000022', '00000000-0000-0000-0000-000000000021'); \
+     INSERT INTO public.order_drafts (id, conversation_id, user_id, side, market_product, \
+     delivery_point, availability_window, quantity_mt, limit_price_usd, terms_digest, source_text) VALUES \
+     ('00000000-0000-0000-0000-000000000023', '00000000-0000-0000-0000-000000000022', \
+     '00000000-0000-0000-0000-000000000021', 'BID', 'fuel', 'port', 'SPOT', \
+     10.5, 905.25, 'digest', 'source');";
+
+/// The tables that the desk migration adds.
+const DESK_TABLES: [&str; 13] = [
+    "trader_desk_profiles",
+    "supply_compliance_profiles",
+    "desk_threads",
+    "desk_events",
+    "desk_memory_items",
+    "desk_mandates",
+    "desk_proposals",
+    "desk_proactive_triggers",
+    "desk_push_subscriptions",
+    "desk_webauthn_credentials",
+    "desk_webauthn_challenges",
+    "desk_audit_events",
+    "desk_controls",
+];
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn desk_migration_moves_sqlx_4_to_sqlx_5_and_keeps_old_rows() {
+    use verdaxis_read::cli::migrate::fingerprint;
+
+    let upgraded = database_at("desk_upgrade", 4).await;
+    let mut connection = as_migrator(&upgraded).await;
+    sqlx::raw_sql(SQLX_4_ROWS)
+        .execute(&mut connection)
+        .await
+        .expect("insert sqlx_4 rows");
+    let outcome = run_transition(
+        &mut connection,
+        &MIGRATOR,
+        &TransitionPolicy::compiled(),
+        "sqlx_4",
+        "sqlx_5",
+        true,
+    )
+    .await;
+    assert_eq!(outcome, Ok(RunOutcome::Applied(vec![5])));
+    let report = status_with(&mut connect(&upgraded).await, &MIGRATOR)
+        .await
+        .expect("status");
+    assert_eq!(report.revision(), Some("sqlx_5".into()));
+    let draft_status: String = sqlx::query_scalar(
+        "SELECT status FROM public.order_drafts WHERE id = '00000000-0000-0000-0000-000000000023'",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .expect("read the sqlx_4 draft");
+    assert_eq!(draft_status, "draft");
+    for table in DESK_TABLES {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass('public.' || $1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&mut connection)
+            .await
+            .expect("desk table lookup");
+        assert!(exists, "missing {table}");
+    }
+    assert_desk_constraints(&mut connection).await;
+    let fresh = migrated_database("desk_fresh").await;
+    assert_eq!(
+        fingerprint(&mut connection)
+            .await
+            .expect("upgraded catalog"),
+        fingerprint(&mut as_migrator(&fresh).await)
+            .await
+            .expect("fresh catalog")
+    );
+    drop(connection);
+    drop_database(&upgraded).await;
+    drop_database(&fresh).await;
+}
+
+/// The desk checks refuse a second global control, a proposal above the
+/// quantity bound and an unknown event kind.
+async fn assert_desk_constraints(connection: &mut PgConnection) {
+    let user = "'00000000-0000-0000-0000-000000000021'";
+    let global_control = format!(
+        "INSERT INTO public.desk_controls (scope, scope_id, updated_by) VALUES ('global', NULL, {user})"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(global_control.clone()))
+        .execute(&mut *connection)
+        .await
+        .expect("the first global control");
+    let duplicate = sqlx::raw_sql(sqlx::AssertSqlSafe(global_control))
+        .execute(&mut *connection)
+        .await
+        .expect_err("a second global control must be refused");
+    assert_eq!(
+        duplicate.as_database_error().unwrap().code().as_deref(),
+        Some("23505")
+    );
+    let thread = format!(
+        "INSERT INTO public.desk_threads (id, user_id, organization_id) VALUES \
+         ('00000000-0000-0000-0000-000000000024', {user}, '00000000-0000-0000-0000-000000000020')"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(thread))
+        .execute(&mut *connection)
+        .await
+        .expect("a desk thread");
+    let oversized = format!(
+        "INSERT INTO public.desk_proposals (id, thread_id, user_id, organization_id, kind, side, \
+         market_product, delivery_point, availability_window, quantity_mt, terms_digest, source_text) \
+         VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000024', {user}, \
+         '00000000-0000-0000-0000-000000000020', 'single_order', 'BID', 'fuel', 'port', 'SPOT', \
+         100001, 'digest', 'source')"
+    );
+    let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(oversized))
+        .execute(&mut *connection)
+        .await
+        .expect_err("a proposal above 100000 MT must be refused");
+    assert_eq!(
+        refused.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    let unknown_kind = format!(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode) \
+         VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000024', {user}, \
+         '00000000-0000-0000-0000-000000000020', 1, 'unknown', 'type')"
+    );
+    let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(unknown_kind))
+        .execute(&mut *connection)
+        .await
+        .expect_err("an unknown event kind must be refused");
+    assert_eq!(
+        refused.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
 }
 
 #[tokio::test]
@@ -369,7 +513,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
     let report = status_with(&mut connect(&database).await, &MIGRATOR)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_4".into()));
+    assert_eq!(report.revision(), Some("sqlx_5".into()));
     assert!(report.pending.is_empty());
     assert!(report.foreign.is_empty());
     drop_database(&database).await;
@@ -381,7 +525,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         .await
         .expect("status");
     assert_eq!(report.revision(), None);
-    assert_eq!(report.pending, vec![1, 2, 3, 4]);
+    assert_eq!(report.pending, vec![1, 2, 3, 4, 5]);
     assert!(report.foreign.is_empty());
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
@@ -702,7 +846,7 @@ async fn alembic_literals_are_refused_everywhere() {
 fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     let compiled = TransitionPolicy::compiled();
     // Historical transition rows remain available; this release adds the
-    // move from sqlx_3 and the sqlx_4 self-transition.
+    // move from sqlx_4 and the sqlx_5 self-transition.
     assert!(compiled.allows("sqlx_1", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_3"));
@@ -710,6 +854,9 @@ fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     assert!(compiled.allows("sqlx_3", "sqlx_4"));
     assert!(compiled.allows("sqlx_4", "sqlx_4"));
     assert!(!compiled.allows("sqlx_2", "sqlx_4"));
+    assert!(compiled.allows("sqlx_4", "sqlx_5"));
+    assert!(compiled.allows("sqlx_5", "sqlx_5"));
+    assert!(!compiled.allows("sqlx_3", "sqlx_5"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));
