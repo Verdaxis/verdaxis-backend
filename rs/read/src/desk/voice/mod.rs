@@ -113,7 +113,13 @@ impl ClientFrame {
         if text.len() > MAX_CLIENT_JSON_BYTES {
             return None;
         }
-        serde_json::from_str(text).ok()
+        // Serde also reads a tagged enum from an array such as
+        // `["end_turn"]`; the protocol has only objects.
+        let frame: Value = serde_json::from_str(text).ok()?;
+        if !frame.is_object() {
+            return None;
+        }
+        serde_json::from_value(frame).ok()
     }
 }
 
