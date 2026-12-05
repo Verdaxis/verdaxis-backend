@@ -815,6 +815,9 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
     // Disabled caching starts no task; an enabled cache starts the authority
     // refresh and invalidation loop before the service accepts traffic.
     state.start_trading_cache();
+    // The proactive reactor runs only while the desk and its proactive
+    // switch are on; it watches the stream hub that `start_streams` made.
+    let reactor = crate::desk::proactive::reactor::start(&state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| Exit::Dependency)?;
@@ -829,12 +832,25 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
     {
         watchdog.start(bind);
     }
+    let long_lived = state.shutdown.clone();
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        // Upgraded sockets are not requests, so the server does not wait for
+        // them: they end their own work first, within a bounded time.
+        long_lived.begin();
+        if !long_lived.drained(LONG_LIVED_DRAIN).await {
+            tracing::warn!(
+                error_code = "shutdown_drain_incomplete",
+                "long-lived work did not end before the shutdown limit"
+            );
+        }
+        if let Some(reactor) = reactor {
+            reactor.shutdown().await;
+        }
         if let Some(producer) = producer {
             producer.shutdown().await;
         }
@@ -884,6 +900,11 @@ fn log_host_policy(policy: &crate::runtime::host::HostPolicy) {
         tracing::warn!("Host validation is off: ALLOWED_HOSTS is not set");
     }
 }
+
+/// How long a stopping server waits for long-lived work such as a voice
+/// session to store its partial turn and its end. Below systemd's default
+/// 90-second stop timeout.
+const LONG_LIVED_DRAIN: std::time::Duration = std::time::Duration::from_secs(20);
 
 async fn shutdown_signal() {
     #[cfg(unix)]

@@ -6,6 +6,7 @@ use super::email_verification::{
 use crate::ApiError;
 use crate::auth::{
     error::{AuthCode, AuthFailure},
+    offboarding::revoke_push_subscriptions,
     password, store,
     token_bytes::{generate_token, token_digest},
 };
@@ -125,6 +126,9 @@ async fn reset_attempt(
         .map_or(now, |old| now.max(old + Duration::microseconds(1)));
     sqlx::query("UPDATE users SET password_hash=$2,password_changed_at=$3,must_change_password=false WHERE id=$1").bind(id).bind(hash).bind(cutoff).execute(&mut *tx).await?;
     store::revoke_user_families(&mut tx, id).await?;
+    // A reset ends every session, so it also ends the desk push alerts that a
+    // device of an earlier session subscribed to.
+    revoke_push_subscriptions(&mut tx, id).await?;
     audit(&mut tx, id, "PASSWORD_RESET_COMPLETED").await?;
     tx.commit().await?;
     Ok(Ok(

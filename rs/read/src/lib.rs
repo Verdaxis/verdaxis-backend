@@ -7,6 +7,7 @@ pub mod case_reference;
 pub mod cli;
 pub mod compliance;
 pub mod crud;
+pub mod desk;
 pub mod kyc;
 pub mod market;
 pub mod mcp;
@@ -101,9 +102,46 @@ pub struct AppState {
     pub reads: std::sync::Arc<tokio::sync::Semaphore>,
     /// Bounded agent capacity preserves the shared marketplace read budget.
     pub(crate) agent_turn_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Slots for draft confirms and discards, the only requests that hold or
+    /// wait for a draft row lock. See `agent::draft_lock::draft_slot_capacity`.
+    pub(crate) agent_draft_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The confirms and discards in flight of each user and the user's turn,
+    /// taken before a request waits for a draft slot, so one user holds at
+    /// most one slot. See `agent::draft_user_limit`.
+    pub(crate) agent_draft_actions: std::sync::Arc<agent::draft_user_limit::UserRequestsInFlight>,
+    /// The voice tool calls and voice turns in flight of each user, taken
+    /// before a request waits for a turn slot. See `agent::voice_call`.
+    pub(crate) agent_voice_requests: std::sync::Arc<agent::draft_user_limit::UserRequestsInFlight>,
     /// One model transport for this process, absent while the assistant is off
     /// or startup credentials cannot be accepted.
     pub(crate) agent_model: Option<std::sync::Arc<dyn agent::turn::ModelClient>>,
+    /// One short-life token issuer for this process, absent while voice is off
+    /// or the Gemini key cannot be accepted.
+    pub(crate) agent_voice: Option<std::sync::Arc<dyn agent::voice::VoiceTokenIssuer>>,
+    /// One desk model transport for this process, absent while the desk is
+    /// off or the startup credential cannot be accepted.
+    pub(crate) desk_model: Option<std::sync::Arc<dyn desk::llm::DeskModel>>,
+    /// One live voice model factory for this process, absent while desk voice
+    /// is off or the startup credential cannot be accepted.
+    pub(crate) desk_voice: Option<std::sync::Arc<dyn desk::voice::VoiceSessionFactory>>,
+    /// Bounded desk turn capacity; a turn holds one slot while it runs.
+    pub(crate) desk_turn_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Slots for desk confirms, the only desk requests that hold a proposal
+    /// row lock. See `desk::confirm::confirm_slot_capacity`.
+    pub(crate) desk_confirm_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The per-user live feed of proactive cards, receipts and proposal
+    /// changes. The feed stream routes, the confirm routes and the proactive
+    /// reactor share it.
+    pub desk_feed: desk::feed::FeedHub,
+    /// Where the next bounded mandate and trigger passes of the proactive
+    /// reactor continue, so rows after the first page are reached.
+    pub desk_scans: desk::proactive::scan::ScanPositions,
+    /// The Web Push sender, present only while the desk and its proactive
+    /// switch are on and both VAPID keys are accepted. A test may replace it.
+    pub desk_push: Option<desk::proactive::push::PushService>,
+    /// The graceful shutdown of work that outlives its request, such as an
+    /// open desk voice socket. `serve` starts it and waits for the holds.
+    pub shutdown: runtime::shutdown::Shutdown,
     pub reference_cache:
         std::sync::Arc<runtime::cache::ReferenceCache<runtime::cache::ReferenceKey>>,
     /// Verified Phase 2 settings; `None` means this composition does not mount
@@ -153,7 +191,21 @@ impl AppState {
         let agent_turn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
             agent::turn::turn_slot_capacity(config.read_admission_slots),
         ));
+        let agent_draft_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            agent::draft_lock::draft_slot_capacity(config.read_admission_slots),
+        ));
         let agent_model = runtime::agent::startup_model(&config.phase2.agent);
+        let agent_voice = runtime::agent::startup_voice(&config.phase2.agent);
+        config.phase2.desk.validate()?;
+        let desk_model = runtime::desk::startup_model(&config.phase2.desk);
+        let desk_voice = runtime::desk::startup_voice(&config.phase2.desk);
+        let desk_push = runtime::desk::startup_push(&config.phase2.desk);
+        let desk_turn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            desk_turn_slot_capacity(config.read_admission_slots),
+        ));
+        let desk_confirm_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            desk::confirm::confirm_slot_capacity(config.read_admission_slots),
+        ));
         let phase2 = runtime::phase2::Phase2Settings::from_options(&config.phase2)?;
         let phase3 = runtime::phase3::Phase3Settings::from_options(&config.phase2)?;
         let host_policy = runtime::host::HostPolicy::parse(config.phase2.allowed_hosts.as_deref())?;
@@ -184,7 +236,19 @@ impl AppState {
             policy: std::sync::Arc::new(policy),
             reads,
             agent_turn_slots,
+            agent_draft_slots,
+            agent_draft_actions: std::sync::Arc::default(),
+            agent_voice_requests: std::sync::Arc::default(),
             agent_model,
+            agent_voice,
+            desk_model,
+            desk_voice,
+            desk_turn_slots,
+            desk_confirm_slots,
+            desk_feed: desk::feed::FeedHub::default(),
+            desk_scans: desk::proactive::scan::ScanPositions::default(),
+            desk_push,
+            shutdown: runtime::shutdown::Shutdown::new(),
             reference_cache,
             phase2,
             streams: None,
@@ -217,6 +281,12 @@ impl AppState {
             }
         });
     }
+}
+
+/// Desk turns hold at most a quarter of the read admission slots, and at
+/// least one, so turns never starve the marketplace reads.
+fn desk_turn_slot_capacity(read_admission_slots: u32) -> usize {
+    (read_admission_slots / 4).max(1) as usize
 }
 
 /// The reviewed switch: one budgeted listener slot in the signed prepared
@@ -333,6 +403,9 @@ pub struct Phase2Options {
     /// off, no router mounts any of these routes (see `runtime::offboarding`).
     pub offboarding_enabled: bool,
     pub agent: runtime::agent_config::AgentOptions,
+    /// `DESK_V2_*`: the desk switches and settings. Off unless the runtime
+    /// environment turns them on; see `runtime::desk_config`.
+    pub desk: runtime::desk_config::DeskOptions,
 }
 
 fn read_admission_default() -> u32 {
@@ -502,7 +575,9 @@ pub(crate) mod market_create {
     pub(crate) use crate::order_write::effects::AuditContext;
     #[cfg(feature = "contract-tests")]
     pub(crate) use crate::order_write::idempotency_lock_key as contract_key;
-    pub(crate) use crate::order_write::order_create::{CreateRequest, dispatch};
+    pub(crate) use crate::order_write::order_create::{
+        CreateRequest, dispatch, dispatch_with_permit, product_minimum_lot,
+    };
     pub(crate) use crate::order_write::{
         Canonical, MarketErrorCode, MarketWriteError, OrderQuantity, Price, command_request_hash,
         idempotency_request_hash,

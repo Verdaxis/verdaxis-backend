@@ -24,7 +24,9 @@ for path in paths:
             or path in {'rs/read/tests/run_agent_audit.sh',
                         'rs/read/tests/run_agent_routes.sh',
                         'rs/read/tests/run_agent_turn.sh',
-                        'rs/read/tests/run_agent_turn_unit.sh'}), path
+                        'rs/read/tests/run_agent_turn_unit.sh',
+                        'rs/read/tests/run_desk_postgres.sh',
+                        'rs/read/tests/run_desk_unit.sh'}), path
     assert Path(path).is_file() and not Path(path).is_symlink(), path
 # Every active Phase 10 shell file is reviewed; future files join atomically.
 # The Phase 10 PostgreSQL runners are test scripts; they are reviewed the same way.

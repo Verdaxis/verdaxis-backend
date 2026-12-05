@@ -2239,6 +2239,72 @@ impl MarketAttemptError {
     }
 }
 
+/// How a market command gets its read admission permit and its connection.
+pub enum CommandPermit {
+    /// Wait up to 30 s for a permit of these read admission permits. Each
+    /// attempt then takes a connection from the pool.
+    Wait(Arc<Semaphore>),
+    /// A permit and a pool connection that the caller reserved, because the
+    /// caller holds a lock while the command runs. Some pool users hold
+    /// connections without a permit, so a free permit does not prove a free
+    /// connection. Every attempt of the command, a retry and a recovery
+    /// attempt too, runs on the reserved connection, so the command never
+    /// waits for the pool. No attempt starts and no commit is sent after
+    /// `deadline`.
+    Reserved {
+        permit: OwnedSemaphorePermit,
+        connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        deadline: tokio::time::Instant,
+    },
+}
+
+/// The reserved connection of a command between its attempts.
+pub(super) struct ReservedConnection {
+    /// `None` after an attempt that left the connection unusable.
+    connection: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    deadline: tokio::time::Instant,
+}
+
+impl ReservedConnection {
+    fn new(
+        connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        deadline: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            connection: Some(connection),
+            deadline,
+        }
+    }
+
+    fn deadline_passed(&self) -> bool {
+        tokio::time::Instant::now() >= self.deadline
+    }
+
+    /// The connection for the next attempt. A reserved command never takes a
+    /// pool connection instead: without a usable connection it ends.
+    fn take_for_attempt(
+        &mut self,
+    ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, MarketAttemptError> {
+        if self.deadline_passed() {
+            return Err(deadline_passed());
+        }
+        let connection = self.connection.take();
+        connection.ok_or_else(|| {
+            super::MarketWriteError::new(super::MarketErrorCode::DatabaseError).into()
+        })
+    }
+
+    /// Keep a connection that an attempt left clean for the next attempt.
+    fn give_back(&mut self, connection: sqlx::pool::PoolConnection<sqlx::Postgres>) {
+        self.connection = Some(connection);
+    }
+}
+
+/// The deadline of a reserved command passed. Not retryable.
+fn deadline_passed() -> MarketAttemptError {
+    super::MarketWriteError::new(super::MarketErrorCode::MarketTimeout).into()
+}
+
 /// Cancellation does not release the permit or connection while SQL still runs.
 /// Preview drift and genuine aborts rebuild discovery, at most twice.
 pub async fn run_market_command<C: MarketCommand>(
@@ -2248,11 +2314,27 @@ pub async fn run_market_command<C: MarketCommand>(
     command: C,
     class: super::authority::admission::AdmissionClass,
 ) -> Result<C::Output, super::MarketWriteError> {
+    let permit = CommandPermit::Wait(permits);
+    run_market_command_with(pool, permit, access, command, class).await
+}
+
+/// [`run_market_command`] with the permit that `permit` gives.
+pub async fn run_market_command_with<C: MarketCommand>(
+    pool: sqlx::PgPool,
+    permit: CommandPermit,
+    access: crate::auth::VerifiedAccess,
+    command: C,
+    class: super::authority::admission::AdmissionClass,
+) -> Result<C::Output, super::MarketWriteError> {
     tokio::spawn(async move {
-        let _permit = tokio::time::timeout(Duration::from_secs(30), permits.acquire_owned())
-            .await
-            .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::MarketBusy))?
-            .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::DatabaseError))?;
+        let (_permit, mut reserved) = match permit {
+            CommandPermit::Wait(permits) => (wait_for_permit(permits).await?, None),
+            CommandPermit::Reserved {
+                permit,
+                connection,
+                deadline,
+            } => (permit, Some(ReservedConnection::new(connection, deadline))),
+        };
         let access = Arc::new(access);
         let user_attempt = UserAttempt {
             command: &command,
@@ -2260,13 +2342,14 @@ pub async fn run_market_command<C: MarketCommand>(
             class,
         };
         for attempt in 0..DEFAULT_MARKET_TRANSACTION_ATTEMPTS {
-            match market_attempt(&pool, &user_attempt, false).await {
+            match market_attempt(&pool, reserved.as_mut(), &user_attempt, false).await {
                 Ok(value) => return Ok(value),
                 Err(MarketAttemptError::PublicationFlush(error))
                     if command.recovers_publication_flush() =>
                 {
                     command.before_publication_recovery().await;
-                    return match market_attempt(&pool, &user_attempt, true).await {
+                    let recovery = market_attempt(&pool, reserved.as_mut(), &user_attempt, true);
+                    return match recovery.await {
                         Ok(value) => Ok(value),
                         Err(MarketAttemptError::RecoveryAbsent) => Err(error.into()),
                         Err(other) => Err(other.response()),
@@ -2281,7 +2364,7 @@ pub async fn run_market_command<C: MarketCommand>(
                                         == Some("uq_orderbook_orders_org_operation_idempotency")
                             })) =>
                 {
-                    return market_attempt(&pool, &user_attempt, true)
+                    return market_attempt(&pool, reserved.as_mut(), &user_attempt, true)
                         .await
                         .map_err(MarketAttemptError::response);
                 }
@@ -2297,6 +2380,17 @@ pub async fn run_market_command<C: MarketCommand>(
     })
     .await
     .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::DatabaseError))?
+}
+
+/// Wait up to 30 s for one of `permits`.
+async fn wait_for_permit(
+    permits: Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, super::MarketWriteError> {
+    let permit = tokio::time::timeout(Duration::from_secs(30), permits.acquire_owned())
+        .await
+        .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::MarketBusy))?
+        .map_err(|_| super::MarketWriteError::new(super::MarketErrorCode::DatabaseError))?;
+    Ok(permit)
 }
 
 /// What differs between a user command and an actorless system command
@@ -2377,26 +2471,80 @@ impl<C: MarketCommand> AttemptAuthority for UserAttempt<'_, C> {
     }
 }
 
+/// One attempt on the command's reserved connection, or on a new connection
+/// from `pool` when the caller reserved none. A pool connection is closed
+/// after its attempt. A reserved connection that the attempt left clean
+/// after a failure stays reserved for the next attempt; it is closed in
+/// every other case.
 pub(super) async fn market_attempt<A: AttemptAuthority>(
     pool: &sqlx::PgPool,
+    reserved: Option<&mut ReservedConnection>,
     authority: &A,
     recovery_only: bool,
 ) -> Result<A::Output, MarketAttemptError> {
-    use sqlx::Connection;
-    let mut connection = pool.acquire().await?;
+    let Some(reserved) = reserved else {
+        let mut connection = pool.acquire().await?;
+        connection.close_on_drop();
+        let mut state = AfterAttempt::Unusable;
+        let result = attempt_on(&mut connection, None, authority, recovery_only, &mut state).await;
+        let _ = connection.close().await;
+        return result;
+    };
+    let mut connection = reserved.take_for_attempt()?;
     connection.close_on_drop();
+    let deadline = Some(reserved.deadline);
+    let mut state = AfterAttempt::Unusable;
+    let result = attempt_on(
+        &mut connection,
+        deadline,
+        authority,
+        recovery_only,
+        &mut state,
+    )
+    .await;
+    if result.is_err() && state == AfterAttempt::Clean {
+        reserved.give_back(connection);
+    } else {
+        let _ = connection.close().await;
+    }
+    result
+}
+
+/// Whether an attempt's connection can run another attempt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterAttempt {
+    /// The attempt rolled back and the server answered a ping. A command
+    /// changes only transaction-scoped state (`SET LOCAL`, transaction
+    /// advisory locks), so the connection is as the pool gave it.
+    Clean,
+    /// The connection may have an open transaction or may be broken.
+    Unusable,
+}
+
+/// The steps of one attempt on `connection`. `state` says afterwards whether
+/// the connection can run another attempt. When `deadline` is given, no
+/// commit is sent after it: the attempt rolls back instead.
+async fn attempt_on<A: AttemptAuthority>(
+    connection: &mut PgConnection,
+    deadline: Option<tokio::time::Instant>,
+    authority: &A,
+    recovery_only: bool,
+    state: &mut AfterAttempt,
+) -> Result<A::Output, MarketAttemptError> {
+    use sqlx::Connection;
     let mut preview_tx = connection
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")
         .await?;
     let preview = authority.preview(&mut preview_tx).await;
     if preview_tx.rollback().await.is_err() || connection.ping().await.is_err() {
-        let _ = connection.close().await;
         return Err(super::MarketWriteError::new(super::MarketErrorCode::DatabaseError).into());
     }
+    *state = AfterAttempt::Clean;
     let preview = preview?;
     if !preview.locks.matches_parties(&preview.parties) {
         return Err(MarketAttemptError::PreviewChanged);
     }
+    *state = AfterAttempt::Unusable;
     let mut tx = connection
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
         .await?;
@@ -2424,41 +2572,39 @@ pub(super) async fn market_attempt<A: AttemptAuthority>(
         authority.admit_and_run(&mut port, recovery_only).await
     }
     .await;
-    match result {
+    let value = match result {
+        Ok(value) => value,
         Err(error) => {
             if tx.rollback().await.is_err() || connection.ping().await.is_err() {
-                let _ = connection.close().await;
                 return Err(
                     super::MarketWriteError::new(super::MarketErrorCode::DatabaseError).into(),
                 );
             }
-            let _ = connection.close().await;
-            Err(error)
+            *state = AfterAttempt::Clean;
+            return Err(error);
         }
-        Ok(value) => {
-            if let Err(error) = authority.prepare_response(&value) {
-                tx.rollback().await?;
-                let _ = connection.close().await;
-                return Err(error);
-            }
-            if let Err(error) = tx.commit().await {
-                let retryable = error
-                    .as_database_error()
-                    .and_then(|error| error.code())
-                    .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"));
-                let _ = connection.close().await;
-                return Err(if retryable || error.as_database_error().is_some() {
-                    MarketAttemptError::Database(error)
-                } else {
-                    super::MarketWriteError::new(super::MarketErrorCode::CommitOutcomeUnknown)
-                        .into()
-                });
-            }
-            // No response query or failure can turn this known commit into a rerun.
-            let _ = connection.close().await;
-            Ok(value)
-        }
+    };
+    if let Err(error) = authority.prepare_response(&value) {
+        tx.rollback().await?;
+        return Err(error);
     }
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        tx.rollback().await?;
+        return Err(deadline_passed());
+    }
+    if let Err(error) = tx.commit().await {
+        let retryable = error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01"));
+        return Err(if retryable || error.as_database_error().is_some() {
+            MarketAttemptError::Database(error)
+        } else {
+            super::MarketWriteError::new(super::MarketErrorCode::CommitOutcomeUnknown).into()
+        });
+    }
+    // No response query or failure can turn this known commit into a rerun.
+    Ok(value)
 }
 
 #[cfg(feature = "contract-tests")]

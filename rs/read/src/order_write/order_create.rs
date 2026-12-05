@@ -18,8 +18,8 @@ use super::{
     },
     outbox::{OrderActivity, ParticipantEvent, ParticipantFields},
     transaction::{
-        BoxFuture, LockedMarketTransaction, MarketAttemptError, MarketCommand, MarketPreview,
-        run_market_command,
+        BoxFuture, CommandPermit, LockedMarketTransaction, MarketAttemptError, MarketCommand,
+        MarketPreview, run_market_command_with,
     },
 };
 use crate::{
@@ -57,6 +57,37 @@ pub(crate) async fn dispatch(
     app: AppState,
     access: crate::auth::VerifiedAccess,
     request: CreateRequest,
+) -> Result<CommittedCommand, MarketWriteError> {
+    let permit = CommandPermit::Wait(app.reads.clone());
+    dispatch_with(app, access, request, permit).await
+}
+
+/// [`dispatch`] with a read admission permit and a read pool connection that
+/// the caller reserved. The assistant's draft confirm holds the draft row lock
+/// while the command runs, so no attempt of the command may wait for a permit
+/// or a connection then. No attempt starts and no commit is sent after
+/// `deadline`.
+pub(crate) async fn dispatch_with_permit(
+    app: AppState,
+    access: crate::auth::VerifiedAccess,
+    request: CreateRequest,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    connection: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    deadline: tokio::time::Instant,
+) -> Result<CommittedCommand, MarketWriteError> {
+    let reserved = CommandPermit::Reserved {
+        permit,
+        connection,
+        deadline,
+    };
+    dispatch_with(app, access, request, reserved).await
+}
+
+async fn dispatch_with(
+    app: AppState,
+    access: crate::auth::VerifiedAccess,
+    request: CreateRequest,
+    permit: CommandPermit,
 ) -> Result<CommittedCommand, MarketWriteError> {
     let CreateRequest {
         input,
@@ -131,9 +162,9 @@ pub(crate) async fn dispatch(
         policy: app.policy,
         config: app.config,
     };
-    run_market_command(
+    run_market_command_with(
         app.pools.read,
-        app.reads,
+        permit,
         crate::auth::VerifiedAccess {
             subject: access.subject,
             expires_at: access.expires_at,
@@ -818,13 +849,8 @@ impl<'a> CreatePort<'a> {
         command: &CreateCommand,
         input: &CreateInput,
     ) -> Result<(), MarketWriteError> {
-        let minimum: Option<Decimal> =
-            sqlx::query_scalar("SELECT min_lot_size FROM products WHERE id=$1")
-                .bind(input.product)
-                .fetch_one(&mut *self.conn)
-                .await?;
-        let minimum = minimum
-            .filter(|v| *v > Decimal::ZERO)
+        let minimum = product_minimum_lot(&mut *self.conn, input.product)
+            .await?
             .ok_or_else(|| refusal(StatusCode::CONFLICT, "Product minimum lot is unavailable"))?;
         if input.quantity < minimum {
             return Err(bad("Order quantity is below the product minimum lot"));
@@ -1135,6 +1161,21 @@ impl<'a> CreatePort<'a> {
         response["unknown_count"] = json!(u32::from(provenance == "UNKNOWN"));
         Ok(response)
     }
+}
+
+/// The minimum lot of a product: its positive `min_lot_size`, or `None` when the
+/// value is missing or not positive. The order command and the draft tool of the
+/// buyer assistant read the minimum here.
+pub(crate) async fn product_minimum_lot(
+    conn: &mut PgConnection,
+    product: Uuid,
+) -> Result<Option<Decimal>, sqlx::Error> {
+    let minimum: Option<Decimal> =
+        sqlx::query_scalar("SELECT min_lot_size FROM products WHERE id=$1")
+            .bind(product)
+            .fetch_one(conn)
+            .await?;
+    Ok(minimum.filter(|value| *value > Decimal::ZERO))
 }
 
 pub(super) fn derive_metadata(

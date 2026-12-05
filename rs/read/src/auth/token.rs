@@ -76,13 +76,17 @@ pub fn verify_authorization_with_token(
 pub enum TokenType {
     Access,
     Stream,
+    /// A single-use admission ticket of the desk voice socket. Its own type
+    /// keeps it apart from access and stream tokens in both directions.
+    DeskVoice,
 }
 
 impl TokenType {
-    fn claim(self) -> &'static str {
+    pub fn claim(self) -> &'static str {
         match self {
             Self::Access => "access",
             Self::Stream => "stream",
+            Self::DeskVoice => "desk.voice",
         }
     }
 }

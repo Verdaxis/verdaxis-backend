@@ -16,7 +16,7 @@ use uuid::Uuid;
 use verdaxis_read::{AppState, Config, compiled_sha, runtime::artifact::ALLOWED_REVISIONS};
 
 const SECRET: &str = "abilities-synthetic-secret-at-least-32-characters";
-const ACTIONS: [&str; 24] = [
+const ACTIONS: [&str; 25] = [
     "place_bid_order",
     "place_ask_order",
     "amend_order",
@@ -41,6 +41,7 @@ const ACTIONS: [&str; 24] = [
     "market_support_access",
     "market_support_assisted_orders",
     "use_agent",
+    "use_agent_voice",
 ];
 
 fn token(user: Uuid) -> String {
@@ -64,6 +65,16 @@ async fn application_with_agent(
     support: bool,
     agent_enabled: bool,
 ) -> (Router, sqlx::PgPool, sqlx::PgPool) {
+    application_with_voice(url, gate, support, agent_enabled, false).await
+}
+
+async fn application_with_voice(
+    url: &str,
+    gate: bool,
+    support: bool,
+    agent_enabled: bool,
+    voice_enabled: bool,
+) -> (Router, sqlx::PgPool, sqlx::PgPool) {
     use verdaxis_read::runtime::db::connect_contract_pool;
 
     let mut config: Config = serde_json::from_value(json!({
@@ -77,6 +88,7 @@ async fn application_with_agent(
         "market_write":{"support_enabled":support,"support_consent_version":"test-v1","support_consent_reference":"https://example.test/consent"}}
     })).unwrap();
     config.phase2.agent.enabled = agent_enabled;
+    config.phase2.agent.voice_enabled = voice_enabled;
     let read = connect_contract_pool(url.parse().unwrap(), 4, "UTC".into())
         .await
         .unwrap();
@@ -529,7 +541,7 @@ async fn use_agent_follows_mount_role_and_scoped_pauses() {
     let user = Uuid::new_v4();
     sqlx::query("INSERT INTO organizations(id,name,type,verification_status,provenance,created_at) VALUES($1,'Agent buyer','SHIP_OPERATOR','APPROVED','REAL',now())")
         .bind(org).execute(&mut admin).await.unwrap();
-    sqlx::query("INSERT INTO users(id,email,password_hash,role,status,email_verified,organization_id) VALUES($1,'agent-ability@example.test','unused','SUPPLIER','APPROVED',true,$2)")
+    sqlx::query("INSERT INTO users(id,email,password_hash,role,status,email_verified,organization_id) VALUES($1,'agent-ability@example.test','unused','ADMIN','APPROVED',true,$2)")
         .bind(user).bind(org).execute(&mut admin).await.unwrap();
     let bearer = token(user);
     async fn check(app: &Router, bearer: &str, expected: Option<(&str, &str)>) {
@@ -568,10 +580,13 @@ async fn use_agent_follows_mount_role_and_scoped_pauses() {
             check(
                 &app,
                 &bearer,
-                Some(("BUYER_REQUIRED", "Only buyer accounts can do this.")),
+                Some((
+                    "TRADER_REQUIRED",
+                    "Only buyer and supplier accounts can do this.",
+                )),
             )
             .await;
-            sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+            sqlx::query("UPDATE users SET role='SUPPLIER' WHERE id=$1")
                 .bind(user)
                 .execute(&mut admin)
                 .await
@@ -590,6 +605,102 @@ async fn use_agent_follows_mount_role_and_scoped_pauses() {
             .unwrap();
     }
     check(&app, &bearer, None).await;
+    sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+        .bind(user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    check(&app, &bearer, None).await;
+    read.close().await;
+    health.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL; run_abilities.sh"]
+async fn use_agent_voice_follows_the_voice_switch_then_use_agent() {
+    let db = market_database::MarketDatabase::new("RUST_ABILITIES").await;
+    let mut admin = PgConnection::connect(&db.admin_url).await.unwrap();
+    let org = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO organizations(id,name,type,verification_status,provenance,created_at) \
+        VALUES($1,'Voice buyer','SHIP_OPERATOR','APPROVED','REAL',now())",
+    )
+    .bind(org)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO users(id,email,password_hash,role,status,email_verified,organization_id) \
+        VALUES($1,'voice-ability@example.test','unused','ADMIN','APPROVED',true,$2)",
+    )
+    .bind(user)
+    .bind(org)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let bearer = token(user);
+    async fn voice_row(app: &Router, bearer: &str) -> Value {
+        let (status, _, body) = get(app, "/api/auth/me/abilities", Some(bearer)).await;
+        assert_eq!(status, StatusCode::OK);
+        body["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["action"] == "use_agent_voice")
+            .expect("missing use_agent_voice")
+            .clone()
+    }
+    fn denied(code: &str, reason: &str) -> Value {
+        json!({"action":"use_agent_voice","allowed":false,"reason_code":code,"reason":reason})
+    }
+    let voice_disabled = denied("AGENT_VOICE_DISABLED", "Voice input is not enabled.");
+    let (voice_off, read, health) =
+        application_with_voice(&db.runtime_url, false, false, true, false).await;
+    assert_eq!(voice_row(&voice_off, &bearer).await, voice_disabled);
+    read.close().await;
+    health.close().await;
+    // The runner sets a non-secret Gemini key fixture, so the voice issuer is made.
+    // No test calls Google.
+    let (app, read, health) =
+        application_with_voice(&db.runtime_url, false, false, true, true).await;
+    assert_eq!(
+        voice_row(&app, &bearer).await,
+        denied(
+            "TRADER_REQUIRED",
+            "Only buyer and supplier accounts can do this."
+        )
+    );
+    sqlx::query("UPDATE users SET role='SUPPLIER' WHERE id=$1")
+        .bind(user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_controls(scope,scope_id,paused,reason,updated_by) \
+        VALUES('user',$1,true,'Operator note',$1)",
+    )
+    .bind(user)
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        voice_row(&app, &bearer).await,
+        denied("AGENT_PAUSED", "The assistant is paused.")
+    );
+    sqlx::query("DELETE FROM agent_controls WHERE scope='user'")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let allowed =
+        json!({"action":"use_agent_voice","allowed":true,"reason_code":null,"reason":null});
+    assert_eq!(voice_row(&app, &bearer).await, allowed);
+    sqlx::query("UPDATE users SET role='BUYER' WHERE id=$1")
+        .bind(user)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(voice_row(&app, &bearer).await, allowed);
     read.close().await;
     health.close().await;
 }

@@ -20,7 +20,7 @@ const CHAIN_LOCK: i64 = i64::from_be_bytes(*b"AGENTAUD");
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 const VERIFY_BATCH: i64 = 256;
-const KEY_ENV_NAMES: [&str; 1] = ["MISTRAL_API_KEY"];
+const KEY_ENV_NAMES: [&str; 2] = ["MISTRAL_API_KEY", "GEMINI_API_KEY"];
 
 /// Errors deliberately retain neither database diagnostics nor event content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,10 @@ pub enum AuditKind {
     ToolCallReceipt,
     DraftCreated,
     DraftDiscarded,
+    DraftConfirmed,
     ControlChanged,
+    VoiceTokenRequested,
+    VoiceTokenIssued,
 }
 impl AuditKind {
     fn as_str(self) -> &'static str {
@@ -58,7 +61,10 @@ impl AuditKind {
             Self::ToolCallReceipt => "tool_call_receipt",
             Self::DraftCreated => "draft_created",
             Self::DraftDiscarded => "draft_discarded",
+            Self::DraftConfirmed => "draft_confirmed",
             Self::ControlChanged => "control_changed",
+            Self::VoiceTokenRequested => "voice_token_requested",
+            Self::VoiceTokenIssued => "voice_token_issued",
         }
     }
     fn is_receipt(self) -> bool {

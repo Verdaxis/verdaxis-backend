@@ -82,6 +82,32 @@ fn trade_limit_has_bounded_default_and_endpoints() {
     }
 }
 #[test]
+fn trade_period_accepts_only_the_four_period_names() {
+    for period in ["this_week", "last_week", "last_7_days", "last_30_days"] {
+        assert!(valid("get_my_trades", json!({"period":period})), "{period}");
+        assert!(
+            valid("get_my_trades", json!({"period":period,"limit":50})),
+            "{period}"
+        );
+    }
+    for period in [
+        "last7_days",
+        "this-week",
+        "ThisWeek",
+        "last_month",
+        "today",
+        "",
+    ] {
+        let call = json!({"tool":"get_my_trades","arguments":{"period":period}});
+        assert!(
+            serde_json::from_value::<AgentTool>(call).is_err(),
+            "{period}"
+        );
+    }
+    let period: TradePeriod = serde_json::from_value(json!("last_7_days")).unwrap();
+    assert_eq!(period, TradePeriod::Last7Days);
+}
+#[test]
 fn draft_decimal_bounds_are_exact() {
     for field in ["quantity_mt", "limit_price_usd"] {
         for value in [
@@ -213,10 +239,13 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         json!({}),
         draft(),
         json!({"question":"Port?"}),
+        json!({"market_product":"x","availability_window":"SPOT"}),
+        json!({"market_product":"x","availability_window":"SPOT","delivery_point_a":"x","delivery_point_b":"y"}),
+        json!({"period":"this_week"}),
     ];
     let catalog = catalog();
     let entries = catalog.as_array().unwrap();
-    assert_eq!(entries.len(), 7);
+    assert_eq!(entries.len(), 10);
     let schema = serde_json::to_value(rmcp::schemars::schema_for!(AgentTool)).unwrap();
     let dispatch_names: std::collections::BTreeSet<_> = schema["oneOf"]
         .as_array()
@@ -242,6 +271,9 @@ fn catalog_and_typed_dispatch_have_exact_parity() {
         "get_my_trades",
         "create_draft",
         "ask_user",
+        "find_offers",
+        "compare_slices",
+        "get_market_trades",
     ];
     for ((entry, name), args) in entries.iter().zip(names).zip(args) {
         assert_eq!(entry["name"], name);
@@ -288,10 +320,6 @@ fn catalog_explains_market_fields_and_open_orders() {
                         .unwrap()
                         .contains("SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL")
                 );
-                assert_eq!(
-                    props["market_product"]["description"],
-                    "Product code from list_markets, for example BIO_METHANOL."
-                );
                 for field in ["market_product", "delivery_point"] {
                     assert!(
                         props[field]["description"]
@@ -309,6 +337,61 @@ fn catalog_explains_market_fields_and_open_orders() {
             ),
             _ => {}
         }
+    }
+}
+
+#[test]
+fn catalog_market_choices_match_the_list_markets_source() {
+    let source: Value =
+        serde_json::from_str(include_str!("../../../deploy/rust/mcp-catalog.json")).unwrap();
+    let products: Vec<_> = source["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            format!(
+                "{} ({})",
+                p["code"].as_str().unwrap(),
+                p["name"].as_str().unwrap()
+            )
+        })
+        .collect();
+    let points: Vec<_> = source["delivery_points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    let catalog = catalog();
+    let serialized = catalog.to_string();
+    println!(
+        "System message tool catalog: {} characters",
+        serialized.chars().count()
+    );
+    assert!(!serialized.contains("for example BIO_METHANOL"));
+    for tool in ["get_market_slice", "create_draft"] {
+        let entry = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == tool)
+            .unwrap();
+        let fields = &entry["input_schema"]["properties"];
+        let product = fields["market_product"]["description"].as_str().unwrap();
+        assert!(product.contains("E_METHANOL (e-Methanol)"));
+        assert_eq!(
+            product.split_once("Choices: ").unwrap().1,
+            products.join(", ")
+        );
+        assert_eq!(
+            fields["delivery_point"]["description"]
+                .as_str()
+                .unwrap()
+                .split_once("Choices: ")
+                .unwrap()
+                .1,
+            points.join(", ")
+        );
     }
 }
 
@@ -358,5 +441,155 @@ fn invalid_draft_fields_return_fixed_guidance() {
             .unwrap_err();
         assert_eq!(err.code, "INVALID_ARGUMENTS");
         assert_eq!(err.message, expected);
+    }
+}
+
+// get_market_trades: the periods and the argument checks. The clock is fixed:
+// now() is Wednesday 2026-11-11 12:00 UTC.
+#[test]
+fn market_trade_periods_start_on_monday_or_seven_days_before() {
+    let at = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
+    let start = |period: MarketTradePeriod, now: DateTime<Utc>| period.bounds(now).start;
+    assert_eq!(
+        start(MarketTradePeriod::ThisWeek, now()),
+        at("2026-11-09T00:00:00Z")
+    );
+    assert_eq!(
+        start(MarketTradePeriod::Last7Days, now()),
+        at("2026-11-04T12:00:00Z")
+    );
+    assert_eq!(MarketTradePeriod::ThisWeek.bounds(now()).end, now());
+    let monday_midnight = at("2026-11-09T00:00:00Z");
+    assert_eq!(
+        start(MarketTradePeriod::ThisWeek, monday_midnight),
+        monday_midnight
+    );
+    let last_sunday = at("2026-11-08T23:00:00Z");
+    assert!(last_sunday < start(MarketTradePeriod::ThisWeek, now()));
+    assert!(last_sunday >= start(MarketTradePeriod::Last7Days, now()));
+}
+
+#[test]
+fn market_trade_arguments_use_catalog_names_and_known_periods() {
+    let p = policy();
+    let product = p.products[0].code.clone();
+    let point = p.points[0].name.clone();
+    assert!(valid("get_market_trades", json!({"period":"this_week"})));
+    assert!(valid(
+        "get_market_trades",
+        json!({"period":"last_7_days","market_product":product,"delivery_point":point})
+    ));
+    for (args, expected) in [
+        (
+            json!({"period":"this_week","market_product":"x"}),
+            "Use a market_product code from list_markets.",
+        ),
+        (
+            json!({"period":"this_week","delivery_point":"x"}),
+            "Use a delivery_point name from list_markets.",
+        ),
+    ] {
+        let err = tool("get_market_trades", args)
+            .validate(&policy(), now())
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENTS");
+        assert_eq!(err.message, expected);
+    }
+    for args in [
+        json!({}),
+        json!({"period":"last_week"}),
+        json!({"period":"this_week","organization_id":"x"}),
+    ] {
+        let parsed = serde_json::from_value::<AgentTool>(
+            json!({"tool":"get_market_trades","arguments":args}),
+        );
+        assert!(parsed.is_err());
+    }
+}
+
+#[test]
+fn catalog_names_the_tool_for_each_question() {
+    let catalog = catalog();
+    let description = |name: &str| {
+        let entry = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        entry["description"].as_str().unwrap().to_owned()
+    };
+    let questions = [
+        ("find_offers", "\"cheapest\""),
+        ("compare_slices", "a spread or a difference"),
+        ("get_market_trades", "\"what has matched this week\""),
+        (
+            "get_my_trades",
+            "\"what did I trade last week\" with period last_week",
+        ),
+    ];
+    for (name, question) in questions {
+        assert!(description(name).contains(question), "{name}: {question}");
+    }
+}
+
+#[path = "agent_question_tools/offers_unit.rs"]
+mod offers_unit;
+
+fn catalog_description(name: &str) -> String {
+    let catalog = catalog();
+    let entry = catalog
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap();
+    entry["description"].as_str().unwrap().to_owned()
+}
+
+/// Persona round nine (N5): the model said that it cannot read volume, and it asked
+/// for a second delivery point to give the spread of one place.
+#[test]
+fn catalog_names_the_volume_and_the_spread_of_one_place() {
+    let slice = catalog_description("get_market_slice");
+    for phrase in [
+        "bid and ask quantity (volume): bid_quantity_mt and ask_quantity_mt",
+        "bid_ask_spread_usd_per_mt",
+        "reference_price_usd",
+    ] {
+        assert!(slice.contains(phrase), "get_market_slice: {phrase}");
+    }
+    let compare = catalog_description("compare_slices");
+    for phrase in [
+        "It needs two different delivery points.",
+        "For the spread between bid and ask at one place, use get_market_slice.",
+    ] {
+        assert!(compare.contains(phrase), "compare_slices: {phrase}");
+    }
+}
+
+/// Persona round nine (N9): the question card for 250000 mt did not state the limit.
+/// The refusal of a draft amount above the limit states it.
+#[test]
+fn draft_amounts_above_the_limit_state_the_limit() {
+    for (field, expected) in [
+        (
+            "quantity_mt",
+            "quantity_mt is above the limit: one draft holds at most 100000 metric tonnes. \
+             Ask the buyer for a quantity of at most 100000 metric tonnes.",
+        ),
+        (
+            "limit_price_usd",
+            "limit_price_usd is above the limit: a draft price is at most 100000 USD per metric tonne. \
+             Ask the buyer for a price of at most 100000 USD per metric tonne.",
+        ),
+    ] {
+        let mut args = draft();
+        args[field] = json!("250000");
+        let err = tool("create_draft", args)
+            .validate(&policy(), now())
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENTS");
+        assert_eq!(err.message, expected, "{field}");
     }
 }

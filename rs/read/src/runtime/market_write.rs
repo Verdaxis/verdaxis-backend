@@ -267,8 +267,9 @@ impl MarketWriteSettings {
     }
 
     // The contract-test build adds a barrier field that only the default fills.
+    // The assistant's draft confirm calls the order command with these settings.
     #[allow(clippy::needless_update)]
-    fn create(&self) -> order_create::CreateSettings {
+    pub(crate) fn create(&self) -> order_create::CreateSettings {
         order_create::CreateSettings {
             auto_matching_enabled: self.auto_matching_enabled,
             kyc_execution_gate_enabled: self.kyc_execution_gate_enabled,

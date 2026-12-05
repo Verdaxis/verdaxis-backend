@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FINAL_ALEMBIC = "ob_20261031_offboarding"
-SQLX_REVISIONS = ["sqlx_3"]
+SQLX_REVISIONS = ["sqlx_5"]
 
 
 def string_constant(path: str, name: str) -> list[str]:
@@ -36,6 +36,13 @@ def test_policy_rows_move_hosts_to_the_head_sqlx_revision():
     assert ("sqlx_2", "sqlx_2") in rows
     assert ("sqlx_2", "sqlx_3") in rows
     assert ("sqlx_3", "sqlx_3") in rows
+    assert ("sqlx_3", "sqlx_4") in rows
+    assert ("sqlx_4", "sqlx_4") in rows
+    assert ("sqlx_2", "sqlx_4") not in rows
+    assert ("sqlx_4", "sqlx_5") in rows
+    assert ("sqlx_5", "sqlx_5") in rows
+    assert ("sqlx_3", "sqlx_5") in rows
+    assert ("sqlx_2", "sqlx_5") not in rows
     assert (FINAL_ALEMBIC, "sqlx_1") not in rows
     assert ("sqlx_1", "sqlx_1") not in rows
     assert all("head" not in pair and "latest" not in pair for pair in rows)
@@ -43,6 +50,8 @@ def test_policy_rows_move_hosts_to_the_head_sqlx_revision():
         "1_baseline.sql",
         "2_drop_alembic_version.sql",
         "3_agent_foundation.sql",
+        "4_agent_ladders.sql",
+        "5_desk_v2.sql",
     ]
 
 

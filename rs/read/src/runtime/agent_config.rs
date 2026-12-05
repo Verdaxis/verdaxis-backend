@@ -9,6 +9,8 @@ pub const MAX_DAILY_TOKEN_BUDGET: u64 = 1_000_000_000;
 #[serde(default)]
 pub struct AgentOptions {
     pub enabled: bool,
+    /// `AGENT_VOICE_ENABLED`: voice also needs `enabled` and the Gemini key.
+    pub voice_enabled: bool,
     pub model: String,
     pub rate_limit_messages: u32,
     pub rate_limit_window_seconds: u64,
@@ -19,6 +21,7 @@ impl Default for AgentOptions {
     fn default() -> Self {
         Self {
             enabled: false,
+            voice_enabled: false,
             model: "deepseek-v4-1-flash-1017".to_owned(),
             rate_limit_messages: 20,
             rate_limit_window_seconds: 600,
@@ -63,6 +66,7 @@ mod tests {
     fn missing_settings_use_disabled_defaults() {
         let options: AgentOptions = serde_json::from_str("{}").unwrap();
         assert!(!options.enabled);
+        assert!(!options.voice_enabled);
         assert_eq!(options.model, "deepseek-v4-1-flash-1017");
         assert_eq!(options.rate_limit_messages, 20);
         assert_eq!(options.rate_limit_window_seconds, 600);

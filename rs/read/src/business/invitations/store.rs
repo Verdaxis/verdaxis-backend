@@ -356,9 +356,13 @@ impl BusinessCommand for CreateInvitationCommand {
                         }
                     }
                     let id = Uuid::new_v4();
+                    // The runtime role may not INSERT verification_status
+                    // (deploy/postgres/app_acl_policy.sql), so the row starts
+                    // at the column default and is approved by the UPDATE
+                    // below, in this same transaction.
                     sqlx::query(
-                            "INSERT INTO organizations (id,name,domain,type,tax_id,country_code,verification_status,provenance,created_at) \
-                             VALUES($1,$2,$3,$4,$5,$6,'APPROVED','REAL',$7)",
+                            "INSERT INTO organizations (id,name,domain,type,tax_id,country_code,provenance,created_at) \
+                             VALUES($1,$2,$3,$4,$5,$6,'REAL',$7)",
                         )
                         .bind(id)
                         .bind(&organization.name)
@@ -370,6 +374,12 @@ impl BusinessCommand for CreateInvitationCommand {
                         .execute(&mut *conn)
                         .await
                         .map_err(integrity_domain_conflict)?;
+                    sqlx::query(
+                        "UPDATE organizations SET verification_status='APPROVED' WHERE id=$1",
+                    )
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
                     let name = organization.name.clone();
                     let kind = organization.kind.clone();
                     let country = Some(organization.country_code.clone());
