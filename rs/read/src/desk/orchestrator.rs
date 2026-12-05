@@ -38,7 +38,7 @@ use super::artifacts::DeskArtifact;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::llm::{ChatMessage, ChatRequest, DeskModel, ModelError, ToolCall, Usage};
 use super::number_words;
-use super::tools::{self, ToolContext, proposals};
+use super::tools::{self, ToolContext, ToolName, proposals};
 use super::{
     DeskActor, DeskRole, audit_unavailable, conflict, invalid_request, is_bounded_text, not_found,
     profile, refusal,
@@ -857,7 +857,7 @@ struct TurnContext {
     /// proposals of the thread that the user saw (`GUARD_PROPOSALS`), each as
     /// `{"proposal": ...}` with the money fields of the proposal tools. Cards
     /// and proposals of turns at or after forwarded or attached text in the
-    /// thread never count.
+    /// thread, or of attempts that did not complete, never count.
     earlier_evidence: Vec<Value>,
     /// The user's own text of the typed and dictated events in the history
     /// window (`HISTORY_EVENTS`), oldest first. Forwarded and attached text
@@ -873,11 +873,13 @@ struct HistoryEvent {
     content: Value,
     /// The cards of the event that the guard may use: a JSON array. It holds
     /// the cards only of an answer whose `reply_to` names a typed or spoken
-    /// user event of the same thread with no forwarded event or event with
-    /// attached text at or before it, the same rule that blocks memory. It is
-    /// empty for every other event, also for an answer without `reply_to`.
-    /// A card after untrusted text may hold a price that the model copied
-    /// from a third party's words.
+    /// user event of the same thread whose attempt completed, with no
+    /// forwarded event or event with attached text at or before it, the same
+    /// rule that blocks memory. It is empty for every other event, also for
+    /// an answer without `reply_to`. A card after untrusted text may hold a
+    /// price that the model copied from a third party's words. An expired
+    /// voice attempt stores its answer but withdraws its proposals, so its
+    /// cards are not evidence.
     evidence_cards: Value,
 }
 
@@ -907,6 +909,8 @@ async fn read_context(
                  CASE WHEN EXISTS (SELECT 1 FROM public.desk_events u \
                  WHERE u.thread_id = e.thread_id AND u.id::text = e.content->>'reply_to' \
                  AND u.kind IN ('user_text', 'user_voice') \
+                 AND EXISTS (SELECT 1 FROM public.desk_turn_attempts a \
+                 WHERE a.user_event_id = u.id AND a.status = 'completed') \
                  AND NOT EXISTS (SELECT 1 FROM public.desk_events t \
                  WHERE t.thread_id = u.thread_id AND t.seq <= u.seq \
                  AND (t.kind = 'user_forwarded' \
@@ -1245,7 +1249,8 @@ struct LoopOutcome {
     artifacts: Vec<DeskArtifact>,
     proposal_ids: Vec<Uuid>,
     tool_names: Vec<String>,
-    /// Every tool content, for the sanity guard.
+    /// The tool content that the sanity guard accepts (see
+    /// [`ToolName::verifies_prices`]).
     evidence: Vec<Value>,
     usage: Usage,
     stopped: Option<&'static str>,
@@ -1324,7 +1329,11 @@ async fn run_call(context: &ToolContext, call: &ToolCall, outcome: &mut LoopOutc
         }
     }
     let content = output.content.to_string();
-    outcome.evidence.push(output.content);
+    let verifies_prices = ToolName::parse(&call.name)
+        .is_some_and(|tool| tool.verifies_prices(context.untrusted_input));
+    if verifies_prices {
+        outcome.evidence.push(output.content);
+    }
     content
 }
 

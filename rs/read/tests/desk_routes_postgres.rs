@@ -1257,6 +1257,30 @@ async fn a_proposal_of_a_forwarded_turn_never_verifies_its_limit_later() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_untrusted_price_copied_into_a_proposal_never_verifies_in_the_same_turn() {
+    let f = Fixture::new().await;
+    let forwarded = json!({"text": "From the supplier: we offer 999 USD/MT.", "mode": "forwarded"});
+    let attached = json!({"text": "Prepare a bid at their price.", "mode": "type",
+        "attached_untrusted_text": "Supplier: we offer 999 USD/MT."});
+    for body in [forwarded, attached] {
+        let thread = f.thread(f.buyer).await;
+        // The model copies the third party's price into a proposal, then
+        // presents it as a market price in the same turn.
+        let replies = vec![
+            tool_reply("create_proposal", proposal_arguments_at("999.00")),
+            text_reply("The best ask is 999 USD/MT."),
+        ];
+        let (status, turn) = f.turn(f.buyer, thread, body.clone(), replies).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
+        let guard = &turn["assistant_event"]["content"]["guard"];
+        assert_eq!(guard["replaced"], true, "{body}: {guard}");
+        assert_eq!(guard["unverified"], json!(["999"]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
@@ -3802,6 +3826,58 @@ async fn an_expired_voice_attempt_releases_no_answer_and_stores_its_card_withdra
     assert_eq!(proposal_status, "rejected");
     assert_eq!(attempt_status, "failed");
     f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_withdrawn_card_of_an_expired_voice_attempt_never_verifies_a_price() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: "Prepare a bid for bio methanol.".to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "bid".to_owned(),
+            name: "create_proposal".to_owned(),
+            arguments: proposal_arguments(),
+        }])),
+        Step::AwaitToolResults,
+        // Time for the test to end the attempt's lease.
+        Step::Wait(Duration::from_millis(1_500)),
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: format!("I prepared a bid at {PRICE} USD/MT."),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    send_silence(&mut socket).await;
+    send_json(&mut socket, json!({"type": "end_turn"})).await;
+    frames_until(&mut socket, |frame| frame["type"] == "artifact").await;
+    sqlx::query(EXPIRE_LEASES).execute(&f.admin).await.unwrap();
+    frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    // The expired attempt's answer keeps its card, rejected, with its limit.
+    let artifacts: Value = sqlx::query_scalar(
+        "SELECT artifacts FROM public.desk_events \
+         WHERE thread_id = $1 AND kind = 'assistant_turn'",
+    )
+    .bind(thread)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(artifacts[0]["status"], "rejected", "{artifacts}");
+    assert_eq!(artifacts[0]["limit_price_usd"], PRICE, "{artifacts}");
+    // A later typed turn cannot restate that limit without other evidence.
+    let guard = restated_turn(&f, thread, "Your limit is 905.25 USD/MT.").await;
+    assert_eq!(guard["replaced"], true, "{guard}");
+    assert_eq!(guard["unverified"], json!(["905.25"]));
 }
 
 #[tokio::test]
