@@ -1457,7 +1457,7 @@ struct CallTurn {
     artifacts: Vec<DeskArtifact>,
     proposal_ids: Vec<Uuid>,
     tool_names: Vec<String>,
-    /// Every tool content, for the price guard.
+    /// The tool content that the price guard accepts.
     evidence: Vec<Value>,
 }
 
@@ -1507,8 +1507,10 @@ impl CallTurn {
     }
 
     /// Keep what one tool call stored and returned. This comes before any
-    /// frame is sent, so a partial turn always links its proposals.
-    fn record(&mut self, output: &ToolOutput) {
+    /// frame is sent, so a partial turn always links its proposals. The
+    /// guard accepts the content only when `verifies_prices` is true (see
+    /// [`ToolName::verifies_prices`]).
+    fn record(&mut self, output: &ToolOutput, verifies_prices: bool) {
         for card in &output.artifacts {
             orchestrator::merge_card(&mut self.artifacts, card.clone());
         }
@@ -1517,7 +1519,9 @@ impl CallTurn {
                 self.proposal_ids.push(*id);
             }
         }
-        self.evidence.push(output.content.clone());
+        if verifies_prices {
+            self.evidence.push(output.content.clone());
+        }
     }
 
     /// Add words of the model's transcript. Words after an end mark start
@@ -2065,6 +2069,7 @@ impl<C: ClientChannel> Session<'_, C> {
             ));
         };
         let opened = self.open_turn().await?;
+        let verifies_prices = tool.verifies_prices(opened.untrusted);
         let deadline = self.tool_deadline();
         let desk = self.desk;
         let (withdraw_write, write_withdrawn) = watch::channel(false);
@@ -2086,12 +2091,12 @@ impl<C: ClientChannel> Session<'_, C> {
                     let output = self
                         .drain_write(&mut work, &withdraw_write, ending.cancels_writes())
                         .await;
-                    self.turn.record(&output);
+                    self.turn.record(&output, verifies_prices);
                 }
                 return Err(ending);
             }
         };
-        self.turn.record(&output);
+        self.turn.record(&output, verifies_prices);
         for card in output.artifacts {
             let frame = ServerFrame::Artifact {
                 artifact: Box::new(card),

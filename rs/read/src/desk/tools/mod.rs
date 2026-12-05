@@ -417,6 +417,16 @@ impl ToolName {
         )
     }
 
+    /// True when the output of this tool may verify a price in the turn's
+    /// reply. A proposal tool returns figures that the model chose. When the
+    /// turn or its thread carries untrusted text, the model may have copied
+    /// them from a third party's words, so they never verify a price. Market,
+    /// account and compliance tools read their figures from the database.
+    pub fn verifies_prices(self, untrusted_input: bool) -> bool {
+        let proposes = matches!(self, Self::CreateProposal | Self::CreateLadderProposal);
+        !(untrusted_input && proposes)
+    }
+
     /// True for a tool in [`VOICE_SAFE_TOOLS`].
     pub fn is_voice_safe(self) -> bool {
         VOICE_SAFE_TOOLS.contains(&self)
