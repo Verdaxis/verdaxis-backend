@@ -297,8 +297,8 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `webauthn.rs` | ES256 passkey registration and step-up: single-use challenges bound to purpose and target |
 | `mandates.rs` | Buyer mandates and supplier quote rules: terms, idempotent create, pause, resume, revoke |
 | `triggers.rs` | The user's proactive triggers and their config shapes |
-| `feed.rs` | The proactive feed (`proactive_card` and receipt events), its pages, its SSE stream and the per-user hub |
-| `proactive/` | The proactive reactor and Web Push (VAPID, RFC 8291 `aes128gcm`) |
+| `feed.rs` | The proactive feed (`proactive_card` and receipt events), its pages, its SSE stream and the hub per user and organization |
+| `proactive/` | The proactive reactor, its round-robin scan positions (`scan.rs`) and Web Push (VAPID, RFC 8291 `aes128gcm`) |
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
 | `number_words.rs` | English number words in speech transcripts, read as exact amounts for the price guard |
@@ -519,39 +519,60 @@ open work, the hourly order limit and cancel ratio of `desk_controls`, then
 the size (the offer, the largest order and the rest of the UTC daily total, at
 least the minimum lot, two decimals). Step 1 stores a pending proposal that
 names the mandate (`executed_by_mandate_id`) under the mandate's row lock and
-a cross-process advisory lock; the proposal reserves its quantity at once.
+a cross-process advisory lock; the usage read and the reservation also hold
+one advisory lock per user and organization, because the hourly and daily
+limits span the user's mandates. The proposal reserves its quantity at once.
 Step 2 places the order through the confirm reservation and order key, with
 the mandate's activation time as the issuance time of the order access (a
 later revocation of the user's credentials stops the mandate), and marks the
 proposal `auto_executed` with a receipt event and `mandate_executed` evidence
-(`actor_mode = 'mandate'`). At or above the last-look size, the proposal
-stays pending as a feed card and a push, and only the user's confirm places
-it.
+(`actor_mode = 'mandate'`). The order commits on its own connection first, so
+each engine pass begins by reconciling the automatic reservations (pending,
+no order, no card `event_id`) by their key `desk-proposal-<id>`: an order
+under the key records the proposal once (`reconciled: true` in the
+evidence), and a reservation without an order is withdrawn after its expiry.
+Until then the reservation keeps counting against the mandate's limits. At or
+above the last-look size, the proposal stays pending as a feed card (its
+`event_id`) and a push, and only the user's confirm places it. A pass reads
+at most 200 active mandates and continues after the last one that it
+evaluated.
 
 **Triggers, feed and reactor.** `triggers.rs` stores the six trigger kinds
 with their exact config shapes and a cooldown of at least 60 s. The feed
 lists the caller's proactive events (`proactive_card`, and `system_event` for
-mandate receipts) newest first with an opaque keyset cursor; the stream
-(`stream_token` or bearer) sends `proactive_card`, `execution_receipt` and
-`proposal_updated` from the per-user hub, keepalives every 20 s, a
-revalidation every 30 s, and `auth_expired` or `auth_revoked` when access
-ends. Proactive events live in one feed thread per user ("Desk alerts"). The
-reactor (`proactive/reactor.rs`) starts in `serve` while the desk and its
-proactive switch are on and stops at shutdown. It wakes on stream hub market
+mandate receipts) newest first by the feed thread's `seq`, which writers take
+under the thread lock and so follows the commit order, with an opaque `seq`
+cursor; the stream (`stream_token` or bearer) sends `proactive_card`,
+`execution_receipt` and `proposal_updated` from the hub of the admitted user
+and organization, keepalives every 20 s, a revalidation every 30 s that comes
+before any queued message once it is due, and `auth_expired` or
+`auth_revoked` when access ends. Proactive events live in one feed thread per
+user and organization ("Desk alerts"). The reactor (`proactive/reactor.rs`)
+starts in `serve` while the desk and its proactive switch are on and stops at
+shutdown, checking the stop between work items. It wakes on stream hub market
 changes (after a 5 s pause) and every 60 s, runs the mandate engine and the
-triggers, and sends the morning brief at the profile's brief time. A card is
-stored only without a pause, after the trigger's cooldown (claimed
-atomically) and under the daily wake cap; it is not pushed during the user's
-quiet hours unless it needs the user. The reactor makes no model call.
+triggers, and sends the morning brief at the profile's brief time. Market and
+scheduled triggers are read 200 at a time from separate round-robin
+positions; `last_fired_at` is only the cooldown. A card is stored only
+without a pause, after the trigger's cooldown (claimed atomically) and under
+the daily wake cap, counted under one lock per user and organization; it is
+not pushed during the user's quiet hours unless it needs the user. A
+`compliant_savings` trigger compares Total Compliant Cost (fuel, EU ETS and
+FuelEU, as `evaluate_compliant_options` prices it) of the best live offer with
+the benchmark index on the profile's voyage (`fleet_defaults.from_port` and
+`to_port`), and stays silent without that voyage, reviewed fuel properties or
+an index. The reactor makes no model call.
 
 **Web Push.** `proactive/push.rs` signs RFC 8292 VAPID tokens (ES256, the
 endpoint origin, 12 h, `mailto:desk@verdaxis.exchange`) and encrypts every
 payload with RFC 8291 `aes128gcm`. A subscription endpoint must be public
 `https` on port 443 with a host name; the sender resolves it with a resolver
 that refuses non-public addresses and follows no redirect. A 404 or 410 from
-the push service revokes the subscription. Logout, the account cutoff
-(`revoke_account_credentials`) and password reset revoke the user's push
-subscriptions in their transactions.
+the push service revokes the subscription it was sent to, only while the row
+still has that owner and those keys. The account cutoff
+(`revoke_account_credentials`) and password reset revoke every push
+subscription of the user in their transactions; a device logout revokes them
+only when the user has no live session left on another device.
 
 ## Schema and runtime identity
 

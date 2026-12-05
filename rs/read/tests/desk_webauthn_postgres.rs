@@ -47,6 +47,37 @@ async fn register(
     .await
 }
 
+/// `register/start` for `user` with `body`; the start answer.
+async fn register_start(f: &DeskFixture, user: Uuid, body: Value) -> Value {
+    let (status, start) = f
+        .send(
+            Method::POST,
+            &path("register/start"),
+            Some(user),
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    start
+}
+
+/// `register/finish` of `passkey` for the ceremony `start`; the answer.
+async fn register_finish(
+    f: &DeskFixture,
+    user: Uuid,
+    passkey: &PasskeyAuthenticator,
+    start: &Value,
+) -> (StatusCode, Value) {
+    let finish = passkey.register(start, "Spare key");
+    f.send(
+        Method::POST,
+        &path("register/finish"),
+        Some(user),
+        Some(finish),
+    )
+    .await
+}
+
 /// Register the first passkey of `user`; its row id.
 async fn register_first(f: &DeskFixture, user: Uuid, passkey: &PasskeyAuthenticator) -> String {
     let (status, finished) = register(f, user, passkey, json!({})).await;
@@ -342,6 +373,44 @@ async fn removing_a_passkey_needs_an_assertion_bound_to_that_passkey() {
         .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'passkey_revoked'")
         .await;
     assert_eq!(audited, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_second_bootstrap_registration_cannot_finish_after_the_first() {
+    let f = DeskFixture::new().await;
+    // Two ceremonies start while the account has no passkey.
+    let first_start = register_start(&f, f.buyer, json!({})).await;
+    let second_start = register_start(&f, f.buyer, json!({})).await;
+    let first = PasskeyAuthenticator::new(ORIGIN);
+    let (status, finished) = register_finish(&f, f.buyer, &first, &first_start).await;
+    assert_eq!(status, StatusCode::CREATED, "{finished}");
+    // The second one would add a passkey without the first one's approval.
+    let second = PasskeyAuthenticator::new(ORIGIN);
+    let (status, refused) = register_finish(&f, f.buyer, &second, &second_start).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refusal_code(&refused), "WEBAUTHN_CHALLENGE_INVALID");
+    assert_eq!(credentials(&f, f.buyer).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn removing_a_passkey_ends_the_enrollments_that_it_approved() {
+    let f = DeskFixture::new().await;
+    let mut first = PasskeyAuthenticator::new(ORIGIN);
+    let credential = register_first(&f, f.buyer, &first).await;
+    let approval = step_up(&f, f.buyer, "register", "add-credential").await;
+    let body = json!({"webauthn_assertion": first.assert(&approval)});
+    let unfinished = register_start(&f, f.buyer, body).await;
+    let target = format!("revoke-credential:{credential}");
+    let challenge = step_up(&f, f.buyer, "register", &target).await;
+    let (status, revoked) = revoke(&f, f.buyer, &credential, Some(first.assert(&challenge))).await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    let spare = PasskeyAuthenticator::new(ORIGIN);
+    let (status, refused) = register_finish(&f, f.buyer, &spare, &unfinished).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refusal_code(&refused), "WEBAUTHN_CHALLENGE_INVALID");
+    assert!(credentials(&f, f.buyer).await.is_empty());
 }
 
 #[tokio::test]

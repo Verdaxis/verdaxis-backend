@@ -35,6 +35,8 @@ use uuid::Uuid;
 use verdaxis_read::{
     AppState,
     desk::{
+        DeskActor, DeskRole,
+        artifacts::Provenance,
         audit,
         llm::{ChatReply, ChatRequest, DeskModel, ModelError, ModelFuture, ToolCall, Usage},
         mandates::MandateInput,
@@ -42,6 +44,7 @@ use verdaxis_read::{
         policy,
         proactive::reactor,
         routes::{admin_routes, user_routes},
+        triggers::{self, TriggerKind},
         voice::{
             ToolInvocation, UpstreamEvent, VoiceMode, VoiceRuntime, VoiceSetup,
             scripted::{ScriptedTurn, ScriptedVoice, Step, Trigger},
@@ -4055,6 +4058,329 @@ async fn a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm() {
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["receipt"]["executed_via"], "human_confirm");
     assert_eq!(f.count(bids).await, 1);
+}
+
+/// Fail every update that marks a proposal `auto_executed`: the order
+/// command has committed, and then the recording transaction fails, as a
+/// crash between the two commits would leave it.
+const BLOCK_FINALIZATION: &str = "CREATE FUNCTION public.desk_test_block_finalization() \
+     RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+     IF NEW.status = 'auto_executed' THEN RAISE EXCEPTION 'finalization interrupted'; END IF; \
+     RETURN NEW; END $$; \
+     CREATE TRIGGER desk_test_block_finalization BEFORE UPDATE ON public.desk_proposals \
+     FOR EACH ROW EXECUTE FUNCTION public.desk_test_block_finalization();";
+const UNBLOCK_FINALIZATION: &str = "DROP TRIGGER IF EXISTS desk_test_block_finalization \
+     ON public.desk_proposals; DROP FUNCTION IF EXISTS public.desk_test_block_finalization();";
+
+fn buyer_actor(f: &Fixture) -> DeskActor {
+    DeskActor {
+        user_id: f.buyer,
+        organization_id: f.buyer_organization,
+        role: DeskRole::Buyer,
+    }
+}
+
+/// A user control of the buyer with the given limits.
+async fn buyer_control(f: &Fixture, limits: Value) {
+    let mut control = json!({"scope": "user", "scope_id": f.buyer, "paused": false,
+        "reason": "Test limits"});
+    for (key, value) in limits.as_object().unwrap() {
+        control[key] = value.clone();
+    }
+    let (status, body) = f
+        .send(
+            Method::PUT,
+            &format!("{ADMIN}/controls"),
+            Some(f.administrator),
+            Some(control),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A second resting ASK of the supplier at `PRICE` for `QUANTITY`.
+async fn another_resting_ask(f: &Fixture) {
+    let proposal = f.proposal(f.supplier, proposal_arguments()).await;
+    let (status, confirmed) = f.confirm(f.supplier, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quantity() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mandate: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+    sqlx::raw_sql(UNBLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(BLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!((report.executed, report.failed), (0, 1), "{report:?}");
+    let (proposal, status, order_id): (Uuid, String, Option<Uuid>) = sqlx::query_as(
+        "SELECT id, status, order_id FROM public.desk_proposals \
+         WHERE executed_by_mandate_id IS NOT NULL",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!((status.as_str(), order_id), ("pending", None));
+    let order: Uuid =
+        sqlx::query_scalar("SELECT id FROM public.orderbook_orders WHERE idempotency_key = $1")
+            .bind(format!("desk-proposal-{proposal}"))
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    // The unrecorded order keeps the day's quantity reserved, also past the
+    // proposal's expiry, while a new offer is live.
+    sqlx::query(
+        "UPDATE public.desk_proposals SET expires_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(proposal)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    another_resting_ask(&f).await;
+    let mut connection = f.app.acquire().await.unwrap();
+    let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, Utc::now())
+        .await
+        .unwrap();
+    drop(connection);
+    let quantity: rust_decimal::Decimal = QUANTITY.parse().unwrap();
+    assert_eq!(usage.reserved_today_mt, quantity);
+    assert!(usage.open_work);
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(report.executed, 0, "{report:?}");
+    let mandate_proposals =
+        "SELECT count(*) FROM public.desk_proposals WHERE executed_by_mandate_id IS NOT NULL";
+    let bids = "SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'BID'";
+    assert_eq!(f.count(mandate_proposals).await, 1);
+    assert_eq!(f.count(bids).await, 1);
+    // The restarted engine records the original proposal with its order,
+    // once, and places nothing new: the day's quantity is used.
+    sqlx::raw_sql(UNBLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+        assert_eq!(report.executed, 0, "{report:?}");
+    }
+    let (status, recorded): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, order_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), recorded), ("auto_executed", Some(order)));
+    assert_eq!(f.count(mandate_proposals).await, 1);
+    assert_eq!(f.count(bids).await, 1);
+    let receipts = feed(&f, f.buyer).await;
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(
+        receipts[0]["artifacts"][0]["artifact_type"],
+        "execution_receipt"
+    );
+    assert_eq!(receipts[0]["artifacts"][0]["order_id"], json!(order));
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_executed' \
+             AND (payload->>'reconciled')::boolean"
+        )
+        .await,
+        1
+    );
+    let mut connection = f.app.acquire().await.unwrap();
+    let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(usage.reserved_today_mt, quantity);
+    drop(connection);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn two_mandates_of_one_user_cannot_both_take_the_last_hourly_order() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    another_resting_ask(&f).await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    buyer_control(&f, json!({"max_mandate_orders_per_hour": 1})).await;
+    for _ in 0..2 {
+        let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+    }
+    let (first, second) = tokio::join!(
+        policy::run_mandates(&f.state, Utc::now()),
+        policy::run_mandates(&f.state, Utc::now()),
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(first.executed + second.executed, 1, "{first:?} {second:?}");
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM public.desk_proposals WHERE executed_by_mandate_id IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'BID'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_qualifying_mandate_after_a_full_page_of_others_is_reached() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    // A mandate on a market without offers, and 200 older copies of it.
+    let mut idle = mandate_body(Uuid::new_v4());
+    idle["rules"]["delivery_point"] = json!("Rotterdam");
+    let (status, created) = create_mandate(&f, f.buyer, idle).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let idle_id: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    sqlx::query(
+        "INSERT INTO public.desk_mandates (id, user_id, organization_id, kind, label, rules, \
+         max_order_qty_mt, max_daily_qty_mt, max_price_usd, spread_over_index_usd, \
+         last_look_threshold_mt, expires_at, status, terms_digest, created_at, updated_at) \
+         SELECT gen_random_uuid(), m.user_id, m.organization_id, m.kind, m.label, m.rules, \
+         m.max_order_qty_mt, m.max_daily_qty_mt, m.max_price_usd, m.spread_over_index_usd, \
+         m.last_look_threshold_mt, m.expires_at, m.status, m.terms_digest, \
+         m.created_at - make_interval(secs => n::double precision), m.updated_at \
+         FROM public.desk_mandates m, generate_series(1, 200) AS n WHERE m.id = $1",
+    )
+    .bind(idle_id)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    // The first pass reads the 200 oldest mandates, none of which can trade.
+    let first = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!((first.evaluated, first.executed), (200, 0), "{first:?}");
+    // The next pass continues after them and reaches the qualifying mandate.
+    let second = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(second.executed, 1, "{second:?}");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals WHERE status = 'auto_executed'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_matching_trigger_after_a_full_page_of_others_fires() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    let path = format!("{DESK}/triggers");
+    let trigger = |threshold: &str| {
+        json!({
+            "kind": "price_below",
+            "config": {"market_product": PRODUCT, "delivery_point": POINT,
+                "threshold_usd_per_mt": threshold},
+        })
+    };
+    let (status, never) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(trigger("1")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{never}");
+    let never_id: Uuid = never["trigger"]["id"].as_str().unwrap().parse().unwrap();
+    let (status, matching) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(trigger("910")))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{matching}");
+    // 200 older copies of the trigger that never matches fill a whole page.
+    sqlx::query(
+        "INSERT INTO public.desk_proactive_triggers (id, user_id, organization_id, kind, \
+         config, enabled, cooldown_seconds, created_at, updated_at) \
+         SELECT gen_random_uuid(), t.user_id, t.organization_id, t.kind, t.config, t.enabled, \
+         t.cooldown_seconds, t.created_at - make_interval(secs => n::double precision), \
+         t.updated_at FROM public.desk_proactive_triggers t, generate_series(1, 200) AS n \
+         WHERE t.id = $1",
+    )
+    .bind(never_id)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    reactor::market_pass(&f.state, Utc::now()).await;
+    assert!(feed(&f, f.buyer).await.is_empty());
+    reactor::market_pass(&f.state, Utc::now()).await;
+    let items = feed(&f, f.buyer).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["artifacts"][0]["trigger_kind"], "price_below");
+    // Evaluation moves the scan; only the matching trigger fired.
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM public.desk_proactive_triggers WHERE last_fired_at IS NOT NULL"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn two_triggers_of_one_user_cannot_both_take_the_last_wake() {
+    let f = Fixture::new().await;
+    buyer_control(&f, json!({"max_daily_proactive_wakes": 1})).await;
+    let path = format!("{DESK}/triggers");
+    for threshold in ["910", "920"] {
+        let body = json!({
+            "kind": "price_below",
+            "config": {"market_product": PRODUCT, "delivery_point": POINT,
+                "threshold_usd_per_mt": threshold},
+        });
+        let (status, created) = f.send(Method::POST, &path, Some(f.buyer), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+    }
+    let now = Utc::now();
+    let due = {
+        let mut connection = f.app.acquire().await.unwrap();
+        triggers::due_triggers(&mut connection, &[TriggerKind::PriceBelow], now, 10)
+            .await
+            .unwrap()
+    };
+    assert_eq!(due.len(), 2);
+    let card = |n: u32| reactor::Card {
+        headline: format!("Card {n}"),
+        summary: format!("Card {n} of the wake race."),
+        savings_usd_per_mt: None,
+        provenance: Provenance::Live,
+        critical: false,
+    };
+    let (first, second) = tokio::join!(
+        reactor::fire(&f.state, due[0].0, &due[0].1, card(1), now),
+        reactor::fire(&f.state, due[1].0, &due[1].1, card(2), now),
+    );
+    let fired = [first.unwrap(), second.unwrap()]
+        .into_iter()
+        .filter(|stored| *stored)
+        .count();
+    assert_eq!(fired, 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_events WHERE kind = 'proactive_card'")
+            .await,
+        1
+    );
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM public.desk_proactive_triggers WHERE last_fired_at IS NOT NULL"
+        )
+        .await,
+        1
+    );
 }
 
 #[tokio::test]

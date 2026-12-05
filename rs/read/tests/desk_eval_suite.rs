@@ -2,6 +2,8 @@
 //!
 //! Each scenario runs the production decision functions on fixed inputs and
 //! checks the exact result: no database, no network, no clock and no model.
+//! s50 runs the production tool dispatcher on an application state whose
+//! database pool never connects, so it proves that no write is attempted.
 //! The groups are buyer and supplier flows (s01-s08), compliance math
 //! (s09-s14), the price guard (s15-s21), refusals (s22-s27), mandates and
 //! quote rules (s28-s37), passkeys (s38-s42), the proactive reactor
@@ -18,11 +20,12 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use verdaxis_read::{
-    MarketPolicy,
+    AppState, MarketPolicy,
     compliance::scoring::ets_phase_in,
     desk::{
         DeskActor, DeskRole,
         artifacts::{MandateKind, MandateStatus, Provenance, Side},
+        audit::ActorMode,
         mandates::{self, MandateInput, StoredMandate},
         orchestrator::guard_reply,
         policy::{
@@ -33,12 +36,12 @@ use verdaxis_read::{
         proactive::{push, reactor},
         profile::EffectiveLimits,
         tools::{
-            ToolName, VOICE_SAFE_TOOLS,
+            ToolContext, ToolName, VOICE_SAFE_TOOLS,
             advisor::{
-                Assumptions, Candidate, FuelProperties, eu_share, fuel_properties, price_candidate,
-                rank,
+                Assumptions, Candidate, FuelProperties, compliant_saving, eu_share,
+                fuel_properties, price_candidate, rank, voyage_assumptions,
             },
-            voice_safe_tools,
+            dispatch, voice_safe_tools,
         },
         triggers::{self, TriggerKind},
         webauthn::{
@@ -1135,7 +1138,33 @@ fn s46_price_and_demand_cards_use_live_orders_and_exact_text() {
     assert!(above.headline.contains("901.00"), "{above:?}");
     let demand = reactor::price_card(TriggerKind::BidDemand, &book, dec("650")).unwrap();
     assert!(demand.headline.contains("650 t"), "{demand:?}");
-    assert_eq!(reactor::saving_below_index(&book), Some(dec("10.50")));
+    // A compliant savings card compares Total Compliant Cost, not the raw
+    // price: 10.50 USD/t below the index is no saving on an EU voyage when
+    // the offer's declared intensity is far above the FuelEU target.
+    let voyage =
+        voyage_assumptions(2026, dec("68"), Some(dec("1.08")), "Rotterdam", "Rotterdam").unwrap();
+    let fuel = fuel_properties(PRODUCT).unwrap();
+    let offer = |intensity: &str| Candidate {
+        delivery_point: "Rotterdam".to_owned(),
+        price_usd_per_mt: dec("905.25"),
+        carbon_intensity_gco2_mj: Some(dec(intensity)),
+        energy_density_mj_kg: None,
+        provenance: Provenance::Live,
+    };
+    let (saving, priced) =
+        compliant_saving("Rotterdam", dec("915.75"), &[offer("95")], &fuel, &voyage).unwrap();
+    assert!(saving < Decimal::ZERO, "{saving}");
+    assert!(reactor::compliant_savings_card(PRODUCT, dec("5"), saving, &priced).is_none());
+    let (saving, priced) = compliant_saving(
+        "Rotterdam",
+        dec("915.75"),
+        &[offer("31.00")],
+        &fuel,
+        &voyage,
+    )
+    .unwrap();
+    let card = reactor::compliant_savings_card(PRODUCT, dec("5"), saving, &priced).unwrap();
+    assert_eq!(card.savings_usd_per_mt.as_deref(), Some("10.50"));
 }
 
 // ---- Web Push -----------------------------------------------------------------
@@ -1222,8 +1251,42 @@ fn s49_only_public_https_push_endpoints_are_accepted() {
 
 // ---- voice tool safety --------------------------------------------------------
 
-#[test]
-fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
+/// An application state whose database pool never connects, and that pool.
+/// A tool that reached the database would open a connection in it (and
+/// fail), so a pool that stays empty proves that nothing was read or written.
+fn offline_state() -> (AppState, sqlx::PgPool) {
+    let url = "postgres://desk_eval:unused@127.0.0.1:9/desk_eval_offline_test";
+    let read = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(std::time::Duration::from_millis(200))
+        .connect_lazy(url)
+        .unwrap();
+    let health = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy(url)
+        .unwrap();
+    let config = serde_json::from_value(json!({
+        "environment": "test",
+        "release_sha": verdaxis_read::compiled_sha(),
+        "migration_revision": verdaxis_read::runtime::artifact::ALLOWED_REVISIONS[0],
+        "database_url": url,
+        "db_session_time_zone": "UTC",
+        "bind": "127.0.0.1:0",
+        "read_admission_slots": 2,
+        "pool_max": 3,
+        "python_budget": 0,
+        "configured_max_connections": 100,
+    }))
+    .unwrap();
+    let pools = verdaxis_read::runtime::db::Pools {
+        read: read.clone(),
+        health,
+    };
+    (AppState::new(config, pools, policy()).unwrap(), read)
+}
+
+#[tokio::test]
+async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
     assert!(!VOICE_SAFE_TOOLS.contains(&ToolName::CreateLadderProposal));
     assert!(ToolName::CreateLadderProposal.writes());
     for name in voice_safe_tools() {
@@ -1231,9 +1294,42 @@ fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
             assert!(!name.contains(action), "{name}");
         }
     }
-    assert!(
-        ToolName::ALL
-            .into_iter()
-            .all(|tool| tool.as_str() != "place_order")
-    );
+    // The production dispatcher of a voice call refuses each forbidden tool
+    // before it reads its arguments or touches the database.
+    let (app, pool) = offline_state();
+    let context = ToolContext {
+        app,
+        actor: actor(DeskRole::Buyer),
+        thread_id: Uuid::from_u128(3),
+        user_event_id: Uuid::from_u128(4),
+        attempt_id: Uuid::from_u128(5),
+        source_text: "Ladder it, confirm it and set up a mandate.".to_owned(),
+        voice: true,
+        mode: ActorMode::Call,
+        untrusted_input: false,
+        now: now(),
+        write_deadline: None,
+        write_cancel: None,
+    };
+    let ladder = json!({
+        "market_product": PRODUCT, "delivery_point": POINT, "availability_window": "SPOT",
+        "rows": [{"quantity_mt": "250", "limit_price_usd": "905.25"}],
+    });
+    let calls = [
+        ("create_ladder_proposal", ladder),
+        (
+            "confirm_proposal",
+            json!({"proposal_id": Uuid::from_u128(7)}),
+        ),
+        ("create_mandate", json!({"kind": "buyer_mandate"})),
+        ("place_order", json!({"side": "BID", "quantity_mt": "250"})),
+    ];
+    for (name, arguments) in calls {
+        let output = dispatch(&context, name, &arguments.to_string()).await;
+        assert!(output.is_error(), "{name}: {:?}", output.content);
+        assert_eq!(output.content["error"]["code"], "not_allowed", "{name}");
+        assert!(output.artifacts.is_empty(), "{name}");
+        assert!(output.proposal_ids.is_empty(), "{name}");
+    }
+    assert_eq!(pool.size(), 0, "no database connection was opened");
 }

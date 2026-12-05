@@ -624,6 +624,7 @@ pub struct DeliveryReport {
     pub failed: usize,
 }
 
+#[derive(Clone)]
 struct StoredSubscription {
     id: Uuid,
     endpoint: String,
@@ -672,7 +673,7 @@ pub async fn deliver(
             PushOutcome::Delivered => report.delivered += 1,
             PushOutcome::Failed => report.failed += 1,
             PushOutcome::Gone => {
-                if revoke_gone(app, subscription.id).await? {
+                if revoke_gone(app, user_id, &subscription).await? {
                     report.revoked += 1;
                 }
             }
@@ -738,7 +739,16 @@ async fn active_subscriptions(
 
 /// Revoke one subscription that its push service reported gone. True when
 /// it was active.
-async fn revoke_gone(app: &AppState, subscription_id: Uuid) -> Result<bool, ApiError> {
+///
+/// A refresh or a transfer of the endpoint reuses the row id, so the update
+/// also requires the owner and the browser keys that this send used. A
+/// delayed 404 or 410 then cannot revoke the newer subscription.
+async fn revoke_gone(
+    app: &AppState,
+    user_id: Uuid,
+    subscription: &StoredSubscription,
+) -> Result<bool, ApiError> {
+    let sent = subscription.clone();
     crate::run_admitted(app, move |conn| {
         Box::pin(async move {
             let mut tx = conn
@@ -747,9 +757,14 @@ async fn revoke_gone(app: &AppState, subscription_id: Uuid) -> Result<bool, ApiE
                 .map_err(|_| ApiError::database())?;
             let revoked = sqlx::query(
                 "UPDATE public.desk_push_subscriptions SET revoked_at = now() \
-                 WHERE id = $1 AND revoked_at IS NULL",
+                 WHERE id = $1 AND user_id = $2 AND endpoint = $3 AND p256dh = $4 \
+                 AND auth = $5 AND revoked_at IS NULL",
             )
-            .bind(subscription_id)
+            .bind(sent.id)
+            .bind(user_id)
+            .bind(&sent.endpoint)
+            .bind(&sent.p256dh)
+            .bind(&sent.auth)
             .execute(&mut *tx)
             .await
             .map_err(|_| ApiError::database())?

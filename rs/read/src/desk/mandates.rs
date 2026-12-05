@@ -14,7 +14,9 @@
 //!
 //! A create is idempotent by `(user_id, client_request_id)`: the mandate id
 //! is derived from that pair, so a retry with the same terms gets the stored
-//! mandate, and a retry with other terms is refused.
+//! mandate, and a retry with other terms is refused. The replay is checked
+//! before the checks of a new mandate, so a retry after the expiry check
+//! would fail (for example, near the end of the mandate) still gets it.
 use std::sync::Arc;
 
 use axum::{
@@ -35,6 +37,7 @@ use uuid::Uuid;
 use super::artifacts::{MandateKind, MandateStatus};
 use super::audit::AuditKind;
 use super::orchestrator::DeskRuntime;
+use super::proactive::scan::ScanCursor;
 use super::routes::{
     Gate, QueryResult, append_audit, authenticated, desk_actor, page_limit, query_value, user_event,
 };
@@ -394,6 +397,14 @@ pub struct StoredMandate {
 }
 
 impl StoredMandate {
+    /// The scan position of this mandate in the engine's passes.
+    pub fn scan_cursor(&self) -> ScanCursor {
+        ScanCursor {
+            created_at: self.created_at,
+            id: self.id,
+        }
+    }
+
     /// The status that the user sees: an active or paused mandate past its
     /// expiry is expired.
     pub fn status(&self) -> MandateStatus {
@@ -540,10 +551,15 @@ async fn lock_mandate(
 }
 
 /// Every active, unexpired mandate whose owner is an approved, current
-/// buyer or supplier of the mandate's organization, with that owner, oldest
-/// first. The mandate engine reads this list.
+/// buyer or supplier of the mandate's organization, with that owner, in
+/// `(created_at, id)` order: strictly after `after` and at or before
+/// `through` (an absent bound is open), at most `limit`. The mandate engine
+/// reads this list a page at a time and continues after the last mandate
+/// that it evaluated.
 pub async fn active_mandates(
     conn: &mut PgConnection,
+    after: Option<ScanCursor>,
+    through: Option<ScanCursor>,
     limit: i64,
 ) -> Result<Vec<(DeskActor, StoredMandate)>, ApiError> {
     let sql = format!(
@@ -552,9 +568,15 @@ pub async fn active_mandates(
          WHERE m.status = 'active' AND m.expires_at > now() \
          AND u.status::text = 'APPROVED' AND u.offboarded_at IS NULL \
          AND u.role::text IN ('BUYER', 'SUPPLIER') \
-         ORDER BY m.created_at, m.id LIMIT $1"
+         AND ($1::timestamptz IS NULL OR (m.created_at, m.id) > ($1::timestamptz, $2::uuid)) \
+         AND ($3::timestamptz IS NULL OR (m.created_at, m.id) <= ($3::timestamptz, $4::uuid)) \
+         ORDER BY m.created_at, m.id LIMIT $5"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(after.map(|cursor| cursor.created_at))
+        .bind(after.map(|cursor| cursor.id))
+        .bind(through.map(|cursor| cursor.created_at))
+        .bind(through.map(|cursor| cursor.id))
         .bind(limit)
         .fetch_all(conn)
         .await
@@ -668,8 +690,6 @@ async fn create_in(
 ) -> Result<(StatusCode, Value), ApiError> {
     let actor = desk_actor(tx)?;
     let input = parsed?;
-    let now = Utc::now();
-    let terms = input.validate(actor.role, &policy, now)?;
     let digest = input.terms_digest()?;
     let id = mandate_id_for(actor.user_id, input.client_request_id);
     let conn = tx.connection();
@@ -691,6 +711,8 @@ async fn create_in(
         }
         return Ok((StatusCode::OK, json!({"mandate": stored.to_json()})));
     }
+    // Only a new mandate is checked against the clock and the catalog.
+    let terms = input.validate(actor.role, &policy, Utc::now())?;
     let step_up = require_step_up(
         &mut *conn,
         settings.as_ref(),

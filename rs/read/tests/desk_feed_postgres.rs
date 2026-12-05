@@ -14,7 +14,7 @@ use axum::{
     http::{Method, Request, StatusCode},
     response::Response,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use desk_fixture::{DESK, DeskFixture, ISSUER, POINT, PRODUCT, SECRET, token};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ use uuid::Uuid;
 use verdaxis_read::desk::{
     DeskActor, DeskRole,
     artifacts::{DeskArtifact, Provenance},
-    feed::{FeedEventKind, FeedMessage, append_feed_event, feed_thread_id},
+    feed::{FeedEventKind, FeedMessage, FeedScope, append_feed_event, feed_thread_id},
     triggers::{TriggerKind, claim_fire, due_triggers},
 };
 
@@ -74,6 +74,38 @@ fn actor(f: &DeskFixture, user: Uuid) -> DeskActor {
         organization_id: f.buyer_organization,
         role: DeskRole::Buyer,
     }
+}
+
+/// The live feed of `user` in `organization`.
+fn scope(user: Uuid, organization: Uuid) -> FeedScope {
+    FeedScope {
+        user_id: user,
+        organization_id: organization,
+    }
+}
+
+/// Every feed item of `user`, newest first, read `limit` at a time through
+/// the page cursor.
+async fn walk_feed(f: &DeskFixture, user: Uuid, limit: usize) -> Vec<Value> {
+    let mut items = Vec::new();
+    let mut before: Option<String> = None;
+    loop {
+        let path = match &before {
+            Some(cursor) => format!("{DESK}/feed?limit={limit}&before={cursor}"),
+            None => format!("{DESK}/feed?limit={limit}"),
+        };
+        let (status, page) = f.send(Method::GET, &path, Some(user), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        items.extend(page["items"].as_array().unwrap().iter().cloned());
+        match page["next_cursor"].as_str() {
+            Some(cursor) => before = Some(cursor.to_owned()),
+            None => return items,
+        }
+    }
+}
+
+fn created_at(event: &Value) -> DateTime<Utc> {
+    event["created_at"].as_str().unwrap().parse().unwrap()
 }
 
 async fn read_write(f: &DeskFixture) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
@@ -390,11 +422,9 @@ async fn feed_pages_walk_back_without_skips_or_repeats() {
         .await;
     assert_eq!(other["items"].as_array().unwrap().len(), 1);
     assert_eq!(other["next_cursor"], Value::Null);
-    let future = format!("{DESK}/feed?before=2999-01-01T00:00:00Z");
-    let (status, all) = f.send(Method::GET, &future, Some(f.buyer), None).await;
-    assert_eq!(status, StatusCode::OK, "{all}");
-    assert_eq!(all["items"].as_array().unwrap().len(), 7);
+    // The cursor is the opaque text of a page; a time is not a cursor.
     for bad in [
+        "?before=2999-01-01T00:00:00Z",
         "?before=not-a-cursor%20at-all",
         "?limit=0",
         "?limit=51",
@@ -414,6 +444,58 @@ async fn feed_pages_walk_back_without_skips_or_repeats() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn feed_pages_follow_the_commit_order_of_the_feed_thread() {
+    let f = DeskFixture::new().await;
+    // A writer whose transaction starts first but appends and commits last.
+    let mut late_connection = read_write(&f).await;
+    let late_connection: &mut PgConnection = &mut late_connection;
+    let mut late = late_connection.begin_with(BEGIN_READ_WRITE).await.unwrap();
+    sqlx::query("SELECT 1").execute(&mut *late).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The checkpoint writer: three cards in one transaction share one time.
+    let checkpoint = store_cards(&f, f.buyer, 3).await;
+    let before_late = walk_feed(&f, f.buyer, 50).await;
+    assert_eq!(before_late[0]["id"], json!(checkpoint[2]));
+    let late_card = append_feed_event(
+        &mut late,
+        &actor(&f, f.buyer),
+        FeedEventKind::ProactiveCard,
+        "Late card",
+        &[opportunity("Late offer")],
+    )
+    .await
+    .unwrap();
+    late.commit().await.unwrap();
+    // The late card is older by time than the checkpoint, yet it committed
+    // after it, so it comes first: a client that stops at its checkpoint
+    // still reads it.
+    assert!(created_at(&late_card) < created_at(&before_late[0]));
+    let after_late = walk_feed(&f, f.buyer, 50).await;
+    assert_eq!(after_late[0]["id"], late_card["id"]);
+    assert_eq!(after_late[1]["id"], json!(checkpoint[2]));
+    let newer = store_cards(&f, f.buyer, 2).await;
+    // Pages of two split the cards that share one time; every card comes
+    // once, in exact `seq` order.
+    let items = walk_feed(&f, f.buyer, 2).await;
+    let seqs: Vec<i64> = items
+        .iter()
+        .map(|item| item["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![6, 5, 4, 3, 2, 1]);
+    let ids: Vec<Value> = items.iter().map(|item| item["id"].clone()).collect();
+    let expected = vec![
+        json!(newer[1]),
+        json!(newer[0]),
+        late_card["id"].clone(),
+        json!(checkpoint[2]),
+        json!(checkpoint[1]),
+        json!(checkpoint[0]),
+    ];
+    assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn the_stream_sends_each_message_as_its_named_event_by_token_and_by_bearer() {
     let f = DeskFixture::new().await;
     let token = stream_token(f.buyer, f.buyer_organization, 60);
@@ -429,13 +511,20 @@ async fn the_stream_sends_each_message_as_its_named_event_by_token_and_by_bearer
     let event = store_cards(&f, f.buyer, 1).await;
     let card = json!({"id": event[0], "kind": "proactive_card"});
     f.state.desk_feed.publish(
-        f.other_buyer,
+        scope(f.other_buyer, f.buyer_organization),
         FeedMessage::ProactiveCard {
             event: json!({"id": "not yours"}),
         },
     );
+    // The same user in another organization is another feed.
     f.state.desk_feed.publish(
-        f.buyer,
+        scope(f.buyer, f.supplier_organization),
+        FeedMessage::ProactiveCard {
+            event: json!({"id": "other organization"}),
+        },
+    );
+    f.state.desk_feed.publish(
+        scope(f.buyer, f.buyer_organization),
         FeedMessage::ProactiveCard {
             event: card.clone(),
         },
@@ -445,6 +534,7 @@ async fn the_stream_sends_each_message_as_its_named_event_by_token_and_by_bearer
     read_until(&mut stream, &mut text, "\n\n").await;
     assert_eq!(frame_data(&text, "proactive_card"), json!({"event": card}));
     assert!(!text.contains("not yours"));
+    assert!(!text.contains("other organization"));
     assert_eq!(f.state.desk_feed.subscriber_count(), 1);
 
     let bearer = open_stream(&f, stream_request(None, Some(f.buyer))).await;
@@ -454,13 +544,13 @@ async fn the_stream_sends_each_message_as_its_named_event_by_token_and_by_bearer
     let receipt = json!({"id": "receipt", "kind": "system_event"});
     let proposal = json!({"id": "proposal", "status": "confirmed"});
     f.state.desk_feed.publish(
-        f.buyer,
+        scope(f.buyer, f.buyer_organization),
         FeedMessage::ExecutionReceipt {
             event: receipt.clone(),
         },
     );
     f.state.desk_feed.publish(
-        f.buyer,
+        scope(f.buyer, f.buyer_organization),
         FeedMessage::ProposalUpdated {
             proposal: proposal.clone(),
         },

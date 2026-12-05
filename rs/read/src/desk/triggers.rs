@@ -4,7 +4,8 @@
 //! A trigger tells the proactive reactor which market condition to watch for
 //! the user. Each kind has one fixed `config` shape; the routes refuse other
 //! keys, and every threshold is exact decimal text. The reactor reads the due
-//! triggers with [`due_triggers`] and claims each one with [`claim_fire`], so
+//! triggers a page at a time with [`scan_due_triggers`], continuing after the
+//! last trigger that it evaluated, and claims each one with [`claim_fire`], so
 //! two reactors never fire one trigger twice inside its cooldown.
 use axum::{
     Router,
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use super::audit::AuditKind;
 use super::orchestrator::DeskRuntime;
+use super::proactive::scan::ScanCursor;
 use super::routes::{
     Gate, append_audit, authenticated, body, created, desk_actor, respond, user_event,
 };
@@ -228,6 +230,14 @@ pub struct StoredTrigger {
 }
 
 impl StoredTrigger {
+    /// The scan position of this trigger.
+    pub fn scan_cursor(&self) -> ScanCursor {
+        ScanCursor {
+            created_at: self.created_at,
+            id: self.id,
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -280,13 +290,29 @@ fn trigger_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredTrigger, ApiErr
     })
 }
 
-/// The enabled triggers of `kinds` whose cooldown has elapsed at `now` and
-/// whose owner is an approved, not offboarded buyer or supplier of the
-/// trigger's organization: the oldest alert first, at most `limit`.
+/// The first `limit` due triggers of `kinds` in scan order; see
+/// [`scan_due_triggers`].
 pub async fn due_triggers(
     conn: &mut PgConnection,
     kinds: &[TriggerKind],
     now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<(DeskActor, StoredTrigger)>, ApiError> {
+    scan_due_triggers(conn, kinds, now, None, None, limit).await
+}
+
+/// The enabled triggers of `kinds` whose cooldown has elapsed at `now` and
+/// whose owner is an approved, not offboarded buyer or supplier of the
+/// trigger's organization, in `(created_at, id)` order: strictly after
+/// `after` and at or before `through` (an absent bound is open), at most
+/// `limit`. The scan order never depends on `last_fired_at`, so a trigger
+/// that is evaluated and does not fire cannot hold back the ones after it.
+pub async fn scan_due_triggers(
+    conn: &mut PgConnection,
+    kinds: &[TriggerKind],
+    now: DateTime<Utc>,
+    after: Option<ScanCursor>,
+    through: Option<ScanCursor>,
     limit: i64,
 ) -> Result<Vec<(DeskActor, StoredTrigger)>, ApiError> {
     let kinds: Vec<String> = kinds.iter().map(|kind| kind.as_str().to_owned()).collect();
@@ -298,11 +324,17 @@ pub async fn due_triggers(
          AND u.role::text IN ('BUYER', 'SUPPLIER') \
          AND (t.last_fired_at IS NULL \
          OR t.last_fired_at + make_interval(secs => t.cooldown_seconds::double precision) <= $2) \
-         ORDER BY t.last_fired_at ASC NULLS FIRST, t.id LIMIT $3"
+         AND ($3::timestamptz IS NULL OR (t.created_at, t.id) > ($3::timestamptz, $4::uuid)) \
+         AND ($5::timestamptz IS NULL OR (t.created_at, t.id) <= ($5::timestamptz, $6::uuid)) \
+         ORDER BY t.created_at, t.id LIMIT $7"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(kinds)
         .bind(now)
+        .bind(after.map(|cursor| cursor.created_at))
+        .bind(after.map(|cursor| cursor.id))
+        .bind(through.map(|cursor| cursor.created_at))
+        .bind(through.map(|cursor| cursor.id))
         .bind(limit)
         .fetch_all(conn)
         .await

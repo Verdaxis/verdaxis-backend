@@ -32,7 +32,7 @@ use uuid::Uuid;
 use super::artifacts::{ExecutedVia, ProposalStatus};
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::confirm::{self, ConfirmRequest};
-use super::feed::FeedMessage;
+use super::feed::{FeedMessage, FeedScope};
 use super::orchestrator::{self, DeskRuntime, TurnBody};
 use super::profile::{self, ControlUpdate, ProfileUpdate, SupplyProfile, SupplyProfileInput};
 use super::tools::proposals;
@@ -1022,14 +1022,15 @@ pub(super) fn peer_ip(peer: Peer) -> Option<IpAddr> {
     peer.map(|peer| peer.0.0.ip())
 }
 
-/// Tell the user's other open feeds that a proposal changed.
-fn publish_proposal(runtime: &DeskRuntime, user_id: Uuid, result: &Value) {
+/// Tell the actor's other open feeds in the actor's organization that a
+/// proposal changed.
+fn publish_proposal(runtime: &DeskRuntime, actor: &DeskActor, result: &Value) {
     if result["proposal"].is_object() {
         let proposal = result["proposal"].clone();
-        runtime
-            .app
-            .desk_feed
-            .publish(user_id, FeedMessage::ProposalUpdated { proposal });
+        runtime.app.desk_feed.publish(
+            FeedScope::of(actor),
+            FeedMessage::ProposalUpdated { proposal },
+        );
     }
 }
 
@@ -1054,10 +1055,10 @@ async fn confirm_proposal(
         Ok(request) => request,
         Err(response) => return response,
     };
-    let user_id = request.actor.user_id;
+    let actor = request.actor;
     let result = confirm::confirm_proposal(&runtime.app, request, proposal_id).await;
     if let Ok(confirmed) = &result {
-        publish_proposal(&runtime, user_id, confirmed);
+        publish_proposal(&runtime, &actor, confirmed);
     }
     respond(result.map_err(api_response))
 }
@@ -1113,7 +1114,7 @@ async fn discard_proposal(
     };
     let result = confirm::discard_proposal(&runtime.app, actor, proposal_id).await;
     if let Ok(discarded) = &result {
-        publish_proposal(&runtime, actor.user_id, discarded);
+        publish_proposal(&runtime, &actor, discarded);
     }
     respond(result.map_err(api_response))
 }

@@ -133,6 +133,9 @@ pub struct AppState {
     /// changes. The feed stream routes, the confirm routes and the proactive
     /// reactor share it.
     pub desk_feed: desk::feed::FeedHub,
+    /// Where the next bounded mandate and trigger passes of the proactive
+    /// reactor continue, so rows after the first page are reached.
+    pub desk_scans: desk::proactive::scan::ScanPositions,
     /// The Web Push sender, present only while the desk and its proactive
     /// switch are on and both VAPID keys are accepted. A test may replace it.
     pub desk_push: Option<desk::proactive::push::PushService>,
@@ -243,6 +246,7 @@ impl AppState {
             desk_turn_slots,
             desk_confirm_slots,
             desk_feed: desk::feed::FeedHub::default(),
+            desk_scans: desk::proactive::scan::ScanPositions::default(),
             desk_push,
             shutdown: runtime::shutdown::Shutdown::new(),
             reference_cache,

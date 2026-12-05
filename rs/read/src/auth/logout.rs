@@ -1,15 +1,19 @@
 //! Device logout; cookie removal is independent of transaction outcome.
 //!
-//! The logout also revokes the desk Web Push subscriptions of every user whose
-//! session it ends, in the same transaction, so the next person on the device
-//! gets none of the earlier user's desk alerts.
+//! A device logout revokes, in the same transaction, the desk Web Push
+//! subscriptions of each user whose session it ends and who has no live
+//! session left on any device. A user who is still signed in on another
+//! device keeps that device's alerts; the signing-out browser removes its own
+//! subscription (the frontend's desk push sign-out). Password reset,
+//! credential revocation and offboarding still revoke every subscription of
+//! the account (`offboarding::revoke_account_credentials`).
 use crate::{
     ApiError,
     auth::{
         cookies::AuthCookies,
         error::{AuthCode, AuthFailure},
         lock::WriteConflict,
-        offboarding::{revoke_push_subscriptions, revoke_push_subscriptions_of},
+        offboarding::revoke_push_subscriptions_of,
         origin::require_trusted_origin,
         store,
         token_bytes::token_digest,
@@ -105,7 +109,7 @@ async fn logout(State(state): State<LogoutState>, jar: CookieJar, request: Reque
                     let presented_family = family.map(|(_, f)| f);
                     let users = device_session_users(&mut tx, device, presented_family).await?;
                     store::revoke_device_families(&mut tx, device, presented_family).await?;
-                    revoke_push_subscriptions_of(&mut tx, &users).await?;
+                    revoke_push_of_signed_out_users(&mut tx, &users).await?;
                 } else if let Some((user, family)) = family {
                     revoke_legacy_family(&mut tx, user, family).await?;
                 }
@@ -139,7 +143,34 @@ async fn revoke_legacy_family(
 ) -> Result<(), sqlx::Error> {
     store::lock_user(conn, user).await?;
     store::revoke_family(conn, user, family).await?;
-    revoke_push_subscriptions(conn, user).await?;
+    revoke_push_of_signed_out_users(conn, &[user]).await
+}
+
+/// Revoke the desk push subscriptions of each of `users` who has no live
+/// refresh session left, after this transaction revoked the device's
+/// sessions. The user rows are locked in id order after the device lock (the
+/// order of `auth::lock`), so of two concurrent logouts of one user's last
+/// two devices, the later one sees the earlier one's revocation and revokes
+/// the subscriptions.
+async fn revoke_push_of_signed_out_users(
+    conn: &mut sqlx::PgConnection,
+    users: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let mut ordered = users.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    for user in &ordered {
+        store::lock_user(conn, *user).await?;
+    }
+    let signed_out: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT u.id FROM unnest($1::uuid[]) AS u(id) \
+         WHERE NOT EXISTS (SELECT 1 FROM refresh_sessions s \
+           WHERE s.user_id = u.id AND NOT s.revoked AND s.expires_at > now())",
+    )
+    .bind(&ordered)
+    .fetch_all(&mut *conn)
+    .await?;
+    revoke_push_subscriptions_of(conn, &signed_out).await?;
     Ok(())
 }
 

@@ -21,10 +21,11 @@ use uuid::Uuid;
 
 use super::artifacts::{DeskArtifact, ExecutedVia, MandateKind, MandateStatus, Provenance, Side};
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
-use super::confirm::{self, MandateExecution};
-use super::feed::{self, FeedEventKind, FeedMessage};
+use super::confirm::{self, MandateExecuted, MandateExecution, Reconciled, UNRESOLVED_RESERVATION};
+use super::feed::{self, FeedEventKind, FeedMessage, FeedScope};
 use super::mandates::{self, StoredMandate};
 use super::proactive::push::{self, PushNotice};
+use super::proactive::scan::{PassStop, ScanLane, wrapped_page};
 use super::profile::{self, EffectiveLimits};
 use super::tools::proposals::{MarketCheck, owned_proposal};
 use super::{DeskActor, DeskRole, amounts, audit_unavailable};
@@ -199,6 +200,11 @@ const MAX_MANDATES_PER_PASS: i64 = 200;
 const QUANTITY_SCALE: u32 = 2;
 /// ASCII `DMRN`: one evaluation of one mandate at a time, in all processes.
 const MANDATE_RUN_SPACE: i32 = i32::from_be_bytes(*b"DMRN");
+/// ASCII `DMRS`: one reservation of one user in one organization at a time,
+/// in all processes. The hourly and daily limits span the user's mandates.
+const MANDATE_RESERVE_SPACE: i32 = i32::from_be_bytes(*b"DMRS");
+/// The most unresolved mandate orders that one engine pass settles.
+const MAX_RECONCILED_PER_PASS: i64 = 50;
 const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 
 /// The best real order on the side that a mandate trades with, in one slice.
@@ -587,21 +593,43 @@ enum Reserved {
     },
 }
 
-/// One pass of the mandate engine over every active mandate. A market that
-/// cannot be read, or a mandate whose order fails, does not stop the others.
+/// One pass of the mandate engine; see [`run_mandates_until`].
 pub async fn run_mandates(app: &AppState, now: DateTime<Utc>) -> Result<EngineReport, ApiError> {
+    run_mandates_until(app, now, &PassStop::never()).await
+}
+
+/// One pass of the mandate engine. It first settles the automatic
+/// reservations whose order outcome is not recorded, then evaluates at most
+/// [`MAX_MANDATES_PER_PASS`] active mandates, continuing after the last
+/// mandate that the previous pass evaluated. A market that cannot be read, or
+/// a mandate whose order fails, does not stop the others. A stop request is
+/// checked before each mandate.
+pub async fn run_mandates_until(
+    app: &AppState,
+    now: DateTime<Utc>,
+    stop: &PassStop,
+) -> Result<EngineReport, ApiError> {
     let mut report = EngineReport::default();
     let desk = &app.config.phase2.desk;
     if !(desk.enabled && desk.proactive_enabled) {
         return Ok(report);
     }
-    let mandates = crate::run_admitted(app, |conn| {
-        Box::pin(async move { mandates::active_mandates(conn, MAX_MANDATES_PER_PASS).await })
+    reconcile_reservations(app, stop).await?;
+    let start = app.desk_scans.position(ScanLane::Mandates);
+    let mandates = wrapped_page(start, MAX_MANDATES_PER_PASS, |after, through, limit| {
+        crate::run_admitted(app, move |conn| {
+            Box::pin(async move { mandates::active_mandates(conn, after, through, limit).await })
+        })
     })
     .await?;
     let mut markets: HashMap<(String, String), Option<MarketSnapshot>> = HashMap::new();
     for (actor, mandate) in mandates {
+        if stop.requested(app) {
+            break;
+        }
         report.evaluated += 1;
+        app.desk_scans
+            .advance(ScanLane::Mandates, mandate.scan_cursor());
         let key = (
             mandate.market_product().to_owned(),
             mandate.delivery_point().to_owned(),
@@ -629,6 +657,70 @@ pub async fn run_mandates(app: &AppState, now: DateTime<Utc>) -> Result<EngineRe
         }
     }
     Ok(report)
+}
+
+/// Settle the automatic reservations whose order outcome is not recorded,
+/// before the pass creates new work. An order under a reservation's key
+/// marks it `auto_executed` with its receipt; a reservation that stays open
+/// keeps counting against its mandate's limits ([`read_usage`]).
+async fn reconcile_reservations(app: &AppState, stop: &PassStop) -> Result<(), ApiError> {
+    let unresolved = crate::run_admitted(app, move |conn| {
+        Box::pin(
+            async move { confirm::unresolved_reservations(conn, MAX_RECONCILED_PER_PASS).await },
+        )
+    })
+    .await?;
+    for reservation in unresolved {
+        if stop.requested(app) {
+            break;
+        }
+        match confirm::reconcile_reservation(app, reservation).await {
+            Ok(Reconciled::Executed(executed)) => {
+                announce_execution(app, reservation.actor, reservation.proposal_id, executed);
+            }
+            Ok(Reconciled::Withdrawn | Reconciled::Open) => {}
+            Err(error) => {
+                tracing::warn!(
+                    status = error.status.as_u16(),
+                    "desk mandate reconciliation failed"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Show a placed mandate order on the owner's live feed and push it.
+fn announce_execution(
+    app: &AppState,
+    actor: DeskActor,
+    proposal_id: Uuid,
+    executed: MandateExecuted,
+) {
+    let scope = FeedScope::of(&actor);
+    let event_id = executed.event["id"].as_str().unwrap_or_default().to_owned();
+    app.desk_feed.publish(
+        scope,
+        FeedMessage::ExecutionReceipt {
+            event: executed.event,
+        },
+    );
+    app.desk_feed.publish(
+        scope,
+        FeedMessage::ProposalUpdated {
+            proposal: executed.proposal,
+        },
+    );
+    push::dispatch(
+        app,
+        actor.user_id,
+        PushNotice {
+            title: "Order placed by your mandate".to_owned(),
+            body: "Open the Desk to see the receipt.".to_owned(),
+            url: format!("/m/desk?event={event_id}"),
+            tag: format!("desk-receipt-{proposal_id}"),
+        },
+    );
 }
 
 /// Both steps for one mandate, then the feed messages and the push.
@@ -660,7 +752,7 @@ async fn act_on_mandate(
         Reserved::LastLook { event } => {
             let event_id = event["id"].as_str().unwrap_or_default().to_owned();
             app.desk_feed.publish(
-                actor.user_id,
+                FeedScope::of(&actor),
                 FeedMessage::ProactiveCard {
                     event: event.clone(),
                 },
@@ -692,29 +784,7 @@ async fn act_on_mandate(
                 executed_via,
             };
             let executed = confirm::execute_mandate_proposal(app, execution).await?;
-            let event_id = executed.event["id"].as_str().unwrap_or_default().to_owned();
-            app.desk_feed.publish(
-                actor.user_id,
-                FeedMessage::ExecutionReceipt {
-                    event: executed.event,
-                },
-            );
-            app.desk_feed.publish(
-                actor.user_id,
-                FeedMessage::ProposalUpdated {
-                    proposal: executed.proposal,
-                },
-            );
-            push::dispatch(
-                app,
-                actor.user_id,
-                PushNotice {
-                    title: "Order placed by your mandate".to_owned(),
-                    body: "Open the Desk to see the receipt.".to_owned(),
-                    url: format!("/m/desk?event={event_id}"),
-                    tag: format!("desk-receipt-{proposal_id}"),
-                },
-            );
+            announce_execution(app, actor, *proposal_id, executed);
         }
     }
     Ok(reserved)
@@ -742,6 +812,11 @@ async fn reserve_mandate_work(
     if !claimed {
         return Ok(Reserved::Skipped(SkipReason::Busy));
     }
+    // The hourly order count and the daily order and cancel counts span all
+    // of the user's mandates. One lock per user and organization, held from
+    // the usage read to the commit of the new proposal, stops two workers on
+    // different mandates from both taking the last slot.
+    lock_user_reservations(&mut tx, &actor).await?;
     let Some(mandate) = mandates::lock_owned_mandate(&mut tx, &actor, mandate_id).await? else {
         return Ok(Reserved::Skipped(SkipReason::NotActive));
     };
@@ -880,6 +955,18 @@ async fn reserve_mandate_work(
         &artifacts,
     )
     .await?;
+    // The card's event marks the proposal as a last look: only the user's
+    // confirm places its order, so reconciliation never settles it.
+    let event_id: Uuid = event["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(ApiError::internal)?;
+    sqlx::query("UPDATE public.desk_proposals SET event_id = $2 WHERE id = $1")
+        .bind(proposal_id)
+        .bind(event_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
     let evidence = AuditEvent {
         kind: AuditKind::MandateLastLook,
         mode: ActorMode::Mandate,
@@ -901,33 +988,56 @@ async fn reserve_mandate_work(
     Ok(Reserved::LastLook { event })
 }
 
-/// The mandate's use of its limits, read under the mandate's row lock.
-async fn read_usage(
+/// Take the reservation lock of the actor's user and organization until the
+/// caller's transaction ends.
+async fn lock_user_reservations(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+        .bind(MANDATE_RESERVE_SPACE)
+        .bind(format!("{}:{}", actor.user_id, actor.organization_id))
+        .execute(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    Ok(())
+}
+
+/// The mandate's use of its limits, read under the mandate's row lock and
+/// the user's reservation lock.
+///
+/// An automatic reservation whose order outcome is not recorded
+/// ([`UNRESOLVED_RESERVATION`]) counts as reserved quantity and open work
+/// also past its expiry: its order may exist. It stops counting only when
+/// reconciliation records the order or withdraws the proposal.
+pub async fn read_usage(
     conn: &mut PgConnection,
     actor: &DeskActor,
     mandate_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<MandateUsage, ApiError> {
     let database = |_| ApiError::database();
-    let proposals = sqlx::query(
+    let sql = format!(
         "SELECT coalesce(sum(p.quantity_mt) FILTER (WHERE p.executed_by_mandate_id = $3 \
            AND p.created_at >= date_trunc('day', $4 AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
            AND (p.status IN ('auto_executed', 'confirmed') \
-             OR (p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4)))), 0)::text \
-           AS reserved_today, \
+             OR (p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4)) \
+             OR {UNRESOLVED_RESERVATION})), 0)::text AS reserved_today, \
          count(*) FILTER (WHERE p.created_at > $4 - interval '1 hour') AS last_hour, \
-         count(*) FILTER (WHERE p.executed_by_mandate_id = $3 AND p.status = 'pending' \
-           AND (p.expires_at IS NULL OR p.expires_at > $4)) AS open_cards \
+         count(*) FILTER (WHERE p.executed_by_mandate_id = $3 \
+           AND ((p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4)) \
+             OR {UNRESOLVED_RESERVATION})) AS open_cards \
          FROM public.desk_proposals p \
-         WHERE p.user_id = $1 AND p.organization_id = $2 AND p.executed_by_mandate_id IS NOT NULL",
-    )
-    .bind(actor.user_id)
-    .bind(actor.organization_id)
-    .bind(mandate_id)
-    .bind(now)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(database)?;
+         WHERE p.user_id = $1 AND p.organization_id = $2 AND p.executed_by_mandate_id IS NOT NULL"
+    );
+    let proposals = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .bind(mandate_id)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(database)?;
     let orders = sqlx::query(
         "SELECT count(*) FILTER (WHERE p.executed_by_mandate_id = $3 \
            AND o.status::text IN ('OPEN', 'PARTIALLY_FILLED')) AS live_orders, \

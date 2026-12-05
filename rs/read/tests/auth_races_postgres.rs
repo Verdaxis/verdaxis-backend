@@ -894,6 +894,65 @@ async fn logout_revokes_the_desk_push_subscriptions_of_the_signed_out_user_only(
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
+async fn logout_keeps_desk_push_while_another_device_of_the_user_is_signed_in() {
+    let f = Fixture::new().await;
+    // A second device of the same user with its own live session.
+    let second_device = generate_token();
+    auth::store::insert_refresh(
+        &mut f.owner.acquire().await.unwrap(),
+        &auth::store::NewRefreshRow {
+            user_id: f.user,
+            family_id: Uuid::new_v4(),
+            jti_hash: token_digest(&generate_token()),
+            device_id_hash: token_digest(&second_device),
+            expires_at: Utc::now() + Duration::days(7),
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        push_subscription(&f.owner, f.user).await;
+    }
+    let logout = || {
+        auth::logout::router(auth::logout::LogoutState::new(
+            f.runtime.clone(),
+            "production",
+            SECRET,
+            None,
+            "verdaxis",
+            "verdaxis-api",
+        ))
+    };
+    // The other device is still signed in: its alerts stay.
+    assert_eq!(
+        send(logout(), "/api/auth/logout", None, &f.device, Value::Null)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(f.live().await, 1);
+    assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 2);
+    // The last session ends: no device of the user gets alerts.
+    assert_eq!(
+        send(
+            logout(),
+            "/api/auth/logout",
+            None,
+            &second_device,
+            Value::Null
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(f.live().await, 0);
+    assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 0);
+    remove_push_subscriptions(&f.owner, &[f.user]).await;
+    f.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
 async fn password_reset_revokes_the_desk_push_subscriptions() {
     let f = Fixture::new().await;
     push_subscription(&f.owner, f.user).await;

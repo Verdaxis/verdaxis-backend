@@ -13,13 +13,19 @@
 //! due, and no model call is made. A card is stored only when no pause
 //! applies, the trigger's cooldown has passed (claimed atomically, so two
 //! processes never both fire one trigger) and the user is under the daily
-//! wake cap (`desk_controls.max_daily_proactive_wakes`). The card goes to the
-//! user's feed and the live feed hub; during the user's quiet hours it is not
+//! wake cap (`desk_controls.max_daily_proactive_wakes`, counted and taken
+//! under one lock per user and organization). The card goes to the user's
+//! feed and the live feed hub; during the user's quiet hours it is not
 //! pushed.
+//!
+//! Each pass reads a bounded page of triggers and continues after the last
+//! trigger that the previous pass evaluated (`proactive::scan`); market and
+//! scheduled triggers keep separate positions. A stop is checked between
+//! triggers, so a shutdown does not wait for the rest of a pass.
 use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, Row};
@@ -27,16 +33,22 @@ use tokio::{sync::watch, task::JoinHandle, time::Instant};
 use uuid::Uuid;
 
 use super::push::{self, PushNotice};
+use super::scan::{PassStop, ScanLane, wrapped_page};
 use crate::{
-    ApiError, AppState,
+    ApiError, AppState, MarketPolicy,
+    compliance::scoring::DEFAULT_ETS_PRICE_EUR,
     desk::{
         DeskActor, amounts,
         artifacts::{DeskArtifact, Provenance, Side},
         audit::{self, ActorMode, AuditEvent, AuditKind},
         audit_unavailable,
-        feed::{self, FeedEventKind, FeedMessage},
+        feed::{self, FeedEventKind, FeedMessage, FeedScope},
         policy::{self, MarketSnapshot},
         profile,
+        tools::{
+            advisor::{self, Candidate, PricedOption},
+            market::OfferSearch,
+        },
         triggers::{self, StoredTrigger, TriggerKind},
     },
     streams::bus::{Delivery, PublicChannel, Subscription},
@@ -56,6 +68,11 @@ const DEFAULT_BRIEF_HOUR: u32 = 23;
 const DEFAULT_BRIEF_MINUTE: u32 = 40;
 /// The most slices that one morning brief reads.
 const MAX_BRIEF_SLICES: usize = 4;
+/// The most live offers of one slice that a compliant savings check prices.
+const MAX_COMPARED_OFFERS: i64 = 10;
+/// ASCII `DWAK`: one wake-budget decision of one user in one organization at
+/// a time, in all processes.
+const WAKE_BUDGET_SPACE: i32 = i32::from_be_bytes(*b"DWAK");
 const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 
 /// The trigger kinds that a market change can fire.
@@ -65,6 +82,8 @@ const MARKET_KINDS: [TriggerKind; 4] = [
     TriggerKind::CompliantSavings,
     TriggerKind::BidDemand,
 ];
+/// The trigger kinds of the scheduled pass.
+const SCHEDULED_KINDS: [TriggerKind; 2] = [TriggerKind::MorningBrief, TriggerKind::MatchApproval];
 
 /// The running reactor. [`ReactorHandle::shutdown`] stops it and waits for
 /// the pass in progress.
@@ -114,6 +133,7 @@ async fn run(app: AppState, mut stopped: watch::Receiver<bool>) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut market_due: Option<Instant> = None;
+    let stop = PassStop::watching(stopped.clone());
     loop {
         let due = market_due;
         let market_wait = async move {
@@ -139,13 +159,13 @@ async fn run(app: AppState, mut stopped: watch::Receiver<bool>) {
             Wake::Tick => {
                 watch.subscribe(&app);
                 let now = Utc::now();
-                scheduled_pass(&app, now).await;
-                market_pass(&app, now).await;
+                scheduled_pass_until(&app, now, &stop).await;
+                market_pass_until(&app, now, &stop).await;
                 market_due = None;
             }
             Wake::MarketDue => {
                 market_due = None;
-                market_pass(&app, Utc::now()).await;
+                market_pass_until(&app, Utc::now(), &stop).await;
             }
             Wake::Delivery(channel, delivery) => {
                 if watch.changed(channel, delivery) && market_due.is_none() {
@@ -205,44 +225,56 @@ async fn next_delivery(subscription: &mut Option<Subscription>) -> Option<Delive
 
 // ---- passes ------------------------------------------------------------------
 
-/// One market pass: the mandate engine, then the market triggers.
+/// One market pass; see [`market_pass_until`].
 pub async fn market_pass(app: &AppState, now: DateTime<Utc>) {
-    if let Err(error) = policy::run_mandates(app, now).await {
+    market_pass_until(app, now, &PassStop::never()).await;
+}
+
+/// One market pass: the mandate engine, then a page of market triggers
+/// after the last one that the previous pass evaluated.
+pub async fn market_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassStop) {
+    if let Err(error) = policy::run_mandates_until(app, now, stop).await {
         tracing::warn!(status = error.status.as_u16(), "desk mandate pass failed");
     }
-    let due = crate::run_admitted(app, move |conn| {
-        Box::pin(async move {
-            triggers::due_triggers(conn, &MARKET_KINDS, now, MAX_TRIGGERS_PER_PASS).await
-        })
-    })
-    .await;
-    let Ok(due) = due else {
+    if stop.requested(app) {
+        return;
+    }
+    let lane = ScanLane::MarketTriggers;
+    let Ok(due) = due_page(app, &MARKET_KINDS, lane, now).await else {
         tracing::warn!("desk trigger read failed");
         return;
     };
     let mut markets = MarketCache::default();
     for (actor, trigger) in due {
-        if let Some(card) = market_card(app, &trigger, &mut markets, now).await {
+        if stop.requested(app) {
+            break;
+        }
+        app.desk_scans.advance(lane, trigger.scan_cursor());
+        if let Some(card) = market_card(app, actor, &trigger, &mut markets, now).await {
             fire_logged(app, actor, &trigger, card, now).await;
         }
     }
 }
 
-/// One scheduled pass: the morning briefs and the matched-trade cards.
+/// One scheduled pass; see [`scheduled_pass_until`].
 pub async fn scheduled_pass(app: &AppState, now: DateTime<Utc>) {
-    let kinds = [TriggerKind::MorningBrief, TriggerKind::MatchApproval];
-    let due = crate::run_admitted(app, move |conn| {
-        Box::pin(
-            async move { triggers::due_triggers(conn, &kinds, now, MAX_TRIGGERS_PER_PASS).await },
-        )
-    })
-    .await;
-    let Ok(due) = due else {
+    scheduled_pass_until(app, now, &PassStop::never()).await;
+}
+
+/// One scheduled pass: a page of morning briefs and matched-trade triggers
+/// after the last one that the previous pass evaluated.
+pub async fn scheduled_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassStop) {
+    let lane = ScanLane::ScheduledTriggers;
+    let Ok(due) = due_page(app, &SCHEDULED_KINDS, lane, now).await else {
         tracing::warn!("desk trigger read failed");
         return;
     };
     let mut markets = MarketCache::default();
     for (actor, trigger) in due {
+        if stop.requested(app) {
+            break;
+        }
+        app.desk_scans.advance(lane, trigger.scan_cursor());
         let card = match trigger.kind {
             TriggerKind::MorningBrief => {
                 morning_brief(app, actor, &trigger, &mut markets, now).await
@@ -254,6 +286,25 @@ pub async fn scheduled_pass(app: &AppState, now: DateTime<Utc>) {
             fire_logged(app, actor, &trigger, card, now).await;
         }
     }
+}
+
+/// The due triggers of `kinds` that the next pass of `lane` evaluates: a
+/// bounded page after the lane's position, wrapping to the first trigger.
+async fn due_page(
+    app: &AppState,
+    kinds: &'static [TriggerKind],
+    lane: ScanLane,
+    now: DateTime<Utc>,
+) -> Result<Vec<(DeskActor, StoredTrigger)>, ApiError> {
+    let start = app.desk_scans.position(lane);
+    wrapped_page(start, MAX_TRIGGERS_PER_PASS, |after, through, limit| {
+        crate::run_admitted(app, move |conn| {
+            Box::pin(async move {
+                triggers::scan_due_triggers(conn, kinds, now, after, through, limit).await
+            })
+        })
+    })
+    .await
 }
 
 /// The market reads of one pass, one per product and point.
@@ -295,6 +346,7 @@ pub struct Card {
 /// The card of a market trigger, when its condition holds now.
 async fn market_card(
     app: &AppState,
+    actor: DeskActor,
     trigger: &StoredTrigger,
     markets: &mut MarketCache,
     now: DateTime<Utc>,
@@ -302,7 +354,7 @@ async fn market_card(
     let product = trigger.market_product()?.to_owned();
     let threshold = trigger.threshold()?;
     if trigger.kind == TriggerKind::CompliantSavings {
-        return savings_card(app, &product, threshold, markets, now).await;
+        return savings_card(app, actor, &product, threshold, markets, now).await;
     }
     let point = trigger.delivery_point()?.to_owned();
     let snapshot = markets.get(app, &product, &point, now).await?;
@@ -373,49 +425,103 @@ pub fn price_card(
     }
 }
 
-/// The savings card of a product: the delivery point where the best live
-/// offer is furthest below the benchmark index, when that saving is at
-/// least `minimum`. Every catalog point of the product is read.
+/// The compliant savings card of a product, by Total Compliant Cost (fuel +
+/// EU ETS + FuelEU, `tools::advisor`) on the user's voyage: the delivery
+/// point where the best live offer costs furthest below its comparable
+/// baseline, the benchmark index of the same slice, when that saving is at
+/// least `minimum`. A lower raw price is not a saving when the offer's
+/// compliance cost is higher.
+///
+/// No card is made without the voyage (`fleet_defaults.from_port` and
+/// `to_port` of the profile, both catalog points), the product's reviewed
+/// fuel properties, or an index and a priced live offer in some slice.
 async fn savings_card(
     app: &AppState,
+    actor: DeskActor,
     product: &str,
     minimum: Decimal,
     markets: &mut MarketCache,
     now: DateTime<Utc>,
 ) -> Option<Card> {
-    let points: Vec<String> = app
+    let settings = read_settings(app, actor).await.ok()?;
+    let (from_port, to_port) = voyage_ports(&settings.fleet_defaults, &app.policy)?;
+    let fuel = advisor::fuel_properties(product)?;
+    let assumptions = advisor::voyage_assumptions(
+        now.year(),
+        DEFAULT_ETS_PRICE_EUR,
+        app.config.compliance_eur_usd_rate,
+        &from_port,
+        &to_port,
+    )?;
+    let catalog_product = app
+        .policy
+        .products
+        .iter()
+        .find(|item| item.code == product)?;
+    let product_id = catalog_product.id;
+    let lanes: Vec<(Uuid, String)> = app
         .policy
         .points
         .iter()
-        .map(|point| point.name.clone())
+        .filter(|point| catalog_product.lanes.contains(&point.id))
+        .map(|point| (point.id, point.name.clone()))
         .collect();
-    let mut best: Option<(Decimal, Decimal, String)> = None;
-    for point in points {
+    let mut best: Option<(Decimal, PricedOption)> = None;
+    for (point_id, point) in lanes {
         let Some(snapshot) = markets.get(app, product, &point, now).await else {
             continue;
         };
-        let Some(saving) = saving_below_index(snapshot) else {
+        let Some(index) = snapshot.index_price else {
             continue;
         };
-        let Some((price, _)) = snapshot.best_real(Side::Ask) else {
+        let search = OfferSearch {
+            product_id,
+            window: snapshot.availability_window.clone(),
+            points: vec![(point_id, point.clone())],
+            region_alias: None,
+            certified_only: false,
+            limit: MAX_COMPARED_OFFERS,
+        };
+        let Ok(offers) = read_offers(app, search, now).await else {
             continue;
         };
-        if best
-            .as_ref()
-            .is_none_or(|(current, _, _)| saving > *current)
-        {
-            best = Some((saving, price, point));
+        let Some((saving, offer)) =
+            advisor::compliant_saving(&point, index, &offers, &fuel, &assumptions)
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(current, _)| saving > *current) {
+            best = Some((saving, offer));
         }
     }
-    let (saving, price, point) = best?;
-    (saving >= minimum).then(|| Card {
+    let (saving, offer) = best?;
+    compliant_savings_card(product, minimum, saving, &offer)
+}
+
+/// The card of the best compliant saving, when it is at least `minimum`.
+pub fn compliant_savings_card(
+    product: &str,
+    minimum: Decimal,
+    saving: Decimal,
+    offer: &PricedOption,
+) -> Option<Card> {
+    if saving < minimum || saving <= Decimal::ZERO {
+        return None;
+    }
+    let point = &offer.candidate.delivery_point;
+    Some(Card {
         headline: format!(
-            "{product} at {point}: {} USD/t below the index",
+            "{product} at {point}: {} USD/t below the index, compliance included",
             amounts::money_text(saving)
         ),
         summary: format!(
-            "The best live offer at {point} is {} USD/t, {} USD/t below the benchmark index.",
-            amounts::money_text(price),
+            "The best live offer at {point} is {} USD/t. With EU ETS {} USD/t and FuelEU {} USD/t \
+             on your voyage, its Total Compliant Cost is {} USD/t: {} USD/t below the \
+             benchmark index on the same basis.",
+            amounts::money_text(offer.candidate.price_usd_per_mt),
+            amounts::money_text(offer.ets_usd_per_mt),
+            amounts::money_text(offer.fueleu_delta_usd_per_mt),
+            amounts::money_text(offer.total_usd_per_mt),
             amounts::money_text(saving),
         ),
         savings_usd_per_mt: Some(amounts::money_text(saving)),
@@ -424,11 +530,31 @@ async fn savings_card(
     })
 }
 
-/// `index - best live offer`, when both exist.
-pub fn saving_below_index(snapshot: &MarketSnapshot) -> Option<Decimal> {
-    let index = snapshot.index_price?;
-    let (price, _) = snapshot.best_real(Side::Ask)?;
-    index.checked_sub(price)
+/// The voyage of the profile's fleet defaults: both ports, each a catalog
+/// delivery point.
+fn voyage_ports(fleet_defaults: &Value, policy: &MarketPolicy) -> Option<(String, String)> {
+    let port = |key: &str| {
+        let name = fleet_defaults.get(key)?.as_str()?.trim();
+        policy
+            .points
+            .iter()
+            .any(|point| point.name == name)
+            .then(|| name.to_owned())
+    };
+    Some((port("from_port")?, port("to_port")?))
+}
+
+/// The cheapest open asks of one search with their declared values.
+async fn read_offers(
+    app: &AppState,
+    search: OfferSearch,
+    now: DateTime<Utc>,
+) -> Result<Vec<Candidate>, ApiError> {
+    let query_app = app.clone();
+    crate::run_admitted(app, move |conn| {
+        Box::pin(async move { advisor::select_candidates(conn, &query_app, &search, now).await })
+    })
+    .await
 }
 
 /// The morning brief of one user, when it is due: the user's open work and
@@ -579,6 +705,7 @@ pub fn brief_due(
 
 /// The profile settings that the reactor reads, with the schema defaults.
 struct ReactorSettings {
+    fleet_defaults: Value,
     brief_schedule: Value,
     quiet_hours: Value,
     preferred_hubs: Vec<String>,
@@ -598,7 +725,7 @@ async fn read_settings_on(
 ) -> Result<ReactorSettings, ApiError> {
     let database = |_| ApiError::database();
     let row = sqlx::query(
-        "SELECT brief_schedule, quiet_hours, preferred_hubs, preferred_products \
+        "SELECT fleet_defaults, brief_schedule, quiet_hours, preferred_hubs, preferred_products \
          FROM public.trader_desk_profiles WHERE user_id = $1 AND organization_id = $2",
     )
     .bind(actor.user_id)
@@ -608,6 +735,7 @@ async fn read_settings_on(
     .map_err(database)?;
     let Some(row) = row else {
         return Ok(ReactorSettings {
+            fleet_defaults: json!({}),
             brief_schedule: json!({}),
             quiet_hours: json!({"enabled": false}),
             preferred_hubs: Vec::new(),
@@ -615,6 +743,7 @@ async fn read_settings_on(
         });
     };
     Ok(ReactorSettings {
+        fleet_defaults: row.try_get("fleet_defaults").map_err(database)?,
         brief_schedule: row.try_get("brief_schedule").map_err(database)?,
         quiet_hours: row.try_get("quiet_hours").map_err(database)?,
         preferred_hubs: row.try_get("preferred_hubs").map_err(database)?,
@@ -703,7 +832,7 @@ pub async fn fire(
     };
     let event_id = event["id"].as_str().unwrap_or_default().to_owned();
     app.desk_feed
-        .publish(actor.user_id, FeedMessage::ProactiveCard { event });
+        .publish(FeedScope::of(&actor), FeedMessage::ProactiveCard { event });
     if critical || !in_quiet_hours(&quiet_hours, now) {
         push::dispatch(
             app,
@@ -729,6 +858,15 @@ async fn store_card(
 ) -> Result<Stored, ApiError> {
     let database = |_| ApiError::database();
     let mut tx = conn.begin_with(BEGIN_READ_WRITE).await.map_err(database)?;
+    // Two triggers of one user can be due at once. One lock per user and
+    // organization, held from the count of today's wakes to the commit of
+    // the card, stops both from taking the last wake.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+        .bind(WAKE_BUDGET_SPACE)
+        .bind(format!("{}:{}", actor.user_id, actor.organization_id))
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
     let paused = profile::pause_reason(&mut tx, actor.user_id, actor.organization_id)
         .await?
         .is_some();
@@ -875,14 +1013,81 @@ mod tests {
         assert!(price_card(TriggerKind::MorningBrief, &book, Decimal::ONE).is_none());
     }
 
+    fn methanol_offer(price: &str, intensity: &str) -> Candidate {
+        Candidate {
+            delivery_point: "Rotterdam".to_owned(),
+            price_usd_per_mt: amounts::parse_exact(price).unwrap(),
+            carbon_intensity_gco2_mj: amounts::parse_exact(intensity),
+            energy_density_mj_kg: None,
+            provenance: Provenance::Live,
+        }
+    }
+
     #[test]
-    fn a_saving_is_the_index_less_the_best_live_offer() {
-        assert_eq!(saving_below_index(&book()), Some(Decimal::new(1050, 2)));
-        let without_index = snapshot(
-            json!([{"side": "ASK", "price": "905.25", "quantity": "300", "provenance": "REAL"}]),
-            None,
+    fn a_lower_ask_with_a_higher_compliant_cost_is_not_a_saving() {
+        let product = crate::desk::test_support::product_code("Methanol", "Bio");
+        let fuel = advisor::fuel_properties(&product).unwrap();
+        let voyage = advisor::voyage_assumptions(
+            2026,
+            DEFAULT_ETS_PRICE_EUR,
+            Some(Decimal::new(108, 2)),
+            "Rotterdam",
+            "Rotterdam",
+        )
+        .unwrap();
+        let index = Decimal::new(91575, 2);
+        let minimum = Decimal::new(5, 0);
+        // 10.50 USD/t below the index by raw price, but its declared
+        // intensity is far above the FuelEU target: no card.
+        let dirty = [methanol_offer("905.25", "95")];
+        let (saving, offer) =
+            advisor::compliant_saving("Rotterdam", index, &dirty, &fuel, &voyage).unwrap();
+        assert!(saving < Decimal::ZERO, "{saving}");
+        assert_eq!(
+            compliant_savings_card(&product, minimum, saving, &offer),
+            None
         );
-        assert_eq!(saving_below_index(&without_index), None);
+        // The same price at the product's default intensity is a saving.
+        let clean = [methanol_offer("905.25", "31.00")];
+        let (saving, offer) =
+            advisor::compliant_saving("Rotterdam", index, &clean, &fuel, &voyage).unwrap();
+        let card = compliant_savings_card(&product, minimum, saving, &offer).unwrap();
+        assert_eq!(card.savings_usd_per_mt.as_deref(), Some("10.50"));
+        assert_eq!(card.provenance, Provenance::Calculated);
+        assert!(
+            card.summary.contains("Total Compliant Cost"),
+            "{}",
+            card.summary
+        );
+        assert_eq!(
+            compliant_savings_card(&product, Decimal::new(11, 0), saving, &offer),
+            None
+        );
+    }
+
+    #[test]
+    fn the_voyage_needs_two_catalog_ports() {
+        let policy: MarketPolicy = serde_json::from_str(include_str!(
+            "../../../../../deploy/rust/market-policy.json"
+        ))
+        .unwrap();
+        let both = json!({"from_port": "Rotterdam", "to_port": " Singapore "});
+        assert_eq!(
+            voyage_ports(&both, &policy),
+            Some(("Rotterdam".to_owned(), "Singapore".to_owned()))
+        );
+        for missing in [
+            json!({}),
+            json!({"from_port": "Rotterdam"}),
+            json!({"from_port": "Rotterdam", "to_port": "Atlantis"}),
+            json!({"from_port": 7, "to_port": "Singapore"}),
+        ] {
+            assert_eq!(voyage_ports(&missing, &policy), None, "{missing}");
+        }
+    }
+
+    #[test]
+    fn a_slice_line_shows_the_best_live_prices() {
         let line = slice_line(&book());
         assert_eq!(
             line,

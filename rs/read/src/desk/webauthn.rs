@@ -772,6 +772,29 @@ async fn create_challenge(
     Ok((id, challenge))
 }
 
+/// End every unfinished registration ceremony of the user, so that none
+/// can finish later. The caller holds the user's row lock (the
+/// authenticated transaction) and calls this when a passkey is enrolled or
+/// revoked: a ceremony that started under the earlier set of passkeys, for
+/// example a second start while the account had none, must not add a passkey
+/// without the step-up that the new set requires.
+async fn expire_registration_challenges(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE public.desk_webauthn_challenges SET used_at = now() \
+         WHERE user_id = $1 AND purpose = $2 AND target_digest = $3 AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(StepUpPurpose::Register.as_str())
+    .bind(target_digest(REGISTER_TARGET))
+    .execute(conn)
+    .await
+    .map_err(database)?;
+    Ok(())
+}
+
 /// Consume one open challenge of this user, purpose and target; its bytes.
 async fn consume_challenge(
     conn: &mut PgConnection,
@@ -1092,6 +1115,7 @@ async fn register_finish_in(
             "This passkey is already registered.",
         )
     })?;
+    expire_registration_challenges(&mut *conn, actor.user_id).await?;
     let payload = json!({"credential_id": stored["id"], "label": label});
     append_audit(
         &mut *conn,
@@ -1193,6 +1217,8 @@ async fn revoke_credential_in(
         .fetch_one(&mut *conn)
         .await
         .map_err(database)?;
+    // An enrollment that this passkey approved must not outlive it.
+    expire_registration_challenges(&mut *conn, actor.user_id).await?;
     let payload = json!({"credential_id": credential_id});
     append_audit(
         &mut *conn,
