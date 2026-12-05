@@ -526,7 +526,7 @@ fn shared_secret(
     peer_public: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, peer_public);
-    agreement::agree(private_key, &peer, KEY_INVALID, |secret| {
+    agreement::agree(private_key, peer, KEY_INVALID, |secret| {
         Ok(Zeroizing::new(secret.to_vec()))
     })
 }
