@@ -286,16 +286,15 @@ pub fn total_side_quantity(
     real_only: bool,
 ) -> Result<String, ToolError> {
     let mut total = Decimal::ZERO;
-    for order in orders.iter().filter(|order| {
-        order["side"] == side && (!real_only || order["provenance"] == "REAL")
-    }) {
+    for order in orders
+        .iter()
+        .filter(|order| order["side"] == side && (!real_only || order["provenance"] == "REAL"))
+    {
         let qty_text = order["quantity"]
             .as_str()
             .ok_or_else(ToolError::unavailable)?;
         let qty = amounts::parse_exact(qty_text).ok_or_else(ToolError::unavailable)?;
-        total = total
-            .checked_add(qty)
-            .ok_or_else(ToolError::unavailable)?;
+        total = total.checked_add(qty).ok_or_else(ToolError::unavailable)?;
     }
     Ok(amounts::plain_text(total))
 }

@@ -753,7 +753,10 @@ mod tests {
         };
         let option = price_candidate(&small, &fuel, &rules, decimal("1500")).unwrap();
         let note = reason(&option, Decimal::ONE, decimal("1500"));
-        assert!(note.contains("available 300 mt is less than requested 1500 mt"), "{note}");
+        assert!(
+            note.contains("available 300 mt is less than requested 1500 mt"),
+            "{note}"
+        );
         let covered = reason(&option, Decimal::ONE, decimal("250"));
         assert!(!covered.contains("is less than requested"), "{covered}");
         assert_eq!(window_reporting_year("2027-01", 2026), 2027);

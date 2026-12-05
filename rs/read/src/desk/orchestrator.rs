@@ -1828,9 +1828,7 @@ fn currency_before(before: &str) -> Option<(Currency, &str)> {
     let is_fx_pair = rest
         .trim_end_matches(is_marker_gap)
         .strip_suffix('/')
-        .and_then(|before_slash| {
-            raw_currency_before(before_slash.trim_end_matches(is_marker_gap))
-        })
+        .and_then(|before_slash| raw_currency_before(before_slash.trim_end_matches(is_marker_gap)))
         .is_some_and(|(other, _)| other != currency);
     (!is_fx_pair).then_some((currency, rest))
 }
@@ -1987,19 +1985,18 @@ fn split_number_minus(before: &str) -> (bool, &str) {
 /// such a reply figure.
 type TextFigure = Result<PriceFigure, Decimal>;
 
-/// True when an unsigned `amount` with a suffix currency and no prefix
-/// currency is one side of a conversion equation `1 <cur_a> = <rate> <cur_b>`
-/// with two distinct currencies, such as `1 EUR = 1.08 USD`.
+/// True when an unsigned unscaled `amount` with a suffix currency and no
+/// prefix currency is one side of a conversion equation
+/// `1 <cur_a> = <rate> <cur_b>` with two distinct currencies, such as
+/// `1 EUR = 1.08 USD`.
 fn is_fx_equation(
     amount: Decimal,
-    scale: Decimal,
-    negative: bool,
     prefix: Option<(Currency, &str)>,
     suffix: Option<(Currency, &str)>,
     before: &str,
     after: &str,
 ) -> bool {
-    if negative || scale != Decimal::ONE || prefix.is_some() {
+    if prefix.is_some() {
         return false;
     }
     let Some((currency, _)) = suffix else {
@@ -2061,7 +2058,10 @@ fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<
     // the text after the number and its currency, for the unit.
     let before = before.trim_end_matches(is_marker_gap);
     let after = suffix.map_or(after, |(_, rest)| rest.trim_start_matches(is_marker_gap));
-    if is_fx_equation(amount, scale, negative, prefix, suffix, before, after) {
+    if !negative
+        && scale == Decimal::ONE
+        && is_fx_equation(amount, prefix, suffix, before, after)
+    {
         return None;
     }
     let currency = prefix.or(suffix).map(|(currency, _)| currency);
