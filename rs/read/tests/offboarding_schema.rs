@@ -118,7 +118,7 @@ fn checkpoint_requires_exact_transition() {
     );
     let policy = verdaxis_read::cli::migrate::TransitionPolicy::compiled();
     assert!(
-        policy.allows("sqlx_2", HEAD),
+        policy.allows("sqlx_4", HEAD),
         "the move to the runtime revision"
     );
     assert!(policy.allows(SQLX_1, "sqlx_2"), "the historical sqlx step");

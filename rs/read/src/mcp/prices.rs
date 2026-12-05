@@ -213,6 +213,24 @@ pub async fn market_slice(
     window: &str,
     now: DateTime<Utc>,
 ) -> Result<Json, ApiError> {
+    let read = market_slice_with_orders(state, product, point, window, now).await?;
+    Ok(read.slice)
+}
+
+/// One market slice and the anonymous open orders that it summarizes. Each order
+/// has only its side, price, quantity and provenance (REAL or DEMO).
+pub struct SliceWithOrders {
+    pub slice: Json,
+    pub orders: Vec<Json>,
+}
+
+pub async fn market_slice_with_orders(
+    state: &AppState,
+    product: &str,
+    point: &str,
+    window: &str,
+    now: DateTime<Utc>,
+) -> Result<SliceWithOrders, ApiError> {
     let product = product.to_owned();
     let point = point.to_owned();
     let window = window.to_owned();
@@ -228,7 +246,10 @@ pub async fn market_slice(
         let quotes = benchmarks::load(connection, &json!([{"market_product":product,"delivery_point_id":point_id,"availability_window":window}])).await?;
         let quote = benchmarks::board_quote(quotes.get(&key), &key, now);
         let observed = curve_projection::timestamp(now);
-        project_slice(&product, &point, &window, &rows, quote["price"].as_str(), observed.as_str().ok_or_else(ApiError::internal)?).map_err(|_| ApiError::internal())
+        let observed_at = observed.as_str().ok_or_else(ApiError::internal)?;
+        let slice = project_slice(&product, &point, &window, &rows, quote["price"].as_str(), observed_at)
+            .map_err(|_| ApiError::internal())?;
+        Ok(SliceWithOrders { slice, orders: rows })
     })).await
 }
 

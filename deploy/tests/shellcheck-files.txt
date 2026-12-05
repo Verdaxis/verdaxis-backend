@@ -6,6 +6,8 @@ rs/read/tests/run_agent_audit.sh
 rs/read/tests/run_agent_routes.sh
 rs/read/tests/run_agent_turn.sh
 rs/read/tests/run_agent_turn_unit.sh
+rs/read/tests/run_desk_postgres.sh
+rs/read/tests/run_desk_unit.sh
 rs/read/tests/run_phase10_reminders.sh
 rs/read/tests/run_phase10_inspect.sh
 deploy/tests/alert-handoff-contract.sh

@@ -50,12 +50,12 @@ impl Fixture {
         assert_ne!(au.username(), ru.username());
         let mut admin = PgConnection::connect(&a).await.unwrap();
         let revision: String = sqlx::query_scalar(
-            "SELECT 'sqlx_3'::text FROM _sqlx_migrations WHERE version=3 AND success",
+            "SELECT 'sqlx_5'::text FROM _sqlx_migrations WHERE version=5 AND success",
         )
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        assert_eq!(revision, "sqlx_3");
+        assert_eq!(revision, "sqlx_5");
         sqlx::raw_sql(include_str!("fixtures/phase9_trades.sql"))
             .execute(&mut admin)
             .await

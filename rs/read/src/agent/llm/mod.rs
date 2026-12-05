@@ -34,6 +34,29 @@ pub enum ErrorCode {
     RetryDeferred,
 }
 
+/// The response check that refused a provider response with HTTP 200. The
+/// receipt records this fixed code, never the response content.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCheck {
+    /// The body is not JSON.
+    NotJson,
+    /// The body has no choices array.
+    Choices,
+    /// The response names a different model.
+    Model,
+    /// The response has a number of choices other than one.
+    ChoiceCount,
+    /// The finish reason is not "stop".
+    FinishReason,
+    /// The message has tool calls.
+    ToolCalls,
+    /// The message content is not a string.
+    ContentType,
+    /// The content holds provider control text (DSML or a thinking marker).
+    ControlText,
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -74,6 +97,8 @@ pub struct Receipt {
     /// Exact provider JSON number, never a guessed zero.
     pub cost: Option<serde_json::Number>,
     pub error: Option<ErrorCode>,
+    /// The check that refused a response with HTTP 200 (error invalid_response).
+    pub refused_check: Option<ResponseCheck>,
 }
 
 #[derive(Debug)]
@@ -156,6 +181,7 @@ impl MistralClient {
                 usage: Usage::default(),
                 cost: None,
                 error: None,
+                refused_check: None,
             };
             let response = self
                 .http
@@ -215,7 +241,9 @@ impl MistralClient {
     }
 
     fn interpret(&self, bytes: &[u8], receipt: &mut Receipt) -> Result<String, ErrorCode> {
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| ErrorCode::InvalidResponse)?;
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+            return Err(refuse(receipt, ResponseCheck::NotJson));
+        };
         if value_contains_key(&value, &self.credential) {
             return Err(ErrorCode::CredentialEcho);
         }
@@ -231,32 +259,64 @@ impl MistralClient {
                     .is_some_and(|cost| cost.is_finite() && cost > 0.0)
             })
             .cloned();
-        let choices = value["choices"]
-            .as_array()
-            .ok_or(ErrorCode::InvalidResponse)?;
-        if value["model"] != receipt.model
-            || choices.len() != 1
-            || choices[0]["finish_reason"] != "stop"
-            || choices[0]["message"]
-                .get("tool_calls")
-                .is_some_and(|calls| !calls.is_null())
-        {
-            return Err(ErrorCode::InvalidResponse);
-        }
-        let content = choices[0]["message"]["content"]
-            .as_str()
-            .ok_or(ErrorCode::InvalidResponse)?;
+        let content = match response_content(&value, &receipt.model) {
+            Ok(content) => content,
+            Err(check) => return Err(refuse(receipt, check)),
+        };
         if serde_json::from_str::<Value>(content)
             .ok()
             .is_some_and(|decision| value_contains_key(&decision, &self.credential))
         {
             return Err(ErrorCode::CredentialEcho);
         }
-        if content.contains("DSML") {
-            return Err(ErrorCode::InvalidResponse);
+        if contains_control_text(content) {
+            return Err(refuse(receipt, ResponseCheck::ControlText));
         }
         Ok(content.to_owned())
     }
+}
+
+/// Markers of provider control text: DSML tool markup, and the "<｜" tokens of
+/// thinking text, such as "<｜end▁of▁thinking｜>". The client refuses a response
+/// that holds one with the check `control_text`, so the turn sends the request
+/// again one time; the turn also refuses a decision that holds one.
+const CONTROL_TEXT_MARKERS: [&str; 2] = ["DSML", "<｜"];
+
+pub(crate) fn contains_control_text(text: &str) -> bool {
+    CONTROL_TEXT_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// The content of a provider response with exactly one finished choice of the
+/// requested model and no tool calls, or the check that refuses it.
+fn response_content<'a>(value: &'a Value, model: &str) -> Result<&'a str, ResponseCheck> {
+    let choices = value["choices"].as_array().ok_or(ResponseCheck::Choices)?;
+    if value["model"] != model {
+        return Err(ResponseCheck::Model);
+    }
+    let [choice] = choices.as_slice() else {
+        return Err(ResponseCheck::ChoiceCount);
+    };
+    if choice["finish_reason"] != "stop" {
+        return Err(ResponseCheck::FinishReason);
+    }
+    let message = &choice["message"];
+    if message
+        .get("tool_calls")
+        .is_some_and(|calls| !calls.is_null())
+    {
+        return Err(ResponseCheck::ToolCalls);
+    }
+    message["content"]
+        .as_str()
+        .ok_or(ResponseCheck::ContentType)
+}
+
+/// Records the failed check in the receipt and gives the error of the attempt.
+fn refuse(receipt: &mut Receipt, check: ResponseCheck) -> ErrorCode {
+    receipt.refused_check = Some(check);
+    ErrorCode::InvalidResponse
 }
 
 async fn bounded_body(mut response: Response) -> Result<Vec<u8>, ErrorCode> {

@@ -20,7 +20,7 @@ const ISSUER: &str = "verdaxis-test-api";
 const AUDIENCE: &str = "verdaxis-test-web";
 const SUBJECT: &str = "a550c69b-2934-4b36-87f5-e4f9976d1af0";
 const ORGANIZATION: &str = "0f9f0d4c-0d43-4b57-a0d7-6a1b9f5f2f4e";
-const PROFILES: [TokenType; 2] = [TokenType::Access, TokenType::Stream];
+const PROFILES: [TokenType; 3] = [TokenType::Access, TokenType::Stream, TokenType::DeskVoice];
 /// Base64url of `{"alg":"none","typ":"JWT"}`: a header that claims no signature.
 const UNSIGNED_HEADER: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0";
 
@@ -76,15 +76,20 @@ fn claims(profile: TokenType) -> Value {
             claims["org_id"] = json!(ORGANIZATION);
             claims["environment"] = json!("test");
         }
+        TokenType::DeskVoice => {
+            claims["type"] = json!("desk.voice");
+            claims["exp"] = json!((issued_at + Duration::seconds(60)).timestamp());
+            claims["org_id"] = json!(ORGANIZATION);
+            claims["environment"] = json!("test");
+            claims["jti"] = json!("d3c0e2a4-5b6f-4a7e-8c9d-0e1f2a3b4c5d");
+        }
     }
     claims
 }
 
-fn other(profile: TokenType) -> TokenType {
-    match profile {
-        TokenType::Access => TokenType::Stream,
-        TokenType::Stream => TokenType::Access,
-    }
+/// Every profile except `profile`.
+fn others(profile: TokenType) -> impl Iterator<Item = TokenType> {
+    PROFILES.into_iter().filter(move |other| *other != profile)
 }
 
 fn refused(token: &str, settings: &VerificationSettings, profile: TokenType) -> bool {
@@ -101,10 +106,12 @@ fn each_profile_accepts_only_its_own_token_type() {
         let verified = verify_token(&token, &current_only(), profile, now())
             .unwrap_or_else(|error| panic!("{profile:?} must accept its own token: {error:?}"));
         assert_eq!(verified.subject(), subject());
-        assert!(
-            refused(&token, &current_only(), other(profile)),
-            "a {profile:?} token must be refused by the other profile"
-        );
+        for other in others(profile) {
+            assert!(
+                refused(&token, &current_only(), other),
+                "a {profile:?} token must be refused by the {other:?} profile"
+            );
+        }
     }
 }
 

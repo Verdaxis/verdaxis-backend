@@ -143,6 +143,10 @@ pub struct TradePage {
     pub limit: i64,
     pub action_required: bool,
     pub status_group: String,
+    /// With a value, only trades confirmed at or after this time. Not a query parameter.
+    pub confirmed_from: Option<DateTime<Utc>>,
+    /// With a value, only trades confirmed before this time. Not a query parameter.
+    pub confirmed_before: Option<DateTime<Utc>>,
 }
 impl Default for TradePage {
     fn default() -> Self {
@@ -151,6 +155,8 @@ impl Default for TradePage {
             limit: 20,
             action_required: false,
             status_group: "all".into(),
+            confirmed_from: None,
+            confirmed_before: None,
         }
     }
 }
@@ -948,7 +954,7 @@ pub(crate) async fn owner_read(
         r#"WITH caller AS (
    SELECT u.*,o.verification_status::text AS organization_status,({kyc}) AS kyc_eligible FROM users u LEFT JOIN organizations o ON o.id=u.organization_id WHERE u.id=$1
   ), authorized AS (
-   SELECT t.id,t.status,t.created_at,
+   SELECT t.id,t.status,t.created_at,t.confirmed_at,
     CASE WHEN $2::uuid IS NOT NULL THEN $2 WHEN u.organization_id IS NOT NULL THEN u.organization_id WHEN t.buyer_user_id=$1 AND buyer_org.verification_status='REJECTED' AND COALESCE(bo.creation_method::text,'')<>'MARKET_SUPPORT' THEN t.buyer_id ELSE t.seller_id END AS viewer,
     COALESCE(t.initiator_org_id,CASE WHEN t.initiated_by::text='BUYER' THEN t.buyer_id ELSE t.seller_id END) AS initiator,
     t.buyer_id,t.seller_id,t.buyer_user_id,t.seller_user_id,
@@ -990,8 +996,16 @@ pub(crate) async fn owner_read(
             json!({"total_count":row.get::<i64,_>("total"),"action_required_count":row.get::<i64,_>("action"),"awaiting_counterparty_count":row.get::<i64,_>("awaiting"),"confirmed_count":row.get::<i64,_>("confirmed")}),
         );
     }
+    // The confirmation period ($9, $10) is filtered here, before the offset and the limit.
+    // A trade that is not confirmed has no confirmed_at and is in no period.
     let sql = format!(
-        "{relation} SELECT (SELECT count(*) FROM flags) AS authorized_count,(SELECT count(*) FROM selected) AS total,COALESCE((SELECT jsonb_agg(jsonb_build_object('id',p.id,'viewer',p.viewer) ORDER BY p.created_at DESC,p.id DESC) FROM (SELECT id,viewer,created_at FROM selected ORDER BY created_at DESC,id DESC OFFSET $7 LIMIT $8) p),'[]'::jsonb) AS entries"
+        "{relation}, in_period AS (SELECT * FROM selected
+           WHERE ($9::timestamptz IS NULL OR confirmed_at>=$9) AND ($10::timestamptz IS NULL OR confirmed_at<$10))
+         SELECT (SELECT count(*) FROM flags) AS authorized_count,(SELECT count(*) FROM in_period) AS total,
+          COALESCE((SELECT jsonb_agg(jsonb_build_object('id',p.id,'viewer',p.viewer)
+            ORDER BY p.created_at DESC,p.id DESC)
+           FROM (SELECT id,viewer,created_at FROM in_period ORDER BY created_at DESC,id DESC OFFSET $7 LIMIT $8) p),
+          '[]'::jsonb) AS entries"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
@@ -1002,6 +1016,8 @@ pub(crate) async fn owner_read(
         .bind(page.action_required)
         .bind(page.skip)
         .bind(page.limit)
+        .bind(page.confirmed_from)
+        .bind(page.confirmed_before)
         .fetch_one(&mut *conn)
         .await?;
     if supported.is_none()

@@ -747,6 +747,10 @@ pub fn router_with(extra: Router<crate::AppState>, state: crate::AppState) -> Ro
         Some(agent) => routes.merge(agent),
         None => routes,
     };
+    let routes = match super::desk::routes(&state, limits.clone()) {
+        Some(desk) => routes.merge(desk),
+        None => routes,
+    };
     let routes = routes
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed);

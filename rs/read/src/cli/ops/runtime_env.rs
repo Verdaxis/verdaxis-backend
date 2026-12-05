@@ -12,7 +12,7 @@
 //! market integers in exponent, underscore or non-ASCII digit form, a negative
 //! zero fee, a `DATABASE_URL` with `?` or `#` or a control character, and a
 //! `.env` line that python-dotenv would have skipped.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use sha2::Digest;
@@ -20,6 +20,7 @@ use sha2::Digest;
 use super::dotenv::{self, Bindings, is_python_space};
 use crate::cli::{Environment, Exit, PrepareRuntimeArgs, state};
 use crate::runtime::config::PRODUCTION_REVISIONS;
+use crate::runtime::desk_config::{self, DeskOptions};
 use crate::runtime::offboarding::SWITCH as OFFBOARDING_SWITCH;
 
 const RUNTIME_POLICY: &str = include_str!(concat!(
@@ -87,6 +88,18 @@ const SELLER_FEES: [(&str, &str); 2] = [
 ];
 const MAX_SELLER_FEE: u64 = 100_000;
 const DEFAULT_READ_ADMISSION_SLOTS: &str = "16";
+/// The voice credential. The news job also reads it, so serve gets it only
+/// while a voice route is on.
+const GEMINI_API_KEY: &str = "GEMINI_API_KEY";
+/// The desk text settings that serve gets whenever the `.env` sets them.
+/// `DESK_VAPID_PRIVATE_KEY` is not here: it has its own rule.
+const DESK_TEXT_KEYS: [&str; 5] = [
+    desk_config::MODEL,
+    desk_config::VOICE_MODEL,
+    desk_config::VAPID_PUBLIC_KEY,
+    desk_config::WEBAUTHN_RP_ID,
+    desk_config::WEBAUTHN_ORIGIN,
+];
 
 /// Why a projection was refused. The reason names a key or a rule, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,27 +465,54 @@ fn offboarding_settings(
     Ok(())
 }
 
-/// Agent settings are serve-only and absent unless configured. Credentials
-/// retain their exact bytes; refusals never include a value.
-fn agent_settings(
+/// Copy one agent credential with its exact bytes, when it is set.
+/// The refusal never includes the value.
+fn agent_credential(
     values: &Bindings,
+    key: &str,
     projected: &mut BTreeMap<String, String>,
 ) -> Result<(), Refusal> {
-    let key = "MISTRAL_API_KEY";
     if let Some(raw) = present(values, key).filter(|raw| !raw.is_empty()) {
         if raw.len() > 512 || !raw.is_ascii() || raw.chars().any(char::is_control) {
             return Err(Refusal("agent_credential"));
         }
         projected.insert(key.to_owned(), raw.to_owned());
     }
-    if let Some(raw) = present(values, "AGENT_ENABLED").filter(|raw| !is_blank(raw)) {
-        if raw.chars().any(char::is_control) {
-            return Err(Refusal("control_character"));
-        }
-        projected.insert(
-            "AGENT_ENABLED".to_owned(),
-            bool_text(deployed_bool(values, "AGENT_ENABLED", false)?),
-        );
+    Ok(())
+}
+
+/// Project one optional agent or desk switch in normal form when it is set;
+/// return its value. An absent or blank switch is off and is not projected.
+fn optional_switch(
+    values: &Bindings,
+    key: &str,
+    projected: &mut BTreeMap<String, String>,
+) -> Result<bool, Refusal> {
+    let Some(raw) = present(values, key).filter(|raw| !is_blank(raw)) else {
+        return Ok(false);
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(Refusal("control_character"));
+    }
+    let enabled = deployed_bool(values, key, false)?;
+    projected.insert(key.to_owned(), bool_text(enabled));
+    Ok(enabled)
+}
+
+/// Agent settings are serve-only and absent unless configured. Credentials
+/// retain their exact bytes; refusals never include a value.
+/// `GEMINI_API_KEY` is also the news job's key, so this function gives it to
+/// serve only while `AGENT_VOICE_ENABLED` is true. `desk_settings` also gives
+/// it to serve while the desk voice socket is on.
+fn agent_settings(
+    values: &Bindings,
+    projected: &mut BTreeMap<String, String>,
+) -> Result<(), Refusal> {
+    agent_credential(values, "MISTRAL_API_KEY", projected)?;
+    optional_switch(values, "AGENT_ENABLED", projected)?;
+    let voice_enabled = optional_switch(values, "AGENT_VOICE_ENABLED", projected)?;
+    if voice_enabled {
+        agent_credential(values, GEMINI_API_KEY, projected)?;
     }
     if let Some(raw) = present(values, "AGENT_MODEL").filter(|raw| !raw.is_empty()) {
         crate::agent::llm::models::settings(raw).map_err(|_| Refusal("agent_model"))?;
@@ -499,6 +539,46 @@ fn agent_settings(
                 .ok_or(Refusal("market_integer"))?;
             projected.insert(key.to_owned(), number.to_string());
         }
+    }
+    Ok(())
+}
+
+/// Desk settings are serve-only and absent unless configured. Switches are
+/// projected in normal form and text settings with their exact bytes;
+/// refusals never include a value.
+///
+/// - `GEMINI_API_KEY` reaches serve while `DESK_V2_ENABLED` and
+///   `DESK_V2_VOICE_ENABLED` are both true (the desk voice socket).
+/// - `DESK_VAPID_PRIVATE_KEY` reaches serve only while `DESK_V2_ENABLED` and
+///   `DESK_V2_PROACTIVE_ENABLED` are both true.
+///
+/// The projected desk settings are checked as serve checks them at startup,
+/// so a bad value stops the deploy before any file is written.
+fn desk_settings(
+    values: &Bindings,
+    projected: &mut BTreeMap<String, String>,
+) -> Result<(), Refusal> {
+    let mut desk = BTreeMap::new();
+    let desk_enabled = optional_switch(values, desk_config::SWITCH, &mut desk)?;
+    let voice_enabled = optional_switch(values, desk_config::VOICE_SWITCH, &mut desk)?;
+    let proactive_enabled = optional_switch(values, desk_config::PROACTIVE_SWITCH, &mut desk)?;
+    let mut text_keys = DESK_TEXT_KEYS.to_vec();
+    if desk_enabled && proactive_enabled {
+        text_keys.push(desk_config::VAPID_PRIVATE_KEY);
+    }
+    for key in text_keys {
+        if let Some(raw) = present(values, key).filter(|raw| !is_blank(raw)) {
+            desk.insert(key.to_owned(), raw.to_owned());
+        }
+    }
+    let serve_environment: HashMap<String, String> = desk
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    DeskOptions::from_environment(&serve_environment).map_err(|_| Refusal("desk_settings"))?;
+    projected.extend(desk);
+    if desk_enabled && voice_enabled {
+        agent_credential(values, GEMINI_API_KEY, projected)?;
     }
     Ok(())
 }
@@ -593,6 +673,7 @@ pub fn project_serve(
     market_write_settings(values, &mut projected)?;
     offboarding_settings(values, &mut projected)?;
     agent_settings(values, &mut projected)?;
+    desk_settings(values, &mut projected)?;
     refuse_control_characters(&projected)?;
     Ok(projected)
 }
@@ -885,6 +966,28 @@ mod tests {
     }
 
     #[test]
+    fn desk_settings_are_optional_serve_only_rows() {
+        let desk_keys = [
+            desk_config::SWITCH,
+            desk_config::VOICE_SWITCH,
+            desk_config::PROACTIVE_SWITCH,
+            desk_config::VAPID_PRIVATE_KEY,
+        ]
+        .into_iter()
+        .chain(DESK_TEXT_KEYS);
+        for key in desk_keys {
+            let rows: Vec<_> = policy().into_iter().filter(|row| row.key == key).collect();
+            assert_eq!(rows.len(), 1, "{key}");
+            assert_eq!(rows[0].purpose, "serve");
+            assert_eq!(rows[0].delivery, "runtime.env");
+            assert_eq!(rows[0].status, Status::Optional);
+        }
+        let mut projected = BTreeMap::new();
+        desk_settings(&Bindings::new(), &mut projected).unwrap();
+        assert!(projected.is_empty());
+    }
+
+    #[test]
     fn agent_limits_project_normal_form_and_enforce_bounds() {
         for (key, maximum) in [
             ("AGENT_RATE_LIMIT_MESSAGES", 10_000_u64),
@@ -912,10 +1015,44 @@ mod tests {
             let values = Bindings::from([(key.to_owned(), Some((maximum + 1).to_string()))]);
             assert!(agent_settings(&values, &mut BTreeMap::new()).is_err());
         }
-        for (key, raw) in [("AGENT_ENABLED", "enabled"), ("AGENT_MODEL", "unknown")] {
+        for (key, raw) in [
+            ("AGENT_ENABLED", "enabled"),
+            ("AGENT_VOICE_ENABLED", "enabled"),
+            ("AGENT_MODEL", "unknown"),
+        ] {
             let values = Bindings::from([(key.to_owned(), Some(raw.to_owned()))]);
             assert!(agent_settings(&values, &mut BTreeMap::new()).is_err());
         }
+    }
+
+    #[test]
+    fn gemini_key_reaches_serve_only_while_voice_is_on() {
+        let key = (
+            "GEMINI_API_KEY".to_owned(),
+            Some("fixture-gemini".to_owned()),
+        );
+        for (switch, expected) in [
+            (None, None),
+            (Some("off"), None),
+            (Some("on"), Some("fixture-gemini")),
+        ] {
+            let mut values = Bindings::from([key.clone()]);
+            if let Some(raw) = switch {
+                values.insert("AGENT_VOICE_ENABLED".to_owned(), Some(raw.to_owned()));
+            }
+            let mut projected = BTreeMap::new();
+            agent_settings(&values, &mut projected).unwrap();
+            assert_eq!(
+                projected.get("GEMINI_API_KEY").map(String::as_str),
+                expected,
+                "{switch:?}"
+            );
+        }
+        let unsafe_key = Bindings::from([
+            ("GEMINI_API_KEY".to_owned(), Some("line\nbreak".to_owned())),
+            ("AGENT_VOICE_ENABLED".to_owned(), Some("on".to_owned())),
+        ]);
+        assert!(agent_settings(&unsafe_key, &mut BTreeMap::new()).is_err());
     }
 
     #[test]

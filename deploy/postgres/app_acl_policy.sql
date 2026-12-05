@@ -26,6 +26,21 @@ INSERT INTO app_table_policy (table_name, privileges) VALUES
     ('agent_conversations', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('agent_messages', ARRAY['SELECT', 'INSERT']),
     ('order_drafts', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    -- Desk v2 (sqlx_5). Events and audit rows are append-only from the app.
+    ('desk_audit_events', ARRAY['SELECT', 'INSERT']),
+    ('desk_controls', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_events', ARRAY['SELECT', 'INSERT']),
+    ('desk_mandates', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_memory_items', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_proactive_triggers', ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']),
+    ('desk_proposals', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_push_subscriptions', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_threads', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_turn_attempts', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_webauthn_challenges', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_webauthn_credentials', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('supply_compliance_profiles', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('trader_desk_profiles', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('audit_logs', ARRAY['SELECT', 'INSERT']),
     ('benchmarks', ARRAY['SELECT']),
     ('commissions', ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']),
@@ -266,6 +281,7 @@ CREATE TEMP TABLE app_sequence_policy (
 -- stream sequence numbers via nextval(); USAGE only, never SELECT/UPDATE.
 INSERT INTO app_sequence_policy (sequence_name, privileges) VALUES
     ('agent_audit_events_id_seq', ARRAY['USAGE']),
+    ('desk_audit_events_id_seq', ARRAY['USAGE']),
     ('market_event_stream_seq', ARRAY['USAGE']),
     ('orderbook_acceptance_ordinal_seq', ARRAY['USAGE']);
 

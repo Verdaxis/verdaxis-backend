@@ -160,6 +160,7 @@ mod tests {
             market_write: Default::default(),
             offboarding_enabled: false,
             agent: Default::default(),
+            desk: Default::default(),
         }
     }
 
