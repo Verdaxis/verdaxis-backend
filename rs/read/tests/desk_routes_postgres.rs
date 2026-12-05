@@ -1282,6 +1282,50 @@ async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() 
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_card_counts_only_when_it_answers_a_clean_user_event_of_the_thread() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let other_thread = f.thread(f.buyer).await;
+    let mut user_events = Vec::new();
+    for target in [other_thread, thread] {
+        let hello = json!({"text": "Hello desk", "mode": "type"});
+        let (status, turn) = f
+            .turn(f.buyer, target, hello, vec![text_reply("Hello.")])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        user_events.push(turn["user_event"]["id"].clone());
+    }
+    let card = json!([{"artifact_type": "order_proposal", "limit_price_usd": "777.00"}]);
+    let insert_answer = "INSERT INTO public.desk_events \
+         (id, thread_id, user_id, organization_id, seq, kind, mode, content, artifacts) \
+         SELECT $1, $2, $3, $4, max(seq) + 1, 'assistant_turn', 'type', $5, $6 \
+         FROM public.desk_events WHERE thread_id = $2";
+    // An answer without `reply_to`, or answering a user event of another
+    // thread, gives no evidence. The last answer is a clean one.
+    let answers = [
+        (json!({"reply": "Card."}), true),
+        (json!({"reply": "Card.", "reply_to": user_events[0]}), true),
+        (json!({"reply": "Card.", "reply_to": user_events[1]}), false),
+    ];
+    for (content, replaced) in answers {
+        sqlx::query(insert_answer)
+            .bind(Uuid::new_v4())
+            .bind(thread)
+            .bind(f.buyer)
+            .bind(f.buyer_organization)
+            .bind(&content)
+            .bind(&card)
+            .execute(&f.admin)
+            .await
+            .unwrap();
+        let restated = "Your limit is 777 USD/MT.";
+        let guard = restated_turn(&f, thread, restated).await;
+        assert_eq!(guard["replaced"], replaced, "{content}: {guard}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_withdrawn_proposal_never_verifies_a_price() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;

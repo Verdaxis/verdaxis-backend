@@ -871,11 +871,13 @@ struct HistoryEvent {
     id: Uuid,
     kind: String,
     content: Value,
-    /// The cards of the event that the guard may use: a JSON array, empty
-    /// for a user event and for an answer to a user event at or after the
-    /// first forwarded event or event with attached text of the thread, the
-    /// same rule that blocks memory. Such a card may hold a price that the
-    /// model copied from a third party's words.
+    /// The cards of the event that the guard may use: a JSON array. It holds
+    /// the cards only of an answer whose `reply_to` names a typed or spoken
+    /// user event of the same thread with no forwarded event or event with
+    /// attached text at or before it, the same rule that blocks memory. It is
+    /// empty for every other event, also for an answer without `reply_to`.
+    /// A card after untrusted text may hold a price that the model copied
+    /// from a third party's words.
     evidence_cards: Value,
 }
 
@@ -903,11 +905,13 @@ async fn read_context(
                 "SELECT id, kind, content, evidence_cards FROM \
                  (SELECT e.id, e.kind, e.content, e.seq, \
                  CASE WHEN EXISTS (SELECT 1 FROM public.desk_events u \
-                 JOIN public.desk_events t ON t.thread_id = u.thread_id AND t.seq <= u.seq \
                  WHERE u.thread_id = e.thread_id AND u.id::text = e.content->>'reply_to' \
+                 AND u.kind IN ('user_text', 'user_voice') \
+                 AND NOT EXISTS (SELECT 1 FROM public.desk_events t \
+                 WHERE t.thread_id = u.thread_id AND t.seq <= u.seq \
                  AND (t.kind = 'user_forwarded' \
-                 OR btrim(coalesce(t.content->>'attached_untrusted_text', ''), $6) <> '')) \
-                 THEN '[]'::jsonb ELSE e.artifacts END AS evidence_cards \
+                 OR btrim(coalesce(t.content->>'attached_untrusted_text', ''), $6) <> ''))) \
+                 THEN e.artifacts ELSE '[]'::jsonb END AS evidence_cards \
                  FROM public.desk_events e \
                  WHERE e.thread_id = $1 AND e.user_id = $2 AND e.organization_id = $5 \
                  AND e.seq < $3 \
@@ -2200,9 +2204,7 @@ fn with_spoken_amounts(text: &str) -> String {
         let before = &lower[..number.start];
         let after = &lower[number.end..];
         written.push_str(&lower[copied..number.start]);
-        let bare_at = untagged_price(before, after) == Some(PriceContext::BareAt)
-            && number.value.abs() >= BARE_AT_PRICE_MINIMUM;
-        if bare_at {
+        if is_bare_at_price(before, after, number.value) {
             written.push_str("@ ");
         }
         written.push_str(&number.value.to_string());
@@ -2649,16 +2651,16 @@ fn names_time_or_date(after: &str) -> bool {
     joins_next_number || names_time
 }
 
-/// True when the number `amount` between `before` and `after` comes right
-/// after the word `at` and is a unit price: at least
-/// [`BARE_AT_PRICE_MINIMUM`], and not a quantity, a percentage, a time or a
-/// date. `at 1092` is a price, `at 500 mt` and `at 1400 hours` are not.
+/// True when `at` alone, with or without link words, makes the untagged
+/// amount `amount` between `before` and `after` a unit price: the amount is
+/// at least [`BARE_AT_PRICE_MINIMUM`] and not a quantity, a percentage, a
+/// time or a date. `at 1092` and `at about seven hundred` are prices; `at 500
+/// mt`, `at 1400 hours` and `at fourteen hundred hours` are not. The spoken
+/// amounts of any text and the digits of the user's trusted text use this
+/// one rule (see [`with_spoken_amounts`] and [`with_at_prices`]).
 fn is_bare_at_price(before: &str, after: &str, amount: Decimal) -> bool {
-    let follows_at = strip_trailing_token(before.trim_end(), "at").is_some();
-    follows_at
-        && amount >= BARE_AT_PRICE_MINIMUM
-        && !is_quantity_amount(after)
-        && !is_prose_amount(after)
+    untagged_price(before, after) == Some(PriceContext::BareAt)
+        && amount.abs() >= BARE_AT_PRICE_MINIMUM
         && !names_time_or_date(after)
 }
 
@@ -4013,14 +4015,14 @@ mod tests {
             with_at_prices("Make it 650 MT at 1092"),
             "make it 650 mt at @ 1092"
         );
-        let reply = "Your bid is 650 mt @ 1,092.00 USD/mt.";
+        let reply_1092 = "Your bid is 650 mt @ 1,092.00 USD/mt.";
         for text in [
             "make it 650 mt at 1092",
             "bid at 1,092 please",
             "at 1092.00",
         ] {
             let input = typed_input(text);
-            let passed = checked_turn(reply, Vec::new(), false, &input, &empty_context());
+            let passed = checked_turn(reply_1092, Vec::new(), false, &input, &empty_context());
             assert!(!passed.replaced, "{text}: {passed:?}");
         }
         // A quantity, a time, a date, a percentage or a small number after
@@ -4041,6 +4043,17 @@ mod tests {
             let caught = checked_turn(reply, Vec::new(), false, &input, &empty_context());
             assert!(caught.replaced, "{text}: {caught:?}");
         }
+        // Link words may stand between `at` and the price, as for spoken
+        // amounts: both paths use one rule.
+        assert_eq!(
+            with_at_prices("make it 650 mt at about 1092"),
+            "make it 650 mt at about @ 1092"
+        );
+        let about = typed_input("make it 650 mt at about 1092");
+        assert!(!checked_turn(reply_1092, Vec::new(), false, &about, &empty_context()).replaced);
+        // A spoken time after `at` is no price; a spoken price is.
+        assert!(!guard_reply("We meet at seven hundred hours.", &[], "").replaced);
+        assert!(guard_reply("We could buy at seven hundred.", &[], "").replaced);
         // A year alone after `at` still reads as a price. That only adds
         // evidence that the user typed; it is accepted.
         let year = typed_input("deliver at 2026");
