@@ -579,6 +579,20 @@ case_binding() {
 }
 check dry_run_real_run_and_postcheck_bind_the_same_exact_transition case_binding
 
+case_binding_from_sqlx_3() {
+    # A host still at sqlx_3 moves to sqlx_5 in one approved hop.
+    approved_host binding-sqlx-3 staging '' sqlx_3 sqlx_5
+    printf sqlx_3 > "$H/db-revision"
+    deploy \
+        && called "migrate status .*--check --expected-current sqlx_3" \
+        && called "migrate run .*--expected-current sqlx_3 --target sqlx_5 .*--apply" \
+        && before 'migrate run' 'migrate status .*--expected-current sqlx_5' \
+        && grep -q '^MIGRATION_REVISION=sqlx_5$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_5"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_5 ]]
+}
+check sqlx_3_host_moves_to_sqlx_5_in_one_approved_transition case_binding_from_sqlx_3
+
 case_failure_after_migrate() {
     approved_host acl-failure
     echo 'acl converge' > "$H/fail-at"
@@ -893,9 +907,19 @@ check test_moved_sha_refuses_before_source_mutation case_moved_remote
 case_unallowlisted() {
     approved_host unallowlisted
     export MIGRATION_TARGET_REVISION=pref_20260709_user_preferences
-    refused_before_any_change && said 'Deploy requires the sqlx_4 to sqlx_5 transition or the sqlx_5 self-transition.'
+    refused_before_any_change && said 'Deploy requires the sqlx_3 or sqlx_4 to sqlx_5 transition or the sqlx_5 self-transition.'
 }
 check test_real_deploy_refuses_unallowlisted_checkpoint_before_source_mutation case_unallowlisted
+
+case_unsanctioned_sqlx_hop() {
+    # Only sqlx_3 and sqlx_4 may move to sqlx_5; an older sqlx host is refused.
+    approved_host unsanctioned-hop staging '' sqlx_2 sqlx_5
+    printf sqlx_2 > "$H/db-revision"
+    refused_before_any_change \
+        && said 'Deploy requires the sqlx_3 or sqlx_4 to sqlx_5 transition or the sqlx_5 self-transition.' \
+        && ! called 'migrate run'
+}
+check real_deploy_refuses_sqlx_2_to_sqlx_5_before_source_mutation case_unsanctioned_sqlx_hop
 
 case_unexpected_revision() {
     approved_host unexpected-revision

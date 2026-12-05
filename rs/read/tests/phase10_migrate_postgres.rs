@@ -847,7 +847,7 @@ async fn alembic_literals_are_refused_everywhere() {
 fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     let compiled = TransitionPolicy::compiled();
     // Historical transition rows remain available; this release adds the
-    // move from sqlx_4 and the sqlx_5 self-transition.
+    // moves from sqlx_3 (one hop) and sqlx_4 and the sqlx_5 self-transition.
     assert!(compiled.allows("sqlx_1", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_3"));
@@ -857,7 +857,8 @@ fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     assert!(!compiled.allows("sqlx_2", "sqlx_4"));
     assert!(compiled.allows("sqlx_4", "sqlx_5"));
     assert!(compiled.allows("sqlx_5", "sqlx_5"));
-    assert!(!compiled.allows("sqlx_3", "sqlx_5"));
+    assert!(compiled.allows("sqlx_3", "sqlx_5"));
+    assert!(!compiled.allows("sqlx_2", "sqlx_5"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));
