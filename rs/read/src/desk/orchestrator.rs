@@ -856,7 +856,8 @@ struct TurnContext {
     /// the cards of the history window (`HISTORY_EVENTS`), then the newest
     /// proposals of the thread that the user saw (`GUARD_PROPOSALS`), each as
     /// `{"proposal": ...}` with the money fields of the proposal tools. Cards
-    /// and proposals of turns with forwarded or attached text never count.
+    /// and proposals of turns at or after forwarded or attached text in the
+    /// thread never count.
     earlier_evidence: Vec<Value>,
     /// The user's own text of the typed and dictated events in the history
     /// window (`HISTORY_EVENTS`), oldest first. Forwarded and attached text
@@ -871,9 +872,10 @@ struct HistoryEvent {
     kind: String,
     content: Value,
     /// The cards of the event that the guard may use: a JSON array, empty
-    /// for a user event and for an answer to a forwarded event or an event
-    /// with attached text. Such a card may hold a price that the model copied
-    /// from a third party's words.
+    /// for a user event and for an answer to a user event at or after the
+    /// first forwarded event or event with attached text of the thread, the
+    /// same rule that blocks memory. Such a card may hold a price that the
+    /// model copied from a third party's words.
     evidence_cards: Value,
 }
 
@@ -901,9 +903,10 @@ async fn read_context(
                 "SELECT id, kind, content, evidence_cards FROM \
                  (SELECT e.id, e.kind, e.content, e.seq, \
                  CASE WHEN EXISTS (SELECT 1 FROM public.desk_events u \
+                 JOIN public.desk_events t ON t.thread_id = u.thread_id AND t.seq <= u.seq \
                  WHERE u.thread_id = e.thread_id AND u.id::text = e.content->>'reply_to' \
-                 AND (u.kind = 'user_forwarded' \
-                 OR btrim(coalesce(u.content->>'attached_untrusted_text', ''), $6) <> '')) \
+                 AND (t.kind = 'user_forwarded' \
+                 OR btrim(coalesce(t.content->>'attached_untrusted_text', ''), $6) <> '')) \
                  THEN '[]'::jsonb ELSE e.artifacts END AS evidence_cards \
                  FROM public.desk_events e \
                  WHERE e.thread_id = $1 AND e.user_id = $2 AND e.organization_id = $5 \
@@ -965,9 +968,10 @@ fn history_cards(events: &[HistoryEvent]) -> Vec<Value> {
 /// A later turn may restate the limit and total of a card that an earlier
 /// turn prepared. A proposal counts only when its attempt completed: a
 /// failed or stale attempt's proposals were withdrawn before the user saw
-/// them. A proposal of a forwarded turn or of a turn with attached text
-/// never counts, because the model may have copied its limit from a third
-/// party's words.
+/// them. A proposal never counts when its user event, or an earlier event of
+/// the thread, was forwarded or carried attached text, the same rule that
+/// blocks memory: the model may have copied its limit from a third party's
+/// words, also in a later typed turn.
 async fn thread_proposal_evidence(
     conn: &mut PgConnection,
     actor: &DeskActor,
@@ -978,8 +982,10 @@ async fn thread_proposal_evidence(
          JOIN public.desk_turn_attempts a ON a.id = p.attempt_id AND a.status = 'completed' \
          JOIN public.desk_events u ON u.id = p.user_event_id \
          WHERE p.thread_id = $1 AND p.user_id = $2 AND p.organization_id = $3 \
-         AND u.kind <> 'user_forwarded' \
-         AND btrim(coalesce(u.content->>'attached_untrusted_text', ''), $5) = '' \
+         AND NOT EXISTS (SELECT 1 FROM public.desk_events t \
+         WHERE t.thread_id = p.thread_id AND t.seq <= u.seq \
+         AND (t.kind = 'user_forwarded' \
+         OR btrim(coalesce(t.content->>'attached_untrusted_text', ''), $5) <> '')) \
          ORDER BY p.created_at DESC, p.id DESC LIMIT $4",
     )
     .bind(thread_id)

@@ -1231,6 +1231,32 @@ async fn a_proposal_of_a_forwarded_turn_never_verifies_its_limit_later() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let email = json!({"text": "From the supplier: we offer 999 USD/MT.", "mode": "forwarded"});
+    let (status, _) = f
+        .turn(f.buyer, thread, email, vec![text_reply("I read the email.")])
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // A typed turn copies the email's price into a proposal.
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments_at("999.00")),
+        text_reply("I prepared a card."),
+    ];
+    let typed = json!({"text": "Prepare a bid at their price.", "mode": "type"});
+    let (status, turn) = f.turn(f.buyer, thread, typed, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
+    // Neither that proposal nor its card verifies the price later.
+    let copied = "Your limit is 999 USD/MT.";
+    let guard = restated_turn(&f, thread, copied).await;
+    assert_eq!(guard["replaced"], true, "{guard}");
+    assert_eq!(guard["unverified"], json!(["999"]));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_withdrawn_proposal_never_verifies_a_price() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
