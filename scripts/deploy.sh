@@ -1094,11 +1094,12 @@ if [[ ! "$MIGRATION_EXPECTED_CURRENT_REVISION" =~ ^[A-Za-z0-9][A-Za-z0-9_]{0,127
     exit 1
 fi
 # The release serves only sqlx_5 (deploy/rust/allowed-revisions.json). The
-# first deploy of a host moves it from sqlx_4; later deploys keep sqlx_5.
+# first deploy of a host moves it from sqlx_3 (one hop that applies migrations
+# 4 and 5) or from sqlx_4; later deploys keep sqlx_5.
 case "$MIGRATION_EXPECTED_CURRENT_REVISION:$MIGRATION_TARGET_REVISION" in
-    sqlx_4:sqlx_5|sqlx_5:sqlx_5) ;;
+    sqlx_3:sqlx_5|sqlx_4:sqlx_5|sqlx_5:sqlx_5) ;;
     *)
-        echo "Deploy requires the sqlx_4 to sqlx_5 transition or the sqlx_5 self-transition." >&2; exit 1
+        echo "Deploy requires the sqlx_3 or sqlx_4 to sqlx_5 transition or the sqlx_5 self-transition." >&2; exit 1
         ;;
 esac
 if [[ -z "$DEPLOY_ACCEPTANCE_RECORD" || -z "$DEPLOY_ACCEPTANCE_SIGNATURE" ]]; then
