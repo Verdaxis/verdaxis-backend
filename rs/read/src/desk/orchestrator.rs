@@ -2058,10 +2058,7 @@ fn text_figure(text: &str, start: usize, end: usize, amount: Decimal) -> Option<
     // the text after the number and its currency, for the unit.
     let before = before.trim_end_matches(is_marker_gap);
     let after = suffix.map_or(after, |(_, rest)| rest.trim_start_matches(is_marker_gap));
-    if !negative
-        && scale == Decimal::ONE
-        && is_fx_equation(amount, prefix, suffix, before, after)
-    {
+    if !negative && scale == Decimal::ONE && is_fx_equation(amount, prefix, suffix, before, after) {
         return None;
     }
     let currency = prefix.or(suffix).map(|(currency, _)| currency);
