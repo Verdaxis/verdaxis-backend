@@ -129,6 +129,16 @@ pub struct AppState {
     /// Slots for desk confirms, the only desk requests that hold a proposal
     /// row lock. See `desk::confirm::confirm_slot_capacity`.
     pub(crate) desk_confirm_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The per-user live feed of proactive cards, receipts and proposal
+    /// changes. The feed stream routes, the confirm routes and the proactive
+    /// reactor share it.
+    pub desk_feed: desk::feed::FeedHub,
+    /// Where the next bounded mandate and trigger passes of the proactive
+    /// reactor continue, so rows after the first page are reached.
+    pub desk_scans: desk::proactive::scan::ScanPositions,
+    /// The Web Push sender, present only while the desk and its proactive
+    /// switch are on and both VAPID keys are accepted. A test may replace it.
+    pub desk_push: Option<desk::proactive::push::PushService>,
     /// The graceful shutdown of work that outlives its request, such as an
     /// open desk voice socket. `serve` starts it and waits for the holds.
     pub shutdown: runtime::shutdown::Shutdown,
@@ -189,6 +199,7 @@ impl AppState {
         config.phase2.desk.validate()?;
         let desk_model = runtime::desk::startup_model(&config.phase2.desk);
         let desk_voice = runtime::desk::startup_voice(&config.phase2.desk);
+        let desk_push = runtime::desk::startup_push(&config.phase2.desk);
         let desk_turn_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
             desk_turn_slot_capacity(config.read_admission_slots),
         ));
@@ -234,6 +245,9 @@ impl AppState {
             desk_voice,
             desk_turn_slots,
             desk_confirm_slots,
+            desk_feed: desk::feed::FeedHub::default(),
+            desk_scans: desk::proactive::scan::ScanPositions::default(),
+            desk_push,
             shutdown: runtime::shutdown::Shutdown::new(),
             reference_cache,
             phase2,

@@ -159,6 +159,15 @@ impl StoredProposal {
         })
     }
 
+    /// [`StoredProposal::to_json`] with the market claims of its slice, as
+    /// `GET /api/desk/proposals/{id}` answers.
+    pub fn to_json_with_market(&self, market: MarketCheck) -> Value {
+        let mut value = self.to_json();
+        value["executable_market"] = json!(market.executable_market);
+        value["accepts_orders"] = json!(market.accepts_orders);
+        value
+    }
+
     /// The order proposal card of this proposal.
     pub fn order_artifact(&self, market: MarketCheck) -> DeskArtifact {
         let terms = &self.terms;
@@ -537,6 +546,20 @@ fn market_check(lookup: &Result<DemoStatus, ToolError>) -> MarketCheck {
         executable_market: matches!(status, DemoStatus::RealOnly | DemoStatus::Mixed),
         accepts_orders: *status != DemoStatus::DemoOnly,
     }
+}
+
+/// The market claims of one slice, read now.
+pub async fn market_check_at(
+    app: &AppState,
+    product: &str,
+    point: &str,
+    window: &str,
+    now: DateTime<Utc>,
+) -> MarketCheck {
+    let lookup = read_slice(app, product, point, window, now)
+        .await
+        .map(|read| read.summary.demo_status);
+    market_check(&lookup)
 }
 
 async fn check_liquidity(

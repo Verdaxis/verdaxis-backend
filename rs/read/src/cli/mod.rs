@@ -815,6 +815,9 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
     // Disabled caching starts no task; an enabled cache starts the authority
     // refresh and invalidation loop before the service accepts traffic.
     state.start_trading_cache();
+    // The proactive reactor runs only while the desk and its proactive
+    // switch are on; it watches the stream hub that `start_streams` made.
+    let reactor = crate::desk::proactive::reactor::start(&state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| Exit::Dependency)?;
@@ -844,6 +847,9 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
                 error_code = "shutdown_drain_incomplete",
                 "long-lived work did not end before the shutdown limit"
             );
+        }
+        if let Some(reactor) = reactor {
+            reactor.shutdown().await;
         }
         if let Some(producer) = producer {
             producer.shutdown().await;

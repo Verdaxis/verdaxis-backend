@@ -827,6 +827,142 @@ async fn password_reset_before_login_refuses_the_old_password() {
     f.remove().await;
 }
 
+/// Store one active desk push subscription of `user` as the schema owner.
+async fn push_subscription(owner: &PgPool, user: Uuid) {
+    sqlx::query(
+        "INSERT INTO public.desk_push_subscriptions (id, user_id, endpoint, p256dh, auth) \
+         VALUES ($1, $2, $3, 'synthetic-key', 'synthetic-auth')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user)
+    .bind(format!("https://push.example.test/{}", Uuid::new_v4()))
+    .execute(owner)
+    .await
+    .unwrap();
+}
+
+async fn active_push_subscriptions(owner: &PgPool, user: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM public.desk_push_subscriptions \
+         WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user)
+    .fetch_one(owner)
+    .await
+    .unwrap()
+}
+
+/// The subscriptions reference the users, so they go before the users.
+async fn remove_push_subscriptions(owner: &PgPool, users: &[Uuid]) {
+    sqlx::query("DELETE FROM public.desk_push_subscriptions WHERE user_id = ANY($1)")
+        .bind(users)
+        .execute(owner)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn logout_revokes_the_desk_push_subscriptions_of_the_signed_out_user_only() {
+    let f = Fixture::new().await;
+    let other = Fixture::new().await;
+    for user in [f.user, f.user, other.user] {
+        push_subscription(&f.owner, user).await;
+    }
+    let logout = auth::logout::router(auth::logout::LogoutState::new(
+        f.runtime.clone(),
+        "production",
+        SECRET,
+        None,
+        "verdaxis",
+        "verdaxis-api",
+    ));
+    assert_eq!(
+        send(logout, "/api/auth/logout", None, &f.device, Value::Null)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(f.live().await, 0);
+    assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 0);
+    assert_eq!(active_push_subscriptions(&f.owner, other.user).await, 1);
+    assert_eq!(other.live().await, 1);
+    remove_push_subscriptions(&f.owner, &[f.user, other.user]).await;
+    other.remove().await;
+    f.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn logout_revokes_desk_push_while_another_device_of_the_user_is_signed_in() {
+    let f = Fixture::new().await;
+    let other = Fixture::new().await;
+    // A second device of the same user with its own live session.
+    let second_device = generate_token();
+    auth::store::insert_refresh(
+        &mut f.owner.acquire().await.unwrap(),
+        &auth::store::NewRefreshRow {
+            user_id: f.user,
+            family_id: Uuid::new_v4(),
+            jti_hash: token_digest(&generate_token()),
+            device_id_hash: token_digest(&second_device),
+            expires_at: Utc::now() + Duration::days(7),
+        },
+    )
+    .await
+    .unwrap();
+    for user in [f.user, f.user, other.user] {
+        push_subscription(&f.owner, user).await;
+    }
+    let logout = auth::logout::router(auth::logout::LogoutState::new(
+        f.runtime.clone(),
+        "production",
+        SECRET,
+        None,
+        "verdaxis",
+        "verdaxis-api",
+    ));
+    // A subscription records no device, so the logout revokes every
+    // subscription of the user: an interrupted client cleanup leaves no
+    // private alerts on the signed-out browser. Other users keep theirs.
+    assert_eq!(
+        send(logout, "/api/auth/logout", None, &f.device, Value::Null)
+            .await
+            .0,
+        204
+    );
+    assert_eq!(f.live().await, 1);
+    assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 0);
+    assert_eq!(active_push_subscriptions(&f.owner, other.user).await, 1);
+    remove_push_subscriptions(&f.owner, &[f.user, other.user]).await;
+    other.remove().await;
+    f.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn password_reset_revokes_the_desk_push_subscriptions() {
+    let f = Fixture::new().await;
+    push_subscription(&f.owner, f.user).await;
+    let token = generate_token();
+    sqlx::query("INSERT INTO password_reset_tokens (user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '1 hour')").bind(f.user).bind(token_digest(&token)).execute(&f.owner).await.unwrap();
+    let settings = auth::email_verification::EmailSettings::new(
+        f.runtime.clone(),
+        auth::email::MailDispatcher::new(
+            verdaxis_read::crud::referrals::invite::MailClient::disabled(),
+        ),
+    );
+    assert!(
+        auth::password_reset::reset(&settings, &token, "ResetPassword456")
+            .await
+            .is_ok()
+    );
+    assert_eq!(f.live().await, 0);
+    assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 0);
+    remove_push_subscriptions(&f.owner, &[f.user]).await;
+    f.remove().await;
+}
+
 async fn blocked_count(pool: &PgPool, count: i64) {
     tokio::time::timeout(std::time::Duration::from_secs(15),async {
         loop {

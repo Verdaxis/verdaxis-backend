@@ -1,5 +1,5 @@
-//! Release-switched desk routes, the process-lifetime desk model client and
-//! the live voice model factory.
+//! Release-switched desk routes, the process-lifetime desk model client, the
+//! live voice model factory and the Web Push service.
 use std::sync::Arc;
 
 use axum::{Router, middleware};
@@ -10,6 +10,7 @@ use crate::{
     desk::{
         llm::{DeskModel, mistral::MistralDeskClient},
         orchestrator::DeskRuntime,
+        proactive::push::PushService,
         routes::{admin_routes, user_routes},
         voice::{VoiceRuntime, VoiceSessionFactory, gemini::GeminiLiveFactory},
     },
@@ -48,6 +49,29 @@ pub(crate) fn startup_voice(options: &DeskOptions) -> Option<Arc<dyn VoiceSessio
             None
         }
     }
+}
+
+/// The Web Push service exists only while `DESK_V2_ENABLED` and
+/// `DESK_V2_PROACTIVE_ENABLED` are true and both VAPID keys are set and
+/// accepted. A rejected key pair emits one code-only warning and leaves push
+/// off; the keys are never logged.
+pub(crate) fn startup_push(options: &DeskOptions) -> Option<PushService> {
+    if !(options.enabled && options.proactive_enabled) {
+        return None;
+    }
+    match PushService::from_options(options) {
+        Ok(service) => service,
+        Err(code) => {
+            tracing::warn!(error_code = code, "desk push not started");
+            None
+        }
+    }
+}
+
+/// True when the proactive reactor and the feed stream may run: the desk is
+/// mounted and `DESK_V2_PROACTIVE_ENABLED` is true.
+pub fn proactive_mounts(app: &AppState) -> bool {
+    mounts(app) && app.config.phase2.desk.proactive_enabled
 }
 
 /// The desk routes are mounted only when the switch is on, the model client

@@ -207,6 +207,43 @@ pub fn price_candidate(
     })
 }
 
+/// The Total Compliant Cost saving per tonne of the best live offer in one
+/// slice against its comparable baseline, with that offer priced.
+///
+/// The baseline is the slice's benchmark index priced on the same voyage
+/// with the product's default intensity and energy density: what a buyer
+/// pays per tonne, compliance included, at the index. The offers are priced
+/// with their declared values, else the product defaults. `None` when the
+/// product has no default intensity, no live offer can be priced, or the
+/// result leaves the decimal range. A negative saving means that the best
+/// live offer costs more than the baseline once compliance is included.
+pub fn compliant_saving(
+    delivery_point: &str,
+    index_price: Decimal,
+    offers: &[Candidate],
+    fuel: &FuelProperties,
+    assumptions: &Assumptions,
+) -> Option<(Decimal, PricedOption)> {
+    let baseline = Candidate {
+        delivery_point: delivery_point.to_owned(),
+        price_usd_per_mt: index_price,
+        carbon_intensity_gco2_mj: None,
+        energy_density_mj_kg: None,
+        provenance: Provenance::Benchmark,
+    };
+    let baseline = price_candidate(&baseline, fuel, assumptions, Decimal::ONE)?;
+    let live: Vec<PricedOption> = offers
+        .iter()
+        .filter(|offer| offer.provenance == Provenance::Live)
+        .filter_map(|offer| price_candidate(offer, fuel, assumptions, Decimal::ONE))
+        .collect();
+    let best = rank(live).into_iter().next()?;
+    let saving = baseline
+        .total_usd_per_mt
+        .checked_sub(best.total_usd_per_mt)?;
+    Some((saving, best))
+}
+
 /// Rank by total cost per tonne, then fuel price, then delivery point.
 pub fn rank(mut options: Vec<PricedOption>) -> Vec<PricedOption> {
     options.sort_by(|left, right| {
@@ -365,22 +402,37 @@ fn build_assumptions(
         .map(|text| assumption(Some(text), Decimal::ONE, "eur_to_usd"))
         .transpose()?;
     let rate = explicit_rate.or(context.app.config.compliance_eur_usd_rate);
-    let core = crate::compliance::pricing::LifecycleOverlayCore::assumptions(year, 0, rate)
-        .map_err(|_| {
-            ToolError::invalid("Use a reporting year from 2025 and a positive exchange rate.")
-        })?;
     let ets_price = assumption(
         args.ets_price_eur_per_tonne.as_deref(),
         crate::compliance::scoring::DEFAULT_ETS_PRICE_EUR,
         "ets_price_eur_per_tonne",
     )?;
-    Ok(Assumptions {
+    voyage_assumptions(year, ets_price, rate, &args.from_port, &args.to_port).ok_or_else(|| {
+        ToolError::invalid("Use a reporting year from 2025 and a positive exchange rate.")
+    })
+}
+
+/// The assumptions of one voyage from `from_port` to `to_port` in the
+/// reporting `year`: the FuelEU target and the ETS phase-in of the year, the
+/// EU share of the voyage, the allowance price, and the EUR to USD rate
+/// (`eur_usd_rate`, else the pricing core's default). `None` for a year
+/// before FuelEU or a rate that is not positive.
+pub fn voyage_assumptions(
+    year: i32,
+    ets_price_eur: Decimal,
+    eur_usd_rate: Option<Decimal>,
+    from_port: &str,
+    to_port: &str,
+) -> Option<Assumptions> {
+    let core = crate::compliance::pricing::LifecycleOverlayCore::assumptions(year, 0, eur_usd_rate)
+        .ok()?;
+    Some(Assumptions {
         reporting_year: year,
-        ets_price_eur: ets_price,
+        ets_price_eur,
         eur_to_usd: core.eur_usd_rate,
         fueleu_target: core.year_target,
         ets_phase_in_pct: crate::compliance::scoring::ets_phase_in(year),
-        eu_share: eu_share(&args.from_port, &args.to_port),
+        eu_share: eu_share(from_port, to_port),
     })
 }
 
@@ -392,7 +444,7 @@ const CANDIDATES_TAIL: &str = "SELECT delivery_point_name, price_per_mt_usd::tex
      WHERE delivery_point_id = ANY($14::uuid[]) \
      ORDER BY price_per_mt_usd, remaining_quantity_mt, acceptance_ordinal LIMIT $15";
 
-async fn select_candidates(
+pub(crate) async fn select_candidates(
     conn: &mut PgConnection,
     app: &AppState,
     search: &OfferSearch,
@@ -581,6 +633,39 @@ mod tests {
         let ranked = rank(vec![cheap_dirty, dear_clean]);
         assert_eq!(ranked[0].candidate.delivery_point, "B");
         assert!(ranked[0].total_usd_per_mt < ranked[1].total_usd_per_mt);
+    }
+
+    #[test]
+    fn a_compliant_saving_prices_the_index_and_the_offers_on_one_voyage() {
+        let fuel = fuel_properties(&methanol_code()).unwrap();
+        let rules = assumptions(Decimal::ONE);
+        // The same intensity as the product default: the saving is the raw one.
+        let clean = [candidate("Rotterdam", "905.25", Some("31.00"))];
+        let (saving, best) =
+            compliant_saving("Rotterdam", decimal("915.75"), &clean, &fuel, &rules).unwrap();
+        assert_eq!(amounts::money_text(saving), "10.50");
+        assert_eq!(best.candidate.price_usd_per_mt, decimal("905.25"));
+        // A cheaper but dirtier offer costs more once FuelEU is included.
+        let dirty = [candidate("Rotterdam", "905.25", Some("95"))];
+        let (saving, _) =
+            compliant_saving("Rotterdam", decimal("915.75"), &dirty, &fuel, &rules).unwrap();
+        assert!(saving < Decimal::ZERO, "{saving}");
+        // A demo offer is never compared.
+        let demo = [Candidate {
+            provenance: Provenance::Demo,
+            ..candidate("Rotterdam", "800", None)
+        }];
+        assert!(compliant_saving("Rotterdam", decimal("915.75"), &demo, &fuel, &rules).is_none());
+        let voyage = voyage_assumptions(
+            2026,
+            decimal("68"),
+            Some(decimal("1.08")),
+            "Rotterdam",
+            "Busan",
+        )
+        .unwrap();
+        assert_eq!(voyage.eu_share, HALF);
+        assert!(voyage_assumptions(2024, decimal("68"), None, "Rotterdam", "Busan").is_none());
     }
 
     #[test]

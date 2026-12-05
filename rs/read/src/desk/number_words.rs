@@ -13,10 +13,14 @@
 //!   740.25;
 //! * `minus` or `negative` right before a run makes it negative: `minus
 //!   seven hundred` is -700. The same words before an amount in digits are
-//!   a minus sign too (see [`with_signed_digits`]): `minus 700` is `-700`.
+//!   a minus sign too, also before its currency (see
+//!   [`with_signed_digits`]): `minus 700` is `-700` and `minus USD 700` is
+//!   `-USD 700`.
 //!
 //! Words that do not continue the run end it, so `seven four` is two numbers
-//! and `one moment` is the number 1 before a word. Only whitespace and
+//! and `one moment` is the number 1 before a word. In `between seven hundred
+//! and nine hundred`, `and` joins the two endpoints of a range, so the run
+//! ends before it: the text has two numbers, 700 and 900. Only whitespace and
 //! hyphens may join the words of one run. A run starts with a number below
 //! one hundred or with `a`: a scale word alone (`hundreds of ships`) is no
 //! number, and in `one point five million` the scale word stays text, which
@@ -26,9 +30,9 @@ use rust_decimal::Decimal;
 /// Words right before an amount, in words or in digits, that make it
 /// negative.
 const SIGN_WORDS: [&str; 2] = ["minus", "negative"];
-/// Currency signs that may stand between a sign word and an amount in
-/// digits: `minus $700` is `-$700`.
-const CURRENCY_SIGNS: [char; 3] = ['$', '\u{20AC}', '\u{00A5}'];
+/// The word that opens a range whose endpoints `and` joins: `between seven
+/// hundred and nine hundred`.
+const RANGE_OPENER: &str = "between";
 
 /// One run of number words in a text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,12 +252,17 @@ fn is_sign_word(word: &str) -> bool {
 }
 
 /// `text` with each sign word right before an amount in digits written as a
-/// minus sign: `minus 700` is `-700` and `negative $5` is `-$5`. A run of
-/// number words takes its sign word in [`spoken_numbers`], so `minus 700`
-/// and `minus seven hundred` are read alike. The sign word must join the
-/// amount as a number word joins a run: only whitespace and hyphens may
-/// stand between them.
-pub(crate) fn with_signed_digits(text: &str) -> String {
+/// minus sign: `minus 700` is `-700`, `negative $5` is `-$5` and `minus usd
+/// 700` is `-usd 700`. A run of number words takes its sign word in
+/// [`spoken_numbers`], so `minus 700` and `minus seven hundred` are read
+/// alike. The sign word must join the amount, or the currency before it, as
+/// a number word joins a run: only whitespace and hyphens may stand between
+/// them. `currency_prefix` gives the text after the currency sign or code at
+/// the start of its argument, or `None` when there is none; the price guard
+/// passes its own currency reading, so a sign word and an amount see the
+/// same currencies. Only whitespace may stand between a currency and the
+/// amount.
+pub(crate) fn with_signed_digits(text: &str, currency_prefix: fn(&str) -> Option<&str>) -> String {
     let mut written = String::with_capacity(text.len());
     let mut copied = 0;
     for token in tokens(text)
@@ -264,7 +273,8 @@ pub(crate) fn with_signed_digits(text: &str) -> String {
         let amount = rest
             .trim_start_matches(|character: char| character.is_whitespace() || character == '-');
         let gap = &rest[..rest.len() - amount.len()];
-        let digits = amount.strip_prefix(CURRENCY_SIGNS).unwrap_or(amount);
+        let digits = currency_prefix(amount)
+            .map_or(amount, |rest| rest.trim_start_matches(char::is_whitespace));
         if !joins(gap) || !digits.starts_with(|character: char| character.is_ascii_digit()) {
             continue;
         }
@@ -295,6 +305,35 @@ pub(crate) fn spoken_numbers(text: &str) -> Vec<SpokenNumber> {
         if starts_with_a {
             next += 1;
         }
+        // `between seven hundred and nine hundred`: the run after `between`
+        // is the first endpoint of a range, so the last `and` of its number
+        // words joins the endpoints and ends the run. An earlier `and` is
+        // part of the first endpoint: `between seven hundred and fifty and
+        // nine hundred` is 750 and 900.
+        let opens_range =
+            index > 0 && joined(index) && words[index - 1].text.eq_ignore_ascii_case(RANGE_OPENER);
+        let joins_range_at = |and_at: usize| {
+            let mut cursor = and_at + 1;
+            while cursor < words.len() && joined(cursor) {
+                match kinds[cursor] {
+                    Some(Word::And) => return false,
+                    Some(_) => cursor += 1,
+                    None => break,
+                }
+            }
+            true
+        };
+        // `seven hundred and nine hundred`: after a group of hundreds, `and`
+        // before a second group of hundreds starts a new number.
+        let names_second_hundreds = |reading: &Reading, and_at: usize| {
+            let digit_at = and_at + 1;
+            let hundred_at = and_at + 2;
+            reading.group >= 100
+                && hundred_at < words.len()
+                && joined(hundred_at)
+                && matches!(kinds[digit_at], Some(Word::Digit(_) | Word::Teen(_)))
+                && kinds[hundred_at] == Some(Word::Hundred)
+        };
         let mut end = None;
         while next < words.len() {
             if next > index && !joined(next) {
@@ -305,7 +344,8 @@ pub(crate) fn spoken_numbers(text: &str) -> Vec<SpokenNumber> {
             if bare_scale && !starts_with_a {
                 break;
             }
-            // `and` continues a run only between number words.
+            // `and` continues a run only between number words, and not
+            // between the two endpoints of a range.
             if kind == Word::And {
                 let continues = reading.has_value
                     && next + 1 < words.len()
@@ -314,7 +354,8 @@ pub(crate) fn spoken_numbers(text: &str) -> Vec<SpokenNumber> {
                         kinds[next + 1],
                         Some(Word::Digit(_) | Word::Teen(_) | Word::Tens(_))
                     );
-                if !continues {
+                let ends_first_endpoint = opens_range && joins_range_at(next);
+                if !continues || ends_first_endpoint || names_second_hundreds(&reading, next) {
                     break;
                 }
                 next += 1;
@@ -430,6 +471,14 @@ mod tests {
         assert_eq!(values("minus the fee"), Vec::<String>::new());
     }
 
+    /// The currency signs and codes of these tests; the price guard passes
+    /// its own currency reading.
+    fn currency_prefix(text: &str) -> Option<&str> {
+        ["$", "\u{20AC}", "\u{00A5}", "usd", "eur"]
+            .iter()
+            .find_map(|currency| text.strip_prefix(*currency))
+    }
+
     #[test]
     fn a_spoken_sign_before_digits_becomes_a_minus_sign() {
         for (text, written) in [
@@ -444,8 +493,30 @@ mod tests {
             ("minus the fee of 700", "minus the fee of 700"),
             ("minus700", "minus700"),
             ("nonnegative 700", "nonnegative 700"),
+            // A currency code before the amount keeps the sign, as a
+            // currency sign does.
+            ("minus usd 700 per tonne", "-usd 700 per tonne"),
+            ("negative eur 12.5", "-eur 12.5"),
+            ("minus usd the fee", "minus usd the fee"),
         ] {
-            assert_eq!(with_signed_digits(text), written, "{text}");
+            assert_eq!(with_signed_digits(text, currency_prefix), written, "{text}");
         }
+    }
+
+    #[test]
+    fn the_endpoints_of_a_spoken_range_are_two_numbers() {
+        assert_eq!(
+            values("the bid is between seven hundred and nine hundred"),
+            ["700", "900"]
+        );
+        assert_eq!(values("between seven fifty and nine fifty"), ["750", "950"]);
+        assert_eq!(values("seven hundred and nine hundred"), ["700", "900"]);
+        assert_eq!(
+            values("between seven hundred and fifty and nine hundred"),
+            ["750", "900"]
+        );
+        // `and` still joins the parts of one number.
+        assert_eq!(values("seven hundred and forty-eight"), ["748"]);
+        assert_eq!(values("two thousand and five hundred"), ["2500"]);
     }
 }

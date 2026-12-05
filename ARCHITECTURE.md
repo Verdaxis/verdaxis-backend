@@ -292,8 +292,13 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `audit.rs` | Append-only SHA-256 chain over `desk_audit_events` |
 | `profile.rs` | Desk profiles, supply compliance profiles, memory, controls, daily budget |
 | `tools/` | Market, account, advisor and proposal tools; no tool places an order |
-| `policy.rs` | Execution gate and the proposal terms digest |
-| `confirm.rs` | Row-locked confirm, ladder confirm-all and discard |
+| `policy.rs` | Execution gate, the proposal terms digest and the deterministic mandate engine |
+| `confirm.rs` | Row-locked confirm, ladder confirm-all, discard and mandate order execution |
+| `webauthn.rs` | ES256 passkey registration and step-up: single-use challenges bound to purpose and target |
+| `mandates.rs` | Buyer mandates and supplier quote rules: terms, idempotent create, pause, resume, revoke |
+| `triggers.rs` | The user's proactive triggers and their config shapes |
+| `feed.rs` | The proactive feed (`proactive_card` and receipt events), its pages, its SSE stream and the hub per user and organization |
+| `proactive/` | The proactive reactor, its round-robin scan positions (`scan.rs`) and Web Push (VAPID, RFC 8291 `aes128gcm`) |
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
 | `number_words.rs` | English number words in speech transcripts, read as exact amounts for the price guard |
@@ -333,11 +338,16 @@ amount, typed or spoken, after a price word (`price`, `bid`, `offer`, `ask`,
 `quote`) linked by one or two link words or a link sign (`the best ask is
 700`, `the price is ninety-nine`, `best ask: 700`) is a price per tonne of any
 size, as `@ 700`, also with a currency (`the best ask is $700` is `@ $700`)
-unless `total` comes before the price word or in the clause after the amount.
-A price word right before an amount is a verb with a count (`offer two
-alternatives`) and names no price. The other endpoint of a named range (`the
-bid is 700 to 900`, `between 700 and 900`, `from $700 to $900`, `700-900`) is
-a price too and takes the range's currency, so both endpoints need evidence.
+unless `total` comes before the price word or modifies the amount (`$700 in
+total`, `$700 total`); `total volume` later in the clause does not. A price
+word right before an amount is a verb with a count (`offer two alternatives`)
+and names no price, also with an approximation word between them (`offer about
+two alternatives`). A spoken sign before a currency code keeps its sign
+(`minus USD 700` is `-700 USD`). The other endpoint of a named range (`the bid
+is 700 to 900`, `between 700 and 900`, `between seven hundred and nine
+hundred`, `from $700 to $900`, `700-900`) is a price too; a currency named at
+either endpoint applies to both (`700 to 900 EUR`), so both endpoints need
+evidence of that currency.
 An amount followed by `of`, `%` or `percent` stays prose. A spoken amount after
 `at` alone is a price only from 100 up (`at one point` stays prose). Tool figures count only from structured money fields; prose fields such
 as `source_text` never count. Proposals belong to the attempt that
@@ -470,7 +480,104 @@ status, expiry, that its turn attempt completed (else 409
 through `market_create::dispatch_with_permit` with the key
 `desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
 the proposal's immutable compliance snapshot. The model has no order tool.
-Proactive, mandate, push and passkey routes are later releases.
+`GET /api/desk/proposals/{id}` returns one proposal of the caller with the
+current `executable_market` and `accepts_orders` of its slice.
+
+### Desk passkeys, mandates and the proactive desk
+
+**Passkeys.** `webauthn.rs` verifies ES256 (P-256) passkeys with `aws-lc-rs`:
+the client data type, the exact base64url challenge, the origin
+(`DESK_WEBAUTHN_ORIGIN`, else `FRONTEND_URL`), the relying party id hash
+(`DESK_WEBAUTHN_RP_ID`, else the origin host), the user-present and
+user-verified flags and a counter that must increase when it is used. A
+challenge lives 60 s and is used once (`UPDATE ... WHERE used_at IS NULL AND
+expires_at > now() RETURNING`); `target_digest` is the SHA-256 of the exact
+target text, so a signature binds one purpose and one target. When the user
+has an active passkey, it must sign each confirm (`confirm_proposal`, the
+proposal id), confirm-all (`confirm_ladder`, the ladder group id), mandate
+create (`activate_mandate`, `create-mandate:<terms digest>`), resume
+(`resume-mandate:<id>`) and revoke (`revoke-mandate:<id>`), a second passkey
+(`register`, `add-credential`) and a passkey removal (`register`,
+`revoke-credential:<id>`). Only `register/start` can make the registration
+challenge. A refusal is 403 (`WEBAUTHN_REQUIRED`, `WEBAUTHN_CHALLENGE_INVALID`,
+`WEBAUTHN_ASSERTION_INVALID`), never 401.
+
+**Mandates.** A buyer has buyer mandates and a supplier has supplier quote
+rules, each for one catalog market (`rules`), with a largest order, a daily
+total, an expiry within 366 days and an optional last-look size. A buyer
+mandate needs a price cap and may add a spread over the index; a quote rule
+sells at no less than the index plus its spread. A create is idempotent: the
+mandate id is derived from the user and `client_request_id`, a retry with the
+same terms returns the stored mandate and other terms get 409. The terms
+digest is the SHA-256 of the canonical JSON of the terms as sent (keys sorted,
+no request id), the same digest that the client signs. A pause needs no
+passkey. The mandate engine (`policy.rs`) runs only while
+`DESK_V2_PROACTIVE_ENABLED` is true. It reads the best live order of the
+mandate market (demo orders never count) and decides with exact decimals:
+pause, mandate state, kind, KYC (`KYC_EXECUTION_GATE_ENABLED`), market, price,
+open work, the hourly order limit and cancel ratio of `desk_controls`, then
+the size (the offer, the largest order and the rest of the UTC daily total, at
+least the minimum lot, two decimals). Step 1 stores a pending proposal that
+names the mandate (`executed_by_mandate_id`) under the mandate's row lock and
+a cross-process advisory lock; the usage read and the reservation also hold
+one advisory lock per user and organization, because the hourly and daily
+limits span the user's mandates. The proposal reserves its quantity at once.
+Step 2 places the order through the confirm reservation and order key, with
+the mandate's activation time as the issuance time of the order access (a
+later revocation of the user's credentials stops the mandate), and marks the
+proposal `auto_executed` with a receipt event and `mandate_executed` evidence
+(`actor_mode = 'mandate'`). The order commits on its own connection first, so
+each engine pass begins by reconciling the automatic reservations (pending,
+no order, no card `event_id`) by their key `desk-proposal-<id>`: an order
+under the key with the request hash and creation method of the proposal's
+self-service order records the proposal once (`reconciled: true` in the
+evidence); an order with other terms is not attached and the reservation stays
+unresolved (`PROPOSAL_ORDER_MISMATCH`). A reservation without an order is
+withdrawn after its expiry. Until then the reservation keeps counting against
+the mandate's limits, and a human confirm of it is refused with 409
+`MANDATE_EXECUTION_SETTLING`. At or
+above the last-look size, the proposal stays pending as a feed card (its
+`event_id`) and a push, and only the user's confirm places it. A pass reads
+at most 200 active mandates and continues after the last one that it
+evaluated.
+
+**Triggers, feed and reactor.** `triggers.rs` stores the six trigger kinds
+with their exact config shapes and a cooldown of at least 60 s. The feed
+lists the caller's proactive events (`proactive_card`, and `system_event` for
+mandate receipts) newest first by the feed thread's `seq`, which writers take
+under the thread lock and so follows the commit order, with an opaque `seq`
+cursor; the stream (`stream_token` or bearer) sends `proactive_card`,
+`execution_receipt` and `proposal_updated` from the hub of the admitted user
+and organization, keepalives every 20 s, a revalidation every 30 s that comes
+before any queued message once it is due, and `auth_expired` or
+`auth_revoked` when access ends. Proactive events live in one feed thread per
+user and organization ("Desk alerts"). The reactor (`proactive/reactor.rs`)
+starts in `serve` while the desk and its proactive switch are on and stops at
+shutdown, checking the stop between work items. It wakes on stream hub market
+changes (after a 5 s pause) and every 60 s, runs the mandate engine and the
+triggers, and sends the morning brief at the profile's brief time. Market and
+scheduled triggers are read 200 at a time from separate round-robin
+positions; `last_fired_at` is only the cooldown. A card is stored only
+without a pause, after the trigger's cooldown (claimed atomically) and under
+the daily wake cap, counted under one lock per user and organization; it is
+not pushed during the user's quiet hours unless it needs the user. A
+`compliant_savings` trigger compares Total Compliant Cost (fuel, EU ETS and
+FuelEU, as `evaluate_compliant_options` prices it) of the best live offer with
+the benchmark index on the profile's voyage (`fleet_defaults.from_port` and
+`to_port`), and stays silent without that voyage, reviewed fuel properties or
+an index. The reactor makes no model call.
+
+**Web Push.** `proactive/push.rs` signs RFC 8292 VAPID tokens (ES256, the
+endpoint origin, 12 h, `mailto:desk@verdaxis.exchange`) and encrypts every
+payload with RFC 8291 `aes128gcm`. A subscription endpoint must be public
+`https` on port 443 with a host name; the sender resolves it with a resolver
+that refuses non-public addresses and follows no redirect. A 404 or 410 from
+the push service revokes the subscription it was sent to, only while the row
+still has that owner and those keys. The account cutoff
+(`revoke_account_credentials`) and password reset revoke every push
+subscription of the user in their transactions. A device logout also revokes
+every subscription of each user whose session it ends, because a subscription
+records no device; a device that is still signed in registers again.
 
 ## Schema and runtime identity
 
@@ -581,12 +688,16 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires one hundred and forty-nine desk library cases, three
-desk settings cases and six model-client cases against a loopback stub. The
+`run_desk_unit.sh` requires two hundred and two desk library cases, three
+desk settings cases, six model-client cases against a loopback stub and the
+fifty offline evaluation scenarios of `desk_eval_suite.rs` (flows, compliance
+math, the price guard, refusals, mandates, passkeys, the reactor, Web Push and
+voice tool safety). The
 library cases include the voice protocol, the voice tickets, the session loop
 against a scripted live model (held answers, expiry and shutdown during tool
 calls, budget claims) and a loopback Live socket. `run_desk_postgres.sh`
-requires fifty-four desk HTTP cases with a scripted model on a migrated database with
+requires eighty-three desk HTTP cases (every `desk_*_postgres` module) with a
+scripted model on a migrated database with
 deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt
 claims, budget reservations, the ladder filter and voice sockets on a

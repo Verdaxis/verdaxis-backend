@@ -5,8 +5,9 @@
 //! order. It never
 //! commits and never takes another lock before the user row: no device
 //! advisory lock (session writers take that one *before* the user row), and
-//! only the user's own refresh-session and reset-token rows afterwards, which
-//! is the token step of the session lock order in [`super::lock`].
+//! only the user's own refresh-session, reset-token and desk push
+//! subscription rows afterwards, which is the token step of the session lock
+//! order in [`super::lock`].
 //!
 //! The cutoff comes from the database clock (`clock_timestamp()`), read only
 //! once the user row lock is held. A login or refresh that held the lock first
@@ -25,8 +26,14 @@
 //! hash before it takes its first lock, so no password work runs while a row
 //! is held.
 //! Every refresh family is revoked, and the reset, invitation, verification and
-//! pending approval-mail secrets are cleared. History rows (audit, sent mail,
-//! login days) and KYC evidence are left unchanged.
+//! pending approval-mail secrets are cleared. Every desk Web Push subscription
+//! is revoked, so no device keeps receiving the account's desk alerts.
+//! History rows (audit, sent mail, login days) and KYC evidence are left
+//! unchanged.
+//!
+//! [`revoke_push_subscriptions`] and [`revoke_push_subscriptions_of`] are also
+//! used by sign-out and password reset. They live here, in the auth module,
+//! because the auth handlers must not depend on the desk module.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
@@ -55,6 +62,8 @@ pub struct CredentialRevocation {
     pub refresh_families_revoked: u64,
     /// Reset-token rows removed.
     pub reset_tokens_removed: u64,
+    /// Desk Web Push subscriptions that were active and are now revoked.
+    pub push_subscriptions_revoked: u64,
 }
 
 /// A well-formed bcrypt hash of a fresh random secret that is never stored or
@@ -135,13 +144,45 @@ pub async fn revoke_account_credentials(
         .await?;
     let refresh_families_revoked = store::revoke_user_families(connection, user_id).await?;
     let reset_tokens_removed = store::delete_user_reset_tokens(connection, user_id).await?;
+    let push_subscriptions_revoked = revoke_push_subscriptions(connection, user_id).await?;
     Ok(CredentialRevocation {
         cutoff,
         authentication_revoked_at,
         password_changed_at,
         refresh_families_revoked,
         reset_tokens_removed,
+        push_subscriptions_revoked,
     })
+}
+
+/// Revoke every active desk Web Push subscription of one user, in the
+/// caller's transaction. Returns the number of subscriptions revoked. A
+/// revoked subscription gets no later notification; the browser must
+/// subscribe again after the next sign-in.
+pub async fn revoke_push_subscriptions(
+    connection: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    revoke_push_subscriptions_of(connection, &[user_id]).await
+}
+
+/// [`revoke_push_subscriptions`] for several users at once, for example every
+/// user whose session one sign-out ends.
+pub async fn revoke_push_subscriptions_of(
+    connection: &mut PgConnection,
+    user_ids: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let revoked = sqlx::query(
+        "UPDATE public.desk_push_subscriptions SET revoked_at = now() \
+         WHERE revoked_at IS NULL AND user_id = ANY($1)",
+    )
+    .bind(user_ids)
+    .execute(&mut *connection)
+    .await?;
+    Ok(revoked.rows_affected())
 }
 
 /// Confirm this transaction holds the user row, without waiting.

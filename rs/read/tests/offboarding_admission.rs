@@ -469,7 +469,11 @@ const ADMISSIONS: [&str; 15] = [
 
 /// A token consumer that hands the verified token to another module, and the
 /// modules that admit it there.
-const DELEGATES: [(&str, &[&str]); 13] = [
+const DELEGATES: [(&str, &[&str]); 14] = [
+    // The desk feed stream admits a bearer through the desk transaction
+    // (`run_authenticated`) and a stream token through the stream admission
+    // rules (`revalidate`, `admit_account`), again every 30 s.
+    ("desk/feed.rs", &["desk/routes.rs", "streams/auth.rs"]),
     (
         "runtime/phase4.rs",
         &["business/organizations.rs", "business/joins.rs"],

@@ -62,18 +62,19 @@ RUST_RUNNER_ENVIRONMENT=staging RUST_RUNNER_MIGRATOR_DATABASE_URL="$(database_ur
 apply_role_policy
 
 run_log=$(mktemp "${TMPDIR:-/tmp}/rust-desk-routes.XXXXXX")
+# The filter `desk_` selects every desk_*_postgres module of group_crud.
 set +e
 DESK_ROUTES_APP_DATABASE_URL="$(database_url "$app_role")" \
 DESK_ROUTES_ADMIN_DATABASE_URL="$(database_url postgres)" \
   cargo test --manifest-path rs/Cargo.toml --locked -p verdaxis-read \
-  --features contract-tests --test group_crud desk_routes_postgres:: \
+  --features contract-tests --test group_crud desk_ \
   -- --ignored --test-threads=1 2>&1 | tee "$run_log"
 status=${PIPESTATUS[0]}
 set -e
 if (( status != 0 )); then exit "$status"; fi
 passed=$(awk '/^test result: /{sum += $4} END{print sum + 0}' "$run_log")
-if (( passed != 60 )); then
-  echo "desk routes: expected 60 passed tests, got $passed" >&2
+if (( passed != 99 )); then
+  echo "desk routes: expected 99 passed tests, got $passed" >&2
   exit 1
 fi
 if grep -E '^test result: ' "$run_log" | grep -Ev ' 0 failed; 0 ignored;' >/dev/null; then
