@@ -196,8 +196,8 @@ pub async fn read_slice(
     let best_real_ask_level = best_real_level(&read.orders, "ASK")?;
     let best_real_bid = best_real_bid_level.as_ref().map(|(price, _)| price.clone());
     let best_real_ask = best_real_ask_level.as_ref().map(|(price, _)| price.clone());
-    let best_real_bid_quantity_mt = best_real_bid_level.map(|(_, qty)| qty);
-    let best_real_ask_quantity_mt = best_real_ask_level.map(|(_, qty)| qty);
+    let best_real_bid_quantity_mt = best_real_bid_level.and_then(|(_, qty)| qty);
+    let best_real_ask_quantity_mt = best_real_ask_level.and_then(|(_, qty)| qty);
     let real_bid_ask_spread_usd_per_mt =
         difference(best_real_bid.as_deref(), best_real_ask.as_deref())?;
     let total_real_bid_quantity_mt = Some(total_side_quantity(&read.orders, "BID", true)?);
@@ -227,28 +227,28 @@ pub async fn read_slice(
     })
 }
 
-/// The best price and summed quantity at that price for real orders of one
-/// side: highest bid or lowest ask.
+/// The best price and summed quantity at that price (if quantities are
+/// present) for real orders of one side: highest bid or lowest ask.
 pub fn best_real_level(
     orders: &[Value],
     side: &str,
-) -> Result<Option<(String, String)>, ToolError> {
+) -> Result<Option<(String, Option<String>)>, ToolError> {
     let better = if side == "BID" {
         Ordering::Greater
     } else {
         Ordering::Less
     };
-    let mut best: Option<(Decimal, String, Decimal)> = None;
+    let mut best: Option<(Decimal, String, Option<Decimal>)> = None;
     let real_orders = orders
         .iter()
         .filter(|order| order["side"] == side && order["provenance"] == "REAL");
     for order in real_orders {
         let price_text = order["price"].as_str().ok_or_else(ToolError::unavailable)?;
-        let qty_text = order["quantity"]
-            .as_str()
-            .ok_or_else(ToolError::unavailable)?;
         let price = amounts::parse_exact(price_text).ok_or_else(ToolError::unavailable)?;
-        let qty = amounts::parse_exact(qty_text).ok_or_else(ToolError::unavailable)?;
+        let qty = match order["quantity"].as_str() {
+            Some(text) => Some(amounts::parse_exact(text).ok_or_else(ToolError::unavailable)?),
+            None => None,
+        };
         match &mut best {
             None => best = Some((price, price_text.to_owned(), qty)),
             Some((current, current_text, current_qty)) => match price.cmp(current) {
@@ -258,15 +258,19 @@ pub fn best_real_level(
                     *current_qty = qty;
                 }
                 Ordering::Equal => {
-                    *current_qty = current_qty
-                        .checked_add(qty)
-                        .ok_or_else(ToolError::unavailable)?;
+                    *current_qty = match (*current_qty, qty) {
+                        (Some(acc), Some(add)) => {
+                            Some(acc.checked_add(add).ok_or_else(ToolError::unavailable)?)
+                        }
+                        (existing, None) => existing,
+                        (None, add) => add,
+                    };
                 }
                 _ => {}
             },
         }
     }
-    Ok(best.map(|(_, price_text, qty)| (price_text, amounts::plain_text(qty))))
+    Ok(best.map(|(_, price_text, qty)| (price_text, qty.map(amounts::plain_text))))
 }
 
 /// The best price of the real orders of one side: the highest bid or the
@@ -1131,8 +1135,8 @@ mod tests {
         ];
         let bid = best_real_level(&orders, "BID").unwrap();
         let ask = best_real_level(&orders, "ASK").unwrap();
-        assert_eq!(bid, Some(("905.00".to_owned(), "350".to_owned())));
-        assert_eq!(ask, Some(("944.00".to_owned(), "250".to_owned())));
+        assert_eq!(bid, Some(("905.00".to_owned(), Some("350".to_owned()))));
+        assert_eq!(ask, Some(("944.00".to_owned(), Some("250".to_owned()))));
         assert_eq!(
             difference(
                 bid.as_ref().map(|(p, _)| p.as_str()),
@@ -1151,8 +1155,10 @@ mod tests {
     fn list_markets_reports_compliant_cost_products() {
         let out = list_markets(ListMarketsArguments {}).unwrap();
         let supported = out.content["compliant_cost_products"].as_array().unwrap();
-        assert!(supported.contains(&json!("BIO_METHANOL")));
-        assert!(supported.contains(&json!("UCOME_B100")));
+        let bio_methanol = crate::desk::test_support::product_code("Methanol", "Bio");
+        let ucome = crate::desk::test_support::product_code("FAME", "UCOME");
+        assert!(supported.contains(&json!(bio_methanol)));
+        assert!(supported.contains(&json!(ucome)));
         assert!(!supported.contains(&json!("VLSFO")));
     }
 
