@@ -55,7 +55,8 @@ const MAX_ASSUMPTION: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 
 pub const EVALUATE_COMPLIANT_OPTIONS: (&str, &str) = (
     "Rank the cheapest open offers by Total Compliant Cost (fuel + EU ETS + FuelEU) per tonne and \
-     for the whole quantity. All numbers are computed exactly from the stated assumptions.",
+     for the whole quantity. All numbers are computed exactly from the stated assumptions. Use \
+     list_markets for compliant_cost_products with reviewed fuel properties.",
     r#"{"type":"object","properties":{
         "market_product":{"type":"string"},
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
@@ -106,6 +107,23 @@ fn voyage_properties() -> &'static Value {
     &DATA
 }
 
+/// Sorted product codes with reviewed fuel properties for compliant-cost
+/// ranking (excludes the conventional reference fuel).
+pub fn compliant_cost_products() -> Vec<String> {
+    let data = voyage_properties();
+    let conventional = data["conventional_fuel"].as_str().unwrap_or("VLSFO");
+    let mut codes: Vec<String> = data["fuels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(code, _)| code.as_str() != conventional)
+        .filter(|(code, _)| fuel_properties(code).is_some())
+        .map(|(code, _)| code.clone())
+        .collect();
+    codes.sort();
+    codes
+}
+
 /// The reviewed properties of `product`, or `None` for a product without them.
 pub fn fuel_properties(product: &str) -> Option<FuelProperties> {
     let fuel = &voyage_properties()["fuels"][product];
@@ -144,6 +162,7 @@ pub struct Assumptions {
 pub struct Candidate {
     pub delivery_point: String,
     pub price_usd_per_mt: Decimal,
+    pub quantity_mt: Option<Decimal>,
     pub carbon_intensity_gco2_mj: Option<Decimal>,
     pub energy_density_mj_kg: Option<Decimal>,
     pub provenance: Provenance,
@@ -227,6 +246,7 @@ pub fn compliant_saving(
     let baseline = Candidate {
         delivery_point: delivery_point.to_owned(),
         price_usd_per_mt: index_price,
+        quantity_mt: None,
         carbon_intensity_gco2_mj: None,
         energy_density_mj_kg: None,
         provenance: Provenance::Benchmark,
@@ -263,7 +283,7 @@ pub fn rank(mut options: Vec<PricedOption>) -> Vec<PricedOption> {
     options
 }
 
-fn reason(option: &PricedOption, share: Decimal) -> String {
+fn reason(option: &PricedOption, share: Decimal, requested_quantity: Decimal) -> String {
     let intensity_source = if option.intensity_declared {
         "declared by the offer"
     } else {
@@ -276,12 +296,22 @@ fn reason(option: &PricedOption, share: Decimal) -> String {
         Provenance::Calculated => "calculated",
     };
     let share_pct = share.checked_mul(PERCENT).unwrap_or(Decimal::ZERO);
-    format!(
+    let mut text = format!(
         "{market} at {}; intensity {} gCO2e/MJ ({intensity_source}); EU share {}%",
         option.candidate.delivery_point,
         amounts::plain_text(option.intensity),
         amounts::plain_text(share_pct),
-    )
+    );
+    if let Some(available) = option.candidate.quantity_mt
+        && available < requested_quantity
+    {
+        text.push_str(&format!(
+            "; available {} mt is less than requested {} mt",
+            amounts::plain_text(available),
+            amounts::plain_text(requested_quantity),
+        ));
+    }
+    text
 }
 
 fn assumption(text: Option<&str>, default: Decimal, name: &str) -> Result<Decimal, ToolError> {
@@ -309,9 +339,11 @@ pub async fn evaluate_compliant_options(
     args: CompliantOptionsArguments,
 ) -> Result<ToolOutput, ToolError> {
     let fuel = fuel_properties(&args.market_product).ok_or_else(|| {
-        ToolError::invalid(
-            "This product has no reviewed fuel properties for a compliant-cost ranking.",
-        )
+        ToolError::invalid(format!(
+            "This product has no reviewed fuel properties for a compliant-cost ranking. \
+             Supported products: {}.",
+            compliant_cost_products().join(", "),
+        ))
     })?;
     let quantity =
         amounts::parse_bounded(&args.quantity_mt, Decimal::ZERO, amounts::MAX_QUANTITY_MT)
@@ -322,7 +354,6 @@ pub async fn evaluate_compliant_options(
             })?;
     checked_port(&context.app, &args.from_port)?;
     checked_port(&context.app, &args.to_port)?;
-    let assumptions = build_assumptions(context, &args)?;
     let search = FindOffersArguments {
         market_product: args.market_product.clone(),
         availability_window: args.availability_window.clone(),
@@ -332,6 +363,7 @@ pub async fn evaluate_compliant_options(
         limit: Some(MAX_OPTIONS),
     }
     .search(&context.app.policy, context.now)?;
+    let assumptions = build_assumptions(context, &args, &search.window)?;
     let app = context.app.clone();
     let now = context.now;
     let query_search = search.clone();
@@ -357,7 +389,12 @@ pub async fn evaluate_compliant_options(
             total_voyage_compliant_usd: amounts::money_text(option.total_voyage_usd),
             provenance: option.candidate.provenance,
             executable: option.candidate.provenance == Provenance::Live,
-            reason: reason(option, assumptions.eu_share),
+            reason: reason(option, assumptions.eu_share, quantity),
+            available_quantity_mt: option.candidate.quantity_mt.map(amounts::plain_text),
+            covers_requested_quantity: option
+                .candidate
+                .quantity_mt
+                .map(|available| available >= quantity),
         })
         .collect();
     let cost_assumptions = CostAssumptions {
@@ -369,17 +406,24 @@ pub async fn evaluate_compliant_options(
         eur_to_usd: amounts::plain_text(assumptions.eur_to_usd),
         fueleu_target_gco2_mj: amounts::plain_text(assumptions.fueleu_target),
     };
-    let content = json!({
+    let mut content = json!({
         "market_product": args.market_product,
         "availability_window": search.window,
         "quantity_mt": amounts::plain_text(quantity),
         "assumptions": cost_assumptions,
         "eu_share_pct": amounts::plain_text(assumptions.eu_share * PERCENT),
         "ets_phase_in_pct": amounts::plain_text(assumptions.ets_phase_in_pct),
+        "ets_co2_t_per_t": amounts::plain_text(fuel.ets_co2_t_per_t),
         "options": options,
         "note": "FuelEU surplus is valued at the penalty rate as an illustration; \
                  pooling, banking and borrowing are excluded.",
     });
+    if fuel.ets_co2_t_per_t.is_zero() {
+        content["ets_note"] = json!(
+            "This fuel has 0 tCO2/t EU ETS emissions factor under reviewed fuel properties, \
+             so changing ets_price_eur_per_tonne does not change its ETS cost."
+        );
+    }
     let artifact = DeskArtifact::CompliantCostRanking {
         artifact_id: Uuid::new_v4(),
         market_product: args.market_product,
@@ -391,11 +435,24 @@ pub async fn evaluate_compliant_options(
     Ok(ToolOutput::with_artifact(content, artifact))
 }
 
+fn window_reporting_year(window: &str, fallback_year: i32) -> i32 {
+    window
+        .split('-')
+        .next()
+        .filter(|prefix| prefix.len() == 4 && prefix.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|year| year.parse::<i32>().ok())
+        .map(|year| year.max(2025))
+        .unwrap_or(fallback_year)
+}
+
 fn build_assumptions(
     context: &ToolContext,
     args: &CompliantOptionsArguments,
+    window: &str,
 ) -> Result<Assumptions, ToolError> {
-    let year = args.reporting_year.unwrap_or_else(|| context.now.year());
+    let year = args
+        .reporting_year
+        .unwrap_or_else(|| window_reporting_year(window, context.now.year()));
     let explicit_rate = args
         .eur_to_usd
         .as_deref()
@@ -439,6 +496,7 @@ pub fn voyage_assumptions(
 /// The cheapest open asks with their declared intensity and energy density.
 /// Binds after the shared ones: $14 delivery point ids, $15 row limit.
 const CANDIDATES_TAIL: &str = "SELECT delivery_point_name, price_per_mt_usd::text AS price, \
+     remaining_quantity_mt::text AS quantity, \
      carbon_intensity_gco2_mj::text AS intensity, energy_density_mj_kg::text AS energy, \
      provenance::text AS provenance FROM eligible_orders \
      WHERE delivery_point_id = ANY($14::uuid[]) \
@@ -488,6 +546,7 @@ fn candidate_from_row(row: &sqlx::postgres::PgRow) -> Result<Candidate, ApiError
         }
     };
     let price: String = row.try_get("price").map_err(read_error)?;
+    let quantity: String = row.try_get("quantity").map_err(read_error)?;
     let provenance: String = row.try_get("provenance").map_err(read_error)?;
     let provenance = match provenance.as_str() {
         "REAL" => Provenance::Live,
@@ -497,6 +556,7 @@ fn candidate_from_row(row: &sqlx::postgres::PgRow) -> Result<Candidate, ApiError
     Ok(Candidate {
         delivery_point: row.try_get("delivery_point_name").map_err(read_error)?,
         price_usd_per_mt: amounts::parse_exact(&price).ok_or_else(ApiError::internal)?,
+        quantity_mt: Some(amounts::parse_exact(&quantity).ok_or_else(ApiError::internal)?),
         carbon_intensity_gco2_mj: optional_decimal(row.try_get("intensity").map_err(read_error)?)?,
         energy_density_mj_kg: optional_decimal(row.try_get("energy").map_err(read_error)?)?,
         provenance,
@@ -530,6 +590,7 @@ mod tests {
         Candidate {
             delivery_point: point.to_owned(),
             price_usd_per_mt: decimal(price),
+            quantity_mt: None,
             carbon_intensity_gco2_mj: intensity.map(decimal),
             energy_density_mj_kg: None,
             provenance: Provenance::Live,
@@ -680,5 +741,23 @@ mod tests {
             Decimal::ONE,
         );
         assert!(priced.is_none());
+    }
+
+    #[test]
+    fn shortfall_reason_and_window_reporting_year() {
+        let fuel = fuel_properties(&methanol_code()).unwrap();
+        let rules = assumptions(Decimal::ONE);
+        let small = Candidate {
+            quantity_mt: Some(decimal("300")),
+            ..candidate("Rotterdam", "905.25", Some("31.00"))
+        };
+        let option = price_candidate(&small, &fuel, &rules, decimal("1500")).unwrap();
+        let note = reason(&option, Decimal::ONE, decimal("1500"));
+        assert!(note.contains("available 300 mt is less than requested 1500 mt"), "{note}");
+        let covered = reason(&option, Decimal::ONE, decimal("250"));
+        assert!(!covered.contains("is less than requested"), "{covered}");
+        assert_eq!(window_reporting_year("2027-01", 2026), 2027);
+        assert_eq!(window_reporting_year("2027-Q1", 2026), 2027);
+        assert_eq!(window_reporting_year("SPOT", 2026), 2026);
     }
 }

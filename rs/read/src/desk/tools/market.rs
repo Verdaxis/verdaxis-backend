@@ -40,8 +40,9 @@ pub const LIST_MARKETS: (&str, &str) = (
 );
 
 pub const GET_MARKET_SLICE: (&str, &str) = (
-    "Read one market slice: best bid, best ask, best real (executable) bid and ask, benchmark \
-     and spread for one product, delivery point and window.",
+    "Read one market slice: best bid, best ask, best real (executable) bid and ask with top-of-\
+     book quantities and total book volume, benchmark, and spread for one product, delivery point \
+     and window.",
     r#"{"type":"object","properties":{
         "market_product":{"type":"string","description":"Product code from list_markets."},
         "delivery_point":{"type":"string","description":"Delivery point name from list_markets."},
@@ -62,6 +63,19 @@ pub const FIND_OFFERS: (&str, &str) = (
     },"required":["market_product","availability_window"],"additionalProperties":false}"#,
 );
 
+pub const FIND_BIDS: (&str, &str) = (
+    "Find open bids (buyer demand) for one product and window, highest price first. Give \
+     delivery_points or region (a catalog region or the alias ARA), not both; give neither to \
+     search every point.",
+    r#"{"type":"object","properties":{
+        "market_product":{"type":"string"},
+        "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
+        "delivery_points":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},
+        "region":{"type":"string","description":"Asia, Europe, Americas or ARA."},
+        "limit":{"type":"integer","minimum":1,"maximum":20}
+    },"required":["market_product","availability_window"],"additionalProperties":false}"#,
+);
+
 pub const COMPARE_SLICES: (&str, &str) = (
     "Compare two slices of one product: the differences (b minus a) of best bid, best ask and \
      benchmark, computed exactly.",
@@ -75,8 +89,9 @@ pub const COMPARE_SLICES: (&str, &str) = (
 );
 
 pub const GET_MARKET_TRADES: (&str, &str) = (
-    "Read matched market trades of one period without party names. is_yours marks your \
-     organization's trades.",
+    "Read matched market trades of one period without party names. market_product and \
+     delivery_point are optional; omit both unless the user asked to filter by them. is_yours \
+     marks your organization's trades.",
     r#"{"type":"object","properties":{
         "period":{"type":"string","enum":["this_week","last_7_days"]},
         "market_product":{"type":"string"},
@@ -96,6 +111,7 @@ pub fn list_markets(_: ListMarketsArguments) -> Result<ToolOutput, ToolError> {
         .collect();
     Ok(ToolOutput::content(json!({
         "products": markets["products"],
+        "compliant_cost_products": super::advisor::compliant_cost_products(),
         "delivery_points": markets["delivery_points"],
         "region_aliases": aliases,
     })))
@@ -116,6 +132,8 @@ pub struct SliceArguments {
 pub struct SliceRead {
     pub window: String,
     pub summary: SliceLevelSummary,
+    pub total_bid_quantity_mt: String,
+    pub total_ask_quantity_mt: String,
 }
 
 impl SliceRead {
@@ -146,12 +164,14 @@ pub async fn get_market_slice(
         "delivery_point": args.delivery_point,
         "availability_window": read.window,
         "slice": read.summary,
+        "total_bid_quantity_mt": read.total_bid_quantity_mt,
+        "total_ask_quantity_mt": read.total_ask_quantity_mt,
         "provenance": provenance,
         "note": "Only best_real prices are executable; demo prices and the benchmark are not.",
     })))
 }
 
-/// Read one slice and compute its best real levels and spread.
+/// Read one slice and compute its best real levels, depth and spreads.
 pub async fn read_slice(
     app: &AppState,
     product: &str,
@@ -172,43 +192,108 @@ pub async fn read_slice(
     let best_bid = text("best_bid_usd_per_mt");
     let best_ask = text("best_ask_usd_per_mt");
     let spread = difference(best_bid.as_deref(), best_ask.as_deref())?;
+    let best_real_bid_level = best_real_level(&read.orders, "BID")?;
+    let best_real_ask_level = best_real_level(&read.orders, "ASK")?;
+    let best_real_bid = best_real_bid_level.as_ref().map(|(price, _)| price.clone());
+    let best_real_ask = best_real_ask_level.as_ref().map(|(price, _)| price.clone());
+    let best_real_bid_quantity_mt = best_real_bid_level.map(|(_, qty)| qty);
+    let best_real_ask_quantity_mt = best_real_ask_level.map(|(_, qty)| qty);
+    let real_bid_ask_spread_usd_per_mt =
+        difference(best_real_bid.as_deref(), best_real_ask.as_deref())?;
+    let total_real_bid_quantity_mt = Some(total_side_quantity(&read.orders, "BID", true)?);
+    let total_real_ask_quantity_mt = Some(total_side_quantity(&read.orders, "ASK", true)?);
+    let total_bid_quantity_mt = total_side_quantity(&read.orders, "BID", false)?;
+    let total_ask_quantity_mt = total_side_quantity(&read.orders, "ASK", false)?;
     let summary = SliceLevelSummary {
         demo_status,
         best_bid_usd_per_mt: best_bid,
         best_ask_usd_per_mt: best_ask,
-        best_real_bid_usd_per_mt: best_real_price(&read.orders, "BID")?,
-        best_real_ask_usd_per_mt: best_real_price(&read.orders, "ASK")?,
+        best_real_bid_usd_per_mt: best_real_bid,
+        best_real_ask_usd_per_mt: best_real_ask,
         benchmark_usd_per_mt: text("benchmark_usd_per_mt"),
         bid_ask_spread_usd_per_mt: spread,
+        real_bid_ask_spread_usd_per_mt,
+        best_real_bid_quantity_mt,
+        best_real_ask_quantity_mt,
+        total_real_bid_quantity_mt,
+        total_real_ask_quantity_mt,
     };
     let window = text("availability_window").ok_or_else(ToolError::unavailable)?;
-    Ok(SliceRead { window, summary })
+    Ok(SliceRead {
+        window,
+        summary,
+        total_bid_quantity_mt,
+        total_ask_quantity_mt,
+    })
 }
 
-/// The best price of the real orders of one side: the highest bid or the
-/// lowest ask. A demo order is never executable, so it never counts here.
-pub fn best_real_price(orders: &[Value], side: &str) -> Result<Option<String>, ToolError> {
+/// The best price and summed quantity at that price for real orders of one
+/// side: highest bid or lowest ask.
+pub fn best_real_level(
+    orders: &[Value],
+    side: &str,
+) -> Result<Option<(String, String)>, ToolError> {
     let better = if side == "BID" {
         Ordering::Greater
     } else {
         Ordering::Less
     };
-    let mut best: Option<(Decimal, String)> = None;
+    let mut best: Option<(Decimal, String, Decimal)> = None;
     let real_orders = orders
         .iter()
         .filter(|order| order["side"] == side && order["provenance"] == "REAL");
     for order in real_orders {
-        let text = order["price"].as_str().ok_or_else(ToolError::unavailable)?;
-        let price = amounts::parse_exact(text).ok_or_else(ToolError::unavailable)?;
-        let is_better = match &best {
-            None => true,
-            Some((current, _)) => price.cmp(current) == better,
-        };
-        if is_better {
-            best = Some((price, text.to_owned()));
+        let price_text = order["price"].as_str().ok_or_else(ToolError::unavailable)?;
+        let qty_text = order["quantity"]
+            .as_str()
+            .ok_or_else(ToolError::unavailable)?;
+        let price = amounts::parse_exact(price_text).ok_or_else(ToolError::unavailable)?;
+        let qty = amounts::parse_exact(qty_text).ok_or_else(ToolError::unavailable)?;
+        match &mut best {
+            None => best = Some((price, price_text.to_owned(), qty)),
+            Some((current, current_text, current_qty)) => match price.cmp(current) {
+                ord if ord == better => {
+                    *current = price;
+                    *current_text = price_text.to_owned();
+                    *current_qty = qty;
+                }
+                Ordering::Equal => {
+                    *current_qty = current_qty
+                        .checked_add(qty)
+                        .ok_or_else(ToolError::unavailable)?;
+                }
+                _ => {}
+            },
         }
     }
-    Ok(best.map(|(_, text)| text))
+    Ok(best.map(|(_, price_text, qty)| (price_text, amounts::plain_text(qty))))
+}
+
+/// The best price of the real orders of one side: the highest bid or the
+/// lowest ask. A demo order is never executable, so it never counts here.
+pub fn best_real_price(orders: &[Value], side: &str) -> Result<Option<String>, ToolError> {
+    Ok(best_real_level(orders, side)?.map(|(price, _)| price))
+}
+
+/// Exact sum of remaining quantity on one side of the slice (`"0"` when empty).
+pub fn total_side_quantity(
+    orders: &[Value],
+    side: &str,
+    real_only: bool,
+) -> Result<String, ToolError> {
+    let mut total = Decimal::ZERO;
+    for order in orders.iter().filter(|order| {
+        order["side"] == side && (!real_only || order["provenance"] == "REAL")
+    }) {
+        let qty_text = order["quantity"]
+            .as_str()
+            .ok_or_else(ToolError::unavailable)?;
+        let qty = amounts::parse_exact(qty_text).ok_or_else(ToolError::unavailable)?;
+        total = total
+            .checked_add(qty)
+            .ok_or_else(ToolError::unavailable)?;
+    }
+    Ok(amounts::plain_text(total))
 }
 
 /// `later - earlier` as money text; `None` when a price is absent.
@@ -453,6 +538,125 @@ fn offer_from_row(row: &sqlx::postgres::PgRow) -> Result<OfferRow, ApiError> {
     })
 }
 
+// ---- bids ---------------------------------------------------------------------
+
+/// The open bids of one product and window, highest price first.
+/// Binds after the shared ones: $14 delivery point ids, $15 row limit.
+const BIDS_TAIL: &str = "SELECT delivery_point_name, price_per_mt_usd::text AS price, \
+     remaining_quantity_mt::text AS quantity, provenance::text AS provenance \
+     FROM eligible_orders WHERE delivery_point_id = ANY($14::uuid[]) \
+     ORDER BY price_per_mt_usd DESC, remaining_quantity_mt DESC, acceptance_ordinal LIMIT $15";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindBidsArguments {
+    pub market_product: String,
+    pub availability_window: String,
+    pub delivery_points: Option<Vec<String>>,
+    pub region: Option<String>,
+    pub limit: Option<u32>,
+}
+
+impl FindBidsArguments {
+    pub fn search(
+        &self,
+        policy: &MarketPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<OfferSearch, ToolError> {
+        FindOffersArguments {
+            market_product: self.market_product.clone(),
+            availability_window: self.availability_window.clone(),
+            delivery_points: self.delivery_points.clone(),
+            region: self.region.clone(),
+            certified_only: None,
+            limit: self.limit,
+        }
+        .search(policy, now)
+    }
+}
+
+pub async fn find_bids(
+    context: &ToolContext,
+    args: FindBidsArguments,
+) -> Result<ToolOutput, ToolError> {
+    let search = args.search(&context.app.policy, context.now)?;
+    let app = context.app.clone();
+    let now = context.now;
+    let query_search = search.clone();
+    let rows = crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move { select_bids(conn, &app, &query_search, now).await })
+    })
+    .await?;
+    let bids: Vec<Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut row)| {
+            row["is_best"] = json!(index == 0);
+            row
+        })
+        .collect();
+    let searched_points: Vec<String> = search.points.iter().map(|(_, name)| name.clone()).collect();
+    Ok(ToolOutput::content(json!({
+        "market_product": args.market_product,
+        "availability_window": search.window,
+        "searched_points": searched_points,
+        "region_alias_used": search.region_alias,
+        "bid_count": bids.len(),
+        "bids": bids,
+    })))
+}
+
+async fn select_bids(
+    conn: &mut PgConnection,
+    app: &AppState,
+    search: &OfferSearch,
+    now: DateTime<Utc>,
+) -> Result<Vec<Value>, ApiError> {
+    if search.points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = order_query_sql(BIDS_TAIL);
+    let filters = PublicOrderFilters {
+        side: Some("BID"),
+        product_id: Some(search.product_id),
+        availability_window: Some(&search.window),
+        ..Default::default()
+    };
+    let point_ids: Vec<Uuid> = search.points.iter().map(|(id, _)| *id).collect();
+    let rows = bind_order_query(
+        &query,
+        &app.policy,
+        &VisibilityClock::at(now),
+        &app.config,
+        &filters,
+    )
+    .map_err(|_| ApiError::internal())?
+    .bind(point_ids)
+    .bind(search.limit)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    rows.iter().map(bid_from_row).collect()
+}
+
+fn bid_from_row(row: &sqlx::postgres::PgRow) -> Result<Value, ApiError> {
+    let read_error = |_| ApiError::internal();
+    let provenance_raw: String = row.try_get("provenance").map_err(read_error)?;
+    let (provenance, executable) = match provenance_raw.as_str() {
+        "REAL" => (Provenance::Live, true),
+        "DEMO" => (Provenance::Demo, false),
+        _ => return Err(ApiError::internal()),
+    };
+    Ok(json!({
+        "delivery_point": row.try_get::<String, _>("delivery_point_name").map_err(read_error)?,
+        "price_usd_per_mt": row.try_get::<String, _>("price").map_err(read_error)?,
+        "quantity_mt": row.try_get::<String, _>("quantity").map_err(read_error)?,
+        "provenance": provenance,
+        "executable": executable,
+        "is_best": false,
+    }))
+}
+
 // ---- two slices ---------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -569,9 +773,11 @@ const MARKET_TRADES_TAIL: &str = "SELECT t.market_product::text AS market_produc
      FROM eligible_trades AS t WHERE ($8::text IS NULL OR t.market_product = $8) \
      ORDER BY t.confirmed_at DESC, t.id DESC LIMIT $9";
 
-/// The count and quantity of every trade of the period. $7 is the product filter.
+/// The count, quantity and dollar value of every trade of the period.
+/// $7 is the product filter.
 const MARKET_TRADE_TOTALS_TAIL: &str = "SELECT count(*) AS trade_count, \
-     coalesce(sum(t.quantity_mt), 0)::text AS total_quantity \
+     coalesce(sum(t.quantity_mt), 0)::text AS total_quantity, \
+     coalesce(sum(t.quantity_mt * t.price_per_mt_usd), 0)::text AS total_value \
      FROM eligible_trades AS t WHERE ($7::text IS NULL OR t.market_product = $7)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -619,6 +825,7 @@ struct TradeRead {
     rows: Vec<TradeRow>,
     trade_count: i64,
     total_quantity: String,
+    total_value: String,
     any_demo: bool,
 }
 
@@ -668,8 +875,13 @@ pub async fn get_market_trades(
         "period": args.period.as_str(),
         "period_start": timestamp(start),
         "period_end": timestamp(end),
+        "applied_filters": {
+            "market_product": args.market_product,
+            "delivery_point": args.delivery_point,
+        },
         "trade_count": trade_count,
         "total_quantity_mt": read.total_quantity,
+        "total_value_usd": read.total_value,
         "shown_trades": read.rows.len(),
         "includes_demo_trades": read.any_demo,
         "trades": read.rows,
@@ -681,6 +893,7 @@ pub async fn get_market_trades(
         period_end: timestamp(end),
         trade_count,
         total_quantity_mt: read.total_quantity,
+        total_value_usd: Some(read.total_value),
         trades: read.rows,
     };
     Ok(ToolOutput::with_artifact(content, artifact))
@@ -722,12 +935,17 @@ async fn read_trades(
         .try_get("total_quantity")
         .map_err(|_| ApiError::internal())?;
     let total_quantity = amounts::parse_exact(&total_quantity).ok_or_else(ApiError::internal)?;
+    let total_value: String = totals
+        .try_get("total_value")
+        .map_err(|_| ApiError::internal())?;
+    let total_value = amounts::parse_exact(&total_value).ok_or_else(ApiError::internal)?;
     Ok(TradeRead {
         rows: trades,
         trade_count: totals
             .try_get("trade_count")
             .map_err(|_| ApiError::internal())?,
         total_quantity: amounts::plain_text(total_quantity),
+        total_value: amounts::money_text(total_value),
         any_demo,
     })
 }
@@ -872,6 +1090,11 @@ mod tests {
             best_real_ask_usd_per_mt: None,
             benchmark_usd_per_mt: Some("3".to_owned()),
             bid_ask_spread_usd_per_mt: None,
+            real_bid_ask_spread_usd_per_mt: None,
+            best_real_bid_quantity_mt: None,
+            best_real_ask_quantity_mt: None,
+            total_real_bid_quantity_mt: None,
+            total_real_ask_quantity_mt: None,
         };
         let empty = SliceLevelSummary {
             best_bid_usd_per_mt: None,
@@ -895,5 +1118,59 @@ mod tests {
             start,
             Utc.with_ymd_and_hms(2026, 11, 26, 10, 30, 15).unwrap()
         );
+    }
+
+    #[test]
+    fn best_real_level_and_totals_compute_depth_and_real_spread() {
+        let orders = vec![
+            json!({"side": "BID", "price": "920.00", "quantity": "400", "provenance": "DEMO"}),
+            json!({"side": "BID", "price": "905.00", "quantity": "200", "provenance": "REAL"}),
+            json!({"side": "BID", "price": "905.00", "quantity": "150", "provenance": "REAL"}),
+            json!({"side": "BID", "price": "890.00", "quantity": "300", "provenance": "REAL"}),
+            json!({"side": "ASK", "price": "944.00", "quantity": "250", "provenance": "REAL"}),
+        ];
+        let bid = best_real_level(&orders, "BID").unwrap();
+        let ask = best_real_level(&orders, "ASK").unwrap();
+        assert_eq!(bid, Some(("905.00".to_owned(), "350".to_owned())));
+        assert_eq!(ask, Some(("944.00".to_owned(), "250".to_owned())));
+        assert_eq!(
+            difference(
+                bid.as_ref().map(|(p, _)| p.as_str()),
+                ask.as_ref().map(|(p, _)| p.as_str()),
+            )
+            .unwrap()
+            .as_deref(),
+            Some("39.00")
+        );
+        assert_eq!(total_side_quantity(&orders, "BID", true).unwrap(), "650");
+        assert_eq!(total_side_quantity(&orders, "BID", false).unwrap(), "1050");
+        assert_eq!(total_side_quantity(&orders, "ASK", true).unwrap(), "250");
+    }
+
+    #[test]
+    fn list_markets_reports_compliant_cost_products() {
+        let out = list_markets(ListMarketsArguments {}).unwrap();
+        let supported = out.content["compliant_cost_products"].as_array().unwrap();
+        assert!(supported.contains(&json!("BIO_METHANOL")));
+        assert!(supported.contains(&json!("UCOME_B100")));
+        assert!(!supported.contains(&json!("VLSFO")));
+    }
+
+    #[test]
+    fn find_bids_arguments_validate_points_and_region_aliases() {
+        let ara = FindBidsArguments {
+            market_product: "B100".to_owned(),
+            availability_window: "SPOT".to_owned(),
+            delivery_points: None,
+            region: Some("ARA".to_owned()),
+            limit: None,
+        };
+        let search = ara.search(&policy(), now()).unwrap();
+        assert_eq!(search.region_alias.as_deref(), Some("ARA"));
+        let conflict = FindBidsArguments {
+            delivery_points: Some(vec!["Rotterdam".to_owned()]),
+            ..ara
+        };
+        assert!(conflict.search(&policy(), now()).is_err());
     }
 }
