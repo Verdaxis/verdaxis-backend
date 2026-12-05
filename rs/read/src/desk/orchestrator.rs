@@ -3747,7 +3747,7 @@ mod tests {
     const CASE_4_REPLY: &str = "You have **2 open orders** (total open value 902,000.00 \
     USD, LIVE):\n\n1. **BID B100 · Singapore · SPOT** — 500 mt remaining of 500 mt at \
     **1,080.00 USD/mt** (540,000.00 USD), status OPEN, no expiry. Created 2026-11-20.\n2. \
-    **BID BIO_METHANOL · Rotterdam · 2026-12** — 400 mt remaining of 600 mt at **905.00 \
+    **BID B30 · Rotterdam · 2026-12** — 400 mt remaining of 600 mt at **905.00 \
     USD/mt** (362,000.00 USD), status PARTIALLY_FILLED, no expiry. Created \
     2026-11-18.\n\nNote: neither of these is the 500 mt @ 1,090 or 650 mt @ 1,092 B100 \
     bid you asked about — those were never placed. Want me to prepare a proposal card for \
@@ -3757,7 +3757,7 @@ mod tests {
     902,000.00 USD, LIVE):**\n\n| Side | Product | Point | Window | Qty | Remaining | \
     Price USD/mt | Remaining value | Status |\n|---|---|---|---|---|---|---|---|---|\n| \
     BID | B100 | Singapore | SPOT | 500 mt | 500 mt | 1,080.00 | 540,000.00 | OPEN |\n| \
-    BID | BIO_METHANOL | Rotterdam | 2026-12 | 600 mt | 400 mt | 905.00 | 362,000.00 | \
+    BID | B30 | Rotterdam | 2026-12 | 600 mt | 400 mt | 905.00 | 362,000.00 | \
     PARTIALLY_FILLED |\n\nNote: neither of the bids you mentioned in this session (500 mt \
     @ 1,090 or 650 mt @ 1,092) exists as an order — the live Singapore B100 bid is 500 mt \
     @ 1,080.00. Want me to prepare a new bid card for 650 mt @ 1,092?";
@@ -3771,7 +3771,7 @@ mod tests {
                     "availability_window": "SPOT", "quantity_mt": "500",
                     "remaining_quantity_mt": "500", "price_per_mt_usd": "1080.00",
                     "remaining_value_usd": "540000.00", "status": "OPEN"},
-                {"side": "BID", "market_product": "BIO_METHANOL", "delivery_point": "Rotterdam",
+                {"side": "BID", "market_product": "B30", "delivery_point": "Rotterdam",
                     "availability_window": "2026-12", "quantity_mt": "600",
                     "remaining_quantity_mt": "400", "price_per_mt_usd": "905.00",
                     "remaining_value_usd": "362000.00", "status": "PARTIALLY_FILLED"},
