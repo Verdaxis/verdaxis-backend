@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
+use super::amounts;
 use super::artifacts::DeskArtifact;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::llm::{ChatMessage, ChatRequest, DeskModel, ModelError, ToolCall, Usage};
@@ -60,7 +61,17 @@ const HISTORY_EVENTS: i64 = 12;
 const MEMORY_FACTS: usize = 30;
 /// The newest proposals of a thread that the price guard accepts as
 /// evidence. One ladder has at most 24 rows, so this covers several cards.
+/// This span is wider than [`HISTORY_EVENTS`], which bounds the cards and
+/// the trusted user text of the guard: a proposal stays evidence after the
+/// turn that made it leaves the history window.
 const GUARD_PROPOSALS: i64 = 100;
+/// The most characters of an earlier attachment that history repeats, for
+/// each attachment but the newest, which history repeats in full (at most
+/// `MAX_ATTACHMENT_CHARS`). Twelve full attachments would add 240,000
+/// characters to every turn.
+const OLDER_ATTACHMENT_CHARS: usize = 2_000;
+/// The mark after an attachment that history repeats only in part.
+const TRUNCATED_MARK: &str = "[truncated]";
 pub(crate) const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 /// How long a claimed attempt holds its user event. The turn deadline bounds
 /// the tool loop; the extra minute covers the context read and the final
@@ -842,11 +853,14 @@ struct TurnContext {
     /// text does not count.
     untrusted_history: bool,
     /// Tool-shaped figures of earlier turns that the price guard accepts:
-    /// the cards of the history window, then the thread's proposals of every
-    /// status, each as `{"proposal": ...}` like the proposal tools return it.
+    /// the cards of the history window (`HISTORY_EVENTS`), then the newest
+    /// proposals of the thread that the user saw (`GUARD_PROPOSALS`), each as
+    /// `{"proposal": ...}` with the money fields of the proposal tools. Cards
+    /// and proposals of turns with forwarded or attached text never count.
     earlier_evidence: Vec<Value>,
     /// The user's own text of the typed and dictated events in the history
-    /// window, oldest first. Forwarded and attached text is never here.
+    /// window (`HISTORY_EVENTS`), oldest first. Forwarded and attached text
+    /// is never here.
     earlier_user_texts: Vec<String>,
 }
 
@@ -856,8 +870,11 @@ struct HistoryEvent {
     id: Uuid,
     kind: String,
     content: Value,
-    /// The cards of the event: a JSON array, empty for a user event.
-    artifacts: Value,
+    /// The cards of the event that the guard may use: a JSON array, empty
+    /// for a user event and for an answer to a forwarded event or an event
+    /// with attached text. Such a card may hold a price that the model copied
+    /// from a third party's words.
+    evidence_cards: Value,
 }
 
 /// True when the turn or an earlier event of its thread carries untrusted
@@ -881,27 +898,35 @@ async fn read_context(
             let profile = profile::read_profile(&mut *conn, &actor).await?;
             let memory = profile::list_memory(&mut *conn, &actor).await?;
             let rows: Vec<(Uuid, String, Value, Value)> = sqlx::query_as(
-                "SELECT id, kind, content, artifacts FROM \
-                 (SELECT id, kind, content, artifacts, seq FROM public.desk_events \
-                 WHERE thread_id = $1 AND user_id = $2 AND organization_id = $5 AND seq < $3 \
-                 AND kind IN ('user_text', 'user_voice', 'user_forwarded', 'assistant_turn') \
-                 ORDER BY seq DESC LIMIT $4) recent ORDER BY seq",
+                "SELECT id, kind, content, evidence_cards FROM \
+                 (SELECT e.id, e.kind, e.content, e.seq, \
+                 CASE WHEN EXISTS (SELECT 1 FROM public.desk_events u \
+                 WHERE u.thread_id = e.thread_id AND u.id::text = e.content->>'reply_to' \
+                 AND (u.kind = 'user_forwarded' \
+                 OR btrim(coalesce(u.content->>'attached_untrusted_text', ''), $6) <> '')) \
+                 THEN '[]'::jsonb ELSE e.artifacts END AS evidence_cards \
+                 FROM public.desk_events e \
+                 WHERE e.thread_id = $1 AND e.user_id = $2 AND e.organization_id = $5 \
+                 AND e.seq < $3 \
+                 AND e.kind IN ('user_text', 'user_voice', 'user_forwarded', 'assistant_turn') \
+                 ORDER BY e.seq DESC LIMIT $4) recent ORDER BY seq",
             )
             .bind(thread_id)
             .bind(actor.user_id)
             .bind(current_seq)
             .bind(HISTORY_EVENTS)
             .bind(actor.organization_id)
+            .bind(WHITESPACE_CHARS)
             .fetch_all(&mut *conn)
             .await
             .map_err(|_| ApiError::database())?;
             let events: Vec<HistoryEvent> = rows
                 .into_iter()
-                .map(|(id, kind, content, artifacts)| HistoryEvent {
+                .map(|(id, kind, content, evidence_cards)| HistoryEvent {
                     id,
                     kind,
                     content,
-                    artifacts,
+                    evidence_cards,
                 })
                 .collect();
             let history = history_messages(&events);
@@ -924,45 +949,65 @@ async fn read_context(
     .await
 }
 
-/// Every card of the history window, oldest first, as the guard reads tool
-/// output.
+/// The cards of the history window that the guard may use, oldest first,
+/// as the guard reads tool output (see `HistoryEvent::evidence_cards`).
 fn history_cards(events: &[HistoryEvent]) -> Vec<Value> {
     events
         .iter()
-        .filter_map(|event| event.artifacts.as_array())
+        .filter_map(|event| event.evidence_cards.as_array())
         .flatten()
         .cloned()
         .collect()
 }
 
-/// The newest proposals of the thread, of every status, each as
-/// `{"proposal": ...}` like the proposal tools return it. A later turn may
-/// restate the limit and total of a card that an earlier turn prepared.
+/// The newest proposals of the thread that the user saw, of every status,
+/// each as `{"proposal": ...}` with the money fields of the proposal tools.
+/// A later turn may restate the limit and total of a card that an earlier
+/// turn prepared. A proposal counts only when its attempt completed: a
+/// failed or stale attempt's proposals were withdrawn before the user saw
+/// them. A proposal of a forwarded turn or of a turn with attached text
+/// never counts, because the model may have copied its limit from a third
+/// party's words.
 async fn thread_proposal_evidence(
     conn: &mut PgConnection,
     actor: &DeskActor,
     thread_id: Uuid,
 ) -> Result<Vec<Value>, ApiError> {
-    let sql = format!(
-        "SELECT {} FROM public.desk_proposals p \
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT p.quantity_mt::text, p.limit_price_usd::text FROM public.desk_proposals p \
+         JOIN public.desk_turn_attempts a ON a.id = p.attempt_id AND a.status = 'completed' \
+         JOIN public.desk_events u ON u.id = p.user_event_id \
          WHERE p.thread_id = $1 AND p.user_id = $2 AND p.organization_id = $3 \
+         AND u.kind <> 'user_forwarded' \
+         AND btrim(coalesce(u.content->>'attached_untrusted_text', ''), $5) = '' \
          ORDER BY p.created_at DESC, p.id DESC LIMIT $4",
-        proposals::PROPOSAL_COLUMNS
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(thread_id)
-        .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .bind(GUARD_PROPOSALS)
-        .fetch_all(conn)
-        .await
-        .map_err(|_| ApiError::database())?;
-    let mut evidence = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let stored = proposals::stored_from_row(row)?;
-        evidence.push(json!({"proposal": stored.to_json()}));
-    }
+    )
+    .bind(thread_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .bind(GUARD_PROPOSALS)
+    .bind(WHITESPACE_CHARS)
+    .fetch_all(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    let evidence = rows
+        .iter()
+        .filter_map(|(quantity, limit)| proposal_figures(quantity, limit.as_deref()))
+        .collect();
     Ok(evidence)
+}
+
+/// The money fields of one stored proposal as the proposal tools return
+/// them, or `None` for a proposal without a limit: its limit and its total
+/// value, both with two decimal places.
+fn proposal_figures(quantity_mt: &str, limit_price_usd: Option<&str>) -> Option<Value> {
+    let quantity = amounts::parse_exact(quantity_mt)?;
+    let limit = amounts::parse_exact(limit_price_usd?)?;
+    let total = amounts::product(quantity, limit).map(amounts::money_text);
+    Some(json!({"proposal": {
+        "limit_price_usd": amounts::money_text(limit),
+        "total_value_usd": total,
+    }}))
 }
 
 /// True when an event of the thread before sequence number `before_seq` is
@@ -1062,20 +1107,51 @@ fn user_event_text<'a>(
 }
 
 /// The earlier events as model messages, in order (see [`final_speech`]).
+/// The newest earlier attachment is repeated in full; older attachments are
+/// cut to [`OLDER_ATTACHMENT_CHARS`].
 fn history_messages(events: &[HistoryEvent]) -> Vec<ChatMessage> {
     let final_speech = final_speech(events);
+    let newest_attachment = events
+        .iter()
+        .rposition(|event| stored_attachment(event).is_some());
     events
         .iter()
-        .flat_map(|event| history_event_messages(event, &final_speech))
+        .enumerate()
+        .flat_map(|(index, event)| {
+            let attachment_chars = if Some(index) == newest_attachment {
+                MAX_ATTACHMENT_CHARS
+            } else {
+                OLDER_ATTACHMENT_CHARS
+            };
+            history_event_messages(event, &final_speech, attachment_chars)
+        })
         .collect()
+}
+
+/// The non-blank attached text of one earlier event, if any.
+fn stored_attachment(event: &HistoryEvent) -> Option<&str> {
+    event.content["attached_untrusted_text"]
+        .as_str()
+        .filter(|attached| has_text(attached))
+}
+
+/// `text` cut to its first `max_chars` characters, with [`TRUNCATED_MARK`]
+/// on a new line when it was longer.
+fn capped_text(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}\n{TRUNCATED_MARK}", &text[..cut]),
+        None => text.to_owned(),
+    }
 }
 
 /// One earlier event as model messages: an answer, or a user turn as in the
 /// current turn, with forwarded and attached text quoted as untrusted data
-/// (see [`user_turn_messages`]). An event without text gives none.
+/// (see [`user_turn_messages`]). An event without text gives none. The
+/// attached text is cut to `attachment_chars` characters.
 fn history_event_messages(
     event: &HistoryEvent,
     final_speech: &HashMap<Uuid, &str>,
+    attachment_chars: usize,
 ) -> Vec<ChatMessage> {
     if event.kind == "assistant_turn" {
         let Some(reply) = event.content["reply"].as_str() else {
@@ -1092,8 +1168,9 @@ fn history_event_messages(
     let Some(text) = user_event_text(event, final_speech) else {
         return Vec::new();
     };
-    let attached = event.content["attached_untrusted_text"].as_str();
-    user_turn_messages(mode, text, attached)
+    let attached = stored_attachment(event);
+    let capped = attached.map(|attached| capped_text(attached, attachment_chars));
+    user_turn_messages(mode, text, capped.as_deref())
 }
 
 /// The user's own text of the typed and dictated events among `events`, in
@@ -2408,9 +2485,45 @@ const TIME_WORDS: [&str; 15] = [
 /// Signs right after a number that join it to the next number of a time or
 /// a date: `14:00`, `05/12`, `2026-12-05`, `5.12.2026`.
 const TIME_DATE_JOINTS: [char; 4] = [':', '/', '-', '.'];
+/// Month and quarter words right after a number that make `at <number>` a
+/// date, not a price: `at 2026 march`, `at 2027 q1`. A year alone, as in
+/// `deliver at 2026`, still reads as a price.
+const DATE_WORDS: [&str; 30] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "sept",
+    "oct",
+    "nov",
+    "dec",
+    "q1",
+    "q2",
+    "q3",
+    "q4",
+    "h1",
+    "h2",
+];
 
 /// True when `after`, the text right after a number, makes the number a
-/// time or a date (see [`TIME_WORDS`] and [`TIME_DATE_JOINTS`]).
+/// time or a date (see [`TIME_WORDS`], [`TIME_DATE_JOINTS`] and
+/// [`DATE_WORDS`]).
 fn names_time_or_date(after: &str) -> bool {
     let joins_next_number = after
         .strip_prefix(TIME_DATE_JOINTS)
@@ -2418,6 +2531,7 @@ fn names_time_or_date(after: &str) -> bool {
     let word = after.trim_start();
     let names_time = TIME_WORDS
         .iter()
+        .chain(&DATE_WORDS)
         .any(|time_word| strip_leading_token(word, time_word).is_some());
     joins_next_number || names_time
 }
@@ -2707,7 +2821,7 @@ mod tests {
             id: Uuid::from_u128(id),
             kind: kind.to_owned(),
             content,
-            artifacts: json!([]),
+            evidence_cards: json!([]),
         }
     }
 
@@ -3694,11 +3808,18 @@ mod tests {
             ("meet at 14:00", "Your limit is 14 USD/MT."),
             ("buy at 10 tomorrow", "Your limit is 10 USD/MT."),
             ("priced at 150% of index", "Your limit is 150 USD/MT."),
+            ("deliver at 2026 march", "Your limit is 2026 USD/MT."),
+            ("deliver at 2027 q1", "Your limit is 2027 USD/MT."),
         ] {
             let input = typed_input(text);
             let caught = checked_turn(reply, Vec::new(), false, &input, &empty_context());
             assert!(caught.replaced, "{text}: {caught:?}");
         }
+        // A year alone after `at` still reads as a price. That only adds
+        // evidence that the user typed; it is accepted.
+        let year = typed_input("deliver at 2026");
+        let reply = "Your limit is 2026 USD/MT.";
+        assert!(!checked_turn(reply, Vec::new(), false, &year, &empty_context()).replaced);
         // Only the user's text is prepared: `at 1092` in a reply is no figure
         // and needs no evidence, as before.
         assert!(!guard_reply("We could look at 1092 later.", &[], "").replaced);
@@ -3761,6 +3882,55 @@ mod tests {
     PARTIALLY_FILLED |\n\nNote: neither of the bids you mentioned in this session (500 mt \
     @ 1,090 or 650 mt @ 1,092) exists as an order — the live Singapore B100 bid is 500 mt \
     @ 1,080.00. Want me to prepare a new bid card for 650 mt @ 1,092?";
+
+    #[test]
+    fn history_repeats_only_the_newest_attachment_in_full() {
+        let long = |letter: &str| letter.repeat(OLDER_ATTACHMENT_CHARS + 500);
+        let attached = |id: u128, text: String| {
+            history_event(
+                id,
+                "user_text",
+                json!({"text": "Read this.", "attached_untrusted_text": text}),
+            )
+        };
+        let events = vec![
+            attached(1, long("a")),
+            attached(2, "short".to_owned()),
+            attached(3, long("c")),
+        ];
+        let history = history_messages(&events);
+        let quoted: Vec<&str> = history
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::User(text) if text.contains(UNTRUSTED_OPEN) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(quoted.len(), 3);
+        let older = format!("{}\n{TRUNCATED_MARK}", "a".repeat(OLDER_ATTACHMENT_CHARS));
+        assert_eq!(quoted[0], quote_untrusted(&older));
+        assert_eq!(quoted[1], quote_untrusted("short"));
+        assert_eq!(quoted[2], quote_untrusted(&long("c")));
+        assert_eq!(capped_text("äöü", 2), format!("äö\n{TRUNCATED_MARK}"));
+        assert_eq!(capped_text("äöü", 3), "äöü");
+    }
+
+    #[test]
+    fn proposal_figures_are_the_limit_and_total_of_the_proposal_tools() {
+        let figures = proposal_figures("250.5", Some("905.25")).unwrap();
+        assert_eq!(
+            figures,
+            json!({"proposal": {
+                "limit_price_usd": "905.25",
+                "total_value_usd": "226765.13",
+            }})
+        );
+        assert_eq!(proposal_figures("250.5", None), None);
+        let reply = "Your card: 250.5 MT at 905.25 USD/MT, 226,765.13 USD in total.";
+        let context = earlier_context(vec![figures], &[]);
+        let input = typed_input("What did you prepare?");
+        assert!(!checked_turn(reply, Vec::new(), false, &input, &context).replaced);
+    }
 
     fn open_orders() -> Value {
         json!({
