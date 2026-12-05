@@ -894,8 +894,9 @@ async fn logout_revokes_the_desk_push_subscriptions_of_the_signed_out_user_only(
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
-async fn logout_keeps_desk_push_while_another_device_of_the_user_is_signed_in() {
+async fn logout_revokes_desk_push_while_another_device_of_the_user_is_signed_in() {
     let f = Fixture::new().await;
+    let other = Fixture::new().await;
     // A second device of the same user with its own live session.
     let second_device = generate_token();
     auth::store::insert_refresh(
@@ -910,44 +911,31 @@ async fn logout_keeps_desk_push_while_another_device_of_the_user_is_signed_in() 
     )
     .await
     .unwrap();
-    for _ in 0..2 {
-        push_subscription(&f.owner, f.user).await;
+    for user in [f.user, f.user, other.user] {
+        push_subscription(&f.owner, user).await;
     }
-    let logout = || {
-        auth::logout::router(auth::logout::LogoutState::new(
-            f.runtime.clone(),
-            "production",
-            SECRET,
-            None,
-            "verdaxis",
-            "verdaxis-api",
-        ))
-    };
-    // The other device is still signed in: its alerts stay.
+    let logout = auth::logout::router(auth::logout::LogoutState::new(
+        f.runtime.clone(),
+        "production",
+        SECRET,
+        None,
+        "verdaxis",
+        "verdaxis-api",
+    ));
+    // A subscription records no device, so the logout revokes every
+    // subscription of the user: an interrupted client cleanup leaves no
+    // private alerts on the signed-out browser. Other users keep theirs.
     assert_eq!(
-        send(logout(), "/api/auth/logout", None, &f.device, Value::Null)
+        send(logout, "/api/auth/logout", None, &f.device, Value::Null)
             .await
             .0,
         204
     );
     assert_eq!(f.live().await, 1);
-    assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 2);
-    // The last session ends: no device of the user gets alerts.
-    assert_eq!(
-        send(
-            logout(),
-            "/api/auth/logout",
-            None,
-            &second_device,
-            Value::Null
-        )
-        .await
-        .0,
-        204
-    );
-    assert_eq!(f.live().await, 0);
     assert_eq!(active_push_subscriptions(&f.owner, f.user).await, 0);
-    remove_push_subscriptions(&f.owner, &[f.user]).await;
+    assert_eq!(active_push_subscriptions(&f.owner, other.user).await, 1);
+    remove_push_subscriptions(&f.owner, &[f.user, other.user]).await;
+    other.remove().await;
     f.remove().await;
 }
 

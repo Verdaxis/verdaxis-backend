@@ -37,7 +37,7 @@ use verdaxis_read::{
     desk::{
         DeskActor, DeskRole,
         artifacts::Provenance,
-        audit,
+        audit, confirm,
         llm::{ChatReply, ChatRequest, DeskModel, ModelError, ModelFuture, ToolCall, Usage},
         mandates::MandateInput,
         orchestrator::DeskRuntime,
@@ -4140,6 +4140,12 @@ async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quant
             .unwrap();
     // The unrecorded order keeps the day's quantity reserved, also past the
     // proposal's expiry, while a new offer is live.
+    let original_expiry: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
     sqlx::query(
         "UPDATE public.desk_proposals SET expires_at = now() - interval '1 minute' WHERE id = $1",
     )
@@ -4164,7 +4170,14 @@ async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quant
     assert_eq!(f.count(mandate_proposals).await, 1);
     assert_eq!(f.count(bids).await, 1);
     // The restarted engine records the original proposal with its order,
-    // once, and places nothing new: the day's quantity is used.
+    // once, and places nothing new: the day's quantity is used. The expiry
+    // is part of the order's terms, so the order matches only the original.
+    sqlx::query("UPDATE public.desk_proposals SET expires_at = $2 WHERE id = $1")
+        .bind(proposal)
+        .bind(original_expiry)
+        .execute(&f.admin)
+        .await
+        .unwrap();
     sqlx::raw_sql(UNBLOCK_FINALIZATION)
         .execute(&f.admin)
         .await
@@ -4204,6 +4217,106 @@ async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quant
     assert_eq!(usage.reserved_today_mt, quantity);
     drop(connection);
     f.assert_chain_valid().await;
+}
+
+/// A buyer mandate whose order committed while its recording failed: the
+/// unresolved reservation and its order. Finalization is unblocked again.
+async fn interrupted_mandate_order(f: &Fixture) -> (Uuid, Uuid) {
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let (status, created) = create_mandate(f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    sqlx::raw_sql(UNBLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    sqlx::raw_sql(BLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    sqlx::raw_sql(UNBLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!((report.executed, report.failed), (0, 1), "{report:?}");
+    sqlx::query_as(
+        "SELECT p.id, o.id FROM public.desk_proposals p JOIN public.orderbook_orders o \
+         ON o.idempotency_key = 'desk-proposal-' || p.id \
+         WHERE p.executed_by_mandate_id IS NOT NULL AND p.status = 'pending' \
+         AND p.order_id IS NULL",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap()
+}
+
+const MANDATE_RECEIPTS: &str =
+    "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_executed'";
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn reconciliation_does_not_attach_an_order_with_other_terms_under_the_key() {
+    let f = Fixture::new().await;
+    let (proposal, order) = interrupted_mandate_order(&f).await;
+    // The same user's order under the key, with other terms and request hash.
+    sqlx::query(
+        "UPDATE public.orderbook_orders SET price_per_mt_usd = price_per_mt_usd + 1, \
+         idempotency_request_hash = repeat('0', 64) WHERE id = $1",
+    )
+    .bind(order)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let mut connection = f.app.acquire().await.unwrap();
+    let reservations = confirm::unresolved_reservations(&mut connection, 10)
+        .await
+        .unwrap();
+    drop(connection);
+    assert_eq!(reservations.len(), 1);
+    let Err(error) = confirm::reconcile_reservation(&f.state, reservations[0]).await else {
+        panic!("an order with other terms was attached");
+    };
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(error.detail["code"], "PROPOSAL_ORDER_MISMATCH");
+    let (status, recorded): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, order_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), recorded), ("pending", None));
+    assert!(feed(&f, f.buyer).await.is_empty());
+    assert_eq!(f.count(MANDATE_RECEIPTS).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_human_confirm_never_records_an_unresolved_automatic_reservation() {
+    let f = Fixture::new().await;
+    let (proposal, order) = interrupted_mandate_order(&f).await;
+    // Last-look proposals stay confirmable: see
+    // `a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm`.
+    let (status, refused) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_EXECUTION_SETTLING");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    // Reconciliation records it as the mandate's order, with its receipt.
+    policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    let (status, recorded): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, order_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), recorded), ("auto_executed", Some(order)));
+    assert_eq!(f.count(MANDATE_RECEIPTS).await, 1);
 }
 
 #[tokio::test]

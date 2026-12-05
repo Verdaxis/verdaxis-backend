@@ -529,9 +529,13 @@ proposal `auto_executed` with a receipt event and `mandate_executed` evidence
 (`actor_mode = 'mandate'`). The order commits on its own connection first, so
 each engine pass begins by reconciling the automatic reservations (pending,
 no order, no card `event_id`) by their key `desk-proposal-<id>`: an order
-under the key records the proposal once (`reconciled: true` in the
-evidence), and a reservation without an order is withdrawn after its expiry.
-Until then the reservation keeps counting against the mandate's limits. At or
+under the key with the request hash and creation method of the proposal's
+self-service order records the proposal once (`reconciled: true` in the
+evidence); an order with other terms is not attached and the reservation stays
+unresolved (`PROPOSAL_ORDER_MISMATCH`). A reservation without an order is
+withdrawn after its expiry. Until then the reservation keeps counting against
+the mandate's limits, and a human confirm of it is refused with 409
+`MANDATE_EXECUTION_SETTLING`. At or
 above the last-look size, the proposal stays pending as a feed card (its
 `event_id`) and a push, and only the user's confirm places it. A pass reads
 at most 200 active mandates and continues after the last one that it
@@ -571,8 +575,9 @@ that refuses non-public addresses and follows no redirect. A 404 or 410 from
 the push service revokes the subscription it was sent to, only while the row
 still has that owner and those keys. The account cutoff
 (`revoke_account_credentials`) and password reset revoke every push
-subscription of the user in their transactions; a device logout revokes them
-only when the user has no live session left on another device.
+subscription of the user in their transactions. A device logout also revokes
+every subscription of each user whose session it ends, because a subscription
+records no device; a device that is still signed in registers again.
 
 ## Schema and runtime identity
 

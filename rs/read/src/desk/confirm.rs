@@ -34,10 +34,11 @@
 //! marked. If the marking transaction then fails (or the process stops), the
 //! order exists while its automatic reservation is still `pending` without
 //! an order. [`reconcile_reservation`] settles such a reservation later, by
-//! its original key `desk-proposal-<id>`: an order under the key marks the
-//! proposal `auto_executed` with its receipt and evidence, exactly once,
-//! under the proposal's row lock. Until then the engine keeps counting the
-//! reservation against the mandate's limits (`desk::policy`).
+//! its original key `desk-proposal-<id>`: an order under the key with the
+//! proposal's request hash marks the proposal `auto_executed` with its
+//! receipt and evidence, exactly once, under the proposal's row lock. Until
+//! then the engine keeps counting the reservation against the mandate's
+//! limits (`desk::policy`), and a human confirm of it is refused.
 use std::{net::IpAddr, time::Duration};
 
 use axum::http::{HeaderMap, StatusCode};
@@ -375,6 +376,23 @@ async fn order_under_key(
     .map_err(|_| ApiError::database())
 }
 
+/// Whether the locked proposal is an automatic reservation of the mandate
+/// engine whose order outcome is not recorded.
+async fn is_unresolved_reservation(
+    conn: &mut PgConnection,
+    proposal_id: Uuid,
+) -> Result<bool, ApiError> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM public.desk_proposals p \
+         WHERE p.id = $1 AND {UNRESOLVED_RESERVATION})"
+    );
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(proposal_id)
+        .fetch_one(conn)
+        .await
+        .map_err(|_| ApiError::database())
+}
+
 /// Step 3 under the row lock. A proposal with an order under its key skips
 /// the checks that only stop a new order: the replay proves its terms.
 async fn decide(
@@ -389,6 +407,18 @@ async fn decide(
         ProposalStatus::Confirmed | ProposalStatus::AutoExecuted
     ) {
         return Ok(Decision::AlreadyConfirmed);
+    }
+    // An automatic reservation is the mandate's to settle: a human
+    // confirmation would mark its order `confirmed` and remove it from the
+    // mandate's accounting. A last-look proposal has a card and stays
+    // confirmable.
+    if is_unresolved_reservation(&mut *conn, proposal.id).await? {
+        let mut error = conflict(
+            "MANDATE_EXECUTION_SETTLING",
+            "Mandate execution is settling automatically. Try again later.",
+        );
+        error.retry_after = Some(RETRY_AFTER_SECONDS);
+        return Err(error);
     }
     if order_under_key(&mut *conn, actor, proposal.id)
         .await?
@@ -778,7 +808,8 @@ pub struct MandateExecuted {
 /// `desk-proposal-<id>`. Under the same lock the mandate must still be active
 /// and unexpired (`FOR SHARE`, so a pause or revoke waits for this order and
 /// stops the next one). A refusal of the order command withdraws the
-/// proposal; a fault leaves it pending, so the user can confirm or discard it.
+/// proposal; a fault leaves it pending, so [`reconcile_reservation`] settles
+/// it (a human confirm of it is refused) or the user can discard it.
 /// The work runs in a task of its own, as a confirm does.
 pub async fn execute_mandate_proposal(
     app: &AppState,
@@ -1028,11 +1059,16 @@ pub async fn reconcile_reservation(
     app: &AppState,
     reservation: UnresolvedReservation,
 ) -> Result<Reconciled, ApiError> {
-    crate::run_admitted(app, move |conn| Box::pin(reconcile_in(conn, reservation))).await
+    let policy = app.policy.clone();
+    crate::run_admitted(app, move |conn| {
+        Box::pin(async move { reconcile_in(conn, &policy, reservation).await })
+    })
+    .await
 }
 
 async fn reconcile_in(
     conn: &mut PgConnection,
+    policy: &MarketPolicy,
     reservation: UnresolvedReservation,
 ) -> Result<Reconciled, ApiError> {
     let UnresolvedReservation {
@@ -1063,6 +1099,15 @@ async fn reconcile_in(
         .ok_or_else(ApiError::internal)?;
     let outcome = match order_under_key(&mut tx, &actor, proposal_id).await? {
         Some((order_id, _)) => {
+            // The public order route shares the key namespace, so an order
+            // with other terms is not the mandate's order: the reservation
+            // stays unresolved, without a receipt.
+            if !has_proposal_terms(&mut tx, policy, &proposal, order_id).await? {
+                return Err(conflict(
+                    "PROPOSAL_ORDER_MISMATCH",
+                    "An order with this proposal's key exists but does not have its terms.",
+                ));
+            }
             let order = MandateOrder {
                 actor,
                 mandate_id,
@@ -1092,6 +1137,33 @@ async fn reconcile_in(
     };
     tx.commit().await.map_err(database)?;
     Ok(outcome)
+}
+
+/// Whether an order has the request hash and creation method that the order
+/// command stores for the proposal's self-service order, as a replay checks.
+/// The order command parsed its request at the order's creation time.
+async fn has_proposal_terms(
+    conn: &mut PgConnection,
+    policy: &MarketPolicy,
+    proposal: &StoredProposal,
+    order_id: Uuid,
+) -> Result<bool, ApiError> {
+    let (stored_hash, creation_method, created_at): (Option<String>, String, DateTime<Utc>) =
+        sqlx::query_as(
+            "SELECT idempotency_request_hash, creation_method::text, created_at \
+             FROM public.orderbook_orders WHERE id = $1",
+        )
+        .bind(order_id)
+        .fetch_one(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+    let Ok(body) = order_body(policy, proposal) else {
+        return Ok(false);
+    };
+    let expected_hash =
+        CreateInput::parse(body, created_at).and_then(|input| input.request_hash(false));
+    Ok(creation_method == "SELF_SERVICE"
+        && expected_hash.is_ok_and(|expected| stored_hash.as_deref() == Some(expected.as_str())))
 }
 
 /// Mark a pending proposal `rejected`: the order command refused its order.
