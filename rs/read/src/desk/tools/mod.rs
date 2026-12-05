@@ -340,10 +340,11 @@ impl From<sqlx::Error> for ToolError {
 /// one misheard number would change every row, and a ladder needs the user to
 /// read its rows. No desk tool creates a mandate or places, amends or cancels
 /// an order, so none of those can run in a call either.
-pub const VOICE_SAFE_TOOLS: [ToolName; 11] = [
+pub const VOICE_SAFE_TOOLS: [ToolName; 12] = [
     ToolName::ListMarkets,
     ToolName::GetMarketSlice,
     ToolName::FindOffers,
+    ToolName::FindBids,
     ToolName::CompareSlices,
     ToolName::GetMarketTrades,
     ToolName::GetMyOrders,
@@ -360,6 +361,7 @@ pub enum ToolName {
     ListMarkets,
     GetMarketSlice,
     FindOffers,
+    FindBids,
     CompareSlices,
     GetMarketTrades,
     GetMyOrders,
@@ -372,10 +374,11 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ListMarkets,
         Self::GetMarketSlice,
         Self::FindOffers,
+        Self::FindBids,
         Self::CompareSlices,
         Self::GetMarketTrades,
         Self::GetMyOrders,
@@ -392,6 +395,7 @@ impl ToolName {
             Self::ListMarkets => "list_markets",
             Self::GetMarketSlice => "get_market_slice",
             Self::FindOffers => "find_offers",
+            Self::FindBids => "find_bids",
             Self::CompareSlices => "compare_slices",
             Self::GetMarketTrades => "get_market_trades",
             Self::GetMyOrders => "get_my_orders",
@@ -442,6 +446,7 @@ impl ToolName {
             Self::ListMarkets => market::LIST_MARKETS,
             Self::GetMarketSlice => market::GET_MARKET_SLICE,
             Self::FindOffers => market::FIND_OFFERS,
+            Self::FindBids => market::FIND_BIDS,
             Self::CompareSlices => market::COMPARE_SLICES,
             Self::GetMarketTrades => market::GET_MARKET_TRADES,
             Self::GetMyOrders => account::GET_MY_ORDERS,
@@ -533,6 +538,7 @@ async fn run(
             market::get_market_slice(context, parse_arguments(arguments)?).await
         }
         ToolName::FindOffers => market::find_offers(context, parse_arguments(arguments)?).await,
+        ToolName::FindBids => market::find_bids(context, parse_arguments(arguments)?).await,
         ToolName::CompareSlices => {
             market::compare_slices(context, parse_arguments(arguments)?).await
         }

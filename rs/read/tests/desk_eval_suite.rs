@@ -430,6 +430,7 @@ fn candidate(point: &str, price: &str, intensity: &str) -> Candidate {
     Candidate {
         delivery_point: point.to_owned(),
         price_usd_per_mt: dec(price),
+        quantity_mt: None,
         carbon_intensity_gco2_mj: Some(dec(intensity)),
         energy_density_mj_kg: None,
         provenance: Provenance::Live,
@@ -1147,6 +1148,7 @@ fn s46_price_and_demand_cards_use_live_orders_and_exact_text() {
     let offer = |intensity: &str| Candidate {
         delivery_point: "Rotterdam".to_owned(),
         price_usd_per_mt: dec("905.25"),
+        quantity_mt: None,
         carbon_intensity_gco2_mj: Some(dec(intensity)),
         energy_density_mj_kg: None,
         provenance: Provenance::Live,

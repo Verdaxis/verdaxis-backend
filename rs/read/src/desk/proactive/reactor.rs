@@ -1018,6 +1018,7 @@ mod tests {
         Candidate {
             delivery_point: "Rotterdam".to_owned(),
             price_usd_per_mt: amounts::parse_exact(price).unwrap(),
+            quantity_mt: None,
             carbon_intensity_gco2_mj: amounts::parse_exact(intensity),
             energy_density_mj_kg: None,
             provenance: Provenance::Live,
