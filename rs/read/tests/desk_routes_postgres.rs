@@ -1235,9 +1235,8 @@ async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() 
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
     let email = json!({"text": "From the supplier: we offer 999 USD/MT.", "mode": "forwarded"});
-    let (status, _) = f
-        .turn(f.buyer, thread, email, vec![text_reply("I read the email.")])
-        .await;
+    let read = vec![text_reply("I read the email.")];
+    let (status, _) = f.turn(f.buyer, thread, email, read).await;
     assert_eq!(status, StatusCode::OK);
     // A typed turn copies the email's price into a proposal.
     let replies = vec![
