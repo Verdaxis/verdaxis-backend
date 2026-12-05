@@ -1150,6 +1150,106 @@ async fn a_later_turn_may_restate_the_limit_and_total_of_an_earlier_proposal() {
     assert!(!reply.contains("card"), "{reply}");
 }
 
+/// The guard result of one turn whose model answers `reply` without a tool.
+async fn restated_turn(f: &Fixture, thread: Uuid, reply: &str) -> Value {
+    let ask = json!({"text": "What is my limit?", "mode": "type"});
+    let (status, turn) = f.turn(f.buyer, thread, ask, vec![text_reply(reply)]).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    turn["assistant_event"]["content"]["guard"].clone()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_price() {
+    let f = Fixture::new().await;
+    let restated = "Your limit is 905.25 USD/MT.";
+    // A proposal in another thread of the same user.
+    f.proposal(f.buyer, proposal_arguments()).await;
+    let thread = f.thread(f.buyer).await;
+    assert_eq!(restated_turn(&f, thread, restated).await["replaced"], true);
+    // A proposal of this thread, whose card then leaves the history window.
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("I prepared the card for you to review."),
+    ];
+    let body = json!({"text": "Prepare the card.", "mode": "type"});
+    let (status, turn) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let proposal_id = turn["proposals"][0]["id"].as_str().unwrap();
+    let proposal: Uuid = proposal_id.parse().unwrap();
+    // Six turns are the twelve events of the history window.
+    for _ in 0..6 {
+        let hello = json!({"text": "Hello desk", "mode": "type"});
+        let (status, _) = f
+            .turn(f.buyer, thread, hello, vec![text_reply("Hello.")])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // The stored proposal alone verifies its limit.
+    assert_eq!(restated_turn(&f, thread, restated).await["replaced"], false);
+    // The same row of another user or of another organization does not.
+    let set_owner = "UPDATE public.desk_proposals SET user_id = $2, organization_id = $3 \
+         WHERE id = $1";
+    let owners = [
+        (f.other_buyer, f.buyer_organization),
+        (f.buyer, f.supplier_organization),
+    ];
+    for (user, organization) in owners {
+        sqlx::query(set_owner)
+            .bind(proposal)
+            .bind(user)
+            .bind(organization)
+            .execute(&f.admin)
+            .await
+            .unwrap();
+        let guard = restated_turn(&f, thread, restated).await;
+        assert_eq!(guard["replaced"], true, "{user} {organization}: {guard}");
+        assert_eq!(guard["unverified"], json!(["905.25"]));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_proposal_of_a_forwarded_turn_never_verifies_its_limit_later() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    // The model copies a third party's price into a proposal.
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments_at("999.00")),
+        text_reply("I prepared a card."),
+    ];
+    let body = json!({"text": "From the supplier: we offer 999 USD/MT.", "mode": "forwarded"});
+    let (status, turn) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
+    // Neither the proposal nor its card verifies the price in a typed turn.
+    let copied = "The best ask is 999 USD/MT.";
+    let guard = restated_turn(&f, thread, copied).await;
+    assert_eq!(guard["replaced"], true, "{guard}");
+    assert_eq!(guard["unverified"], json!(["999"]));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_withdrawn_proposal_never_verifies_a_price() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    // The model stores a proposal, then its next call fails, so the
+    // proposal is withdrawn before the user sees it.
+    let body = json!({"text": "Prepare the card.", "mode": "type"});
+    let replies = vec![tool_reply("create_proposal", proposal_arguments())];
+    let (status, failed) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    let withdrawn = f
+        .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'rejected'")
+        .await;
+    assert_eq!(withdrawn, 1);
+    let restated = "Your limit is 905.25 USD/MT.";
+    let guard = restated_turn(&f, thread, restated).await;
+    assert_eq!(guard["replaced"], true, "{guard}");
+    assert_eq!(guard["unverified"], json!(["905.25"]));
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn an_earlier_attachment_stays_quoted_in_history_and_never_verifies_a_price() {
