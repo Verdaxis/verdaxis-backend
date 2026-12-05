@@ -28,7 +28,7 @@ use super::proactive::push::{self, PushNotice};
 use super::proactive::scan::{PassStop, ScanLane, wrapped_page};
 use super::profile::{self, EffectiveLimits};
 use super::tools::proposals::{MarketCheck, owned_proposal};
-use super::{DeskActor, DeskRole, amounts, audit_unavailable};
+use super::{DeskActor, DeskRole, USER_ORGANIZATION_LOCK, amounts, audit_unavailable};
 use crate::{ApiError, AppState};
 
 /// How an order may enter the order command.
@@ -994,9 +994,10 @@ async fn lock_user_reservations(
     conn: &mut PgConnection,
     actor: &DeskActor,
 ) -> Result<(), ApiError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+    sqlx::query(USER_ORGANIZATION_LOCK)
         .bind(MANDATE_RESERVE_SPACE)
-        .bind(format!("{}:{}", actor.user_id, actor.organization_id))
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
         .execute(conn)
         .await
         .map_err(|_| ApiError::database())?;

@@ -113,6 +113,14 @@ impl DeskActor {
 }
 
 /// An expected refusal with a stable code and a short message.
+/// Take a transaction advisory lock of one user in one organization in the
+/// key space `$1` (an `i32`); bind the user id as `$2` and the organization
+/// id as `$3`. The SQL text is its own: sqlx caches a prepared statement by
+/// its text, and another statement that binds a different type for `$2`
+/// must not share it.
+pub(crate) const USER_ORGANIZATION_LOCK: &str =
+    "SELECT pg_advisory_xact_lock($1, hashtext($2::uuid::text || ':' || $3::uuid::text))";
+
 pub fn refusal(status: StatusCode, code: &str, message: &str) -> ApiError {
     ApiError {
         kind: ApiErrorKind::Expected,

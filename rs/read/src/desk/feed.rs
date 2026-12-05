@@ -808,20 +808,32 @@ impl<A: AccessCheck> FeedStream<A> {
     /// check ends the stream before any queued proposal or receipt is sent.
     async fn next_step(&mut self) -> Step {
         loop {
+            // A timer whose deadline has just passed can report ready only on
+            // a later poll, so a biased select alone could still send a
+            // queued message first. The deadlines are compared here; the
+            // select below only waits for the next one.
+            if *self.shutdown.borrow() {
+                return Step::End;
+            }
+            let now = Instant::now();
+            if now >= self.expires_at {
+                return Step::Terminal(Terminal::AuthExpired);
+            }
+            if now >= self.next_check {
+                match self.access.check().await {
+                    Ok(()) => self.next_check = Instant::now() + CHECK_INTERVAL,
+                    Err(refused) => return refused.terminal().map_or(Step::End, Step::Terminal),
+                }
+                continue;
+            }
             tokio::select! {
                 biased;
                 () = crate::runtime::shutdown::stopped(&mut self.shutdown) => return Step::End,
                 () = tokio::time::sleep_until(self.expires_at) => {
                     return Step::Terminal(Terminal::AuthExpired);
                 }
-                () = tokio::time::sleep_until(self.next_check) => {
-                    match self.access.check().await {
-                        Ok(()) => self.next_check = Instant::now() + CHECK_INTERVAL,
-                        Err(refused) => {
-                            return refused.terminal().map_or(Step::End, Step::Terminal);
-                        }
-                    }
-                }
+                // The loop runs the check that is due now.
+                () = tokio::time::sleep_until(self.next_check) => {}
                 // `None`: the hub removed this stream because its queue was full.
                 message = self.subscription.recv() => {
                     return message.map_or(Step::End, Step::Send);

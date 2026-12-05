@@ -38,7 +38,7 @@ use crate::{
     ApiError, AppState, MarketPolicy,
     compliance::scoring::DEFAULT_ETS_PRICE_EUR,
     desk::{
-        DeskActor, amounts,
+        DeskActor, USER_ORGANIZATION_LOCK, amounts,
         artifacts::{DeskArtifact, Provenance, Side},
         audit::{self, ActorMode, AuditEvent, AuditKind},
         audit_unavailable,
@@ -861,9 +861,10 @@ async fn store_card(
     // Two triggers of one user can be due at once. One lock per user and
     // organization, held from the count of today's wakes to the commit of
     // the card, stops both from taking the last wake.
-    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+    sqlx::query(USER_ORGANIZATION_LOCK)
         .bind(WAKE_BUDGET_SPACE)
-        .bind(format!("{}:{}", actor.user_id, actor.organization_id))
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
         .execute(&mut *tx)
         .await
         .map_err(database)?;
