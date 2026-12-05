@@ -1,10 +1,21 @@
 //! Device logout; cookie removal is independent of transaction outcome.
+//!
+//! A device logout revokes, in the same transaction, every desk Web Push
+//! subscription of each user whose session it ends, also when the user is
+//! still signed in on another device. A subscription records no device, so
+//! the server cannot tell the signing-out browser's subscription from the
+//! others; an interrupted client cleanup must not leave private alerts on a
+//! signed-out browser. A device that is still signed in registers its
+//! subscription again. Password reset, credential revocation and offboarding
+//! also revoke every subscription of the account
+//! (`offboarding::revoke_account_credentials`).
 use crate::{
     ApiError,
     auth::{
         cookies::AuthCookies,
         error::{AuthCode, AuthFailure},
         lock::WriteConflict,
+        offboarding::revoke_push_subscriptions_of,
         origin::require_trusted_origin,
         store,
         token_bytes::token_digest,
@@ -97,7 +108,10 @@ async fn logout(State(state): State<LogoutState>, jar: CookieJar, request: Reque
                         barrier.wait().await;
                         barrier.wait().await;
                     }
-                    store::revoke_device_families(&mut tx, device, family.map(|(_, f)| f)).await?;
+                    let presented_family = family.map(|(_, f)| f);
+                    let users = device_session_users(&mut tx, device, presented_family).await?;
+                    store::revoke_device_families(&mut tx, device, presented_family).await?;
+                    revoke_push_of_users(&mut tx, &users).await?;
                 } else if let Some((user, family)) = family {
                     revoke_legacy_family(&mut tx, user, family).await?;
                 }
@@ -130,7 +144,42 @@ async fn revoke_legacy_family(
     family: Uuid,
 ) -> Result<(), sqlx::Error> {
     store::lock_user(conn, user).await?;
-    store::revoke_family(conn, user, family).await
+    store::revoke_family(conn, user, family).await?;
+    revoke_push_of_users(conn, &[user]).await
+}
+
+/// Revoke every desk push subscription of each of `users`. The user rows are
+/// locked in id order after the device lock (the order of `auth::lock`).
+async fn revoke_push_of_users(
+    conn: &mut sqlx::PgConnection,
+    users: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let mut ordered = users.to_vec();
+    ordered.sort_unstable();
+    ordered.dedup();
+    for user in &ordered {
+        store::lock_user(conn, *user).await?;
+    }
+    revoke_push_subscriptions_of(conn, &ordered).await?;
+    Ok(())
+}
+
+/// The users whose live sessions this device logout ends: the live families
+/// bound to the device and the presented family. The caller holds the device
+/// lock, so no session of the device starts before the revocation.
+async fn device_session_users(
+    conn: &mut sqlx::PgConnection,
+    device_hash: &str,
+    presented_family: Option<Uuid>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM refresh_sessions \
+         WHERE NOT revoked AND (device_id_hash = $1 OR family_id = $2)",
+    )
+    .bind(device_hash)
+    .bind(presented_family)
+    .fetch_all(conn)
+    .await
 }
 
 fn legacy_family(state: &LogoutState, token: &str) -> Option<(Uuid, Uuid)> {

@@ -10,22 +10,35 @@
 //! * [`profile`]: desk profiles, supply compliance profiles, memory and controls;
 //! * [`audit`]: the append-only evidence chain;
 //! * [`routes`]: the `/api/desk/*` and `/api/auth/admin/desk/*` routers;
-//! * [`voice`]: the server-side live voice gateway.
+//! * [`voice`]: the server-side live voice gateway;
+//! * [`webauthn`]: passkey registration and the step-up of confirmations and
+//!   mandate changes;
+//! * [`mandates`]: buyer mandates and supplier quote rules;
+//! * [`triggers`]: the user's proactive triggers;
+//! * [`feed`]: the proactive feed, its live stream and the per-user feed hub;
+//! * [`proactive`]: the proactive reactor and Web Push.
 //!
 //! The model has no order-placement tool. An order enters
-//! `crate::market_create` only from [`confirm`], after the user's click.
+//! `crate::market_create` only from [`confirm`], after the user's click, or
+//! from the mandate engine in [`policy`], inside an active mandate that the
+//! user signed.
 pub mod amounts;
 pub mod artifacts;
 pub mod audit;
 pub mod confirm;
+pub mod feed;
 pub mod llm;
+pub mod mandates;
 mod number_words;
 pub mod orchestrator;
 pub mod policy;
+pub mod proactive;
 pub mod profile;
 pub mod routes;
 pub mod tools;
+pub mod triggers;
 pub mod voice;
+pub mod webauthn;
 
 use axum::http::StatusCode;
 use serde_json::json;
@@ -100,6 +113,14 @@ impl DeskActor {
 }
 
 /// An expected refusal with a stable code and a short message.
+/// Take a transaction advisory lock of one user in one organization in the
+/// key space `$1` (an `i32`); bind the user id as `$2` and the organization
+/// id as `$3`. The SQL text is its own: sqlx caches a prepared statement by
+/// its text, and another statement that binds a different type for `$2`
+/// must not share it.
+pub(crate) const USER_ORGANIZATION_LOCK: &str =
+    "SELECT pg_advisory_xact_lock($1, hashtext($2::uuid::text || ':' || $3::uuid::text))";
+
 pub fn refusal(status: StatusCode, code: &str, message: &str) -> ApiError {
     ApiError {
         kind: ApiErrorKind::Expected,

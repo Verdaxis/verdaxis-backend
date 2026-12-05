@@ -14,6 +14,8 @@ pub mod ad01_limiter;
 pub mod admission_postgres;
 #[path = "agent_llm.rs"]
 pub mod agent_llm;
+#[path = "desk_eval_suite.rs"]
+pub mod desk_eval_suite;
 #[path = "desk_llm.rs"]
 pub mod desk_llm;
 #[path = "host_validation.rs"]
