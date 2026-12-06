@@ -54,9 +54,10 @@ const MAX_OPTIONS: u32 = 10;
 const MAX_ASSUMPTION: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 
 pub const EVALUATE_COMPLIANT_OPTIONS: (&str, &str) = (
-    "Rank the cheapest open offers by Total Compliant Cost (fuel + EU ETS + FuelEU) per tonne and \
-     for the whole quantity. All numbers are computed exactly from the stated assumptions. Use \
-     list_markets for compliant_cost_products with reviewed fuel properties.",
+    "Rank open offers for one supported product by Total Compliant Cost (fuel + EU ETS + FuelEU) \
+     per tonne and for the whole quantity. Queries offers directly; do not scan with find_offers \
+     first. All numbers are computed exactly from stated assumptions. Call list_markets for \
+     compliant_cost_products.",
     r#"{"type":"object","properties":{
         "market_product":{"type":"string"},
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
@@ -423,6 +424,9 @@ pub async fn evaluate_compliant_options(
             "This fuel has 0 tCO2/t EU ETS emissions factor under reviewed fuel properties, \
              so changing ets_price_eur_per_tonne does not change its ETS cost."
         );
+    }
+    if options.is_empty() {
+        return Ok(ToolOutput::content(content));
     }
     let artifact = DeskArtifact::CompliantCostRanking {
         artifact_id: Uuid::new_v4(),

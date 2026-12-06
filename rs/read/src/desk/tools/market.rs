@@ -711,6 +711,18 @@ pub async fn compare_slices(
         a.summary.benchmark_usd_per_mt.as_deref(),
         b.summary.benchmark_usd_per_mt.as_deref(),
     )?;
+    let rev_best_bid_diff = difference(
+        b.summary.best_bid_usd_per_mt.as_deref(),
+        a.summary.best_bid_usd_per_mt.as_deref(),
+    )?;
+    let rev_best_ask_diff = difference(
+        b.summary.best_ask_usd_per_mt.as_deref(),
+        a.summary.best_ask_usd_per_mt.as_deref(),
+    )?;
+    let rev_benchmark_diff = difference(
+        b.summary.benchmark_usd_per_mt.as_deref(),
+        a.summary.benchmark_usd_per_mt.as_deref(),
+    )?;
     let missing = missing_sides(&a.summary, &b.summary);
     let content = json!({
         "market_product": args.market_product,
@@ -720,6 +732,11 @@ pub async fn compare_slices(
             "best_bid": best_bid_diff,
             "best_ask": best_ask_diff,
             "benchmark": benchmark_diff,
+        },
+        "difference_a_minus_b_usd_per_mt": {
+            "best_bid": rev_best_bid_diff,
+            "best_ask": rev_best_ask_diff,
+            "benchmark": rev_benchmark_diff,
         },
         "missing": missing,
     });

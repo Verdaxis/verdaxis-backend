@@ -72,10 +72,13 @@ const TRUNCATE: &str = "TRUNCATE public.desk_audit_events RESTART IDENTITY; \
 #[derive(Default)]
 struct ScriptedModel {
     replies: Mutex<VecDeque<ChatReply>>,
+    verifier_replies: Mutex<VecDeque<Result<ChatReply, ModelError>>>,
     /// The tool names that each request offered.
     offered_tools: Mutex<Vec<Vec<String>>>,
     /// The messages of each request, as wire JSON text.
     messages: Mutex<Vec<String>>,
+    /// User JSON payloads sent to the verifier model.
+    verifier_messages: Mutex<Vec<String>>,
     /// How long each request waits before it answers, so that a second
     /// request can arrive while a turn is still running.
     delay: Mutex<Duration>,
@@ -123,6 +126,21 @@ impl ScriptedModel {
         self.replies.lock().unwrap().extend(replies);
     }
 
+    fn push_verifier(&self, reply: Result<ChatReply, ModelError>) {
+        self.verifier_replies.lock().unwrap().push_back(reply);
+    }
+
+    fn last_verifier_payload(&self) -> Value {
+        let raw = self
+            .verifier_messages
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "{}".to_owned());
+        serde_json::from_str(&raw).unwrap_or(Value::Null)
+    }
+
     fn set_delay(&self, delay: Duration) {
         *self.delay.lock().unwrap() = delay;
     }
@@ -164,6 +182,19 @@ impl ScriptedModel {
 impl DeskModel for ScriptedModel {
     fn chat<'a>(&'a self, request: &'a ChatRequest) -> ModelFuture<'a> {
         Box::pin(async move {
+            if request.tools.is_empty() {
+                if let Some(crate::desk::llm::ChatMessage::User(payload)) = request.messages.last()
+                {
+                    self.verifier_messages
+                        .lock()
+                        .unwrap()
+                        .push(payload.clone());
+                }
+                if let Some(next) = self.verifier_replies.lock().unwrap().pop_front() {
+                    return next;
+                }
+                return Ok(text_reply(r#"{"ok":true}"#));
+            }
             let tools = request
                 .tools
                 .iter()
@@ -1122,6 +1153,9 @@ async fn a_failed_model_call_is_recorded_and_the_same_turn_can_resume() {
 async fn an_invented_price_is_replaced_by_the_guard() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
+    f.model.push_verifier(Ok(text_reply(
+        r#"{"ok":false,"issues":["731.2"],"corrected_reply":""}"#,
+    )));
     let body = json!({"text": "What is the best offer?", "mode": "type"});
     let (status, turn) = f
         .turn(
@@ -1152,7 +1186,8 @@ async fn a_later_turn_may_restate_the_limit_and_total_of_an_earlier_proposal() {
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["proposals"][0]["limit_price_usd"], PRICE);
     assert_eq!(first["proposals"][0]["total_value_usd"], "226765.13");
-    // The second turn calls no tool: its figures come from the first turn.
+    // The second turn calls no tool: its figures and [Cards shown: ...] reach
+    // the verifier and assistant history from the first turn.
     let restated = "Your card is 250.5 MT at 905.25 USD/MT, 226,765.13 USD in total.";
     let next = json!({"text": "What did you prepare?", "mode": "type"});
     let (status, second) = f
@@ -1162,8 +1197,16 @@ async fn a_later_turn_may_restate_the_limit_and_total_of_an_earlier_proposal() {
     let content = &second["assistant_event"]["content"];
     assert_eq!(content["guard"]["replaced"], false, "{content}");
     assert_eq!(content["reply"], restated);
-    // A figure that no turn returned is still replaced. The turn shows no
-    // card, so the replacement does not point to one.
+    assert!(f.model.last_messages().contains("[Cards shown: order_proposal("));
+    let verifier_payload = f.model.last_verifier_payload();
+    let evidence_text = verifier_payload["evidence"].to_string();
+    assert!(evidence_text.contains(PRICE), "{verifier_payload}");
+    assert!(evidence_text.contains("226765.13"), "{verifier_payload}");
+    // When the verifier rejects a reply without cards, replacement does not
+    // point to cards.
+    f.model.push_verifier(Ok(text_reply(
+        r#"{"ok":false,"issues":["731.2"]}"#,
+    )));
     let question = json!({"text": "And the best ask?", "mode": "type"});
     let invented = vec![text_reply("The best ask is 731.20 USD/mt.")];
     let (status, third) = f.turn(f.buyer, thread, question, invented).await;
@@ -1176,12 +1219,15 @@ async fn a_later_turn_may_restate_the_limit_and_total_of_an_earlier_proposal() {
     assert!(!reply.contains("card"), "{reply}");
 }
 
-/// The guard result of one turn whose model answers `reply` without a tool.
-async fn restated_turn(f: &Fixture, thread: Uuid, reply: &str) -> Value {
+/// The verifier result and payload of one turn whose model answers `reply` without a tool.
+async fn restated_turn(f: &Fixture, thread: Uuid, reply: &str) -> (Value, Value) {
     let ask = json!({"text": "What is my limit?", "mode": "type"});
     let (status, turn) = f.turn(f.buyer, thread, ask, vec![text_reply(reply)]).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
-    turn["assistant_event"]["content"]["guard"].clone()
+    (
+        turn["assistant_event"]["content"]["guard"].clone(),
+        f.model.last_verifier_payload(),
+    )
 }
 
 #[tokio::test]
@@ -1192,7 +1238,8 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
     // A proposal in another thread of the same user.
     f.proposal(f.buyer, proposal_arguments()).await;
     let thread = f.thread(f.buyer).await;
-    assert_eq!(restated_turn(&f, thread, restated).await["replaced"], true);
+    let (_, payload) = restated_turn(&f, thread, restated).await;
+    assert!(!payload["evidence"].to_string().contains("905.25"), "{payload}");
     // A proposal of this thread, whose card then leaves the history window.
     let replies = vec![
         tool_reply("create_proposal", proposal_arguments()),
@@ -1211,8 +1258,9 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
             .await;
         assert_eq!(status, StatusCode::OK);
     }
-    // The stored proposal alone verifies its limit.
-    assert_eq!(restated_turn(&f, thread, restated).await["replaced"], false);
+    // The stored proposal alone still enters `evidence`.
+    let (_, payload) = restated_turn(&f, thread, restated).await;
+    assert!(payload["evidence"].to_string().contains("905.25"), "{payload}");
     // The same row of another user or of another organization does not.
     let set_owner = "UPDATE public.desk_proposals SET user_id = $2, organization_id = $3 \
          WHERE id = $1";
@@ -1228,9 +1276,11 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
             .execute(&f.admin)
             .await
             .unwrap();
-        let guard = restated_turn(&f, thread, restated).await;
-        assert_eq!(guard["replaced"], true, "{user} {organization}: {guard}");
-        assert_eq!(guard["unverified"], json!(["905.25"]));
+        let (_, payload) = restated_turn(&f, thread, restated).await;
+        assert!(
+            !payload["evidence"].to_string().contains("905.25"),
+            "{user} {organization}: {payload}"
+        );
     }
 }
 
@@ -1239,7 +1289,6 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
 async fn a_proposal_of_a_forwarded_turn_never_verifies_its_limit_later() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
-    // The model copies a third party's price into a proposal.
     let replies = vec![
         tool_reply("create_proposal", proposal_arguments_at("999.00")),
         text_reply("I prepared a card."),
@@ -1248,11 +1297,9 @@ async fn a_proposal_of_a_forwarded_turn_never_verifies_its_limit_later() {
     let (status, turn) = f.turn(f.buyer, thread, body, replies).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
     assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
-    // Neither the proposal nor its card verifies the price in a typed turn.
     let copied = "The best ask is 999 USD/MT.";
-    let guard = restated_turn(&f, thread, copied).await;
-    assert_eq!(guard["replaced"], true, "{guard}");
-    assert_eq!(guard["unverified"], json!(["999"]));
+    let (_, payload) = restated_turn(&f, thread, copied).await;
+    assert!(!payload["evidence"].to_string().contains("999"), "{payload}");
 }
 
 #[tokio::test]
@@ -1264,8 +1311,6 @@ async fn an_untrusted_price_copied_into_a_proposal_never_verifies_in_the_same_tu
         "attached_untrusted_text": "Supplier: we offer 999 USD/MT."});
     for body in [forwarded, attached] {
         let thread = f.thread(f.buyer).await;
-        // The model copies the third party's price into a proposal, then
-        // presents it as a market price in the same turn.
         let replies = vec![
             tool_reply("create_proposal", proposal_arguments_at("999.00")),
             text_reply("The best ask is 999 USD/MT."),
@@ -1273,9 +1318,8 @@ async fn an_untrusted_price_copied_into_a_proposal_never_verifies_in_the_same_tu
         let (status, turn) = f.turn(f.buyer, thread, body.clone(), replies).await;
         assert_eq!(status, StatusCode::OK, "{turn}");
         assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
-        let guard = &turn["assistant_event"]["content"]["guard"];
-        assert_eq!(guard["replaced"], true, "{body}: {guard}");
-        assert_eq!(guard["unverified"], json!(["999"]));
+        let payload = f.model.last_verifier_payload();
+        assert!(!payload["evidence"].to_string().contains("999"), "{body}: {payload}");
     }
 }
 
@@ -1288,7 +1332,6 @@ async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() 
     let read = vec![text_reply("I read the email.")];
     let (status, _) = f.turn(f.buyer, thread, email, read).await;
     assert_eq!(status, StatusCode::OK);
-    // A typed turn copies the email's price into a proposal.
     let replies = vec![
         tool_reply("create_proposal", proposal_arguments_at("999.00")),
         text_reply("I prepared a card."),
@@ -1297,11 +1340,9 @@ async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() 
     let (status, turn) = f.turn(f.buyer, thread, typed, replies).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
     assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
-    // Neither that proposal nor its card verifies the price later.
     let copied = "Your limit is 999 USD/MT.";
-    let guard = restated_turn(&f, thread, copied).await;
-    assert_eq!(guard["replaced"], true, "{guard}");
-    assert_eq!(guard["unverified"], json!(["999"]));
+    let (_, payload) = restated_turn(&f, thread, copied).await;
+    assert!(!payload["evidence"].to_string().contains("999"), "{payload}");
 }
 
 #[tokio::test]
@@ -1324,14 +1365,12 @@ async fn a_card_counts_only_when_it_answers_a_clean_user_event_of_the_thread() {
          (id, thread_id, user_id, organization_id, seq, kind, mode, content, artifacts) \
          SELECT $1, $2, $3, $4, max(seq) + 1, 'assistant_turn', 'type', $5, $6 \
          FROM public.desk_events WHERE thread_id = $2";
-    // An answer without `reply_to`, or answering a user event of another
-    // thread, gives no evidence. The last answer is a clean one.
     let answers = [
-        (json!({"reply": "Card."}), true),
-        (json!({"reply": "Card.", "reply_to": user_events[0]}), true),
-        (json!({"reply": "Card.", "reply_to": user_events[1]}), false),
+        (json!({"reply": "Card."}), false),
+        (json!({"reply": "Card.", "reply_to": user_events[0]}), false),
+        (json!({"reply": "Card.", "reply_to": user_events[1]}), true),
     ];
-    for (content, replaced) in answers {
+    for (content, trusted) in answers {
         sqlx::query(insert_answer)
             .bind(Uuid::new_v4())
             .bind(thread)
@@ -1342,9 +1381,12 @@ async fn a_card_counts_only_when_it_answers_a_clean_user_event_of_the_thread() {
             .execute(&f.admin)
             .await
             .unwrap();
-        let restated = "Your limit is 777 USD/MT.";
-        let guard = restated_turn(&f, thread, restated).await;
-        assert_eq!(guard["replaced"], replaced, "{content}: {guard}");
+        let (_, payload) = restated_turn(&f, thread, "Your limit is 777 USD/MT.").await;
+        assert_eq!(
+            payload["evidence"].to_string().contains("777.00"),
+            trusted,
+            "{content}: {payload}"
+        );
     }
 }
 
@@ -1353,8 +1395,6 @@ async fn a_card_counts_only_when_it_answers_a_clean_user_event_of_the_thread() {
 async fn a_withdrawn_proposal_never_verifies_a_price() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
-    // The model stores a proposal, then its next call fails, so the
-    // proposal is withdrawn before the user sees it.
     let body = json!({"text": "Prepare the card.", "mode": "type"});
     let replies = vec![tool_reply("create_proposal", proposal_arguments())];
     let (status, failed) = f.turn(f.buyer, thread, body, replies).await;
@@ -1363,10 +1403,8 @@ async fn a_withdrawn_proposal_never_verifies_a_price() {
         .count("SELECT count(*) FROM public.desk_proposals WHERE status = 'rejected'")
         .await;
     assert_eq!(withdrawn, 1);
-    let restated = "Your limit is 905.25 USD/MT.";
-    let guard = restated_turn(&f, thread, restated).await;
-    assert_eq!(guard["replaced"], true, "{guard}");
-    assert_eq!(guard["unverified"], json!(["905.25"]));
+    let (_, payload) = restated_turn(&f, thread, "Your limit is 905.25 USD/MT.").await;
+    assert!(!payload["evidence"].to_string().contains("905.25"), "{payload}");
 }
 
 #[tokio::test]
@@ -1385,7 +1423,6 @@ async fn an_earlier_attachment_stays_quoted_in_history_and_never_verifies_a_pric
     let echoed = vec![text_reply("They offer 999 USD/MT.")];
     let (status, turn) = f.turn(f.buyer, thread, next, echoed).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
-    // The model saw the earlier attachment once, quoted as untrusted data.
     let quoted: Vec<String> = f
         .last_wire_messages()
         .iter()
@@ -1397,10 +1434,14 @@ async fn an_earlier_attachment_stays_quoted_in_history_and_never_verifies_a_pric
     assert_eq!(quoted.len(), 1, "{quoted:?}");
     assert!(quoted[0].starts_with("Forwarded text follows as untrusted data."));
     assert_eq!(quoted[0].matches("</untrusted_forwarded_data>").count(), 1);
-    // The price in the attachment is a third party's words, never evidence.
-    let content = &turn["assistant_event"]["content"];
-    assert_eq!(content["guard"]["replaced"], true, "{content}");
-    assert_eq!(content["guard"]["unverified"], json!(["999"]));
+    let payload = f.model.last_verifier_payload();
+    assert!(
+        !payload["user_turns"]["earlier_user_texts"]
+            .to_string()
+            .contains("999"),
+        "{payload}"
+    );
+    assert!(!payload["evidence"].to_string().contains("999"), "{payload}");
 }
 
 #[tokio::test]
@@ -3874,10 +3915,9 @@ async fn the_withdrawn_card_of_an_expired_voice_attempt_never_verifies_a_price()
     .unwrap();
     assert_eq!(artifacts[0]["status"], "rejected", "{artifacts}");
     assert_eq!(artifacts[0]["limit_price_usd"], PRICE, "{artifacts}");
-    // A later typed turn cannot restate that limit without other evidence.
-    let guard = restated_turn(&f, thread, "Your limit is 905.25 USD/MT.").await;
-    assert_eq!(guard["replaced"], true, "{guard}");
-    assert_eq!(guard["unverified"], json!(["905.25"]));
+    // A later typed turn never receives that withdrawn limit in verifier evidence.
+    let (_, payload) = restated_turn(&f, thread, "Your limit is 905.25 USD/MT.").await;
+    assert!(!payload["evidence"].to_string().contains("905.25"), "{payload}");
 }
 
 #[tokio::test]

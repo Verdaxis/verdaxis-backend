@@ -106,7 +106,9 @@ use crate::{
         artifacts::{DeskArtifact, ProposalStatus},
         audit::{self, ActorMode, AuditEvent, AuditKind},
         audit_unavailable, confirm, invalid_request, not_found,
-        orchestrator::{self, BEGIN_READ_WRITE, DeskRuntime, GuardedReply, NewEvent},
+        orchestrator::{
+            self, BEGIN_READ_WRITE, DeskRuntime, GuardedReply, NewEvent, VerifierInput,
+        },
         profile, refusal,
         routes::{self, Gate},
         tools::{self, ToolContext, ToolName, ToolOutput},
@@ -1033,6 +1035,14 @@ pub(crate) trait VoiceDesk: Send + Sync {
     /// Store one finished or partial call turn and complete its attempt.
     fn finish_turn(&self, turn: FinishedTurn)
     -> BoxFuture<'_, Result<TurnFinishOutcome, ApiError>>;
+    /// Verify one complete or partial spoken reply against evidence and user text.
+    fn verify_reply(
+        &self,
+        reply: String,
+        evidence: Vec<Value>,
+        heard: String,
+        shows_cards: bool,
+    ) -> BoxFuture<'_, GuardedReply>;
     /// Check the credential, role, pause and thread again; the refusal is
     /// the HTTP status that admission would give. The daily budget is not
     /// checked here (see [`Check::OpenSession`]).
@@ -1548,36 +1558,26 @@ impl CallTurn {
         }
     }
 
-    /// The checked answer of the turn: the model's words when the guard
-    /// accepts them against the tool results and the user's own words, or a
-    /// safe replacement. Speech without words, or more words or speech than
-    /// a turn holds, cannot be checked and is replaced too. The answer of a
-    /// partial turn is never released, so its words need no end mark.
-    fn checked_answer(&self) -> GuardedReply {
+    /// Structural safety checks that require no LLM call: truncated text or
+    /// speech, speech without transcript, empty text, or an unfinished end mark.
+    /// Returns `None` when the verifier should check `said`.
+    fn structural_unchecked(&self, complete: bool) -> Option<GuardedReply> {
         let said = self.said.trim();
-        let unchecked = self.said_cut || self.speech_cut || (said.is_empty() && self.spoke);
+        let unchecked = self.said_cut
+            || self.speech_cut
+            || (said.is_empty() && self.spoke)
+            || (complete && has_words(said) && !self.said_finished);
         if unchecked {
-            return unchecked_reply();
+            return Some(unchecked_reply());
         }
         if said.is_empty() {
-            return GuardedReply {
+            return Some(GuardedReply {
                 reply: String::new(),
                 replaced: false,
                 unverified: Vec::new(),
-            };
+            });
         }
-        orchestrator::guard_reply(said, &self.evidence, &self.heard)
-    }
-
-    /// The answer of a complete turn, which may be released: words that the
-    /// model did not mark finished, or speech after the last end mark, may
-    /// say more than the guard saw, so the words and all the speech are
-    /// replaced.
-    fn complete_answer(&self) -> GuardedReply {
-        if has_words(&self.said) && !self.said_finished {
-            return unchecked_reply();
-        }
-        self.checked_answer()
+        None
     }
 
     fn finished(
@@ -2192,6 +2192,20 @@ impl<C: ClientChannel> Session<'_, C> {
         })
     }
 
+    async fn verify_turn(&self, complete: bool) -> GuardedReply {
+        if let Some(early) = self.turn.structural_unchecked(complete) {
+            return early;
+        }
+        self.desk
+            .verify_reply(
+                self.turn.said.trim().to_owned(),
+                self.turn.evidence.clone(),
+                self.turn.heard_text(),
+                !self.turn.artifacts.is_empty(),
+            )
+            .await
+    }
+
     /// Store the turn in progress without releasing its answer: the user
     /// heard none of it. The result holds the cards that an expired attempt
     /// withdrew, for a client that is still connected.
@@ -2204,7 +2218,7 @@ impl<C: ClientChannel> Session<'_, C> {
             return Ok(Vec::new());
         }
         self.turn.interrupted = true;
-        let answer = self.turn.checked_answer();
+        let answer = self.verify_turn(false).await;
         match self.store_turn(answer, stopped).await? {
             Stored::Completed => Ok(Vec::new()),
             Stored::Expired { withdrawn } => Ok(withdrawn),
@@ -2225,15 +2239,15 @@ impl<C: ClientChannel> Session<'_, C> {
         Ok(())
     }
 
-    /// `turn_complete`: check the whole answer, claim the attempt, store the
+    /// `turn_complete`: verify the whole answer, claim the attempt, store the
     /// turn, and only then release the answer. Only a finished answer that
-    /// the guard accepts unchanged is released with its speech; otherwise
+    /// the verifier accepts unchanged is released with its speech; otherwise
     /// the user gets only the safe text. An attempt that lost its lease
     /// releases only its withdrawn cards and the expiry reply.
     async fn complete_turn(&mut self) -> Result<(), Ending> {
         self.finish_input().await?;
         if !self.turn.is_empty() {
-            let answer = self.turn.complete_answer();
+            let answer = self.verify_turn(true).await;
             let speech = if answer.replaced {
                 Vec::new()
             } else {
@@ -2792,6 +2806,38 @@ impl VoiceDesk for PgVoiceDesk {
         })
     }
 
+    fn verify_reply(
+        &self,
+        reply: String,
+        evidence: Vec<Value>,
+        heard: String,
+        shows_cards: bool,
+    ) -> BoxFuture<'_, GuardedReply> {
+        let model = Arc::clone(&self.runtime.model);
+        let model_id = self.runtime.app.config.phase2.desk.model.clone();
+        Box::pin(async move {
+            let prefer_zh =
+                orchestrator::contains_cjk(&heard) || orchestrator::contains_cjk(&reply);
+            let (checked, _) = orchestrator::verify_reply(
+                model.as_ref(),
+                &model_id,
+                VerifierInput {
+                    draft_reply: &reply,
+                    user_text: &heard,
+                    untrusted_user_text: false,
+                    attached_untrusted_text: None,
+                    earlier_user_texts: &[],
+                    shown_cards_in_history: &[],
+                    evidence: &evidence,
+                    shows_cards,
+                    prefer_zh,
+                },
+            )
+            .await;
+            checked
+        })
+    }
+
     fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>> {
         Box::pin(async move {
             // The session's own timer ends a bearer session at its expiry;
@@ -2918,6 +2964,8 @@ mod tests {
         expire_attempts: bool,
         /// How long the storage of a turn waits, as for a row lock.
         finish_delay: Duration,
+        /// Optional verifier override for tests expecting blocked output.
+        verify_override: Option<GuardedReply>,
     }
 
     impl FakeDesk {
@@ -2934,6 +2982,18 @@ mod tests {
                 writes_withdrawn: Mutex::new(0),
                 expire_attempts: false,
                 finish_delay: Duration::ZERO,
+                verify_override: None,
+            }
+        }
+
+        fn rejecting(issue: &str) -> Self {
+            Self {
+                verify_override: Some(GuardedReply {
+                    reply: orchestrator::GUARDED_REPLY.to_owned(),
+                    replaced: true,
+                    unverified: vec![issue.to_owned()],
+                }),
+                ..Self::new()
             }
         }
 
@@ -3062,6 +3122,21 @@ mod tests {
                 tokio::time::sleep(delay).await;
                 Ok(outcome)
             })
+        }
+
+        fn verify_reply(
+            &self,
+            reply: String,
+            _evidence: Vec<Value>,
+            _heard: String,
+            _shows_cards: bool,
+        ) -> BoxFuture<'_, GuardedReply> {
+            let result = self.verify_override.clone().unwrap_or(GuardedReply {
+                reply,
+                replaced: false,
+                unverified: Vec::new(),
+            });
+            Box::pin(async move { result })
         }
 
         fn revalidate(&self) -> BoxFuture<'_, Result<(), StatusCode>> {
@@ -3363,12 +3438,12 @@ mod tests {
         turn.hold_speech(Bytes::from_static(&[1, 0]));
         assert!(!turn.speech_cut);
         assert_eq!(turn.speech_bytes, MAX_TURN_SPEECH_BYTES);
-        assert!(!turn.checked_answer().replaced);
+        assert!(turn.structural_unchecked(false).is_none());
         turn.hold_speech(Bytes::from_static(&[1, 0]));
         assert!(turn.speech_cut);
         assert!(turn.speech.is_empty());
         assert_eq!(turn.speech_bytes, 0);
-        let answer = turn.checked_answer();
+        let answer = turn.structural_unchecked(false).unwrap();
         assert!(answer.replaced);
         assert_eq!(answer.reply, UNCHECKED_REPLY);
         // Words that did not fit cannot be checked either.
@@ -3377,7 +3452,10 @@ mod tests {
             said_cut: true,
             ..CallTurn::default()
         };
-        assert_eq!(cut.checked_answer().reply, UNCHECKED_REPLY);
+        assert_eq!(
+            cut.structural_unchecked(false).unwrap().reply,
+            UNCHECKED_REPLY
+        );
     }
 
     #[test]
@@ -3492,7 +3570,7 @@ mod tests {
                 event(UpstreamEvent::TurnComplete),
             ],
         );
-        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::rejecting("731.2"));
         harness.send_text(END_TURN);
         harness.until(&state(VoiceState::Listening)).await;
         let sent = harness.until(&state(VoiceState::Listening)).await;
@@ -4005,7 +4083,7 @@ mod tests {
                 event(UpstreamEvent::TurnComplete),
             ],
         );
-        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::rejecting("700"));
         harness.send_text(END_TURN);
         harness.until(&state(VoiceState::Listening)).await;
         let sent = harness.until(&state(VoiceState::Listening)).await;

@@ -29,7 +29,6 @@ pub mod confirm;
 pub mod feed;
 pub mod llm;
 pub mod mandates;
-mod number_words;
 pub mod orchestrator;
 pub mod policy;
 pub mod proactive;
