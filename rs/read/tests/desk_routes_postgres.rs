@@ -38,7 +38,10 @@ use verdaxis_read::{
         DeskActor, DeskRole,
         artifacts::Provenance,
         audit, confirm,
-        llm::{ChatReply, ChatRequest, DeskModel, ModelError, ModelFuture, ToolCall, Usage},
+        llm::{
+            ChatMessage, ChatReply, ChatRequest, DeskModel, ModelError, ModelFuture, ToolCall,
+            Usage,
+        },
         mandates::MandateInput,
         orchestrator::DeskRuntime,
         policy,
@@ -183,8 +186,7 @@ impl DeskModel for ScriptedModel {
     fn chat<'a>(&'a self, request: &'a ChatRequest) -> ModelFuture<'a> {
         Box::pin(async move {
             if request.tools.is_empty() {
-                if let Some(crate::desk::llm::ChatMessage::User(payload)) = request.messages.last()
-                {
+                if let Some(ChatMessage::User(payload)) = request.messages.last() {
                     self.verifier_messages
                         .lock()
                         .unwrap()

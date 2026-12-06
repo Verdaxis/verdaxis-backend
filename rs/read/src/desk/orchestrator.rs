@@ -138,17 +138,17 @@ that the user stated.";
 
 /// The visible reply when the guard cannot verify a figure of the model and
 /// the turn shows cards.
-pub(crate) const GUARDED_REPLY: &str = "I could not verify every figure in my answer, so I removed it. \
+pub const GUARDED_REPLY: &str = "I could not verify every figure in my answer, so I removed it. \
 The cards below show the exact numbers from the desk tools.";
 /// The visible reply when the guard cannot verify a figure of the model and
 /// the turn shows no card, so the reply cannot point to one.
-pub(crate) const GUARDED_REPLY_WITHOUT_CARDS: &str = "I removed my answer because I could not \
+pub const GUARDED_REPLY_WITHOUT_CARDS: &str = "I removed my answer because I could not \
 check one of its figures. Please ask again, and I will check the numbers with the desk tools.";
-pub(crate) const GUARDED_REPLY_ZH: &str = "\u{6211}\u{65e0}\u{6cd5}\u{6838}\u{5b9e}\u{56de}\u{590d}\
+pub const GUARDED_REPLY_ZH: &str = "\u{6211}\u{65e0}\u{6cd5}\u{6838}\u{5b9e}\u{56de}\u{590d}\
 \u{4e2d}\u{7684}\u{6240}\u{6709}\u{6570}\u{5b57}\u{ff0c}\u{56e0}\u{6b64}\u{5df2}\u{5c06}\u{5176}\
 \u{79fb}\u{9664}\u{3002}\u{4e0b}\u{65b9}\u{5361}\u{7247}\u{663e}\u{793a}\u{6765}\u{81ea}\u{4ea4}\
 \u{6613}\u{53f0}\u{5de5}\u{5177}\u{7684}\u{51c6}\u{786e}\u{6570}\u{5b57}\u{3002}";
-pub(crate) const GUARDED_REPLY_WITHOUT_CARDS_ZH: &str = "\u{7531}\u{4e8e}\u{65e0}\u{6cd5}\u{6838}\
+pub const GUARDED_REPLY_WITHOUT_CARDS_ZH: &str = "\u{7531}\u{4e8e}\u{65e0}\u{6cd5}\u{6838}\
 \u{5b9e}\u{5176}\u{4e2d}\u{4e00}\u{9879}\u{6570}\u{5b57}\u{ff0c}\u{6211}\u{5df2}\u{79fb}\u{9664}\
 \u{8be5}\u{56de}\u{590d}\u{3002}\u{8bf7}\u{91cd}\u{8bd5}\u{63d0}\u{95ee}\u{ff0c}\u{6211}\u{5c06}\
 \u{4f7f}\u{7528}\u{4ea4}\u{6613}\u{53f0}\u{5de5}\u{5177}\u{4e3a}\u{60a8}\u{6838}\u{5b9e}\u{6570}\
@@ -377,16 +377,6 @@ impl TurnInput {
     /// carries either cannot write memory.
     fn is_untrusted(&self) -> bool {
         self.mode == TurnMode::Forwarded || self.attached_untrusted_text.is_some()
-    }
-
-    /// The text whose explicit prices the price guard accepts: the user's
-    /// own typed or dictated text. Forwarded text is a third party's words,
-    /// so it never verifies a price; attached text is never used.
-    fn trusted_text(&self) -> &str {
-        if self.mode == TurnMode::Forwarded {
-            return "";
-        }
-        &self.text
     }
 }
 
