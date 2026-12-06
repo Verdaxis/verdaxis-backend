@@ -1121,9 +1121,8 @@ pub(crate) async fn untrusted_text_before(
 }
 
 /// Any spelling of an untrusted-data tag inside forwarded text.
-static UNTRUSTED_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<(\s*/?\s*untrusted[^<>]*)>").expect("reviewed tag pattern")
-});
+static UNTRUSTED_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<(\s*/?\s*untrusted[^<>]*)>").expect("reviewed tag pattern"));
 
 /// Forwarded text is quoted data. Its own tags are neutralized, so it cannot
 /// close the quote and speak as the user.
