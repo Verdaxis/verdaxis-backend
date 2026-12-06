@@ -1255,8 +1255,8 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
     assert_eq!(status, StatusCode::OK, "{turn}");
     let proposal_id = turn["proposals"][0]["id"].as_str().unwrap();
     let proposal: Uuid = proposal_id.parse().unwrap();
-    // Six turns are the twelve events of the history window.
-    for _ in 0..6 {
+    // Twelve turns are the twenty-four events of the history window.
+    for _ in 0..12 {
         let hello = json!({"text": "Hello desk", "mode": "type"});
         let (status, _) = f
             .turn(f.buyer, thread, hello, vec![text_reply("Hello.")])
