@@ -757,9 +757,45 @@ pub async fn create_ladder_proposal(
     // A repeated call gets the rows, and so the group, of its earlier call.
     let ladder_group_id = stored_ladder_group(&stored)?;
     let artifact = ladder_artifact(&stored, ladder_group_id, price_step, &[])?;
-    let proposals: Vec<Value> = stored.iter().map(StoredProposal::to_json).collect();
+    let DeskArtifact::LadderProposal {
+        side,
+        market_product,
+        delivery_point,
+        draft_count,
+        total_quantity_mt,
+        total_value_usd,
+        rows,
+        ..
+    } = &artifact
+    else {
+        return Err(ToolError::unavailable());
+    };
+    let proposals: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "proposal_id": row.proposal_id,
+                "availability_window": row.availability_window,
+                "quantity_mt": row.quantity_mt,
+                "limit_price_usd": row.limit_price_usd,
+            })
+        })
+        .collect();
+    let expires_at = stored
+        .first()
+        .ok_or_else(ToolError::unavailable)?
+        .terms
+        .expires_at
+        .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true));
     let content = json!({
         "ladder_group_id": ladder_group_id,
+        "side": side,
+        "market_product": market_product,
+        "delivery_point": delivery_point,
+        "draft_count": draft_count,
+        "total_quantity_mt": total_quantity_mt,
+        "total_value_usd": total_value_usd,
+        "expires_at": expires_at,
         "proposals": proposals,
         "next_step": "The user must review the ladder and confirm the rows. No order exists yet.",
     });
