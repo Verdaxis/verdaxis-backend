@@ -19,7 +19,7 @@ check_count() {
 
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --lib desk:: -- --test-threads=1 2>&1 | tee "$log"
-check_count 187 'module tests'
+check_count 189 'module tests'
 cargo test --manifest-path "$repo/rs/Cargo.toml" --locked -p verdaxis-read \
   --lib runtime::desk_config:: -- --test-threads=1 2>&1 | tee "$log"
 check_count 3 'settings tests'

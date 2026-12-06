@@ -726,6 +726,7 @@ pub async fn voice_socket(
         model: voice.factory.model().to_owned(),
         runtime,
         credential,
+        role: actor.role,
         actor,
         thread_id: query.thread_id,
     };
@@ -1041,7 +1042,7 @@ pub(crate) trait VoiceDesk: Send + Sync {
         reply: String,
         evidence: Vec<Value>,
         heard: String,
-        shows_cards: bool,
+        current_cards: Vec<DeskArtifact>,
     ) -> BoxFuture<'_, GuardedReply>;
     /// Check the credential, role, pause and thread again; the refusal is
     /// the HTTP status that admission would give. The daily budget is not
@@ -2201,7 +2202,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 self.turn.said.trim().to_owned(),
                 self.turn.evidence.clone(),
                 self.turn.heard_text(),
-                !self.turn.artifacts.is_empty(),
+                self.turn.artifacts.clone(),
             )
             .await
     }
@@ -2248,7 +2249,7 @@ impl<C: ClientChannel> Session<'_, C> {
         self.finish_input().await?;
         if !self.turn.is_empty() {
             let answer = self.verify_turn(true).await;
-            let speech = if answer.replaced {
+            let speech = if answer.replaced || answer.reply != self.turn.said.trim() {
                 Vec::new()
             } else {
                 std::mem::take(&mut self.turn.speech)
@@ -2463,6 +2464,7 @@ impl<C: ClientChannel> Session<'_, C> {
 
 /// The desk of one admitted session.
 struct PgVoiceDesk {
+    role: DeskRole,
     runtime: DeskRuntime,
     credential: Credential,
     actor: DeskActor,
@@ -2811,7 +2813,7 @@ impl VoiceDesk for PgVoiceDesk {
         reply: String,
         evidence: Vec<Value>,
         heard: String,
-        shows_cards: bool,
+        current_cards: Vec<DeskArtifact>,
     ) -> BoxFuture<'_, GuardedReply> {
         let model = Arc::clone(&self.runtime.model);
         let model_id = self.runtime.app.config.phase2.desk.model.clone();
@@ -2826,10 +2828,16 @@ impl VoiceDesk for PgVoiceDesk {
                     user_text: &heard,
                     untrusted_user_text: false,
                     attached_untrusted_text: None,
+                    desk_context: json!({
+                        "today_utc": Utc::now().date_naive().to_string(),
+                        "role": self.role.as_str(),
+                    }),
+                    earlier_attached_texts: &[],
+                    current_cards: &current_cards,
                     earlier_user_texts: &[],
                     shown_cards_in_history: &[],
                     evidence: &evidence,
-                    shows_cards,
+                    shows_cards: !current_cards.is_empty(),
                     prefer_zh,
                 },
             )
@@ -3129,7 +3137,7 @@ mod tests {
             reply: String,
             _evidence: Vec<Value>,
             _heard: String,
-            _shows_cards: bool,
+            _current_cards: Vec<DeskArtifact>,
         ) -> BoxFuture<'_, GuardedReply> {
             let result = self.verify_override.clone().unwrap_or(GuardedReply {
                 reply,

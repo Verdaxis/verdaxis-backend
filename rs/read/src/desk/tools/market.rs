@@ -146,6 +146,25 @@ impl SliceRead {
     }
 }
 
+fn slice_source(status: DemoStatus, has_benchmark: bool) -> (&'static str, &'static str) {
+    match status {
+        DemoStatus::RealOnly => ("LIVE", "Live executable orders only."),
+        DemoStatus::Mixed => (
+            "MIXED",
+            "best_real prices are LIVE and executable; headline best_bid/best_ask may include \
+             non-executable DEMO orders.",
+        ),
+        DemoStatus::DemoOnly => ("DEMO", "Demo orders and benchmark only; not executable."),
+        DemoStatus::Empty if has_benchmark => {
+            ("BENCHMARK", "Benchmark only; no open bids or offers.")
+        }
+        DemoStatus::Empty => (
+            "EMPTY",
+            "No open bids, offers, or benchmark price in this slice.",
+        ),
+    }
+}
+
 pub async fn get_market_slice(
     context: &ToolContext,
     args: SliceArguments,
@@ -158,7 +177,10 @@ pub async fn get_market_slice(
         context.now,
     )
     .await?;
-    let provenance = read.provenance();
+    let (provenance, note) = slice_source(
+        read.summary.demo_status,
+        read.summary.benchmark_usd_per_mt.is_some(),
+    );
     Ok(ToolOutput::content(json!({
         "market_product": args.market_product,
         "delivery_point": args.delivery_point,
@@ -167,7 +189,7 @@ pub async fn get_market_slice(
         "total_bid_quantity_mt": read.total_bid_quantity_mt,
         "total_ask_quantity_mt": read.total_ask_quantity_mt,
         "provenance": provenance,
-        "note": "Only best_real prices are executable; demo prices and the benchmark are not.",
+        "note": note,
     })))
 }
 
@@ -1021,6 +1043,13 @@ mod tests {
             certified_only: None,
             limit: None,
         }
+    }
+
+    #[test]
+    fn tool_source_distinguishes_mixed_empty_and_benchmark() {
+        assert_eq!(slice_source(DemoStatus::Mixed, true).0, "MIXED");
+        assert_eq!(slice_source(DemoStatus::Empty, false).0, "EMPTY");
+        assert_eq!(slice_source(DemoStatus::Empty, true).0, "BENCHMARK");
     }
 
     #[test]
