@@ -238,6 +238,9 @@ pub async fn get_my_trades(
     let rows = items.iter().map(own_trade).collect::<Result<Vec<_>, _>>()?;
     let total_quantity =
         amounts::sum(rows.iter().map(|row| row.quantity)).ok_or_else(ToolError::unavailable)?;
+    let total_value =
+        amounts::sum(rows.iter().map(|row| row.value)).ok_or_else(ToolError::unavailable)?;
+    let total_value_text = amounts::money_text(total_value);
     let trades: Vec<TradeRow> = rows.into_iter().map(|row| row.trade).collect();
     let timestamp = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
     let period = args.period.map_or("all", MyTradePeriod::as_str);
@@ -249,6 +252,7 @@ pub async fn get_my_trades(
         "period_end": timestamp(end),
         "trade_count": trade_count,
         "total_quantity_mt": amounts::plain_text(total_quantity),
+        "total_value_usd": total_value_text,
         "trades": trades,
     });
     let artifact = DeskArtifact::TradeDigest {
@@ -258,6 +262,7 @@ pub async fn get_my_trades(
         period_end: timestamp(end),
         trade_count,
         total_quantity_mt: amounts::plain_text(total_quantity),
+        total_value_usd: Some(total_value_text),
         trades,
     };
     Ok(ToolOutput::with_artifact(content, artifact))
@@ -266,6 +271,7 @@ pub async fn get_my_trades(
 struct OwnTrade {
     trade: TradeRow,
     quantity: Decimal,
+    value: Decimal,
 }
 
 /// One of the user's trades: product, place, window, price, quantity and
@@ -290,7 +296,11 @@ fn own_trade(item: &Value) -> Result<OwnTrade, ToolError> {
         traded_at,
         is_yours: true,
     };
-    Ok(OwnTrade { trade, quantity })
+    Ok(OwnTrade {
+        trade,
+        quantity,
+        value,
+    })
 }
 
 #[cfg(test)]
@@ -310,6 +320,7 @@ mod tests {
         });
         let trade = own_trade(&item).unwrap();
         assert_eq!(trade.trade.value_usd, "226765.13");
+        assert_eq!(amounts::money_text(trade.value), "226765.13");
         assert_eq!(trade.trade.quantity_mt, "250.5");
         let text = serde_json::to_string(&trade.trade).unwrap();
         assert!(!text.contains("Counterparty"));

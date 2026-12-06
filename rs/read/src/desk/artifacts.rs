@@ -108,6 +108,10 @@ pub struct CompliantOption {
     pub provenance: Provenance,
     pub executable: bool,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_quantity_mt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covers_requested_quantity: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +132,16 @@ pub struct SliceLevelSummary {
     pub best_real_ask_usd_per_mt: Option<String>,
     pub benchmark_usd_per_mt: Option<String>,
     pub bid_ask_spread_usd_per_mt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_bid_ask_spread_usd_per_mt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_real_bid_quantity_mt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_real_ask_quantity_mt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_real_bid_quantity_mt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_real_ask_quantity_mt: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +237,8 @@ pub enum DeskArtifact {
         period_end: String,
         trade_count: u32,
         total_quantity_mt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_value_usd: Option<String>,
         trades: Vec<TradeRow>,
     },
     OrderProposal {
