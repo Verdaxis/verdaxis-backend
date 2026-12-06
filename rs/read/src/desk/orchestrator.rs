@@ -1907,18 +1907,18 @@ mod tests {
 
     use super::*;
     use crate::desk::artifacts::{ProposalStatus, Side};
-    use crate::desk::llm::ModelFuture;
+    use crate::desk::llm::{ChatReply, ModelFuture};
 
     struct VerifierMock {
         replies: Mutex<VecDeque<Result<ChatReply, ModelError>>>,
-        requests: Mutex<Vec<ChatRequest>>,
+        tool_counts: Mutex<Vec<usize>>,
     }
 
     impl VerifierMock {
         fn new(replies: Vec<Result<ChatReply, ModelError>>) -> Self {
             Self {
                 replies: Mutex::new(VecDeque::from(replies)),
-                requests: Mutex::new(Vec::new()),
+                tool_counts: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1926,7 +1926,7 @@ mod tests {
     impl DeskModel for VerifierMock {
         fn chat<'a>(&'a self, request: &'a ChatRequest) -> ModelFuture<'a> {
             Box::pin(async move {
-                self.requests.lock().unwrap().push(request.clone());
+                self.tool_counts.lock().unwrap().push(request.tools.len());
                 self.replies
                     .lock()
                     .unwrap()
@@ -2397,7 +2397,7 @@ mod tests {
         let (unchanged, usage) = verify_reply(&mock, "model-a", prose_input).await;
         assert!(!unchanged.replaced);
         assert_eq!(usage.prompt_tokens, 0);
-        assert!(mock.requests.lock().unwrap().is_empty());
+        assert!(mock.tool_counts.lock().unwrap().is_empty());
 
         let evidence = vec![json!({"best_ask_usd_per_mt": "1102.50"})];
         let num_input = VerifierInput {
@@ -2415,9 +2415,9 @@ mod tests {
         assert!(fixed.replaced);
         assert_eq!(fixed.reply, "Your limit is 10.50 USD/mt below best ask.");
         assert_eq!(usage.prompt_tokens, 50);
-        let reqs = mock.requests.lock().unwrap();
+        let reqs = mock.tool_counts.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        assert!(reqs[0].tools.is_empty());
+        assert_eq!(reqs[0], 0);
 
         // Second call exhausts mock -> Transport error -> fails open.
         let fail_open_input = VerifierInput {

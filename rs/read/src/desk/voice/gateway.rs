@@ -62,7 +62,7 @@
 //! A hangup, a timeout, an error or a shutdown stores the partial turn. A
 //! dictation stores no turn: it only returns the transcript, and the audit
 //! chain records when the session started and how it ended.
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     body::Bytes,
@@ -2192,7 +2192,7 @@ impl<C: ClientChannel> Session<'_, C> {
         })
     }
 
-    async fn verify_turn(&self, complete: bool) -> GuardedReply {
+    async fn verify_turn(&mut self, complete: bool) -> GuardedReply {
         if let Some(early) = self.turn.structural_unchecked(complete) {
             return early;
         }
