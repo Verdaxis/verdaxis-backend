@@ -1875,7 +1875,7 @@ pub async fn verify_reply(
             return (unchanged, Usage::default());
         }
     };
-    let usage = response.usage.clone();
+    let usage = response.usage;
     match parse_verifier_response(
         &response.content,
         input.draft_reply,
