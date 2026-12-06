@@ -2405,9 +2405,11 @@ mod tests {
         assert!(fixed.replaced);
         assert_eq!(fixed.reply, "Your limit is 10.50 USD/mt below best ask.");
         assert_eq!(usage.prompt_tokens, 50);
-        let reqs = mock.tool_counts.lock().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0], 0);
+        {
+            let reqs = mock.tool_counts.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0], 0);
+        }
 
         // Second call exhausts mock -> Transport error -> fails open.
         let fail_open_input = VerifierInput {

@@ -3059,6 +3059,11 @@ async fn a_call_releases_speech_only_for_a_checked_answer() {
         said("The best ask is seven hundred dollars per tonne."),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
+    f.model
+        .push_verifier(Ok(text_reply(r#"{"ok":false,"issues":["731.2"]}"#)));
+    f.model.push_verifier(Ok(text_reply(r#"{"ok":true}"#)));
+    f.model
+        .push_verifier(Ok(text_reply(r#"{"ok":false,"issues":["seven hundred"]}"#)));
     let url = f.voice_url_for(address, f.buyer, thread, "call").await;
     let mut socket = open_voice(url.as_str()).await;
     frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
