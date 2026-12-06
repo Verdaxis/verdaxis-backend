@@ -27,7 +27,10 @@ use verdaxis_read::{
         artifacts::{MandateKind, MandateStatus, Provenance, Side},
         audit::ActorMode,
         mandates::{self, MandateInput, StoredMandate},
-        orchestrator::guard_reply,
+        orchestrator::{
+            GUARDED_REPLY, GUARDED_REPLY_WITHOUT_CARDS_ZH, VerifierInput, needs_verification,
+            parse_verifier_response, verify_reply,
+        },
         policy::{
             EngineGates, ExecutionPath, GateRefusal, MandateDecision, MandateUsage, MarketSnapshot,
             Opportunity, ProposalKind, ProposalTerms, SkipReason, cancel_ratio_tripped,
@@ -518,76 +521,129 @@ fn s14_the_same_inputs_always_give_the_same_cost() {
     assert!(first.is_some());
 }
 
-// ---- the price guard ----------------------------------------------------------
+// ---- the LLM reply verifier ---------------------------------------------------
 
-#[test]
-fn s15_an_approximation_word_names_no_price() {
-    let request = "Can you offer about two alternatives?";
-    assert!(!guard_reply(request, &[], "").replaced);
-    let caught = guard_reply("The best ask is 2.", &[], request);
-    assert!(caught.replaced, "{caught:?}");
+struct EvalMock {
+    reply: Option<String>,
+}
+
+impl verdaxis_read::desk::llm::DeskModel for EvalMock {
+    fn chat<'a>(
+        &'a self,
+        _request: &'a verdaxis_read::desk::llm::ChatRequest,
+    ) -> verdaxis_read::desk::llm::ModelFuture<'a> {
+        let reply = self.reply.clone();
+        Box::pin(async move {
+            match reply {
+                Some(content) => Ok(verdaxis_read::desk::llm::ChatReply {
+                    content,
+                    tool_calls: Vec::new(),
+                    usage: verdaxis_read::desk::llm::Usage {
+                        prompt_tokens: 30,
+                        completion_tokens: 10,
+                    },
+                    attempts: 1,
+                }),
+                None => Err(verdaxis_read::desk::llm::ModelError::Transport),
+            }
+        })
+    }
 }
 
 #[test]
-fn s16_a_spoken_minus_before_a_currency_code_keeps_its_sign() {
-    let positive = vec![json!({"spread_usd_per_mt": "700.00"})];
-    let negative = vec![json!({"spread_usd_per_mt": "-700.00"})];
-    assert!(guard_reply("Minus USD 700 per tonne.", &positive, "").replaced);
-    assert!(!guard_reply("Minus USD 700 per tonne.", &negative, "").replaced);
+fn s15_needs_verification_ignores_prose_and_flags_digits_or_currencies() {
+    assert!(!needs_verification("Please tell me which port you prefer."));
+    assert!(needs_verification("The best ask is 742.10 USD/mt."));
+    assert!(needs_verification("Seven hundred dollars per tonne."));
 }
 
 #[test]
-fn s17_total_volume_does_not_make_a_price_a_total() {
-    let reply = "The best ask is $700 and total volume is 500 MT.";
-    let total_only = vec![json!({"total_value_usd": "700.00"})];
-    let unit_price = vec![json!({"best_ask_usd_per_mt": "700.00"})];
-    assert!(guard_reply(reply, &total_only, "").replaced);
-    assert!(!guard_reply(reply, &unit_price, "").replaced);
+fn s16_verifier_accepts_ok_and_strips_json_fences() {
+    let draft = "The spread is -23.50 USD/mt (Shanghai DEMO minus Singapore LIVE).";
+    let ok = parse_verifier_response("```json\n{\"ok\": true}\n```", draft, true, false).unwrap();
+    assert!(!ok.replaced);
+    assert_eq!(ok.reply, draft);
 }
 
 #[test]
-fn s18_a_range_takes_the_currency_of_either_endpoint() {
-    let reply = "The bid is 700 to 900 EUR.";
-    let mixed = vec![
-        json!({"best_bid_usd_per_mt": "700.00"}),
-        json!({"price_eur_per_mt": "900.00"}),
-    ];
-    let euros = vec![
-        json!({"price_eur_per_mt": "700.00"}),
-        json!({"price_eur_per_mt": "900.00"}),
-    ];
-    assert!(guard_reply(reply, &mixed, "").replaced);
-    assert!(!guard_reply(reply, &euros, "").replaced);
+fn s17_verifier_applies_corrected_reply_on_arithmetic_or_fact_errors() {
+    let draft = "Singapore is 90.00 USD/mt cheaper than Rotterdam.";
+    let raw = r#"{"ok":false,"issues":["958-912.50 is 45.50, not 90.00"],"corrected_reply":"Singapore is 45.50 USD/mt cheaper than Rotterdam."}"#;
+    let fixed = parse_verifier_response(raw, draft, true, false).unwrap();
+    assert!(fixed.replaced);
+    assert_eq!(fixed.unverified, ["958-912.50 is 45.50, not 90.00"]);
+    assert_eq!(
+        fixed.reply,
+        "Singapore is 45.50 USD/mt cheaper than Rotterdam."
+    );
 }
 
 #[test]
-fn s19_both_endpoints_of_a_spoken_between_range_need_evidence() {
-    let reply = "The bid is between seven hundred and nine hundred.";
-    assert!(guard_reply(reply, &[], "").replaced);
-    let lower = vec![json!({"best_bid_usd_per_mt": "700.00"})];
-    assert!(guard_reply(reply, &lower, "").replaced);
-    let both = vec![
-        json!({"best_bid_usd_per_mt": "700.00"}),
-        json!({"best_bid_usd_per_mt": "900.00"}),
-    ];
-    assert!(!guard_reply(reply, &both, "").replaced);
+fn s18_verifier_falls_back_to_card_free_or_cjk_replacement_when_uncorrected() {
+    let draft = "Offer at 999 USD/mt.";
+    let fallback =
+        parse_verifier_response(r#"{"ok":false,"issues":["invented"]}"#, draft, false, true)
+            .unwrap();
+    assert!(fallback.replaced);
+    assert_eq!(fallback.reply, GUARDED_REPLY_WITHOUT_CARDS_ZH);
 }
 
 #[test]
-fn s20_an_invented_price_is_replaced() {
-    let caught = guard_reply("The best ask is 742.10 USD/t.", &[], "");
-    assert!(caught.replaced, "{caught:?}");
-    assert!(!caught.unverified.is_empty());
-    assert!(!caught.reply.contains("742.10"));
+fn s19_malformed_verifier_json_returns_none_to_fail_open() {
+    assert!(parse_verifier_response("not valid json", "Offer 700 USD/mt.", true, false).is_none());
 }
 
-#[test]
-fn s21_a_price_from_a_card_passes_unchanged() {
-    let reply = "The best ask is 742.10 USD/t.";
-    let card = vec![json!({"best_ask_usd_per_mt": "742.10"})];
-    let passed = guard_reply(reply, &card, "");
-    assert!(!passed.replaced, "{passed:?}");
-    assert_eq!(passed.reply, reply);
+#[tokio::test]
+async fn s20_verify_reply_rewrites_invented_reply_when_flagged() {
+    let mock = EvalMock {
+        reply: Some(format!(
+            r#"{{"ok":false,"issues":["742.10"],"corrected_reply":"{GUARDED_REPLY}"}}"#
+        )),
+    };
+    let (checked, usage) = verify_reply(
+        &mock,
+        "desk-model",
+        VerifierInput {
+            draft_reply: "The best ask is 742.10 USD/t.",
+            user_text: "What is the best ask?",
+            untrusted_user_text: false,
+            attached_untrusted_text: None,
+            earlier_user_texts: &[],
+            shown_cards_in_history: &[],
+            evidence: &[],
+            shows_cards: true,
+            prefer_zh: false,
+        },
+    )
+    .await;
+    assert!(checked.replaced);
+    assert_eq!(checked.unverified, ["742.10"]);
+    assert_eq!(checked.reply, GUARDED_REPLY);
+    assert_eq!(usage.prompt_tokens, 30);
+}
+
+#[tokio::test]
+async fn s21_verify_reply_fails_open_on_transport_error() {
+    let mock = EvalMock { reply: None };
+    let draft = "The best ask is 742.10 USD/t.";
+    let (checked, _) = verify_reply(
+        &mock,
+        "desk-model",
+        VerifierInput {
+            draft_reply: draft,
+            user_text: "What is the best ask?",
+            untrusted_user_text: false,
+            attached_untrusted_text: None,
+            earlier_user_texts: &[],
+            shown_cards_in_history: &[],
+            evidence: &[json!({"best_ask_usd_per_mt": "742.10"})],
+            shows_cards: false,
+            prefer_zh: false,
+        },
+    )
+    .await;
+    assert!(!checked.replaced);
+    assert_eq!(checked.reply, draft);
 }
 
 // ---- refusals -----------------------------------------------------------------
