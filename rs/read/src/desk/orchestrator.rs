@@ -19,11 +19,7 @@
 //! fails or loses its lease, its pending proposals are withdrawn (marked
 //! `rejected`), so only the attempt that answers the user event leaves
 //! confirmable cards, also when a retry chose other terms.
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -1237,10 +1233,14 @@ fn summarize_card(card: &Value) -> String {
             let qty = card["quantity_mt"].as_str().unwrap_or("?");
             match card["limit_price_usd"].as_str() {
                 Some(price) => {
-                    format!("order_proposal(id={pid}, {side}, {status}, {prod} {pt} {win} {qty} mt @ {price} USD)")
+                    format!(
+                        "order_proposal(id={pid}, {side}, {status}, {prod} {pt} {win} {qty} mt @ {price} USD)"
+                    )
                 }
                 None => {
-                    format!("order_proposal(id={pid}, {side}, {status}, {prod} {pt} {win} {qty} mt)")
+                    format!(
+                        "order_proposal(id={pid}, {side}, {status}, {prod} {pt} {win} {qty} mt)"
+                    )
                 }
             }
         }
@@ -2336,7 +2336,9 @@ mod tests {
     fn needs_verification_skips_plain_prose_and_catches_numbers_and_currencies() {
         assert!(!needs_verification(""));
         assert!(!needs_verification("   "));
-        assert!(!needs_verification("I cannot place orders or message brokers."));
+        assert!(!needs_verification(
+            "I cannot place orders or message brokers."
+        ));
         assert!(needs_verification("Best ask is 748.00 USD/mt."));
         assert!(needs_verification("About seven hundred dollars per tonne."));
         assert!(needs_verification("Offer at ¥700."));

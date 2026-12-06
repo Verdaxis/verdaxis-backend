@@ -581,13 +581,9 @@ fn s17_verifier_applies_corrected_reply_on_arithmetic_or_fact_errors() {
 #[test]
 fn s18_verifier_falls_back_to_card_free_or_cjk_replacement_when_uncorrected() {
     let draft = "Offer at 999 USD/mt.";
-    let fallback = parse_verifier_response(
-        r#"{"ok":false,"issues":["invented"]}"#,
-        draft,
-        false,
-        true,
-    )
-    .unwrap();
+    let fallback =
+        parse_verifier_response(r#"{"ok":false,"issues":["invented"]}"#, draft, false, true)
+            .unwrap();
     assert!(fallback.replaced);
     assert_eq!(fallback.reply, GUARDED_REPLY_WITHOUT_CARDS_ZH);
 }
