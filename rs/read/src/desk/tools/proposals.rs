@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, Row};
 use uuid::Uuid;
 
-use super::market::{canonical_window, read_slice};
+use super::market::{canonical_window, difference, read_slice};
 use super::{ToolContext, ToolError, ToolOutput, WriteDeadline};
 use crate::desk::artifacts::{DemoStatus, DeskArtifact, LadderRow, ProposalStatus, Side};
 use crate::desk::audit::{self, AuditEvent, AuditKind};
@@ -562,16 +562,48 @@ pub async fn market_check_at(
     market_check(&lookup)
 }
 
+/// The distance of a limit price from the best real prices of its slice, as
+/// exact money text. The model quotes these values and does not subtract in
+/// prose. A side with no real order has no distance.
+fn limit_distances(
+    best_real_bid: Option<&str>,
+    best_real_ask: Option<&str>,
+    limit_price: Decimal,
+) -> Value {
+    let limit = amounts::money_text(limit_price);
+    let limit_minus_bid = difference(best_real_bid, Some(limit.as_str()))
+        .ok()
+        .flatten();
+    let ask_minus_limit = difference(Some(limit.as_str()), best_real_ask)
+        .ok()
+        .flatten();
+    json!({
+        "best_real_bid_usd_per_mt": best_real_bid,
+        "best_real_ask_usd_per_mt": best_real_ask,
+        "limit_minus_best_real_bid_usd_per_mt": limit_minus_bid,
+        "best_real_ask_minus_limit_usd_per_mt": ask_minus_limit,
+    })
+}
+
+/// The market claims of one slice, read now, and the distance of
+/// `limit_price` from its best real prices. A failed read gives no distance.
 async fn check_liquidity(
     context: &ToolContext,
     product: &str,
     point: &str,
     window: &str,
-) -> MarketCheck {
-    let lookup = read_slice(&context.app, product, point, window, context.now)
-        .await
-        .map(|read| read.summary.demo_status);
-    market_check(&lookup)
+    limit_price: Decimal,
+) -> (MarketCheck, Value) {
+    let read = read_slice(&context.app, product, point, window, context.now).await;
+    let distances = read.as_ref().map_or(Value::Null, |read| {
+        limit_distances(
+            read.summary.best_real_bid_usd_per_mt.as_deref(),
+            read.summary.best_real_ask_usd_per_mt.as_deref(),
+            limit_price,
+        )
+    });
+    let market = market_check(&read.map(|read| read.summary.demo_status));
+    (market, distances)
 }
 
 /// One proposal row to insert.
@@ -644,8 +676,14 @@ pub async fn create_proposal(
         terms,
         compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
     };
-    let market =
-        check_liquidity(context, &args.market_product, &args.delivery_point, &window).await;
+    let (market, market_distance) = check_liquidity(
+        context,
+        &args.market_product,
+        &args.delivery_point,
+        &window,
+        limit_price,
+    )
+    .await;
     let stored = insert_proposals(context, vec![new], None).await?;
     let proposal = stored
         .into_iter()
@@ -655,6 +693,7 @@ pub async fn create_proposal(
         "proposal": proposal.to_json(),
         "executable_market": market.executable_market,
         "accepts_orders": market.accepts_orders,
+        "market_distance": market_distance,
         "next_step": "The user must review and confirm the card. No order exists yet.",
     });
     let artifact = proposal.order_artifact(market);
@@ -1269,6 +1308,18 @@ mod tests {
             now(),
         );
         assert!(stepped.is_err());
+    }
+
+    #[test]
+    fn limit_distances_are_exact_and_absent_without_a_real_price() {
+        let both = limit_distances(Some("905.00"), Some("944.00"), decimal("931.5"));
+        assert_eq!(both["limit_minus_best_real_bid_usd_per_mt"], "26.50");
+        assert_eq!(both["best_real_ask_minus_limit_usd_per_mt"], "12.50");
+        // A bid above the best ask has a negative distance, not a wrong sign.
+        let crossed = limit_distances(None, Some("944.00"), decimal("950"));
+        assert_eq!(crossed["best_real_ask_minus_limit_usd_per_mt"], "-6.00");
+        assert_eq!(crossed["limit_minus_best_real_bid_usd_per_mt"], Value::Null);
+        assert_eq!(crossed["best_real_bid_usd_per_mt"], Value::Null);
     }
 
     #[test]

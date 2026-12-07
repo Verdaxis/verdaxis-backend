@@ -19,8 +19,10 @@ const RESPONSE_LIMIT: usize = 512 * 1024;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CREDENTIAL_BYTES: usize = 512;
-/// A reply with more tool calls than this is not a valid desk reply.
-const MAX_TOOL_CALLS_PER_REPLY: usize = 16;
+/// A reply with more tool calls than this is not a valid desk reply. The
+/// bound only limits memory: the orchestrator's turn limit is lower, and it
+/// refuses each call past that limit without failing the turn.
+const MAX_TOOL_CALLS_PER_REPLY: usize = 64;
 const CONTROL_TOKEN_START: &str = "<｜";
 const CONTROL_TOKEN_END: &str = "｜>";
 const DSML_MARKER: &str = "DSML";
@@ -408,6 +410,31 @@ mod tests {
         let bad_call = json!([{"id": "x", "function": {"name": "a", "arguments": 3}}]);
         assert_eq!(
             parse_reply(&response(Value::Null, bad_call)),
+            Err(ModelError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn a_reply_with_many_tool_calls_is_parsed_up_to_the_memory_bound() {
+        let calls = |count: usize| {
+            let calls: Vec<Value> = (0..count)
+                .map(|index| {
+                    json!({
+                        "id": format!("call-{index}"),
+                        "function": {"name": "find_offers", "arguments": "{}"},
+                    })
+                })
+                .collect();
+            response(Value::Null, Value::Array(calls))
+        };
+        // More calls than the orchestrator's turn limit is a valid reply: the
+        // orchestrator refuses the extra calls one by one.
+        let Ok(Attempt::Clean(reply)) = parse_reply(&calls(17)) else {
+            panic!("17 tool calls in one reply are a clean reply");
+        };
+        assert_eq!(reply.tool_calls.len(), 17);
+        assert_eq!(
+            parse_reply(&calls(MAX_TOOL_CALLS_PER_REPLY + 1)),
             Err(ModelError::InvalidResponse)
         );
     }
