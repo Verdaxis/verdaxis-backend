@@ -277,7 +277,7 @@ drafts are USER_DATA. The catalog schemas are generated from argument types.
 `rs/read/src/desk/` is a separate desk for buyers and suppliers. It does not
 import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
 `DESK_V2_VOICE_ENABLED`, `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`,
-`DESK_VOICE_MODEL`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
+`DESK_VOICE_MODEL`, `DESK_VOICE_NAME`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
 default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
 `MISTRAL_API_KEY` is accepted and the Phase 2 token settings exist. The deploy
 runtime projection (`ops prepare-runtime`) copies the `DESK_*` keys into the
@@ -376,7 +376,8 @@ returns 423 `DESK_PAUSED`. `GET /api/desk/proposals` also takes
 and capabilities report `voice_enabled: true`, only while the desk is mounted,
 `DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
 (`runtime/desk.rs::voice_mounts`). The server holds the live model
-connection (`DESK_VOICE_MODEL`, default `gemini-4-live`); the key travels only
+connection (`DESK_VOICE_MODEL`, default `gemini-3.8-live`) in one voice for every
+user (`DESK_VOICE_NAME`, default `Kore`); the key travels only
 in the `x-goog-api-key` handshake header. A browser gets a ticket with its
 bearer token (`{thread_id, mode}`, an open thread of the caller, the buyer or
 supplier role, no pause): an HS256 token of its own type `desk.voice` with the
@@ -418,10 +419,16 @@ in a call (other model audio formats are refused), `state`, `transcript_in`,
 `tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or order
 action), and sends each card at once, after the turn records it. A call holds
 the model's words and speech of a turn (at most 4 MiB of speech) until the
-turn is complete; then the price guard checks the whole answer against the
-turn's tool results and the user's words. Only an answer whose transcript the
-model marked finished (`outputTranscription.finished`) and that the guard
-accepts unchanged is released with its speech. Speech that comes after the
+answer is generated; then the price guard checks the whole answer against the
+turn's tool results and the user's words. Gemini Live marks that end with
+`generationComplete`, and the session waits 250 ms after it for late transcript
+text (`gemini.rs`). `turnComplete` comes only after the time that the speech
+takes to play, so it does not release an answer. A tool request ends its own
+generation and turn on the wire; the call keeps one turn, so the tool results
+check the answer that follows. The model must generate speech faster than it
+plays: `gemini-4-live` and `gemini-live-1` generate it at playing speed, which
+adds the length of each answer as silence. Only an answer whose transcript is
+finished and that the guard accepts unchanged is released with its speech. Speech that comes after the
 last end mark clears it until a new end mark covers it, so an unverified
 figure, speech without a finished transcript, speech after the last end mark
 or a held answer past its limit releases only the safe text and no audio, and
@@ -690,7 +697,7 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires one hundred and ninety-three desk library cases, three
+`run_desk_unit.sh` requires one hundred and ninety-seven desk library cases, three
 desk settings cases, six model-client cases against a loopback stub and the
 fifty offline evaluation scenarios of `desk_eval_suite.rs` (flows, compliance
 math, the price guard, refusals, mandates, passkeys, the reactor, Web Push and

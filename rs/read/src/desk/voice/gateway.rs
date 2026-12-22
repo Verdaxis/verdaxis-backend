@@ -170,8 +170,7 @@ const MAX_UTTERANCE_CHARS: usize = 2_000;
 const NO_TRANSCRIPT: &str = "[voice turn without a transcript]";
 /// The reply instead of speech that the guard could not check: speech
 /// without a finished transcript, or more words or speech than a turn holds.
-const UNCHECKED_REPLY: &str = "I could not check my spoken answer, so I did not play it. \
-Please ask again.";
+const UNCHECKED_REPLY: &str = "Sorry, I'm having some issues right now. Please ask me again.";
 /// The reply instead of the answer of a turn whose attempt lost its lease.
 /// Its proposals were withdrawn, so its answer may describe cards that no
 /// longer stand.
@@ -1477,6 +1476,8 @@ struct CallTurn {
     speech_cut: bool,
     /// True after the model started its answer.
     answering: bool,
+    /// True after the model asked for tools, until it speaks again.
+    asked_tools: bool,
     interrupted: bool,
     opened: Option<OpenedTurn>,
     artifacts: Vec<DeskArtifact>,
@@ -1493,6 +1494,24 @@ impl CallTurn {
             && !self.spoke
             && self.tool_names.is_empty()
             && self.opened.is_none()
+    }
+
+    /// True when the turn holds words or speech of the model.
+    fn has_answer(&self) -> bool {
+        self.spoke || has_words(&self.said)
+    }
+
+    /// Drop the held words and speech, and keep the user's words and the
+    /// tool results.
+    fn drop_answer(&mut self) {
+        self.said = String::new();
+        self.said_cut = false;
+        self.said_finished = false;
+        self.speech = Vec::new();
+        self.speech_bytes = 0;
+        self.speech_cut = false;
+        self.spoke = false;
+        self.answering = !self.tool_names.is_empty();
     }
 
     /// The user's words for a stored event or a proposal's source text.
@@ -1696,6 +1715,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
         state: Some(VoiceState::Connecting),
         input_line: Utterance::default(),
         turn: CallTurn::default(),
+        generation_ended: false,
         audio: AudioGate::new(Instant::now()),
         audio_closed: false,
         flush_at: None,
@@ -1727,6 +1747,9 @@ struct Session<'a, C> {
     /// The user's utterance on the client.
     input_line: Utterance,
     turn: CallTurn,
+    /// True from the model's `GenerationComplete` to its `TurnComplete`,
+    /// which then only tells that the time to play the answer is over.
+    generation_ended: bool,
     audio: AudioGate,
     /// True after a dictation's `end_turn`: no more audio is forwarded.
     audio_closed: bool,
@@ -1967,7 +1990,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 self.push_input(&text).await?;
                 finished
             }
-            UpstreamEvent::TurnComplete => true,
+            UpstreamEvent::GenerationComplete | UpstreamEvent::TurnComplete => true,
             UpstreamEvent::ToolCalls(calls) => {
                 // A dictation declares no tools; answer so the model goes on.
                 let results = calls
@@ -2009,25 +2032,54 @@ impl<C: ClientChannel> Session<'_, C> {
             }
             UpstreamEvent::OutputTranscript { text, finished } => {
                 self.start_answer().await?;
+                self.turn.asked_tools = false;
                 self.turn.hold_words(&text, finished);
             }
             UpstreamEvent::Audio(audio) => {
                 self.start_answer().await?;
+                self.turn.asked_tools = false;
                 self.turn.hold_speech(audio);
             }
             UpstreamEvent::ToolCalls(calls) => {
                 self.start_answer().await?;
+                self.turn.asked_tools = true;
                 return self.run_tools(calls).await;
             }
             UpstreamEvent::Interrupted => {
                 // The held answer was never released: it is dropped.
                 self.send(ServerFrame::BargeIn).await?;
-                self.finish_input().await?;
-                let withdrawn = self.store_partial_turn(None).await?;
-                self.show_withdrawn(withdrawn).await?;
+                // Before the model starts to answer, the turn has only the
+                // user's new words: the interrupted answer was released and
+                // stored, and these words belong to the next answer.
+                if self.turn.answering {
+                    self.finish_input().await?;
+                    let withdrawn = self.store_partial_turn(None).await?;
+                    self.show_withdrawn(withdrawn).await?;
+                }
                 self.set_state(VoiceState::Listening).await?;
             }
-            UpstreamEvent::TurnComplete => self.complete_turn().await?,
+            UpstreamEvent::GenerationComplete => {
+                self.generation_ended = true;
+                // The answer to the tool results comes as a new generation.
+                // The turn stays open, so its evidence checks that answer.
+                if self.turn.has_answer() && !self.turn.asked_tools {
+                    self.turn.said_finished = true;
+                    self.complete_turn().await?;
+                }
+            }
+            UpstreamEvent::TurnComplete => {
+                if !std::mem::take(&mut self.generation_ended) {
+                    self.complete_turn().await?;
+                } else if self.turn.has_answer() && !self.turn.asked_tools {
+                    // Words or speech after the end of their generation: the
+                    // checked answer lacked them, so they are never released.
+                    tracing::warn!(
+                        error_code = "voice_late_answer",
+                        "late model output dropped"
+                    );
+                    self.turn.drop_answer();
+                }
+            }
         }
         Ok(Next::Continue)
     }
@@ -2349,6 +2401,7 @@ impl<C: ClientChannel> Session<'_, C> {
             self.show_withdrawn(withdrawn).await?;
         }
         self.mode = mode;
+        self.generation_ended = false;
         self.audio_closed = false;
         self.flush_at = None;
         self.set_state(VoiceState::Connecting).await?;
@@ -2976,6 +3029,8 @@ mod tests {
         expire_attempts: bool,
         /// How long the storage of a turn waits, as for a row lock.
         finish_delay: Duration,
+        /// The evidence of each checked answer.
+        evidence: Mutex<Vec<Vec<Value>>>,
         /// Optional verifier override for tests expecting blocked output.
         verify_override: Option<GuardedReply>,
     }
@@ -2994,6 +3049,7 @@ mod tests {
                 writes_withdrawn: Mutex::new(0),
                 expire_attempts: false,
                 finish_delay: Duration::ZERO,
+                evidence: Mutex::new(Vec::new()),
                 verify_override: None,
             }
         }
@@ -3139,10 +3195,11 @@ mod tests {
         fn verify_reply(
             &self,
             reply: String,
-            _evidence: Vec<Value>,
+            evidence: Vec<Value>,
             _heard: String,
             _current_cards: Vec<DeskArtifact>,
         ) -> BoxFuture<'_, GuardedReply> {
+            self.evidence.lock().unwrap().push(evidence);
             let result = self.verify_override.clone().unwrap_or(GuardedReply {
                 reply,
                 replaced: false,
@@ -3580,6 +3637,146 @@ mod tests {
         assert_eq!(stored[0].artifacts, vec![card(9)]);
         assert!(!stored[0].interrupted);
         assert_eq!(stored[0].stopped, None);
+    }
+
+    /// The event order of Gemini Live, as recorded from real calls: a tool
+    /// request ends its own turn, the transcript has no end mark, and
+    /// `turnComplete` comes long after the answer was generated.
+    #[tokio::test]
+    async fn a_live_tool_answer_is_one_turn_and_is_released_when_it_is_generated() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("What is the cheapest B30"),
+                calls(&["find_offers"]),
+                Step::AwaitToolResults,
+                event(UpstreamEvent::GenerationComplete),
+                event(UpstreamEvent::TurnComplete),
+                speech(SPEECH),
+                output("The best offer is "),
+                output("$748 per tonne."),
+                event(UpstreamEvent::GenerationComplete),
+            ],
+        );
+        let after = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                event(UpstreamEvent::TurnComplete),
+                input("Thank you"),
+                output("You are welcome."),
+                speech(SPEECH),
+                event(UpstreamEvent::GenerationComplete),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn, after], FakeDesk::new());
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.send_text(END_TURN);
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert_eq!(
+            sent[sent.len() - 4..],
+            [
+                state(VoiceState::Speaking),
+                said("The best offer is $748 per tonne."),
+                Sent::Audio(Bytes::from_static(SPEECH)),
+                state(VoiceState::Listening),
+            ]
+        );
+        harness.send_text(END_TURN);
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert!(sent.contains(&Sent::Audio(Bytes::from_static(SPEECH))));
+        harness.send_text(HANGUP);
+        let (_, summary, _, desk) = harness.finish().await;
+        assert_eq!((summary.turns, summary.tool_calls), (2, 1));
+        let stored = desk.finished();
+        assert_eq!(stored[0].heard, "What is the cheapest B30");
+        assert_eq!(stored[0].answer.reply, "The best offer is $748 per tonne.");
+        assert_eq!(stored[0].tool_names, ["find_offers"]);
+        assert_eq!(stored[1].heard, "Thank you");
+        // The tool result of the first step is the evidence of the answer.
+        let evidence = desk.evidence.lock().unwrap();
+        assert_eq!(evidence[0][0]["best_price_usd_per_mt"], TOOL_PRICE);
+        assert_eq!(evidence.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_live_answer_with_a_wrong_price_releases_no_speech() {
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("What is the cheapest B30"),
+                calls(&["find_offers"]),
+                Step::AwaitToolResults,
+                event(UpstreamEvent::GenerationComplete),
+                event(UpstreamEvent::TurnComplete),
+                speech(SPEECH),
+                output("It is 733.50 USD."),
+                event(UpstreamEvent::GenerationComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::rejecting("733.50"));
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.send_text(END_TURN);
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert!(sent.contains(&said(orchestrator::GUARDED_REPLY)));
+        assert!(!sent.iter().any(|item| matches!(item, Sent::Audio(_))));
+        assert!(!sent.contains(&state(VoiceState::Speaking)));
+    }
+
+    #[tokio::test]
+    async fn late_live_output_is_dropped_and_a_barge_in_keeps_the_next_question() {
+        let first = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Hello"),
+                output("Hello."),
+                speech(SPEECH),
+                event(UpstreamEvent::GenerationComplete),
+                // Output that the checked answer did not have.
+                output(" B30 is 12 USD."),
+                speech(SPEECH),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let second = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Who are you"),
+                output("I am Vela."),
+                speech(SPEECH),
+                event(UpstreamEvent::GenerationComplete),
+                // The user speaks while the browser still plays the answer.
+                input("And what can you do"),
+                event(UpstreamEvent::Interrupted),
+                event(UpstreamEvent::TurnComplete),
+                output("I find offers."),
+                speech(SPEECH),
+                event(UpstreamEvent::GenerationComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![first, second], FakeDesk::new());
+        harness.send_text(END_TURN);
+        harness.until(&said("Hello.")).await;
+        harness.send_text(END_TURN);
+        let sent = harness.until(&said("I find offers.")).await;
+        assert!(sent.contains(&said("I am Vela.")));
+        assert!(sent.contains(&Sent::Frame(ServerFrame::BargeIn)));
+        harness.send_text(HANGUP);
+        let (_, _, _, desk) = harness.finish().await;
+        let turns: Vec<_> = desk
+            .finished()
+            .into_iter()
+            .map(|turn| (turn.heard, turn.answer.reply, turn.interrupted))
+            .collect();
+        let turn = |heard: &str, reply: &str| (heard.to_owned(), reply.to_owned(), false);
+        assert_eq!(
+            turns,
+            vec![
+                turn("Hello", "Hello."),
+                turn("Who are you", "I am Vela."),
+                turn("And what can you do", "I find offers."),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -93,9 +93,10 @@ const DEFAULT_READ_ADMISSION_SLOTS: &str = "16";
 const GEMINI_API_KEY: &str = "GEMINI_API_KEY";
 /// The desk text settings that serve gets whenever the `.env` sets them.
 /// `DESK_VAPID_PRIVATE_KEY` is not here: it has its own rule.
-const DESK_TEXT_KEYS: [&str; 5] = [
+const DESK_TEXT_KEYS: [&str; 6] = [
     desk_config::MODEL,
     desk_config::VOICE_MODEL,
+    desk_config::VOICE_NAME,
     desk_config::VAPID_PUBLIC_KEY,
     desk_config::WEBAUTHN_RP_ID,
     desk_config::WEBAUTHN_ORIGIN,
