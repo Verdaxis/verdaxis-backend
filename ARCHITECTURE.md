@@ -690,7 +690,7 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires two hundred and two desk library cases, three
+`run_desk_unit.sh` requires one hundred and ninety-three desk library cases, three
 desk settings cases, six model-client cases against a loopback stub and the
 fifty offline evaluation scenarios of `desk_eval_suite.rs` (flows, compliance
 math, the price guard, refusals, mandates, passkeys, the reactor, Web Push and
