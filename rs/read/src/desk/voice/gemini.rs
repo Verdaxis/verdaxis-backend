@@ -15,7 +15,10 @@ use axum::body::Bytes;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
@@ -41,6 +44,11 @@ const KEY_HEADER: &str = "x-goog-api-key";
 const MAX_CREDENTIAL_BYTES: usize = 512;
 /// The longest wait for the connection and the model's `setupComplete`.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the session waits for late transcript text after the model's
+/// `generationComplete`. The Live API does not promise an order between the
+/// transcript and the other messages, and no speech may be released with
+/// words that the transcript lacks.
+const TRANSCRIPT_SETTLE: Duration = Duration::from_millis(250);
 /// The longest wait to hand one message to the model connection.
 const SEND_DEADLINE: Duration = Duration::from_secs(10);
 /// The largest message that the model may send. Audio chunks are a few
@@ -79,6 +87,7 @@ struct ApiKey(String);
 pub struct GeminiLiveFactory {
     key: ApiKey,
     model: String,
+    voice: String,
     endpoint: String,
 }
 
@@ -87,19 +96,25 @@ impl fmt::Debug for GeminiLiveFactory {
         formatter
             .debug_struct("GeminiLiveFactory")
             .field("model", &self.model)
+            .field("voice", &self.voice)
             .finish_non_exhaustive()
     }
 }
 
 impl GeminiLiveFactory {
     /// The factory of the deployed key.
-    pub fn from_environment(model: &str) -> Result<Self, CredentialError> {
+    pub fn from_environment(model: &str, voice: &str) -> Result<Self, CredentialError> {
         let key = std::env::var(CREDENTIAL_VARIABLE).unwrap_or_default();
-        Self::new(key, model, ENDPOINT)
+        Self::new(key, model, voice, ENDPOINT)
     }
 
     /// A factory for `endpoint`. Tests give a loopback endpoint.
-    pub fn new(key: String, model: &str, endpoint: &str) -> Result<Self, CredentialError> {
+    pub fn new(
+        key: String,
+        model: &str,
+        voice: &str,
+        endpoint: &str,
+    ) -> Result<Self, CredentialError> {
         if key.is_empty() {
             return Err(CredentialError::Missing);
         }
@@ -112,6 +127,7 @@ impl GeminiLiveFactory {
         Ok(Self {
             key: ApiKey(key),
             model: model.to_owned(),
+            voice: voice.to_owned(),
             endpoint: endpoint.to_owned(),
         })
     }
@@ -134,7 +150,7 @@ impl GeminiLiveFactory {
             connect_async_with_config(request, Some(config), disable_nagle)
                 .await
                 .map_err(|_| UpstreamError::Unavailable)?;
-        let message = setup_message(&self.model, &setup).to_string();
+        let message = setup_message(&self.model, &self.voice, &setup).to_string();
         socket
             .send(Message::text(message))
             .await
@@ -160,6 +176,7 @@ impl GeminiLiveFactory {
         let session = GeminiLiveSession {
             socket,
             pending: VecDeque::new(),
+            settle_until: None,
         };
         Ok(Box::new(session) as Box<dyn LiveVoiceSession>)
     }
@@ -182,17 +199,20 @@ impl VoiceSessionFactory for GeminiLiveFactory {
     }
 }
 
-/// The `setup` message of a session. A call answers in audio, transcribes
+/// The `setup` message of a session. A call answers in the prebuilt `voice`, transcribes
 /// both sides and may call the tools. A dictation only transcribes the
 /// user's speech; its answers are not used.
-pub fn setup_message(model: &str, setup: &VoiceSetup) -> Value {
+pub fn setup_message(model: &str, voice: &str, setup: &VoiceSetup) -> Value {
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(format!("models/{model}")));
     body.insert("inputAudioTranscription".to_owned(), json!({}));
     if setup.mode == VoiceMode::Call {
         body.insert(
             "generationConfig".to_owned(),
-            json!({"responseModalities": ["AUDIO"]}),
+            json!({
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+            }),
         );
         body.insert("outputAudioTranscription".to_owned(), json!({}));
         if let Some(instruction) = &setup.instruction {
@@ -353,6 +373,9 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
             });
         }
     }
+    if is_true(content.get("generationComplete")) {
+        events.push(UpstreamEvent::GenerationComplete);
+    }
     if is_true(content.get("turnComplete")) {
         events.push(UpstreamEvent::TurnComplete);
     }
@@ -444,6 +467,38 @@ struct GeminiLiveSession {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     /// Events of a received message that the gateway has not taken yet.
     pending: VecDeque<UpstreamEvent>,
+    /// When a held `GenerationComplete` is due.
+    settle_until: Option<Instant>,
+}
+
+impl GeminiLiveSession {
+    /// Queue the events of one message. `GenerationComplete` is held until
+    /// the transcript had time to settle; late words or speech start that
+    /// time again. The end of the turn releases it at once, and an
+    /// interruption drops it with the answer.
+    fn queue(&mut self, events: Vec<UpstreamEvent>) {
+        for event in events {
+            match event {
+                UpstreamEvent::GenerationComplete => {
+                    self.settle_until = Some(Instant::now() + TRANSCRIPT_SETTLE);
+                    continue;
+                }
+                UpstreamEvent::OutputTranscript { .. } | UpstreamEvent::Audio(_) => {
+                    if self.settle_until.is_some() {
+                        self.settle_until = Some(Instant::now() + TRANSCRIPT_SETTLE);
+                    }
+                }
+                UpstreamEvent::TurnComplete | UpstreamEvent::ToolCalls(_) => {
+                    if self.settle_until.take().is_some() {
+                        self.pending.push_back(UpstreamEvent::GenerationComplete);
+                    }
+                }
+                UpstreamEvent::Interrupted => self.settle_until = None,
+                UpstreamEvent::InputTranscript { .. } => {}
+            }
+            self.pending.push_back(event);
+        }
+    }
 }
 
 impl LiveVoiceSession for GeminiLiveSession {
@@ -465,14 +520,24 @@ impl LiveVoiceSession for GeminiLiveSession {
                 if let Some(event) = self.pending.pop_front() {
                     return Some(Ok(event));
                 }
-                let received = match self.socket.next().await {
+                let received = match self.settle_until {
+                    None => self.socket.next().await,
+                    Some(end) => match timeout_at(end, self.socket.next()).await {
+                        Ok(received) => received,
+                        Err(_) => {
+                            self.settle_until = None;
+                            return Some(Ok(UpstreamEvent::GenerationComplete));
+                        }
+                    },
+                };
+                let received = match received {
                     None => return None,
                     Some(Err(_)) => return Some(Err(UpstreamError::Unavailable)),
                     Some(Ok(received)) => received,
                 };
                 match message_text(&received) {
                     MessageText::Json(text) => match parse_server_message(text) {
-                        Ok(ServerMessage::Events(events)) => self.pending.extend(events),
+                        Ok(ServerMessage::Events(events)) => self.queue(events),
                         Ok(ServerMessage::SetupComplete) => {}
                         Err(error) => return Some(Err(error)),
                     },
@@ -505,12 +570,17 @@ mod tests {
 
     #[test]
     fn a_call_setup_declares_only_voice_tools_and_a_dictation_only_transcribes() {
-        let call = setup_message("gemini-4-live", &call_setup());
+        let call = setup_message("gemini-4-live", "Kore", &call_setup());
         let body = &call["setup"];
         assert_eq!(body["model"], "models/gemini-4-live");
         assert_eq!(
             body["generationConfig"]["responseModalities"],
             json!(["AUDIO"])
+        );
+        // The Live API reads the voice inside `generationConfig` only.
+        assert_eq!(
+            body["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
+            "Kore"
         );
         assert_eq!(body["inputAudioTranscription"], json!({}));
         assert_eq!(body["outputAudioTranscription"], json!({}));
@@ -530,7 +600,7 @@ mod tests {
                 .iter()
                 .all(|declaration| declaration["parametersJsonSchema"]["type"] == "object")
         );
-        let dictation = setup_message("gemini-4-live", &VoiceSetup::dictation());
+        let dictation = setup_message("gemini-4-live", "Kore", &VoiceSetup::dictation());
         assert_eq!(
             dictation,
             json!({"setup": {"model": "models/gemini-4-live", "inputAudioTranscription": {}}})
@@ -713,19 +783,82 @@ mod tests {
     #[test]
     fn credentials_are_checked_and_never_printed() {
         assert_eq!(
-            GeminiLiveFactory::new(String::new(), "m", ENDPOINT).err(),
+            GeminiLiveFactory::new(String::new(), "m", "v", ENDPOINT).err(),
             Some(CredentialError::Missing)
         );
         for rejected in ["key with space", "key\n", "k\u{e9}y"] {
             assert_eq!(
-                GeminiLiveFactory::new(rejected.to_owned(), "m", ENDPOINT).err(),
+                GeminiLiveFactory::new(rejected.to_owned(), "m", "v", ENDPOINT).err(),
                 Some(CredentialError::Rejected),
                 "{rejected:?}"
             );
         }
-        let factory = GeminiLiveFactory::new(FIXTURE_KEY.to_owned(), "m", ENDPOINT).unwrap();
+        let factory = GeminiLiveFactory::new(FIXTURE_KEY.to_owned(), "m", "v", ENDPOINT).unwrap();
         assert!(!format!("{factory:?}").contains(FIXTURE_KEY));
         assert!(!ENDPOINT.contains("key="));
+    }
+
+    /// The message order of a real answer: the speech and the words, then
+    /// `generationComplete`, and `turnComplete` only after the playing time.
+    #[tokio::test]
+    async fn an_answer_ends_when_its_transcript_settles_and_not_after_its_playing_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _setup = socket.next().await.unwrap().unwrap();
+            for message in [
+                json!({"setupComplete": {}}),
+                json!({"serverContent": {"outputTranscription": {"text": "B30 is 761"}}}),
+                json!({"serverContent": {"generationComplete": true}}),
+                // Late words come before the end of the answer.
+                json!({"serverContent": {"outputTranscription": {"text": ".50"}}}),
+            ] {
+                socket
+                    .send(Message::text(message.to_string()))
+                    .await
+                    .unwrap();
+            }
+            // `turnComplete` comes only when the test has the whole answer.
+            let _taken = socket.next().await.unwrap().unwrap();
+            for message in [
+                json!({"serverContent": {"turnComplete": true}}),
+                json!({"serverContent": {"generationComplete": true}}),
+                json!({"serverContent": {"turnComplete": true}}),
+            ] {
+                socket
+                    .send(Message::text(message.to_string()))
+                    .await
+                    .unwrap();
+            }
+            socket.close(None).await.unwrap();
+        });
+        let endpoint = format!("ws://{address}/ws/live");
+        let factory = GeminiLiveFactory::new(FIXTURE_KEY.to_owned(), "m", "v", &endpoint).unwrap();
+        let mut session = factory.connect(call_setup()).await.unwrap();
+        let words = |text: &str| UpstreamEvent::OutputTranscript {
+            text: text.to_owned(),
+            finished: false,
+        };
+        for expected in [
+            words("B30 is 761"),
+            words(".50"),
+            UpstreamEvent::GenerationComplete,
+        ] {
+            assert_eq!(session.next_event().await, Some(Ok(expected)));
+        }
+        session.send(UpstreamInput::AudioEnd).await.unwrap();
+        // The end of a turn does not wait for the transcript.
+        for expected in [
+            UpstreamEvent::TurnComplete,
+            UpstreamEvent::GenerationComplete,
+            UpstreamEvent::TurnComplete,
+        ] {
+            assert_eq!(session.next_event().await, Some(Ok(expected)));
+        }
+        assert_eq!(session.next_event().await, None);
+        server.await.unwrap();
     }
 
     /// A loopback Live server: it checks the handshake and the setup, then
@@ -778,7 +911,8 @@ mod tests {
         });
         let endpoint = format!("ws://{address}/ws/live");
         let factory =
-            GeminiLiveFactory::new(FIXTURE_KEY.to_owned(), "gemini-4-live", &endpoint).unwrap();
+            GeminiLiveFactory::new(FIXTURE_KEY.to_owned(), "gemini-4-live", "Kore", &endpoint)
+                .unwrap();
         let mut session = factory.connect(call_setup()).await.unwrap();
         session
             .send(UpstreamInput::Audio(Bytes::from_static(&[1, 0])))

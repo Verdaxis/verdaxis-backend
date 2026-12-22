@@ -155,6 +155,7 @@ impl EnvFile {
             "DESK_V2_PROACTIVE_ENABLED=0",
             "DESK_MODEL=deepseek-v4-1-flash-1017",
             "DESK_VOICE_MODEL=gemini-4-live",
+            "DESK_VOICE_NAME=Kore",
             "DESK_VAPID_PUBLIC_KEY=fixture-vapid-public-key",
             &format!("DESK_VAPID_PRIVATE_KEY={VAPID_PRIVATE_KEY}"),
             "DESK_WEBAUTHN_RP_ID=staging.verdaxis.exchange",

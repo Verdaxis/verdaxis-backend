@@ -221,7 +221,12 @@ pub enum UpstreamEvent {
     ToolCalls(Vec<ToolInvocation>),
     /// The user spoke over the model, and the model stopped its answer.
     Interrupted,
-    /// The model finished its answer to one user turn.
+    /// The model generated the last words and speech of this step: an answer,
+    /// or a request for tools. No more of its transcript follows, so this is
+    /// also the end mark of the transcript.
+    GenerationComplete,
+    /// The model finished its turn. For an answer this comes only after the
+    /// time that its speech takes to play, long after `GenerationComplete`.
     TurnComplete,
 }
 

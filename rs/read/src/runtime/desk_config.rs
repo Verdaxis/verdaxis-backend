@@ -1,7 +1,7 @@
 //! Desk v2 settings. Missing settings leave every desk route unmounted.
 //!
 //! The deployed environment names are `DESK_V2_ENABLED`, `DESK_V2_VOICE_ENABLED`,
-//! `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`, `DESK_VOICE_MODEL`,
+//! `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`, `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`,
 //! `DESK_VAPID_PUBLIC_KEY`, `DESK_VAPID_PRIVATE_KEY`, `DESK_WEBAUTHN_RP_ID` and
 //! `DESK_WEBAUTHN_ORIGIN`. The voice switch and model mount the voice socket
 //! with `GEMINI_API_KEY`. The proactive switch starts the proactive reactor
@@ -15,13 +15,19 @@ pub const VOICE_SWITCH: &str = "DESK_V2_VOICE_ENABLED";
 pub const PROACTIVE_SWITCH: &str = "DESK_V2_PROACTIVE_ENABLED";
 pub const MODEL: &str = "DESK_MODEL";
 pub const VOICE_MODEL: &str = "DESK_VOICE_MODEL";
+pub const VOICE_NAME: &str = "DESK_VOICE_NAME";
 pub const VAPID_PUBLIC_KEY: &str = "DESK_VAPID_PUBLIC_KEY";
 pub const VAPID_PRIVATE_KEY: &str = "DESK_VAPID_PRIVATE_KEY";
 pub const WEBAUTHN_RP_ID: &str = "DESK_WEBAUTHN_RP_ID";
 pub const WEBAUTHN_ORIGIN: &str = "DESK_WEBAUTHN_ORIGIN";
 
 pub const DEFAULT_MODEL: &str = "deepseek-v4-1-flash-1017";
-pub const DEFAULT_VOICE_MODEL: &str = "gemini-4-live";
+/// The gateway holds an answer until it is checked, so the model must generate
+/// speech faster than it plays. `gemini-4-live` and `gemini-live-1` generate it
+/// at playing speed, which adds the length of the answer as silence.
+pub const DEFAULT_VOICE_MODEL: &str = "gemini-3.8-live";
+/// Vela has one voice for every user. This is a Gemini prebuilt voice name.
+pub const DEFAULT_VOICE_NAME: &str = "Kore";
 
 /// The longest accepted value of a model name, key or passkey setting.
 const MAX_SETTING_CHARS: usize = 512;
@@ -35,6 +41,7 @@ pub struct DeskOptions {
     pub proactive_enabled: bool,
     pub model: String,
     pub voice_model: String,
+    pub voice_name: String,
     pub vapid_public_key: Option<String>,
     pub vapid_private_key: Option<String>,
     pub webauthn_rp_id: Option<String>,
@@ -49,6 +56,7 @@ impl Default for DeskOptions {
             proactive_enabled: false,
             model: DEFAULT_MODEL.to_owned(),
             voice_model: DEFAULT_VOICE_MODEL.to_owned(),
+            voice_name: DEFAULT_VOICE_NAME.to_owned(),
             vapid_public_key: None,
             vapid_private_key: None,
             webauthn_rp_id: None,
@@ -66,6 +74,9 @@ impl DeskOptions {
         }
         if !is_safe_setting(&self.voice_model) {
             return Err(format!("{VOICE_MODEL} is not valid"));
+        }
+        if !is_safe_setting(&self.voice_name) {
+            return Err(format!("{VOICE_NAME} is not valid"));
         }
         let optional = [
             (VAPID_PUBLIC_KEY, &self.vapid_public_key),
@@ -103,6 +114,7 @@ impl DeskOptions {
             proactive_enabled: switch(environment, PROACTIVE_SWITCH)?,
             model: text(MODEL).unwrap_or(defaults.model),
             voice_model: text(VOICE_MODEL).unwrap_or(defaults.voice_model),
+            voice_name: text(VOICE_NAME).unwrap_or(defaults.voice_name),
             vapid_public_key: text(VAPID_PUBLIC_KEY),
             vapid_private_key: text(VAPID_PRIVATE_KEY),
             webauthn_rp_id: text(WEBAUTHN_RP_ID),
@@ -156,6 +168,7 @@ mod tests {
         assert!(!options.proactive_enabled);
         assert_eq!(options.model, DEFAULT_MODEL);
         assert_eq!(options.voice_model, DEFAULT_VOICE_MODEL);
+        assert_eq!(options.voice_name, DEFAULT_VOICE_NAME);
         assert!(options.validate().is_ok());
         let phase2: crate::Phase2Options = serde_json::from_str("{}").unwrap();
         assert!(!phase2.desk.enabled);
@@ -174,6 +187,10 @@ mod tests {
         assert!(options.enabled);
         assert!(!options.voice_enabled);
         assert!(options.proactive_enabled);
+        let named =
+            DeskOptions::from_environment(&environment(&[(VOICE_NAME, " Aoede ")])).unwrap();
+        assert_eq!(named.voice_name, "Aoede");
+        assert!(DeskOptions::from_environment(&environment(&[(VOICE_NAME, "two words")])).is_err());
         assert!(DeskOptions::from_environment(&environment(&[(SWITCH, "maybe")])).is_err());
     }
 

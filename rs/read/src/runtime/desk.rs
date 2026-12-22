@@ -42,7 +42,7 @@ pub(crate) fn startup_voice(options: &DeskOptions) -> Option<Arc<dyn VoiceSessio
     if !(options.enabled && options.voice_enabled) {
         return None;
     }
-    match GeminiLiveFactory::from_environment(&options.voice_model) {
+    match GeminiLiveFactory::from_environment(&options.voice_model, &options.voice_name) {
         Ok(factory) => Some(Arc::new(factory)),
         Err(code) => {
             tracing::warn!(error_code = code.as_str(), "desk voice not mounted");
