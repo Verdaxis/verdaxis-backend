@@ -9,6 +9,7 @@ pub mod account;
 pub mod advisor;
 pub mod market;
 pub mod proposals;
+pub mod screen;
 
 use std::{future::Future, time::Duration};
 
@@ -243,6 +244,9 @@ pub struct ToolOutput {
     pub artifacts: Vec<DeskArtifact>,
     /// The proposals that the call stored.
     pub proposal_ids: Vec<Uuid>,
+    /// The app view that belongs to the result. Only a voice call beside the
+    /// app shows it; the model and the stored thread never see it.
+    pub screen: Option<screen::ScreenView>,
 }
 
 impl ToolOutput {
@@ -257,8 +261,13 @@ impl ToolOutput {
         Self {
             content,
             artifacts: vec![artifact],
-            proposal_ids: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub fn showing(mut self, screen: Option<screen::ScreenView>) -> Self {
+        self.screen = screen;
+        self
     }
 
     fn error(error: &ToolError) -> Self {
@@ -340,7 +349,7 @@ impl From<sqlx::Error> for ToolError {
 /// one misheard number would change every row, and a ladder needs the user to
 /// read its rows. No desk tool creates a mandate or places, amends or cancels
 /// an order, so none of those can run in a call either.
-pub const VOICE_SAFE_TOOLS: [ToolName; 12] = [
+pub const VOICE_SAFE_TOOLS: [ToolName; 13] = [
     ToolName::ListMarkets,
     ToolName::GetMarketSlice,
     ToolName::FindOffers,
@@ -353,6 +362,7 @@ pub const VOICE_SAFE_TOOLS: [ToolName; 12] = [
     ToolName::CreateProposal,
     ToolName::SaveMemory,
     ToolName::ListSupplyProfiles,
+    ToolName::OpenView,
 ];
 
 /// Every desk tool.
@@ -371,10 +381,11 @@ pub enum ToolName {
     CreateLadderProposal,
     ListSupplyProfiles,
     SaveMemory,
+    OpenView,
 }
 
 impl ToolName {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ListMarkets,
         Self::GetMarketSlice,
         Self::FindOffers,
@@ -388,6 +399,7 @@ impl ToolName {
         Self::CreateLadderProposal,
         Self::ListSupplyProfiles,
         Self::SaveMemory,
+        Self::OpenView,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -405,6 +417,7 @@ impl ToolName {
             Self::CreateLadderProposal => "create_ladder_proposal",
             Self::ListSupplyProfiles => "list_supply_profiles",
             Self::SaveMemory => "save_memory",
+            Self::OpenView => "open_view",
         }
     }
 
@@ -436,6 +449,12 @@ impl ToolName {
         VOICE_SAFE_TOOLS.contains(&self)
     }
 
+    /// True for a tool that only a voice call has: a typed turn has no way to
+    /// tell the app what to show.
+    pub fn is_voice_only(self) -> bool {
+        self == Self::OpenView
+    }
+
     /// Supply profiles belong to suppliers only.
     pub fn allowed_for(self, role: DeskRole) -> bool {
         self != Self::ListSupplyProfiles || role == DeskRole::Supplier
@@ -456,6 +475,7 @@ impl ToolName {
             Self::CreateLadderProposal => proposals::CREATE_LADDER_PROPOSAL,
             Self::ListSupplyProfiles => proposals::LIST_SUPPLY_PROFILES,
             Self::SaveMemory => proposals::SAVE_MEMORY,
+            Self::OpenView => screen::OPEN_VIEW,
         };
         ToolSpec {
             name: self.as_str(),
@@ -466,7 +486,12 @@ impl ToolName {
 
     fn available(self, role: DeskRole, voice: bool, untrusted_input: bool) -> bool {
         let memory_blocked = untrusted_input && self == Self::SaveMemory;
-        self.allowed_for(role) && (!voice || self.is_voice_safe()) && !memory_blocked
+        let in_mode = if voice {
+            self.is_voice_safe()
+        } else {
+            !self.is_voice_only()
+        };
+        self.allowed_for(role) && in_mode && !memory_blocked
     }
 }
 
@@ -560,6 +585,7 @@ async fn run(
             proposals::list_supply_profiles(context, parse_arguments(arguments)?).await
         }
         ToolName::SaveMemory => proposals::save_memory(context, parse_arguments(arguments)?).await,
+        ToolName::OpenView => screen::open_view(context, parse_arguments(arguments)?),
     }
 }
 
@@ -606,11 +632,14 @@ mod tests {
             .collect();
         assert!(!buyer.contains(&"list_supply_profiles"));
         assert!(buyer.contains(&"create_ladder_proposal"));
+        // Only a call can tell the app what to show.
+        assert!(!buyer.contains(&"open_view"));
         let supplier_voice: Vec<&str> = tool_specs(DeskRole::Supplier, true)
             .iter()
             .map(|spec| spec.name)
             .collect();
         assert!(supplier_voice.contains(&"list_supply_profiles"));
+        assert!(supplier_voice.contains(&"open_view"));
         assert!(!supplier_voice.contains(&"create_ladder_proposal"));
         // The voice list is every tool except the ladder tool.
         assert_eq!(voice.len(), ToolName::ALL.len() - 1);
