@@ -490,6 +490,21 @@ the proposal's immutable compliance snapshot. The model has no order tool.
 `GET /api/desk/proposals/{id}` returns one proposal of the caller with the
 current `executable_market` and `accepts_orders` of its slice.
 
+A client that can show the app beside the call adds `screen=1` to the socket
+URL (`voice/gateway.rs`, `tools/screen.rs`). It then also gets `show_view`
+frames: `{view, requested}`, where the view is a page of a closed list or one
+market of the catalog (`market_product`, `delivery_point`,
+`availability_window`). A market lookup shows its market with `requested:
+false` just before the answer, but only when the answer is released unchanged
+and every lookup of the turn read the same market, so a comparison does not
+move the screen. The voice-only `open_view` tool shows
+what the user asked to see at once, with `requested: true`, and no lookup of that turn
+replaces it. The tool and its prompt exist only for a `screen=1` call, and a
+page or market outside the lists is refused. A view is only a name: it changes
+no data, and the app decides whether it moves. A client without `screen=1`
+gets no such frame, and an older server ignores the parameter, so the two
+deploy in any order.
+
 ### Desk passkeys, mandates and the proactive desk
 
 **Passkeys.** `webauthn.rs` verifies ES256 (P-256) passkeys with `aws-lc-rs`:

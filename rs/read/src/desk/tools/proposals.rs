@@ -701,6 +701,7 @@ pub async fn create_proposal(
         content,
         artifacts: vec![artifact],
         proposal_ids: vec![proposal.id],
+        ..ToolOutput::default()
     })
 }
 
@@ -842,6 +843,7 @@ pub async fn create_ladder_proposal(
         content,
         artifacts: vec![artifact],
         proposal_ids: stored.iter().map(|item| item.id).collect(),
+        ..ToolOutput::default()
     })
 }
 

@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{ToolContext, ToolError, ToolOutput};
+use super::{
+    ToolContext, ToolError, ToolOutput,
+    screen::{ScreenView, has_market},
+};
 use crate::desk::amounts;
 use crate::desk::artifacts::{
     DemoStatus, DeskArtifact, OfferRow, Provenance, SliceLevelSummary, TradeRow,
@@ -181,7 +184,7 @@ pub async fn get_market_slice(
         read.summary.demo_status,
         read.summary.benchmark_usd_per_mt.is_some(),
     );
-    Ok(ToolOutput::content(json!({
+    let content = json!({
         "market_product": args.market_product,
         "delivery_point": args.delivery_point,
         "availability_window": read.window,
@@ -190,7 +193,38 @@ pub async fn get_market_slice(
         "total_ask_quantity_mt": read.total_ask_quantity_mt,
         "provenance": provenance,
         "note": note,
-    })))
+    });
+    let view = has_market(
+        &context.app.policy,
+        &args.market_product,
+        &args.delivery_point,
+    )
+    .then_some(ScreenView::Market {
+        market_product: args.market_product,
+        delivery_point: args.delivery_point,
+        availability_window: read.window,
+    });
+    Ok(ToolOutput::content(content).showing(view))
+}
+
+/// The market that a search result shows: the point of the best order, or the
+/// only searched point when the search found nothing.
+fn search_view(
+    product: &str,
+    window: &str,
+    best: Option<&str>,
+    searched: &[String],
+) -> Option<ScreenView> {
+    let point = match (best, searched) {
+        (Some(point), _) => point,
+        (None, [only]) => only,
+        (None, _) => return None,
+    };
+    Some(ScreenView::Market {
+        market_product: product.to_owned(),
+        delivery_point: point.to_owned(),
+        availability_window: window.to_owned(),
+    })
 }
 
 /// Read one slice and compute its best real levels, depth and spreads.
@@ -497,6 +531,12 @@ pub async fn find_offers(
         "offer_count": artifact_rows.len(),
         "offers": artifact_rows,
     });
+    let screen = search_view(
+        &args.market_product,
+        &search.window,
+        artifact_rows.first().map(|row| row.delivery_point.as_str()),
+        &searched_points,
+    );
     let artifact = DeskArtifact::OfferTable {
         artifact_id: Uuid::new_v4(),
         market_product: args.market_product,
@@ -506,7 +546,7 @@ pub async fn find_offers(
         certified_only: search.certified_only,
         rows: artifact_rows,
     };
-    Ok(ToolOutput::with_artifact(content, artifact))
+    Ok(ToolOutput::with_artifact(content, artifact).showing(screen))
 }
 
 async fn select_offers(
@@ -621,14 +661,21 @@ pub async fn find_bids(
         })
         .collect();
     let searched_points: Vec<String> = search.points.iter().map(|(_, name)| name.clone()).collect();
-    Ok(ToolOutput::content(json!({
+    let screen = search_view(
+        &args.market_product,
+        &search.window,
+        bids.first().and_then(|bid| bid["delivery_point"].as_str()),
+        &searched_points,
+    );
+    let content = json!({
         "market_product": args.market_product,
         "availability_window": search.window,
         "searched_points": searched_points,
         "region_alias_used": search.region_alias,
         "bid_count": bids.len(),
         "bids": bids,
-    })))
+    });
+    Ok(ToolOutput::content(content).showing(screen))
 }
 
 async fn select_bids(
@@ -1032,6 +1079,50 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 3, 10, 30, 15).unwrap()
+    }
+
+    #[test]
+    fn a_search_shows_the_market_of_its_best_order_or_its_only_point() {
+        let points = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let market = |point: &str| {
+            Some(ScreenView::Market {
+                market_product: "B100".to_owned(),
+                delivery_point: point.to_owned(),
+                availability_window: "SPOT".to_owned(),
+            })
+        };
+        let both = points(&["Singapore", "Rotterdam"]);
+        assert_eq!(
+            search_view("B100", "SPOT", Some("Rotterdam"), &both),
+            market("Rotterdam")
+        );
+        assert_eq!(
+            search_view("B100", "SPOT", None, &points(&["Singapore"])),
+            market("Singapore")
+        );
+        assert_eq!(search_view("B100", "SPOT", None, &both), None);
+        assert_eq!(search_view("B100", "SPOT", None, &[]), None);
+    }
+
+    #[test]
+    fn a_product_has_a_market_only_on_its_lanes() {
+        for (product, point, expected) in [
+            ("BIO_LNG", "Rotterdam", true),
+            ("BIO_LNG", "Singapore", false),
+            ("NOPE", "Singapore", false),
+            ("B100", "Atlantis", false),
+        ] {
+            assert_eq!(
+                has_market(&policy(), product, point),
+                expected,
+                "{product} {point}"
+            );
+        }
     }
 
     fn offer_args() -> FindOffersArguments {

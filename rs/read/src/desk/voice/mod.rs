@@ -48,6 +48,7 @@ use super::artifacts::DeskArtifact;
 use super::llm::ToolSpec;
 
 pub use super::tools::VOICE_SAFE_TOOLS;
+use super::tools::screen::ScreenView;
 
 /// The most voice sessions that one process holds open. Each holds one live
 /// model connection.
@@ -147,6 +148,13 @@ pub enum ServerFrame {
     },
     Artifact {
         artifact: Box<DeskArtifact>,
+    },
+    /// A place in the app to show beside the call. `requested` is true when
+    /// the user asked for it, and false when it follows a market lookup. The
+    /// client decides whether to move the screen.
+    ShowView {
+        view: ScreenView,
+        requested: bool,
     },
     /// The user spoke over the model: the client drops queued speech.
     BargeIn,
@@ -407,7 +415,7 @@ impl Drop for SessionSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desk::tools::ToolName;
+    use crate::desk::tools::{ToolName, screen::ScreenPage};
     use serde_json::json;
 
     #[test]
@@ -492,6 +500,36 @@ mod tests {
     }
 
     #[test]
+    fn a_view_frame_names_a_page_or_a_market_and_who_asked() {
+        let page = ServerFrame::ShowView {
+            view: ScreenView::Page {
+                page: ScreenPage::ForwardCurve,
+            },
+            requested: true,
+        };
+        let market = ServerFrame::ShowView {
+            view: ScreenView::Market {
+                market_product: "B100".to_owned(),
+                delivery_point: "Singapore".to_owned(),
+                availability_window: "SPOT".to_owned(),
+            },
+            requested: false,
+        };
+        let read = |frame: ServerFrame| serde_json::from_str::<Value>(&frame.encode()).unwrap();
+        assert_eq!(
+            read(page),
+            json!({"type": "show_view", "requested": true,
+                "view": {"kind": "page", "page": "forward_curve"}})
+        );
+        assert_eq!(
+            read(market),
+            json!({"type": "show_view", "requested": false,
+                "view": {"kind": "market", "market_product": "B100",
+                    "delivery_point": "Singapore", "availability_window": "SPOT"}})
+        );
+    }
+
+    #[test]
     fn voice_safe_tools_exclude_ladders_and_every_order_action() {
         let names: Vec<&str> = VOICE_SAFE_TOOLS.iter().map(|tool| tool.as_str()).collect();
         assert!(!names.contains(&"create_ladder_proposal"));
@@ -507,6 +545,7 @@ mod tests {
             "create_proposal",
             "save_memory",
             "list_supply_profiles",
+            "open_view",
         ] {
             assert!(names.contains(&name), "{name}");
         }
