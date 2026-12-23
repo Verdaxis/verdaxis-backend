@@ -58,6 +58,20 @@ pub fn has_market(policy: &MarketPolicy, product: &str, point: &str) -> bool {
     matches!((product, point), (Some(product), Some(point)) if product.lanes.contains(&point.id))
 }
 
+/// A product code and a point name of `policy` that have no market together.
+#[cfg(test)]
+pub fn pair_without_market(policy: &MarketPolicy) -> (String, String) {
+    policy
+        .products
+        .iter()
+        .find_map(|product| {
+            let mut points = policy.points.iter();
+            let point = points.find(|point| !product.lanes.contains(&point.id))?;
+            Some((product.code.clone(), point.name.clone()))
+        })
+        .expect("the policy limits the lanes of one product")
+}
+
 /// The market that the screen follows for one answer: the one that every
 /// lookup behind it read. An answer that compares markets moves nothing.
 pub fn followed_market(lookups: &[ScreenView]) -> Option<&ScreenView> {
@@ -203,6 +217,11 @@ mod tests {
             };
             assert_eq!(opened, Ok(expected));
         }
+        let policy = serde_json::from_str(include_str!(
+            "../../../../../deploy/rust/market-policy.json"
+        ))
+        .unwrap();
+        let (closed, closed_at) = pair_without_market(&policy);
         for refused in [
             json!({}),
             json!({"page": "settings"}),
@@ -212,7 +231,7 @@ mod tests {
             json!({"page": "market", "market_product": "B100", "delivery_point": "Atlantis"}),
             json!({"page": "market", "market_product": "B100", "delivery_point": "Singapore",
                 "availability_window": "someday"}),
-            json!({"page": "market", "market_product": "BIO_LNG", "delivery_point": "Singapore"}),
+            json!({"page": "market", "market_product": closed, "delivery_point": closed_at}),
             json!({"page": "trades", "market_product": "B100"}),
             json!({"page": "trades", "url": "https://example.com"}),
         ] {

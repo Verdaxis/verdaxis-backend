@@ -1068,6 +1068,7 @@ pub fn canonical_window(text: &str, now: DateTime<Utc>) -> Result<String, ToolEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desk::tools::screen::pair_without_market;
     use chrono::TimeZone;
 
     fn policy() -> MarketPolicy {
@@ -1111,9 +1112,10 @@ mod tests {
 
     #[test]
     fn a_product_has_a_market_only_on_its_lanes() {
+        let (closed, closed_at) = pair_without_market(&policy());
         for (product, point, expected) in [
-            ("BIO_LNG", "Rotterdam", true),
-            ("BIO_LNG", "Singapore", false),
+            ("B100", "Singapore", true),
+            (closed.as_str(), closed_at.as_str(), false),
             ("NOPE", "Singapore", false),
             ("B100", "Atlantis", false),
         ] {
