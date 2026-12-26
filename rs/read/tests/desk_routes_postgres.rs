@@ -3489,6 +3489,7 @@ async fn confirm_places_one_bid_order_with_the_proposal_terms_and_repeats_safely
     let f = Fixture::new().await;
     f.approve_kyc(f.buyer, f.buyer_organization).await;
     let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    f.warm_order_lanes(2).await;
     let (status, other) = f.confirm(f.other_buyer, proposal).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{other}");
     let (status, first) = f.confirm(f.buyer, proposal).await;
@@ -3616,6 +3617,7 @@ async fn a_proposal_expiring_while_confirmation_waits_for_its_lock_cannot_trade(
     let f = Fixture::new().await;
     f.approve_kyc(f.buyer, f.buyer_organization).await;
     let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    f.warm_confirm_connections().await;
     let actor = buyer_actor(&f);
     let mut holder = f.admin.begin().await.unwrap();
     assert!(
@@ -3679,6 +3681,7 @@ async fn changed_terms_or_a_discard_stop_the_confirm_before_any_order() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    f.warm_order_lanes(2).await;
     let (status, body) = f.confirm(f.buyer, changed).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["detail"]["code"], "PROPOSAL_CHANGED");
@@ -3895,6 +3898,7 @@ async fn a_supplier_offer_copies_its_compliance_snapshot_into_the_ask_order() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    f.warm_confirm_connections().await;
     let (status, confirmed) = f.confirm(f.supplier, proposal).await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     let order = f.order(confirmed["order"]["id"].as_str().unwrap()).await;
@@ -4572,6 +4576,7 @@ async fn a_proposal_is_confirmable_only_after_its_turn_completes() {
     .execute(&f.admin)
     .await
     .unwrap();
+    f.warm_order_lanes(2).await;
     let (status, refused) = f.confirm(f.buyer, proposal).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["detail"]["code"], "PROPOSAL_NOT_READY");
@@ -6629,6 +6634,7 @@ async fn a_registered_passkey_signs_each_confirmation_once() {
     let first = f.proposal(f.buyer, proposal_arguments()).await;
     let second = f.proposal(f.buyer, proposal_arguments_at("905.50")).await;
     let confirm_path = |id: Uuid| format!("{DESK}/proposals/{id}/confirm");
+    f.warm_order_lanes(2).await;
     let (status, refused) = f.confirm(f.buyer, first).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["detail"]["code"], "WEBAUTHN_REQUIRED");
@@ -6676,6 +6682,7 @@ async fn a_registered_passkey_signs_each_confirmation_once() {
     // A user without a passkey confirms with the click alone.
     f.approve_kyc(f.other_buyer, f.buyer_organization).await;
     let theirs = f.proposal(f.other_buyer, proposal_arguments()).await;
+    f.warm_confirm_connections().await;
     let (status, clicked) = f.confirm(f.other_buyer, theirs).await;
     assert_eq!(status, StatusCode::OK, "{clicked}");
     assert_eq!(clicked["receipt"]["executed_via"], "human_confirm");
@@ -8408,6 +8415,7 @@ async fn confirmed_card_has_current_status_in_followup_context() {
         .unwrap()
         .parse()
         .unwrap();
+    f.warm_confirm_connections().await;
     let (status, confirmed) = f.confirm(f.buyer, id).await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["proposal"]["status"], "confirmed");
