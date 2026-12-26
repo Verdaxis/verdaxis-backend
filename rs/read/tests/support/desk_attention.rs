@@ -67,7 +67,10 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     let card = &turn["artifacts"][0];
     assert_eq!(card["artifact_type"], "voyage_attention", "{turn}");
     let summary = &card["summary"];
-    assert_eq!(summary["items"], content["items"]);
+    let mut evidence = summary["items"].clone();
+    assert!(evidence[0].get("reminder_skip_reason").is_none());
+    evidence[0]["reminder_skip_reason"] = json!("daily_alert_limit_reached");
+    assert_eq!(content["items"], evidence);
     assert_eq!(summary["total"], 1);
     assert_eq!(summary["items"][0]["vessel"], "Aurora");
     assert_eq!(summary["items"][0]["priority"], "urgent");
@@ -107,6 +110,11 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["artifacts"][0]["summary"]["items"], json!([]));
     assert!(!f.model.last_messages().contains("Aurora"));
+    assert!(
+        !f.model
+            .last_messages()
+            .contains("daily_alert_limit_reached")
+    );
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
@@ -181,6 +189,10 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     assert_eq!(summary["total"], 3, "{turn}");
     assert_eq!(without_links, summary["items"]);
     let rows = &summary["items"];
+    // Pending and sent notices have no skip reason, even in the tool output.
+    let content = voyage_tool_result(&f, "voyage_attention");
+    assert_eq!(&content["items"], rows);
+    assert!(!content.to_string().contains("daily_alert_limit_reached"));
     assert_eq!(rows[0]["vessel"], "Aurora");
     assert_eq!(rows[0]["objective"], "physical");
     assert_eq!(rows[0]["priority"], "today");
