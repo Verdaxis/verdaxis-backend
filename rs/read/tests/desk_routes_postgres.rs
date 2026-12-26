@@ -4359,6 +4359,7 @@ async fn a_retry_with_changed_terms_leaves_only_its_own_proposal_pending() {
         .await;
     assert_eq!(listed["proposals"].as_array().unwrap().len(), 1, "{listed}");
     // The withdrawn bid can never become an order.
+    f.warm_confirm_connections().await;
     let (status, refused) = f.confirm(f.buyer, first_bid).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["detail"]["code"], "PROPOSAL_NOT_PENDING");
