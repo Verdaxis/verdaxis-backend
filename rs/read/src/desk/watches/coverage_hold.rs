@@ -72,7 +72,10 @@ fn unique(watches: Vec<Watch>, text: &str) -> Option<Watch> {
         || watches.iter().any(|w| {
             w.id != id
                 && normalized(&w.terms.vessel) == normalized(&found.terms.vessel)
-                && normalized(&w.terms.product) == normalized(&found.terms.product)
+                && book::same_grade(
+                    &normalized(&w.terms.product),
+                    &normalized(&found.terms.product),
+                )
         })
     {
         return None;
@@ -409,6 +412,20 @@ pub(super) async fn after_confirmation(
 mod tests {
     use super::*;
     use crate::desk::watches::tests::watch;
+    #[test]
+    fn a_second_voyage_in_another_spelling_also_blocks_a_hold() {
+        let text = "I lifted 200 MT of Biomethanol for Aurora.";
+        for grade in ["Bio Methanol", "生物甲醇", "Bio-Methanol", "BIO_METHANOL"] {
+            let mut duplicate = watch();
+            duplicate.terms.product = grade.into();
+            duplicate.terms.quantity_mt = "100".into();
+            assert!(unique(vec![watch(), duplicate], text).is_none(), "{grade}");
+        }
+        let mut different = watch();
+        different.terms.product = "Bio Ethanol".into();
+        assert!(unique(vec![watch(), different], text).is_some());
+    }
+
     #[test]
     fn one_unambiguous_active_saved_pair_is_required() {
         let pair = watch();

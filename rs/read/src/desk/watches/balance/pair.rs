@@ -76,14 +76,56 @@ fn normalized(input: &str) -> Option<String> {
     Some(line)
 }
 
-/// A booking clock or a price label alone must not scan all saved watches.
+/// A short heading can name the vessel and product together. In a full
+/// sentence the two are separate, so preserve that boundary when matching.
+pub(super) struct Named {
+    pub name: String,
+    pub product: Option<String>,
+    pub body: String,
+}
+
+impl Named {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        static REPORTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+            patterns(&[
+                r"(?:for )?(?P<v>[^:：,，]+?)(?:, ?| )(?:i|we) (?:still )?need (?P<f><n>) (?:of )?(?P<p>[^:：,，]+?)(?:,? and |, )(?:(?:i|we) )?have (?P<s>.+)",
+                r"(?:(?:我|我们)?(?:给|为) ?)?(?P<v>[^:：,，]+?) ?[，,]? ?(?:我|我们)?还(?:需要|需|要) ?(?P<f>[0-9][0-9,.]* ?公?吨) ?的? ?(?P<p>[^:：,，]+?) ?[，,] ?(?P<s>掉期.+)",
+            ])
+        });
+        if text.len() > 300 || text.contains(['\n', '\r']) {
+            return None;
+        }
+        let line = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let report = if let Some(c) = REPORTS.iter().find_map(|p| p.captures(&line)) {
+            Self {
+                name: c["v"].trim().into(),
+                product: Some(c["p"].trim().into()),
+                body: format!("{} needed, {}", &c["f"], &c["s"]),
+            }
+        } else {
+            let (label, reply) = line.split_once([':', '：', ',', '，'])?;
+            if !label.trim().contains([' ', '的']) {
+                return None;
+            }
+            Self {
+                name: label.trim().into(),
+                product: None,
+                body: reply.trim().into(),
+            }
+        };
+        // Validate units, number formats and both legs before any owner
+        // lookup. The actual saved maximum is checked after disambiguation.
+        Pair::parse(&report.body, &plain_text(MAX_QUANTITY_MT))?;
+        Some(report)
+    }
+}
+
 pub(super) fn named_report(text: &str) -> bool {
-    let Some((label, reply)) = text.split_once([':', '：']) else {
-        return false;
-    };
-    label.split_whitespace().count() >= 2
-        && !label.contains(['\n', '\r'])
-        && Pair::parse(reply, &plain_text(MAX_QUANTITY_MT)).is_some()
+    Named::parse(text).is_some()
 }
 
 /// Keep the named context for a lone amount, never for a possible change

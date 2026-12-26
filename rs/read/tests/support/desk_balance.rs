@@ -213,9 +213,39 @@ async fn unequal_balances_stay_unpriced_until_a_new_explicit_match() {
         .as_str()
         .unwrap();
     assert!(reply.contains("200 MT of the swap unmatched"), "{reply}");
-    let review = turn["artifacts"][0].clone();
-    assert_eq!(review["artifact_type"], "voyage_balance");
+    let first = &turn["artifacts"][0];
+    assert_eq!(first["artifact_type"], "voyage_balance");
+    let unclear = direct(
+        &f,
+        thread,
+        "For Vega, I still need 300 MT of Bio Methanol and have 500 MT of the swap open.",
+    )
+    .await;
+    assert_eq!(unclear["artifacts"], json!([]));
+    let reply = unclear["assistant_event"]["content"]["reply"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reply.contains("vessel") && !reply.contains("colon"),
+        "{reply}"
+    );
+    assert_eq!(
+        read(&f, &path(&watch)).await["coverage_hold_id"],
+        first["coverage_hold_id"]
+    );
+    // No signed context in the new thread. A complete sentence can still
+    // identify the held watch, even if its product was saved as Biomethanol.
+    let thread = f.thread(f.buyer).await;
+    let review = card(
+        &f,
+        thread,
+        "For Aurora, I still need 300 MT of Bio Methanol and have 500 MT of the swap open.",
+        "voyage_balance",
+    )
+    .await;
+    assert_ne!(review["coverage_hold_id"], first["coverage_hold_id"]);
     let saved = approve(&f, &review).await;
+    assert_eq!(saved["product"], watch["product"]);
     assert_eq!(saved["quantity_mt"], "500");
     assert_eq!(saved["revision"], 2);
     assert_eq!(

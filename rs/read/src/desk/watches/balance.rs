@@ -100,24 +100,36 @@ impl Prompt {
     }
 }
 
-fn named_input<'a>(w: &Watch, text: &'a str) -> Option<&'a str> {
-    let (name, body) = text.split_once([':', '：'])?;
+fn names_watch(w: &Watch, input: &pair::Named) -> bool {
     let normalized = |s: &str| {
         s.split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()
     };
-    let expected = format!("{} {}", w.terms.vessel, w.terms.product);
-    (normalized(name) == normalized(&expected)).then_some(body.trim())
+    let vessel = normalized(&w.terms.vessel);
+    let grade = normalized(&w.terms.product);
+    if let Some(product) = &input.product {
+        return input.name == vessel && book::same_grade(product, &grade);
+    }
+    let Some(rest) = input.name.strip_prefix(&vessel) else {
+        return false;
+    };
+    if !rest.starts_with([' ', '的']) {
+        return false;
+    }
+    let product = rest.trim_start();
+    book::same_grade(product, &grade)
+        || product
+            .strip_prefix('的')
+            .is_some_and(|p| book::same_grade(p.trim_start(), &grade))
 }
 
-/// Outside a signed reply, require both exact saved labels and one unique
+/// Outside a signed reply, require both saved labels and one unique
 /// watch, including other paused or physical voyages in the ambiguity check.
 pub(super) fn named(watches: Vec<Watch>, text: &str) -> Option<(Watch, String)> {
-    let mut matches = watches
-        .into_iter()
-        .filter(|w| named_input(w, text).is_some());
+    let input = pair::Named::parse(text)?;
+    let mut matches = watches.into_iter().filter(|w| names_watch(w, &input));
     let w = matches.next()?;
     if matches.next().is_some()
         || w.status != "active"
@@ -126,8 +138,7 @@ pub(super) fn named(watches: Vec<Watch>, text: &str) -> Option<(Watch, String)> 
     {
         return None;
     }
-    let body = named_input(&w, text)?.to_owned();
-    Some((w, body))
+    Some((w, input.body))
 }
 
 pub(in crate::desk) struct Answer {
@@ -209,9 +220,9 @@ pub(in crate::desk) async fn answer(
         if !pair::one_amount(&body) {
             return Ok(Some(Answer::question(
                 if zh {
-                    "请先写已保存的船名和产品名，加上冒号，再分别写明实货和掉期的剩余吨数。"
+                    "是哪艘船、哪种燃料？还需要多少吨实货，掉期还有多少吨未平仓？"
                 } else {
-                    "Start with the saved vessel and product, then a colon and both remaining amounts in MT."
+                    "Which vessel and fuel is this for? How many MT do you still need, and how many MT of the swap are open?"
                 },
                 None,
             )));
@@ -449,8 +460,10 @@ pub(super) async fn apply(
             AND EXISTS (SELECT 1 FROM public.desk_turn_attempts a WHERE a.user_event_id=u.id AND a.status='completed')")
         .bind(source).bind(thread_id).bind(actor.user_id).bind(actor.organization_id)
         .fetch_optional(&mut *conn).await.map_err(|_|ApiError::database())?.ok_or_else(changed)?;
-    let raw = named_input(&w, &text).unwrap_or(&text);
-    let pair = Pair::parse(raw, &w.terms.quantity_mt).ok_or_else(changed)?;
+    let raw = pair::Named::parse(&text)
+        .filter(|input| names_watch(&w, input))
+        .map_or(text, |input| input.body);
+    let pair = Pair::parse(&raw, &w.terms.quantity_mt).ok_or_else(changed)?;
     if pair.zero()
         || (pair.original(&w.terms.quantity_mt) && w.open_balance.is_none())
         || pair.fuel_needed_mt != input.fuel_needed_mt
@@ -575,6 +588,69 @@ mod tests {
             "Biomethanol: still 500 of both",
             "Aurora 2 Biomethanol: still 500 of both",
             "Forwarded: Aurora Biomethanol: still 500 of both",
+        ] {
+            assert!(named(vec![held()], wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_named_sentence_or_heading_preserves_the_two_amounts_and_the_saved_product() {
+        for text in [
+            "For Aurora, I still need 300 MT of Bio Methanol and have 500 MT of the swap open.",
+            "Aurora Bio Methanol, 300 needed, 500 swap",
+            "Aurora BIO-METHANOL: 500 MT swap, 300 MT fuel",
+            "Aurora 的生物甲醇，实货还要 300 吨，掉期还有 500 吨",
+            "Aurora， 我还需要 300 吨生物甲醇，掉期还有 500 吨未平仓。",
+            "我给Aurora还需要300吨Bio Methanol，掉期还剩500吨。",
+        ] {
+            let mut w = watch();
+            w.coverage_hold_id = Some(Uuid::new_v4());
+            assert!(pair::partial(text) && pair::named_report(text), "{text}");
+            let (found, raw) = named(vec![w], text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(found.terms.product, "Biomethanol");
+            assert_eq!(
+                Pair::parse(&raw, &found.terms.quantity_mt),
+                Pair::parse("300 needed, 500 swap", "500"),
+                "{text}"
+            );
+        }
+        let mut w = watch();
+        w.coverage_hold_id = Some(Uuid::new_v4());
+        w.terms.vessel = "MV Aurora 2".into();
+        w.terms.product = "B30 Premium".into();
+        let text = "For MV Aurora 2, we need 300 MT of B30 Premium and have 500 MT swap open.";
+        assert!(named(vec![w], text).is_some());
+    }
+
+    #[test]
+    fn named_reports_never_retarget_an_ambiguous_hypothetical_or_partial_pair() {
+        let held = || {
+            let mut w = watch();
+            w.coverage_hold_id = Some(Uuid::new_v4());
+            w
+        };
+        let text =
+            "For Aurora, I still need 300 MT of Bio Methanol and have 500 MT of the swap open.";
+        let mut other = held();
+        other.status = "paused".into();
+        other.terms.product = "生物甲醇".into();
+        other.terms.quantity_mt = "100".into();
+        assert!(named(vec![held(), other], text).is_none());
+        for wrong in [
+            "Aurora 2 Bio Methanol, 300 needed, 500 swap",
+            "Aurora Bio Methanol B30, 300 needed, 500 swap",
+            "Aurora Bio Ethanol, 300 needed, 500 swap",
+            "Aurora Bio Methanol, 300 needed",
+            "Aurora Bio Methanol, $300 needed, 500 swap",
+            "Aurora Bio Methanol, 300 needed, 500 swap pending",
+            "For Aurora, I need 300 MT of fuel and have 500 MT of the swap open.",
+            "For Aurora, I need 300 barrels of Bio Methanol and have 500 MT of the swap open.",
+            "For Aurora, I need 300 MT of Bio Methanol and have 500 MT of the swap open if I sail.",
+            "Forwarded: For Aurora, I need 300 MT of Bio Methanol and have 500 MT of the swap open.",
+            "For Aurora and Vega, I need 300 MT of Bio Methanol and have 500 MT of the swap open.",
+            "如果Aurora还需要300吨生物甲醇，掉期还剩500吨。",
+            "Aurora还需要300吨生物甲醇，掉期还剩500吨吗？",
+            "Aurora还需要300吨生物甲醇，掉期还剩500美元。",
         ] {
             assert!(named(vec![held()], wrong).is_none(), "{wrong}");
         }
