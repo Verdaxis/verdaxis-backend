@@ -148,6 +148,32 @@ impl MatchedQuotes {
     }
 }
 
+/// A typed follow-up supplies every leg of a manually priced, matched stem.
+/// Use the same calculator as check_hedge, including its limits and precision.
+pub(in crate::desk) fn supplied(
+    quantity: Decimal,
+    entry: Decimal,
+    quotes: MatchedQuotes,
+    target: Option<Decimal>,
+) -> Option<ToolOutput> {
+    calculate(
+        Hedge {
+            matched_long: true,
+            quantity_mt: plain_text(quantity),
+            entry_usd_per_mt: plain_text(entry),
+            physical_ask_usd_per_mt: Some(plain_text(quotes.ask)),
+            physical_book: None,
+            exit_bid_usd_per_mt: plain_text(quotes.bid),
+            delivery_usd_per_mt: plain_text(quotes.delivery),
+            other_costs_usd_per_mt: plain_text(quotes.other),
+            target_usd_per_mt: target.map(plain_text),
+            earlier_quotes: None,
+        },
+        None,
+    )
+    .ok()
+}
+
 /// A bid-only what-if keeps the buyer's two charges separate and compares
 /// with the last calculation. A book price must always be fetched afresh.
 pub(in crate::desk) fn reprice(card: &DeskArtifact, bid: &str) -> Option<ToolOutput> {

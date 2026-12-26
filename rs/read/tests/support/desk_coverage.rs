@@ -29,15 +29,29 @@ fn request(text: &str) -> Value {
 }
 
 pub(super) async fn report(f: &Fixture, thread: Uuid, watch: &Value, text: &str) -> (Value, Value) {
+    report_with_reply(
+        f,
+        thread,
+        watch,
+        text,
+        "I’ve kept the booking reminder and paused spread checks. How much fuel do you still need, and how much of the swap is still open?",
+    )
+    .await
+}
+
+pub(super) async fn report_with_reply(
+    f: &Fixture,
+    thread: Uuid,
+    watch: &Value,
+    text: &str,
+    expected: &str,
+) -> (Value, Value) {
     let calls = f.model.calls();
     let body = request(text);
     let (status, result) = f.post_turn(f.buyer, thread, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(f.model.calls(), calls, "no provider infers a partial fill");
-    assert_eq!(
-        result["assistant_event"]["content"]["reply"],
-        "I’ve kept the booking reminder and paused spread checks. How much fuel do you still need, and how much of the swap is still open?"
-    );
+    assert_eq!(result["assistant_event"]["content"]["reply"], expected);
     assert_eq!(
         result["assistant_event"]["content"]["guard"]["replaced"],
         false

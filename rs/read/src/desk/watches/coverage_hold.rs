@@ -1,6 +1,7 @@
 //! A buyer can report a change without assigning a fill to a specific
 //! order. Stop pricing the previous pair until the buyer reconciles it.
-//! Never change their saved quantities, cutoff, subscription or permissions.
+//! Keep the saved quantities, cutoff and booking reminder. End port
+//! savings alerts tied to the previous amounts.
 mod direct;
 
 use super::*;
@@ -184,12 +185,13 @@ impl Pending {
     /// Called only after complete_attempt succeeds and before the answer is
     /// stored, in that same transaction. A rejected or interrupted turn, or
     /// replay of an already completed attempt, never issues a new token.
+    /// Return a reply prefix only for alerts this transaction actually ended.
     pub(in crate::desk) async fn apply(
         self,
         conn: &mut PgConnection,
         actor: DeskActor,
         user_event: Uuid,
-    ) -> Result<(), ApiError> {
+    ) -> Result<Option<&'static str>, ApiError> {
         let w = if self.named {
             balance::named(open_watches(conn, actor).await?, &self.text)
                 .ok_or_else(changed)?
@@ -240,8 +242,16 @@ impl Pending {
         }
         // A later confirmation may leave the revision unchanged. It cannot
         // revive an alert approved for the earlier physical amount.
-        crate::desk::triggers::port_savings::revoke(conn, actor, w.id).await?;
-        audit_change(conn, actor, &w, "coverage_hold", self.next).await
+        let ended = crate::desk::triggers::port_savings::revoke(conn, actor, w.id).await?;
+        audit_change(conn, actor, &w, "coverage_hold", self.next).await?;
+        Ok(match ended {
+            0 => None,
+            _ if crate::desk::orchestrator::contains_cjk(&self.text) => {
+                Some("本航次的港口比价提醒已结束。")
+            }
+            1 => Some("This voyage’s port savings alert has ended. "),
+            _ => Some("This voyage’s port savings alerts have ended. "),
+        })
     }
 }
 

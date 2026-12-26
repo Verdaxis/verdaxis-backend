@@ -509,12 +509,20 @@ async fn open_watches(conn: &mut PgConnection, actor: DeskActor) -> Result<Vec<W
         .map_err(|_| ApiError::database())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ListView {
+    Attention,
+}
+
 // Older clients validate the whole list and assume every entry has a swap.
+// Only the explicit attention view mixes both kinds without full terms.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListOptions {
     #[serde(default)]
     include_physical: bool,
+    view: Option<ListView>,
 }
 
 async fn list(
@@ -533,6 +541,9 @@ async fn list(
             Box::pin(async move {
                 let actor = buyer(tx)?;
                 let options = options?;
+                if let Some(ListView::Attention) = options.view {
+                    return chat::owner_attention(tx.connection(), actor).await;
+                }
                 let mut watches = open_watches(tx.connection(), actor).await?;
                 if !options.include_physical {
                     watches.retain(|watch| !watch.terms.physical());

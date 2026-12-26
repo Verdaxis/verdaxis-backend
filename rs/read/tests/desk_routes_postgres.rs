@@ -2045,6 +2045,9 @@ async fn voyage_tools_are_unavailable_for_suppliers_or_when_disabled() {
     }
 }
 
+#[path = "support/desk_hedge_chat.rs"]
+mod desk_hedge_chat;
+
 const HEDGE_QUESTION: &str = "Matched long swap for 500 MT at 2000. Exit bid 2050, physical ask 2060, delivery 20, no other costs. Is my 35 USD/MT spread target met?";
 const HEDGE_REPLY: &str =
     "On your figures, the spread is 30 USD/MT and the hedged cost is 2030 USD/MT.";

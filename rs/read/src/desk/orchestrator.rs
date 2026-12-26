@@ -1463,6 +1463,9 @@ async fn answer_turn(
             .saturating_add(verifier_usage.completion_tokens);
         checked
     };
+    if quick && input.mode == TurnMode::Type && !context.untrusted_history {
+        outcome.hedge_source = hedge_chat::initial(input, &outcome, &checked);
+    }
     let stored = finish_turn(
         &runtime.app,
         attempt,
@@ -1565,6 +1568,7 @@ async fn read_context(
 ) -> Result<TurnContext, ApiError> {
     let current_seq = input.seq;
     let update = hedge_chat::Update::from_input(actor.role, input);
+    let fragment = hedge_chat::Fragment::from_input(actor.role, input);
     let choice = input
         .clarification
         .map(|reference| (reference, input.text.clone()));
@@ -1648,7 +1652,8 @@ async fn read_context(
                 earlier_evidence,
                 shown_cards_history,
                 spread_prompt,
-                hedge_reply: update.map(|update| update.answer(&events, untrusted_history)),
+                hedge_reply: update.map(|update| update.answer(&events, untrusted_history))
+                    .or_else(|| fragment.filter(|_| !untrusted_history).and_then(|f| f.answer(&events))),
                 booking_prompt,
                 offer_prompt,
                 balance_prompt,
@@ -2970,19 +2975,30 @@ async fn finish_turn(
             }
             super::watches::coverage_hold::verify_prices(&mut tx, actor, user_event_id, pricing)
                 .await?;
-            if let Some(change) = outcome.coverage {
-                change.apply(&mut tx, actor, user_event_id).await?;
+            if let Some(change) = outcome.coverage
+                && let Some(notice) = change.apply(&mut tx, actor, user_event_id).await?
+            {
+                content["reply"] = json!(format!("{notice}{}", checked.reply));
             }
             // Under the thread lock, a resumed or concurrent reply cannot
             // silently inherit an expired or superseded physical price.
-            if let Some((source, seq, zh)) = hedge
-                && !source.current(&mut tx, thread_id, seq).await?
-            {
-                content["reply"] = json!(hedge_chat::clarify(zh));
-                content["tool_calls"] = json!([]);
-                content["turn_evidence"] = json!([]);
-                audit_payload["tool_calls"] = json!([]);
-                artifacts = json!([]);
+            if let Some((source, seq, zh)) = hedge {
+                if let Some(until) = source.deadline(&mut tx, thread_id, seq).await? {
+                    if artifacts == json!([]) {
+                        content["hedge_awaiting_quotes"] = json!(true);
+                    } else {
+                        content["hedge_reply_until"] = json!(until);
+                        if let Some(previous) = source.previous_reply {
+                            content["hedge_reprices"] = json!(previous);
+                        }
+                    }
+                } else if source.inherits() {
+                    content["reply"] = json!(hedge_chat::clarify(zh));
+                    content["tool_calls"] = json!([]);
+                    content["turn_evidence"] = json!([]);
+                    audit_payload["tool_calls"] = json!([]);
+                    artifacts = json!([]);
+                }
             }
             let event = NewEvent {
                 kind: "assistant_turn",

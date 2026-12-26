@@ -1,6 +1,6 @@
 //! Isolated, scripted markets. No provider calls or real devices.
 use super::super::{
-    desk_coverage::{report, resolve},
+    desk_coverage::{report, report_with_reply, resolve},
     desk_port_comparison::{first_card, market, quote, terms},
     desk_port_savings::{assert_decision, no_trade, paths, rules},
     desk_trigger_races::blocked_on,
@@ -190,21 +190,36 @@ async fn neither_resume_nor_coverage_confirmation_can_revive_an_old_savings_appr
         "inactive"
     );
 
-    let saved = review(&f, &active).await;
-    let waiting = review(&f, &active).await;
-    approve(&f, &saved, &body, StatusCode::OK).await;
-    let (_, ack) = report(
-        &f,
-        f.thread(f.buyer).await,
-        &active,
-        "I lifted 200 MT of Biomethanol for Aurora.",
-    )
-    .await;
-    assert_decision(&f, &saved, Some("inactive")).await;
-    stale(&f, &waiting, &body).await;
-    let confirmed = resolve(&f, &active, &ack, StatusCode::OK).await;
-    assert_eq!(confirmed["revision"], active["revision"]);
-    stale(&f, &waiting, &body).await;
+    let mut confirmed = active.clone();
+    let lift = "I lifted 200 MT of Biomethanol for Aurora.";
+    for (text, expected) in [
+        (
+            lift,
+            "This voyage’s port savings alert has ended. I’ve kept the booking reminder and paused spread checks. How much fuel do you still need, and how much of the swap is still open?",
+        ),
+        (
+            "我已经为Aurora加注了200吨Biomethanol。",
+            "本航次的港口比价提醒已结束。已保留订舱提醒，暂不计算价差。还需要多少实货，掉期还有多少未平仓？",
+        ),
+    ] {
+        let saved = review(&f, &confirmed).await;
+        let waiting = review(&f, &confirmed).await;
+        approve(&f, &saved, &body, StatusCode::OK).await;
+        let thread = f.thread(f.buyer).await;
+        let (request, ack) = report_with_reply(&f, thread, &confirmed, text, expected).await;
+        assert_decision(&f, &saved, Some("inactive")).await;
+        stale(&f, &waiting, &body).await;
+        confirmed = resolve(&f, &confirmed, &ack, StatusCode::OK).await;
+        assert_eq!(confirmed["revision"], active["revision"]);
+        stale(&f, &waiting, &body).await;
+        let (status, replay) = f.post_turn(f.buyer, thread, request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["assistant_event"]["content"]["reply"], expected);
+    }
+    // A new report has nothing left to revoke. Keep the ordinary question.
+    let (_, ack) = report(&f, f.thread(f.buyer).await, &confirmed, lift).await;
+    let confirmed = resolve(&f, &confirmed, &ack, StatusCode::OK).await;
     let fresh = review(&f, &confirmed).await;
     quote(&f, alt, 800).await;
     reactor::market_pass(&f.state, Utc::now()).await;

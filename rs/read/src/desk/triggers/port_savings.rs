@@ -398,7 +398,7 @@ pub(in crate::desk) async fn revoke(
     conn: &mut PgConnection,
     actor: DeskActor,
     watch_id: Uuid,
-) -> Result<(), ApiError> {
+) -> Result<usize, ApiError> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE public.desk_proactive_triggers SET enabled=false, updated_at=clock_timestamp()
           WHERE user_id=$1 AND organization_id=$2 AND kind='port_savings'
@@ -411,7 +411,7 @@ pub(in crate::desk) async fn revoke(
     .fetch_all(&mut *conn)
     .await
     .map_err(|_| ApiError::database())?;
-    for id in ids {
+    for id in &ids {
         let event = user_event(
             &actor,
             AuditKind::TriggerUpdated,
@@ -419,7 +419,7 @@ pub(in crate::desk) async fn revoke(
         );
         append_audit(conn, event).await?;
     }
-    Ok(())
+    Ok(ids.len())
 }
 
 pub(super) async fn opportunity(

@@ -260,13 +260,18 @@ impl Reminder {
         } else {
             "Check a fresh quote."
         };
+        let format = if self.cutoff_at.timestamp() % 60 == 0
+            && self.cutoff_at.timestamp_subsec_nanos() == 0
+        {
+            "%Y-%m-%d %H:%M %:z"
+        } else {
+            "%Y-%m-%d %H:%M:%S%.f %:z"
+        };
         let summary = format!(
             "Booking for {} in {} closes at {} ({}). {prompt}",
             self.vessel,
             self.port,
-            self.cutoff_at
-                .with_timezone(&zone)
-                .format("%Y-%m-%d %H:%M %:z"),
+            self.cutoff_at.with_timezone(&zone).format(format),
             zone
         );
         let artifact = DeskArtifact::BookingReminder {
@@ -493,6 +498,27 @@ mod tests {
         };
         let (summary, _) = summer.card(Uuid::new_v4(), None);
         assert!(summary.contains("2027-07-08 16:00 +02:00 (Europe/Amsterdam)"));
+    }
+
+    #[test]
+    fn reminder_keeps_the_saved_seconds_on_both_sides_of_a_clock_change() {
+        for (instant, local) in [
+            ("2026-10-25T00:10:43Z", "2026-10-25 02:10:43 +02:00"),
+            ("2026-10-25T01:10:43Z", "2026-10-25 02:10:43 +01:00"),
+        ] {
+            let reminder = Reminder {
+                revision: 1,
+                cutoff_at: instant.parse().unwrap(),
+                vessel: "Aurora".into(),
+                port: "Rotterdam".into(),
+                timezone: "Europe/Amsterdam".into(),
+                heads_up_hours: None,
+            };
+            for hours in [None, Some(1)] {
+                let (summary, _) = reminder.card(Uuid::new_v4(), hours);
+                assert!(summary.contains(local), "{summary}");
+            }
+        }
     }
 
     #[test]

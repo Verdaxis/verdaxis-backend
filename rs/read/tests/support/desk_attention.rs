@@ -1,6 +1,8 @@
 //! Contract coverage for the buyer's read-only daily booking question.
 use super::*;
 
+const TODAY: &str = "/api/desk/watches?view=attention";
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn voyage_attention_is_private_replayable_and_read_only() {
@@ -16,6 +18,35 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
         "INSERT INTO desk_watch_notices (watch_id, user_id, organization_id, cutoff_at, suppression_reason)
          SELECT id, user_id, organization_id, cutoff_at, 'daily_cap' FROM desk_spread_watches WHERE id = $1"
     ).bind(id).execute(&f.admin).await.unwrap();
+
+    // Opening today's priority needs neither a chat turn nor a market lookup.
+    let (status, direct) = f.send(Method::GET, TODAY, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    assert_eq!(direct["total"], 1);
+    assert!(
+        direct["as_of"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<Utc>>()
+            .is_ok()
+    );
+    assert_eq!(direct["items"][0]["watch_id"], saved["watch_id"]);
+    assert_eq!(direct["items"][0]["revision"], saved["revision"]);
+    assert!(direct.get("watches").is_none());
+    let (status, other) = f.send(Method::GET, TODAY, Some(f.other_buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert_eq!(other["items"], json!([]));
+    assert_eq!(other["total"], 0);
+    let (status, seller) = f.send(Method::GET, TODAY, Some(f.supplier), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{seller}");
+    assert_eq!(seller["detail"]["code"], "BUYER_REQUIRED");
+    for query in ["view=unknown", "view=attention&now=2050-01-01"] {
+        let url = format!("{DESK}/watches?{query}");
+        let (status, reply) = f.send(Method::GET, &url, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    }
+    assert_eq!(f.model.calls(), 0);
+    assert_eq!(f.count("SELECT count(*) FROM desk_events").await, 0);
 
     let thread = f.thread(f.buyer).await;
     let question = || json!({"text":"Which voyages need attention today?", "mode":"type", "client_turn_id":Uuid::new_v4()});
@@ -41,6 +72,11 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     assert_eq!(summary["items"][0]["vessel"], "Aurora");
     assert_eq!(summary["items"][0]["priority"], "urgent");
     assert_eq!(summary["items"][0]["reminder"], "suppressed");
+    let mut linked = summary["items"].clone();
+    linked[0]["watch_id"] = saved["watch_id"].clone();
+    linked[0]["revision"] = saved["revision"].clone();
+    assert_eq!(direct["items"], linked);
+    assert!(summary["items"][0].get("revision").is_none());
     for secret in [
         "target_usd_per_mt",
         "entry_usd_per_mt",
@@ -117,6 +153,24 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     later["cutoff_at"] = json!(now + Duration::hours(3));
     save_voyage(&f, later, &json!(Uuid::new_v4())).await;
     assert_eq!(reminder_pass(&f.state, now).await.unwrap(), 1);
+    let (status, direct) = f.send(Method::GET, TODAY, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    assert_eq!(direct["total"], 3);
+    let mut without_links = direct["items"].clone();
+    for item in without_links.as_array_mut().unwrap() {
+        let fields = item.as_object_mut().unwrap();
+        assert!(fields.remove("watch_id").unwrap().is_string());
+        assert_eq!(fields.remove("revision"), Some(json!(1)));
+    }
+    // The original list choices continue to return full saved terms.
+    for (suffix, count) in [("", 1), ("?include_physical=true", 3)] {
+        let url = format!("{DESK}/watches{suffix}");
+        let (status, reply) = f.send(Method::GET, &url, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["watches"].as_array().unwrap().len(), count);
+        assert!(reply["watches"][0].get("quantity_mt").is_some());
+        assert!(reply.get("items").is_none());
+    }
     let thread = f.thread(f.buyer).await;
     let (status,turn)=f.turn(f.buyer,thread,
         json!({"mode":"type","text":"Which voyages need attention today?","client_turn_id":Uuid::new_v4()}),
@@ -125,6 +179,7 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     assert_eq!(status, StatusCode::OK, "{turn}");
     let summary = &turn["artifacts"][0]["summary"];
     assert_eq!(summary["total"], 3, "{turn}");
+    assert_eq!(without_links, summary["items"]);
     let rows = &summary["items"];
     assert_eq!(rows[0]["vessel"], "Aurora");
     assert_eq!(rows[0]["objective"], "physical");

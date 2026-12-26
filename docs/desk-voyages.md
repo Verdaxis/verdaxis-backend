@@ -42,10 +42,12 @@ For a strict $950/MT ceiling, an offer of $950 does not qualify. A cheaper offer
 
 ## Enabling the pilot
 
+Check the installed release helper before scheduling the migration. The older `scripts/deploy.sh` that targets only `sqlx_5` checks the revision pair before installing the new source. Use the reviewed release procedure to make a helper that supports `sqlx_10` available first. Match the signed artifact, approved commit, actual source revision and target. A dry run checks inputs only. After migration, use a release compatible with `sqlx_10` for recovery.
+
 1. Deploy to `sqlx_10` using the release migration runner and refresh the application grants. Apply pending migrations through 10 from `sqlx_5`, `sqlx_6`, `sqlx_7`, `sqlx_8` or `sqlx_9`. A redeploy at 10 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
 2. Use an environment where Phase 2 and Desk are already mounted (`DESK_V2_ENABLED=true` and the existing server-side `MISTRAL_API_KEY`). No new credentials are required.
-3. Set `DESK_V2_WATCHES_ENABLED=true` in the runtime environment and restart the serving processes. This enables all eligible buyers on those processes. Keep the value consistent across replicas. The switch works independently of `DESK_V2_PROACTIVE_ENABLED`. Web Push and voice configuration are optional and unrelated to delivery.
-4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.
+3. Set `DESK_V2_WATCHES_ENABLED=true` through the approved runtime projection and restart the serving processes. Staging reads the generated `.runtime-rust/runtime.env`. Verify readiness on the Rust staging listener at `127.0.0.1:8011/health/ready` and through the public staging API. This enables all eligible buyers on those processes. Keep the value consistent across replicas. The switch works independently of `DESK_V2_PROACTIVE_ENABLED`. Web Push and voice configuration are optional and unrelated to delivery.
+4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. With proactive notifications on, test the closing booking prompt using `booking_attention` and the owner’s `GET /api/desk/watches?view=attention` response. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.
 5. In an isolated test workspace, send a booking reminder request in chat and supply a cutoff 20 minutes from now. Confirm the displayed terms. Expect a single in-app reminder after the next eligible worker pass. Refresh, open it, check the example below and stop the voyage. Confirm the active list is empty.
 
 For fuel-only reminders, deploy the server readers and booking workers first. Leave `DESK_V2_PHYSICAL_VOYAGES_ENABLED` off while old servers can still handle requests. Deploy clients that request `GET /api/desk/watches?include_physical=true` and understand both kinds of terms. Then enable the switch on servers with manual watches and verify the buyer’s `physical_voyages` capability. Legacy collection reads return only matched voyages. No migration or extra provider credential is needed for fuel-only reminders.
@@ -69,6 +71,14 @@ The authenticated account and current organization determine ownership. An immut
 | POST `/{watch_id}/confirm-balance` | Approve a single review with `artifact_id`, `expected_revision`, `coverage_hold_id`, `fuel_needed_mt` and `swap_open_mt` |
 
 On an interrupted command, retry the same body and command ID. A retry can return the original receipt. Fetch the watch again to learn its present status. A conflicting revision requires a fresh read. A standalone review writes no quotes, orders or new watch revisions. A conversational check persists its inputs and answer in the chat as described above.
+
+## Returning to a booking
+
+A buyer can ask “Which bookings need me today?” The dated answer uses the local calendar at each port. A closing booking in the next 30 minutes comes first, even across midnight. A booking with an early reminder today stays on the list between the early check ending and the final 30 minutes beginning. A skipped early check can also mean that the remaining daily alerts were reserved for closing bookings.
+
+An unpaused buyer with manual watches gets `booking_attention: true`. On a proactive Desk, opening or resuming the conversation can surface the nearest active cutoff above an empty composer. Tapping it opens that one booking. Writing a message, taking a call or reading the same closing reminder leaves the conversation clear. A paused or expired deadline never leads the prompt. The summary is independent of the notification budget. Seeing a deadline says nothing about whether the buyer booked fuel.
+
+The private `GET /api/desk/watches?view=attention` returns `as_of`, `total` and at most ten ranked items. Only this owner response includes `watch_id` and `revision` for navigation. The conversation keeps a historical snapshot without those links. This request reads no prices, creates no messages and consumes no reminder allowance. On older servers the client skips the request. Opening the detail view always reads current terms.
 
 ## When only one side changes
 
@@ -113,6 +123,20 @@ For 500 MT fully matched to a long swap at $2,000/MT, submit the following quote
 ```
 
 The delivered ask is $2,080/MT. Subtracting the closing bid gives a $28/MT spread. Adding the swap entry gives $2,028/MT, or $1,014,000 after the hedge. A target **below $35** requires a bid above $2,045. A bid of exactly $2,045 works only for **at or below $35**. Enter charges once. A zero means the charge is known to be zero or included. The pilot assumes a matched long for the full physical volume and pricing period. It does not value partial hedges, basis mismatches or remaining exposure.
+
+### Quoting in several messages
+
+> **Buyer**  500 MT of biomethanol in Rotterdam. I’m long a matched swap at $2,000/MT. Are we inside my $35 spread?
+>
+> **Vela**  What do you have for fuel ask, swap exit bid, delivery and other fees in USD/MT?
+>
+> **Buyer**  Fuel $2,060 plus $20 delivery. Swap bid $2,050.
+>
+> **Vela**  Any other fees? If so, how much per tonne in USD?
+>
+> **Buyer**  None.
+
+The net spread is $30/MT, $5/MT inside the target. Vela asks for a per-tonne rate when barging might be a flat amount for the whole stem. It also checks fees given before the two prices, or unqualified charges as large as the fuel price. “Delivery included?” leaves delivery open. A time like “delivery at 0930” cannot supply a rate. If Vela asks for just one amount in USD/MT, the buyer can answer “1.50” and Vela keeps the unit and language of the question. “My bid” alone could be a fuel order price, so Vela needs the swap exit bid identified before using it. The calculation uses the original typed amounts, with no market lookup, alert or order.
 
 ### A quick correction to a standalone quote
 
@@ -242,7 +266,7 @@ Enable `DESK_V2_WATCHES_ENABLED` and `DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED` in ad
 
 - An eligible comparison has `voyage_linked: true` and a `voyage` with the display fields `vessel`, `timezone` and `cutoff_at`. The trigger receipt and in-app alert carry the same display fields. A legacy comparison without the binding needs a fresh check. It cannot create a standalone alert.
 - Show the earlier of the booking cutoff and 24 hours from the comparison, rounded down to the minute. An earlier user-selected expiry is allowed. Only send the agreed `expires_at`. A retry must keep that exact instant. The alert cannot outlive the booking.
-- The server checks the owner, organization, watch revision, coverage confirmation, product, quantity and planned port when approving and again before issuing the alert or sending a push. Pausing or stopping the voyage, resizing it or reporting unmatched quantities retires the pending decision. Resuming or matching later requires a new comparison and buyer approval. Cancelling just the alert keeps the booking reminder.
+- The server checks the owner, organization, watch revision, coverage confirmation, product, quantity and planned port when approving and again before issuing the alert or sending a push. Pausing or stopping the voyage, resizing it or reporting unmatched quantities retires the pending decision. If a typed balance report ends a live port alert, the saved reply tells the buyer. Resuming or matching later requires a new comparison and buyer approval. Cancelling just the alert keeps the booking reminder.
 - If the voyage changed during review, the API returns `PORT_COMPARISON_CHANGED`. If the feature is unavailable, it returns `PORT_SAVINGS_UNAVAILABLE`. Neither response authorizes a substitute alert.
 
 ### Timing and delivery

@@ -79,12 +79,18 @@ async fn pass(f: &DeskFixture, time: DateTime<Utc>) -> usize {
 async fn only_a_buyer_with_the_manual_switch_can_save_a_watch() {
     let disabled = DeskFixture::new().await;
     let caps = format!("{DESK}/capabilities");
-    assert_eq!(get(&disabled, &caps).await["watch_mode"], "off");
+    let disabled_features = get(&disabled, &caps).await;
+    assert_eq!(disabled_features["watch_mode"], "off");
+    assert!(disabled_features.get("booking_attention").is_none());
     post(&disabled, WATCHES, terms(), StatusCode::NOT_FOUND).await;
 
     let f = fixture().await;
     let features = get(&f, &caps).await;
     assert_eq!(features["watch_mode"], "manual");
+    assert_eq!(features["booking_attention"], true);
+    let (status, seller) = f.send(Method::GET, &caps, Some(f.supplier), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seller.get("booking_attention").is_none());
     assert_eq!(features["proactive_enabled"], false);
     let (status, answer) = f
         .send(Method::POST, WATCHES, Some(f.supplier), Some(terms()))
@@ -239,6 +245,23 @@ async fn two_passes_emit_one_dated_feed_item_even_after_resume() {
     let skipped = tokio::time::timeout(std::time::Duration::from_secs(5), pass(&f, at)).await;
     controls.commit().await.unwrap();
     assert_eq!(skipped.unwrap(), 0);
+    // An authenticated Desk read also holds the buyer row for update.
+    // Skip a busy buyer without consuming the reminder or waiting on the read.
+    let mut reading = f.admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.users WHERE id = $1 FOR UPDATE")
+        .bind(f.buyer)
+        .fetch_one(&mut *reading)
+        .await
+        .unwrap();
+    let busy = tokio::time::timeout(std::time::Duration::from_secs(5), pass(&f, at)).await;
+    reading.commit().await.unwrap();
+    assert_eq!(busy.unwrap(), 0);
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 0);
+    assert_eq!(
+        f.count("SELECT count(*) FROM desk_spread_watches WHERE reminder_sent")
+            .await,
+        0
+    );
     let (first, second) = tokio::join!(pass(&f, at), pass(&f, at));
     assert_eq!(first + second, 1);
     let page = get(&f, &format!("{DESK}/feed")).await;
