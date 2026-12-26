@@ -89,6 +89,16 @@ pub struct Terms {
     pub min_net_savings_usd: Option<String>,
 }
 
+/// Display the exact booking deadline reviewed by the buyer. This scope
+/// never enters the SPOT pricing inputs or the market-facing tool schema.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Voyage {
+    pub vessel: String,
+    pub timezone: String,
+    pub cutoff_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PortAsk {
     pub ask_usd_per_mt: String,
@@ -183,7 +193,78 @@ impl Baseline {
     }
 }
 
+/// A change to the buyer's incremental charges only. Neither market
+/// price nor the difference between two net savings figures enters it.
+pub(in crate::desk) struct DetourChange {
+    pub fuel: bool,
+    pub fees: bool,
+    pub time: bool,
+    pub amount: Decimal,
+}
+
 impl Evidence {
+    /// Check the stored pair against its own assumptions before explaining
+    /// an edit. A new comparison always prices from the latest book alone.
+    fn reviewed(&self, policy: &MarketPolicy, now: DateTime<Utc>) -> Option<Inputs> {
+        if self.availability_window != WINDOW
+            || self.as_of > now
+            || !(1..=MAX_AGE_MINUTES).contains(&self.max_age_minutes)
+        {
+            return None;
+        }
+        let inputs = self.terms.inputs(policy).ok()?;
+        let valid = |ask: &PortAsk| {
+            let price = crate::desk::amounts::parse_exact(&ask.ask_usd_per_mt)?;
+            let available = crate::desk::amounts::parse_exact(&ask.available_mt)?;
+            (price > Decimal::ZERO
+                && price <= MAX_PRICE_USD
+                && price.scale() <= 2
+                && available >= inputs.quantity
+                && ask.updated_at <= self.as_of
+                && now < ask.expires_at
+                && ask.expires_at - ask.updated_at
+                    <= chrono::Duration::minutes(i64::from(self.max_age_minutes)))
+            .then_some(price)
+        };
+        let recomputed = inputs.compare(
+            valid(self.planned.as_ref()?)?,
+            valid(self.alternate.as_ref()?)?,
+        );
+        (self.result.as_ref()? == &recomputed).then_some(inputs)
+    }
+
+    pub(in crate::desk) fn detour_change(
+        &self,
+        before: &Self,
+        policy: &MarketPolicy,
+        now: DateTime<Utc>,
+    ) -> Option<DetourChange> {
+        if before.as_of >= self.as_of || before.max_age_minutes != self.max_age_minutes {
+            return None;
+        }
+        let old = before.reviewed(policy, now)?;
+        let new = self.reviewed(policy, now)?;
+        if old.product != new.product
+            || old.points != new.points
+            || old.quantity != new.quantity
+            || old.planned_delivery != new.planned_delivery
+            || old.alternate_delivery != new.alternate_delivery
+            || old.floor != new.floor
+        {
+            return None;
+        }
+        let fuel = new.fuel - old.fuel;
+        let fees = new.fees - old.fees;
+        let time = new.time_cost() - old.time_cost();
+        let amount = fuel + fees + time;
+        (!amount.is_zero()).then_some(DetourChange {
+            fuel: !fuel.is_zero(),
+            fees: !fees.is_zero(),
+            time: !time.is_zero(),
+            amount,
+        })
+    }
+
     pub fn output(self) -> ToolOutput {
         ToolOutput::with_artifact(
             json!({"port_comparison":self, "input_source":"spot_book_with_buyer_costs", "executable":false}),
@@ -191,6 +272,7 @@ impl Evidence {
                 artifact_id: Uuid::new_v4(),
                 comparison: Box::new(self),
                 voyage_linked: None,
+                voyage: None,
             },
         )
     }
@@ -328,10 +410,14 @@ impl Inputs {
         (spend > Decimal::ZERO).then(|| money_text((spend / self.quantity).min(MAX_PRICE_USD)))
     }
 
+    fn time_cost(&self) -> Decimal {
+        self.hours * self.hourly
+    }
+
     fn compare(&self, planned_ask: Decimal, alternate_ask: Decimal) -> PortResult {
         let planned = planned_ask + self.planned_delivery;
         let alternate = alternate_ask + self.alternate_delivery;
-        let time = self.hours * self.hourly;
+        let time = self.time_cost();
         let deviation = self.fuel + self.fees + time;
         let planned_total = planned * self.quantity;
         let alternate_total = alternate * self.quantity + deviation;
@@ -597,6 +683,119 @@ mod tests {
             parse_exact(planned).unwrap(),
             parse_exact(alternate).unwrap(),
         )
+    }
+
+    fn observed(t: Terms, planned: &str, alternate: &str, at: DateTime<Utc>) -> Evidence {
+        let ask = |price: &str| PortAsk {
+            ask_usd_per_mt: price.into(),
+            available_mt: "3000".into(),
+            updated_at: at - chrono::Duration::seconds(1),
+            expires_at: at + chrono::Duration::minutes(10),
+        };
+        Evidence {
+            planned: Some(ask(planned)),
+            alternate: Some(ask(alternate)),
+            as_of: at,
+            max_age_minutes: 15,
+            result: Some(compare(&t, planned, alternate)),
+            availability_window: "SPOT".into(),
+            terms: t,
+        }
+    }
+
+    #[test]
+    fn fuel_and_time_explain_only_the_reviewed_cost_change_even_when_both_prices_move() {
+        use crate::desk::orchestrator::port_chat::{lead, spoken_lead};
+        let now = Utc::now();
+        let old = now - chrono::Duration::minutes(1);
+        let original = observed(terms(), "1000", "800", old);
+        let revised = Terms {
+            extra_fuel_usd: "260000".into(),
+            extra_hours: "400".into(),
+            ..terms()
+        };
+        let updated = observed(revised.clone(), "1000", "800", now);
+        let explain = |e: &Evidence, zh| lead(e, zh, e.detour_change(&original, &policy(), now));
+        assert_eq!(
+            explain(&updated, false),
+            "Rotterdam is now $19,000 cheaper. Your detour estimate for fuel and time rose by $67,000. To save $25,000, you’d need an offer in Houston at $785.33/MT or less."
+        );
+        assert_eq!(
+            explain(&updated, true),
+            "鹿特丹现在便宜 19,000 美元。绕航燃料费和时间成本合计增加了 67,000 美元。要净省 25,000 美元，休斯敦的报价不能高于每公吨 785.33 美元。"
+        );
+        assert_eq!(
+            spoken_lead(&updated, false),
+            "Rotterdam is $19,000 cheaper with the detour included."
+        );
+        let moved = observed(revised, "1010", "790", now);
+        assert_eq!(
+            explain(&moved, false),
+            "Houston is now $41,000 cheaper. Your detour estimate for fuel and time rose by $67,000. You’d meet your $25,000 target at up to $795.33/MT in Houston."
+        );
+        let cheaper = observed(
+            Terms {
+                extra_port_fees_usd: "27999.875".into(),
+                ..terms()
+            },
+            "1000",
+            "800",
+            now,
+        );
+        assert!(explain(&cheaper, false).contains("estimate for port fees fell by $0.125."));
+        assert!(explain(&cheaper, true).contains("港杂费减少了 0.125 美元。"));
+    }
+
+    #[test]
+    fn a_missing_stale_or_inconsistent_pair_cannot_explain_a_revision() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::minutes(1);
+        let updated = observed(
+            Terms {
+                extra_hours: "400".into(),
+                ..terms()
+            },
+            "1000",
+            "800",
+            now,
+        );
+        let original = observed(terms(), "1000", "800", old);
+        let can_explain =
+            |before: &Evidence| updated.detour_change(before, &policy(), now).is_some();
+        assert!(can_explain(&original));
+        let mut expired = original.clone();
+        expired.planned.as_mut().unwrap().expires_at = now;
+        let mut thin = original.clone();
+        thin.alternate.as_mut().unwrap().available_mt = "2999".into();
+        let mut corrupt = original.clone();
+        corrupt.result.as_mut().unwrap().deviation_cost_usd = "1".into();
+        let mut missing = original.clone();
+        missing.planned = None;
+        let mut off_window = original.clone();
+        off_window.availability_window = "JAN".into();
+        for before in [
+            expired,
+            thin,
+            corrupt,
+            missing,
+            off_window,
+            observed(terms(), "1000", "800", now),
+            observed(updated.terms.clone(), "1000", "845", old),
+        ] {
+            assert!(!can_explain(&before), "{before:?}");
+        }
+        for edit in [
+            |t: &mut Terms| t.quantity_mt = "500".into(),
+            |t: &mut Terms| std::mem::swap(&mut t.planned_port, &mut t.alternate_port),
+            |t: &mut Terms| t.alternate_delivery_usd_per_mt = "18".into(),
+            |t: &mut Terms| t.min_net_savings_usd = None,
+            // The extra fuel offsets exactly twenty hours at 850.
+            |t: &mut Terms| t.extra_fuel_usd = "227000".into(),
+        ] {
+            let mut prior = terms();
+            edit(&mut prior);
+            assert!(!can_explain(&observed(prior, "1000", "800", old)));
+        }
     }
 
     #[test]

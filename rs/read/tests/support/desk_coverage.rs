@@ -28,7 +28,7 @@ fn request(text: &str) -> Value {
     json!({"client_turn_id":Uuid::new_v4(),"mode":"type","text":text})
 }
 
-async fn report(f: &Fixture, thread: Uuid, watch: &Value, text: &str) -> (Value, Value) {
+pub(super) async fn report(f: &Fixture, thread: Uuid, watch: &Value, text: &str) -> (Value, Value) {
     let calls = f.model.calls();
     let body = request(text);
     let (status, result) = f.post_turn(f.buyer, thread, body.clone()).await;
@@ -62,7 +62,7 @@ async fn report(f: &Fixture, thread: Uuid, watch: &Value, text: &str) -> (Value,
     (body, ack)
 }
 
-async fn resolve(f: &Fixture, w: &Value, ack: &Value, expected: StatusCode) -> Value {
+pub(super) async fn resolve(f: &Fixture, w: &Value, ack: &Value, expected: StatusCode) -> Value {
     let (status, answer) = f
         .send(
             Method::POST,

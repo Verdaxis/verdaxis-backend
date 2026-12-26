@@ -239,7 +239,7 @@ async fn save_in(
     if !eligible(&app.config.phase2.desk, actor) || !one_shot::controls_ready(conn).await? {
         return Err(unavailable());
     }
-    let DeskArtifact::PhysicalOfferDraft { terms, .. } =
+    let (DeskArtifact::PhysicalOfferDraft { terms, .. }, None) =
         one_shot::saved_card(conn, actor, id, KIND).await?
     else {
         return Err(changed());

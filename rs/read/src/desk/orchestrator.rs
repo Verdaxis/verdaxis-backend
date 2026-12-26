@@ -25,7 +25,7 @@ mod hedge_chat;
 mod mandate_statuses;
 pub(super) mod offer_chat;
 pub(super) mod port_chat;
-mod port_voyage;
+pub(in crate::desk) mod port_voyage;
 mod selection;
 
 use std::{

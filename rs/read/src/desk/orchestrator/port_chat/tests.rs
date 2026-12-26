@@ -206,3 +206,53 @@ proptest::proptest! {
         proptest::prop_assert_eq!(a,b);
     }
 }
+
+#[test]
+fn only_the_adjacent_completed_pair_can_lend_an_explanation() {
+    let terms = answer("Recheck both ports", &complete());
+    let at = chrono::Utc::now();
+    let ask = |price: &str| {
+        json!({"ask_usd_per_mt":price,"available_mt":"3000",
+        "updated_at":at, "expires_at":at+chrono::Duration::minutes(10)})
+    };
+    let prior: Evidence = serde_json::from_value(json!({
+        "terms":terms,"availability_window":"SPOT","as_of":at,"max_age_minutes":15,
+        "planned":ask("1000"),"alternate":ask("800"),
+        "result":{"planned_delivered_usd_per_mt":"1015","alternate_delivered_usd_per_mt":"812",
+             "planned_total_usd":"3045000","alternate_total_usd":"2997000","time_cost_usd":"323000",
+             "deviation_cost_usd":"561000","net_savings_usd":"48000","meets_target":true,
+             "max_alternate_ask_usd_per_mt":"807.66"}
+    }))
+    .unwrap();
+    let output = prior.output();
+    let event = HistoryEvent {
+        adjacent: true,
+        recent: true,
+        id: Uuid::new_v4(),
+        kind: "assistant_turn".into(),
+        content: json!({"reply":"Houston is $48,000 cheaper with the detour included.","tool_calls":["compare_port_offers"],"guard":{"replaced":false,"unverified":[]}}),
+        evidence_tools: json!([output.content]),
+        evidence_cards: json!(output.artifacts),
+        shown_cards: json!(output.artifacts),
+    };
+    let has_source = |e: &HistoryEvent| Prompt::from_event(e).is_some_and(|p| p.reviewed.is_some());
+    assert!(has_source(&event));
+    for edit in [
+        |e: &mut HistoryEvent| e.adjacent = false,
+        |e: &mut HistoryEvent| e.recent = false,
+        |e: &mut HistoryEvent| e.content["guard"]["replaced"] = json!(true),
+        |e: &mut HistoryEvent| e.content["guard"]["unverified"] = json!(["uncertain"]),
+        |e: &mut HistoryEvent| e.content["stopped"] = json!("cancelled"),
+        |e: &mut HistoryEvent| e.content["interrupted"] = json!(true),
+        |e: &mut HistoryEvent| e.content["tool_calls"] = json!([]),
+        |e: &mut HistoryEvent| {
+            e.evidence_tools[0]["port_comparison"]["terms"]["extra_hours"] = json!("100")
+        },
+        |e: &mut HistoryEvent| e.evidence_cards[0]["voyage_linked"] = json!(true),
+        |e: &mut HistoryEvent| e.evidence_cards = json!([]),
+    ] {
+        let mut changed = event.clone();
+        edit(&mut changed);
+        assert!(!has_source(&changed));
+    }
+}

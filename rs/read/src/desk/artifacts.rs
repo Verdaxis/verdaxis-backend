@@ -297,6 +297,8 @@ pub enum DeskArtifact {
         comparison: Box<super::tools::port_comparison::Evidence>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voyage_linked: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voyage: Option<super::tools::port_comparison::Voyage>,
     },
     HedgeCheck {
         artifact_id: Uuid,

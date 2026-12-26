@@ -571,6 +571,7 @@ fn desk_settings(
     optional_switch(values, desk_config::PHYSICAL_OFFER_ALERTS_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::COVERAGE_HOLDS_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::VOYAGE_BALANCES_SWITCH, &mut desk)?;
+    optional_switch(values, desk_config::PORT_VOYAGE_SAVINGS_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::BOOK_WATCHES_SWITCH, &mut desk)?;
     let spreads_enabled = optional_switch(values, desk_config::SPREADS_SWITCH, &mut desk)?;
     let mut text_keys = DESK_TEXT_KEYS.to_vec();
@@ -998,6 +999,7 @@ mod tests {
             desk_config::PHYSICAL_OFFER_ALERTS_SWITCH,
             desk_config::COVERAGE_HOLDS_SWITCH,
             desk_config::VOYAGE_BALANCES_SWITCH,
+            desk_config::PORT_VOYAGE_SAVINGS_SWITCH,
             desk_config::BOOK_WATCHES_SWITCH,
             desk_config::SPREADS_SWITCH,
             desk_config::SPREAD_CONNECTORS,

@@ -13,6 +13,7 @@ use crate::{
         audit::{self, ActorMode, AuditEvent, AuditKind},
         audit_unavailable, conflict,
         feed::{self, FeedEventKind, FeedMessage, FeedScope},
+        orchestrator::port_voyage::Source,
         proactive::{
             booking, push,
             reactor::{WakeBudget, wake_budget},
@@ -111,6 +112,11 @@ pub(super) fn project(trigger: &StoredTrigger, row: &mut Value, now: DateTime<Ut
     }
     .status(now);
     row["config"] = trigger.config["terms"].clone();
+    if trigger.kind == TriggerKind::PortSavings
+        && let Some(voyage) = port_savings::display(&trigger.config)
+    {
+        row["voyage"] = json!(voyage);
+    }
     row["enabled"] = json!(status == "active");
     row["watch_status"] = json!(status);
     row["expires_at"] = json!(trigger.expires_at);
@@ -214,20 +220,27 @@ pub(super) async fn saved_card(
     actor: DeskActor,
     id: Uuid,
     kind: TriggerKind,
-) -> Result<DeskArtifact, ApiError> {
+) -> Result<(DeskArtifact, Option<Source>), ApiError> {
     let (artifact_type, changed): (&str, fn() -> ApiError) = match kind {
         TriggerKind::PortSavings => ("port_comparison", port_savings::changed),
         TriggerKind::PhysicalOffer => ("physical_offer_draft", physical_offer::changed),
         _ => return Err(trigger_not_found()),
     };
-    let records: Vec<(Value, bool)> = sqlx::query_as(
-        "SELECT e.artifacts->0,
+    let records: Vec<(Value, Option<Value>, bool)> = sqlx::query_as(
+        "SELECT e.artifacts->0, e.content->'turn_evidence'->0->'voyage_source',
          coalesce(d.status='open' AND e.mode IN ('type','dictate')
            AND e.content->>'stopped' IS NULL AND e.content->'guard'->'replaced'='false'::jsonb
            AND jsonb_array_length(e.artifacts)=1
-           AND coalesce(e.artifacts->0->'voyage_linked', 'false'::jsonb)='false'::jsonb
+           AND jsonb_typeof(e.content->'turn_evidence')='array'
            AND e.content->'turn_evidence'->1 IS NULL
-           AND e.content->'turn_evidence'->0->>'voyage_source' IS NULL
+           AND CASE WHEN coalesce(e.artifacts->0->'voyage_linked', 'false'::jsonb)='false'::jsonb
+             THEN e.artifacts->0->'voyage' IS NULL
+               AND e.content->'turn_evidence'->0->'voyage' IS NULL
+               AND e.content->'turn_evidence'->0->'voyage_source' IS NULL
+             ELSE $4='port_comparison' AND e.artifacts->0->'voyage_linked'='true'::jsonb
+               AND jsonb_typeof(e.artifacts->0->'voyage')='object'
+               AND e.artifacts->0->'voyage'=e.content->'turn_evidence'->0->'voyage'
+               AND jsonb_typeof(e.content->'turn_evidence'->0->'voyage_source')='object' END
            AND CASE WHEN $4='physical_offer_draft' THEN
                e.content->'turn_evidence'=jsonb_build_array(jsonb_build_object('physical_offer',e.artifacts->0->'terms'))
                ELSE e.content->'turn_evidence'->0->'port_comparison'=e.artifacts->0->'comparison' END
@@ -255,13 +268,21 @@ pub(super) async fn saved_card(
     .fetch_all(conn)
     .await
     .map_err(|_| ApiError::database())?;
-    let [(card, current)] = records.as_slice() else {
+    let [(card, source, current)] = records.as_slice() else {
         return Err(trigger_not_found());
     };
     if !current {
         return Err(changed());
     }
-    serde_json::from_value(card.clone()).map_err(|_| changed())
+    let source = source
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| changed())?;
+    Ok((
+        serde_json::from_value(card.clone()).map_err(|_| changed())?,
+        source,
+    ))
 }
 
 pub(super) struct Opportunity {
@@ -495,8 +516,15 @@ async fn store(
             physical_offer_alert: None,
             ..
         } => {
-            port_savings::recheck(&mut tx, app, actor, &notice.comparison, notice.expires_at)
-                .await?
+            port_savings::recheck(
+                &mut tx,
+                app,
+                actor,
+                &notice.comparison,
+                notice.expires_at,
+                &trigger.config,
+            )
+            .await?
         }
         _ => None,
     };

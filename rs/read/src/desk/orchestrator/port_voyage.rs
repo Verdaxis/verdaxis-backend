@@ -2,15 +2,20 @@
 //! the physical stem. Its booking window, hedge and spread are not SPOT inputs.
 use super::annual::grouped;
 use crate::{
-    ApiError, MarketPolicy,
+    ApiError, AppState, MarketPolicy,
     desk::{
-        amounts, profile,
-        tools::{ToolContext, ToolName},
+        DeskActor, amounts, profile,
+        tools::{
+            ToolContext, ToolName,
+            port_comparison::{Terms, Voyage},
+        },
     },
 };
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 use std::{collections::BTreeMap, sync::LazyLock};
 use uuid::Uuid;
 
@@ -91,6 +96,10 @@ pub(in crate::desk) struct Source {
     revision: i32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unhedged: bool,
+    // Confirmation of a coverage hold need not advance the watch revision.
+    // Earlier comparisons cannot regain authority after such a confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage_confirmed_at: Option<DateTime<Utc>>,
 }
 
 pub(in crate::desk) struct Seed {
@@ -135,7 +144,7 @@ impl Seed {
 }
 
 pub(in crate::desk) enum Resolution {
-    Seed(Seed),
+    Seed(Seed, Voyage),
     Ask(String),
 }
 
@@ -210,14 +219,36 @@ async fn lookup(
 ) -> Result<Resolution, ApiError> {
     let actor = ctx.actor;
     let app = ctx.app.clone();
-    crate::run_admitted(&ctx.app, move |conn| Box::pin(async move {
-        profile::ensure_not_paused(&mut *conn, &actor).await?;
-        // SELECT only the physical terms. The owner and active deadline are
-        // checked again on each continuation, never via a draft or command receipt.
-        let rows: Vec<(Uuid, i32, bool, serde_json::Value)> = sqlx::query_as(
+    crate::run_admitted(&ctx.app, move |conn| {
+        Box::pin(async move {
+            lookup_in(conn, &app, actor, vessel.as_deref(), prior, &alternate, zh).await
+        })
+    })
+    .await
+}
+
+// Approval, background evaluation and delivery reuse the caller's transaction
+// and the same canonical product, lot, port and ownership checks as chat.
+async fn lookup_in(
+    conn: &mut PgConnection,
+    app: &AppState,
+    actor: DeskActor,
+    vessel: Option<&str>,
+    prior: Option<Source>,
+    alternate: &str,
+    zh: bool,
+) -> Result<Resolution, ApiError> {
+    profile::ensure_not_paused(&mut *conn, &actor).await?;
+    // SELECT only the physical terms. The owner and active deadline are
+    // checked again on each continuation, never via a draft or command receipt.
+    let rows: Vec<(Uuid, i32, bool, serde_json::Value)> = sqlx::query_as(
             "SELECT w.id, w.revision, r.terms ? 'objective', jsonb_build_object('port',r.terms->'port',
                      'product',r.terms->'product','quantity_mt',r.terms->'quantity_mt',
-                     'coverage_required',w.coverage_hold_id IS NOT NULL AND w.coverage_confirmed_at IS NULL)
+                     'coverage_confirmed_at', w.coverage_confirmed_at,
+                     'coverage_required', (w.coverage_hold_id IS NOT NULL AND w.coverage_confirmed_at IS NULL)
+                         OR w.balance_review_id IS NOT NULL OR w.fuel_needed_mt IS NOT NULL OR w.swap_open_mt IS NOT NULL,
+                     'voyage', jsonb_build_object('vessel',r.terms->'vessel','timezone',r.terms->'timezone',
+                         'cutoff_at',w.cutoff_at))
                FROM public.desk_spread_watches w
                JOIN public.desk_requirements r ON r.id=w.requirement_id
                  AND r.user_id=w.user_id AND r.organization_id=w.organization_id
@@ -228,6 +259,7 @@ async fn lookup(
                  AND g.verification_status='APPROVED' AND g.provenance='REAL'
               WHERE w.user_id=$1 AND w.organization_id=$2 AND w.status='active'
                 AND w.cutoff_at>clock_timestamp()
+                AND w.cutoff_at=(r.terms->>'cutoff_at')::timestamptz
                 AND ((NOT r.terms ? 'objective' AND r.terms->'matched_long'='true'::jsonb)
                   OR (r.terms->>'objective'='physical' AND NOT r.terms ?| ARRAY[
                      'matched_long','comparator','hedge_period','entry_usd_per_mt','target_usd_per_mt']))
@@ -236,35 +268,58 @@ async fn lookup(
         ).bind(actor.user_id).bind(actor.organization_id).bind(vessel)
          .bind(prior.map(|s| s.watch_id)).bind(prior.map(|s| s.revision))
          .fetch_all(&mut *conn).await.map_err(|_| ApiError::database())?;
-        let ask = |en: &str, cn: &str| Resolution::Ask(if zh { cn } else { en }.to_owned());
-        let [(watch_id, revision, unhedged, terms)] = rows.as_slice() else {
-            return Ok(if rows.is_empty() {
-                ask("I couldn’t find an active voyage for that exact vessel name. Check the name or tell me the planned port, fuel and tonnes.",
-                    "没有找到船名完全相符的有效航次。请核对船名，或告诉我原定港口、燃料和吨数。")
-            } else {
-                ask("Which voyage? I found more than one for that vessel. Give me the planned port, fuel and tonnes.",
-                    "这艘船有多个有效航次。要比较哪一趟？请告诉我原定港口、燃料和吨数。")
-            });
-        };
-        if terms["coverage_required"] == true {
-            return Ok(ask("Check the open amount on the saved voyage first, or give me the planned port, fuel and tonnes for this comparison.",
-                "请先核对已保存航次的剩余数量，或告诉我本次比较的原定港口、燃料和吨数。"));
-        }
-        let source = Source { watch_id:*watch_id, revision:*revision,unhedged:*unhedged };
-        let seed = serde_json::from_value(serde_json::json!({
-            "port":terms["port"],"product":terms["product"],"quantity_mt":terms["quantity_mt"]
-        })).ok()
-            .and_then(|stem| physical(&app.policy,stem,&alternate,source,zh));
-        if let Some((seed, product, qty)) = seed {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(
+    let ask = |en: &str, cn: &str| Resolution::Ask(if zh { cn } else { en }.to_owned());
+    let [(watch_id, revision, unhedged, terms)] = rows.as_slice() else {
+        return Ok(if rows.is_empty() {
+            ask(
+                "I couldn’t find an active voyage for that exact vessel name. Check the name or tell me the planned port, fuel and tonnes.",
+                "没有找到船名完全相符的有效航次。请核对船名，或告诉我原定港口、燃料和吨数。",
+            )
+        } else {
+            ask(
+                "Which voyage? I found more than one for that vessel. Give me the planned port, fuel and tonnes.",
+                "这艘船有多个有效航次。要比较哪一趟？请告诉我原定港口、燃料和吨数。",
+            )
+        });
+    };
+    if terms["coverage_required"] == true {
+        return Ok(ask(
+            "Check the open amount on the saved voyage first, or give me the planned port, fuel and tonnes for this comparison.",
+            "请先核对已保存航次的剩余数量，或告诉我本次比较的原定港口、燃料和吨数。",
+        ));
+    }
+    let source = Source {
+        watch_id: *watch_id,
+        revision: *revision,
+        unhedged: *unhedged,
+        coverage_confirmed_at: serde_json::from_value(terms["coverage_confirmed_at"].clone())
+            .map_err(|_| ApiError::internal())?,
+    };
+    let seed = serde_json::from_value(terms.clone())
+        .ok()
+        .and_then(|stem| physical(&app.policy, stem, alternate, source, zh));
+    if let Some((seed, product, qty)) = seed {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
                 SELECT FROM public.products WHERE id=$1 AND is_active AND unit='MT'
                    AND min_lot_size>0 AND min_lot_size <= $2
-            )").bind(product).bind(qty).fetch_one(conn).await.map_err(|_|ApiError::database())?;
-            if valid { return Ok(Resolution::Seed(seed)); }
+            )",
+        )
+        .bind(product)
+        .bind(qty)
+        .fetch_one(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+        if valid {
+            let voyage = serde_json::from_value(terms["voyage"].clone())
+                .map_err(|_| ApiError::internal())?;
+            return Ok(Resolution::Seed(seed, voyage));
         }
-        Ok(ask("I can’t compare that saved stem. Check the fuel, tonnes and two different SPOT ports.",
-               "无法按已存航次比较，请核对燃料、吨数和两个不同的现货港口。"))
-    })).await
+    }
+    Ok(ask(
+        "I can’t compare that saved stem. Check the fuel, tonnes and two different SPOT ports.",
+        "无法按已存航次比较，请核对燃料、吨数和两个不同的现货港口。",
+    ))
 }
 
 pub(in crate::desk) async fn resolve(ctx: &ToolContext) -> Result<Option<Resolution>, ApiError> {
@@ -293,18 +348,53 @@ pub(in crate::desk) async fn current(
     ctx: &ToolContext,
     source: &Source,
     fields: &BTreeMap<String, String>,
-) -> Result<bool, ApiError> {
+) -> Result<Option<Voyage>, ApiError> {
     if !allowed(ctx) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(alt) = fields.get("alternate_port") else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Resolution::Seed(saved) = lookup(ctx, None, Some(*source), alt.clone(), false).await?
+    let Resolution::Seed(saved, voyage) =
+        lookup(ctx, None, Some(*source), alt.clone(), false).await?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        (saved.source == *source && saved.fields.iter().all(|(k, v)| fields.get(k) == Some(v)))
+            .then_some(voyage),
+    )
+}
+
+/// Only the exact saved stem can supply a linked one-shot. A new watch
+/// with the same name can neither replace nor reactivate an earlier one.
+pub(in crate::desk) async fn matches(
+    conn: &mut PgConnection,
+    app: &AppState,
+    actor: DeskActor,
+    source: Source,
+    voyage: &Voyage,
+    terms: &Terms,
+) -> Result<bool, ApiError> {
+    let Resolution::Seed(saved, display) = lookup_in(
+        conn,
+        app,
+        actor,
+        None,
+        Some(source),
+        &terms.alternate_port,
+        false,
+    )
+    .await?
     else {
         return Ok(false);
     };
-    Ok(saved.source == *source && saved.fields.iter().all(|(k, v)| fields.get(k) == Some(v)))
+    Ok(saved.source == source
+        && display == *voyage
+        && saved.fields["market_product"] == terms.market_product
+        && saved.fields["planned_port"] == terms.planned_port
+        && saved.fields["alternate_port"] == terms.alternate_port
+        && saved.fields["quantity_mt"] == terms.quantity_mt)
 }
 
 #[cfg(test)]
@@ -323,6 +413,24 @@ mod tests {
             watch_id: Uuid::new_v4(),
             revision: 1,
             unhedged: false,
+            coverage_confirmed_at: None,
+        }
+    }
+
+    #[test]
+    fn confirming_coverage_is_a_new_generation_even_if_the_revision_does_not_move() {
+        let first = source();
+        let mut next = first;
+        next.coverage_confirmed_at = Some(Utc::now());
+        let mut later = next;
+        later.coverage_confirmed_at = next
+            .coverage_confirmed_at
+            .map(|v| v + chrono::Duration::microseconds(1));
+        assert_ne!(first, next);
+        assert_ne!(next, later);
+        for version in [first, next, later] {
+            let encoded = serde_json::to_value(version).unwrap();
+            assert_eq!(serde_json::from_value::<Source>(encoded).unwrap(), version);
         }
     }
 

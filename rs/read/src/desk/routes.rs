@@ -397,6 +397,11 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
                     value["physical_offer_alerts"] = json!(true);
                 }
                 if value["watch_mode"] == "manual" {
+                    if config.phase2.desk.port_voyage_savings_configured()
+                        && value["port_savings"] == true
+                    {
+                        value["port_voyage_savings"] = json!(true);
+                    }
                     if config.phase2.desk.voyage_balances_configured() && value["paused"] == false {
                         value["voyage_balances"] = json!(true);
                     }

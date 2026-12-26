@@ -9,7 +9,7 @@ fn deadline() -> Value {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)})
 }
 
-fn paths(card: &Value) -> (String, String) {
+pub(super) fn paths(card: &Value) -> (String, String) {
     let id = card["artifact_id"].as_str().unwrap();
     (
         format!("{RULES}/from-comparison/{id}"),
@@ -17,7 +17,7 @@ fn paths(card: &Value) -> (String, String) {
     )
 }
 
-async fn rules(f: &Fixture, owner: Uuid) -> Vec<Value> {
+pub(super) async fn rules(f: &Fixture, owner: Uuid) -> Vec<Value> {
     let (status, list) = f.send(Method::GET, RULES, Some(owner), None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     list["triggers"].as_array().unwrap().clone()
@@ -25,7 +25,7 @@ async fn rules(f: &Fixture, owner: Uuid) -> Vec<Value> {
 
 /// A reload can ask about one comparison without fetching previous prices,
 /// increasing the active count, or learning about another buyer's choices.
-async fn assert_decision(f: &Fixture, card: &Value, expected: Option<&str>) {
+pub(super) async fn assert_decision(f: &Fixture, card: &Value, expected: Option<&str>) {
     let id = card["artifact_id"].as_str().unwrap();
     let query = format!("{RULES}?comparison_id={id}");
     for user in [f.buyer, f.other_buyer, f.supplier] {
@@ -41,7 +41,7 @@ async fn assert_decision(f: &Fixture, card: &Value, expected: Option<&str>) {
     }
 }
 
-async fn no_trade(f: &Fixture) {
+pub(super) async fn no_trade(f: &Fixture) {
     for query in [
         "SELECT count(*) FROM public.desk_proposals WHERE side='BID'",
         "SELECT count(*) FROM public.orderbook_orders WHERE side='BID'",

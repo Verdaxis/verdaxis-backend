@@ -160,6 +160,7 @@ impl EnvFile {
             "DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED=0",
             "DESK_V2_COVERAGE_HOLDS_ENABLED=0",
             "DESK_V2_VOYAGE_BALANCES_ENABLED=0",
+            "DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED=0",
             "DESK_V2_BOOK_WATCHES_ENABLED=0",
             "DESK_V2_SPREADS_ENABLED=0",
             "DESK_MODEL=deepseek-v4-1-flash-1017",
@@ -631,6 +632,7 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     assert_eq!(projected["DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_COVERAGE_HOLDS_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_VOYAGE_BALANCES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_BOOK_WATCHES_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_SPREADS_ENABLED"], "false");
     assert_eq!(projected["GEMINI_API_KEY"], GEMINI_KEY);
@@ -796,6 +798,7 @@ fn serve_env_refuses_invalid_desk_settings_without_logging_values() {
         ("DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED", "enabled"),
         ("DESK_V2_COVERAGE_HOLDS_ENABLED", "enabled"),
         ("DESK_V2_VOYAGE_BALANCES_ENABLED", "enabled"),
+        ("DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED", "enabled"),
         ("DESK_V2_BOOK_WATCHES_ENABLED", "enabled"),
         ("DESK_V2_SPREADS_ENABLED", "enabled"),
         ("DESK_MODEL", "unlisted-desk-model"),

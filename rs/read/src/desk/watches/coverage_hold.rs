@@ -238,6 +238,9 @@ impl Pending {
         if updated.rows_affected() != 1 {
             return Err(changed());
         }
+        // A later confirmation may leave the revision unchanged. It cannot
+        // revive an alert approved for the earlier physical amount.
+        crate::desk::triggers::port_savings::revoke(conn, actor, w.id).await?;
         audit_change(conn, actor, &w, "coverage_hold", self.next).await
     }
 }

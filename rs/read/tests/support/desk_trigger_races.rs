@@ -6,7 +6,7 @@ use super::*;
 use crate::desk_push_postgres::{install_recording_push, subscription_body};
 
 /// Observe the wait on this exact test lock; unrelated workers do not count.
-async fn blocked_on(holder: &mut PgConnection, relation: &str) {
+pub(super) async fn blocked_on(holder: &mut PgConnection, relation: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let waiting: bool = sqlx::query_scalar(

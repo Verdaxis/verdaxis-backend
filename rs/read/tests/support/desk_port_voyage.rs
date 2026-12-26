@@ -342,3 +342,6 @@ async fn port_recheck_revalidates_saved_terms_even_after_a_successful_price_chec
     );
     f.assert_chain_valid().await;
 }
+
+#[path = "desk_voyage_savings.rs"]
+mod alerts;

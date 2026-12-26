@@ -7,13 +7,16 @@ use crate::{
         amounts,
         tools::{
             ToolContext, ToolName,
-            port_comparison::{self, Evidence, Terms},
+            port_comparison::{self, DetourChange, Evidence, Terms, Voyage},
         },
     },
 };
 use regex::Regex;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 type Fields = BTreeMap<String, String>;
 
@@ -76,6 +79,9 @@ pub(in crate::desk) struct Prompt {
     fields: Fields,
     zh: bool,
     voyage: Option<port_voyage::Source>,
+    // Only an adjacent, fully checked comparison can explain a cost edit.
+    // Never copy prices into the terms, an open question or a new turn.
+    reviewed: Option<Arc<Evidence>>,
 }
 
 impl Prompt {
@@ -84,12 +90,15 @@ impl Prompt {
             fields: serde_json::from_value(json!(terms)).ok()?,
             zh,
             voyage: None,
+            reviewed: None,
         })
     }
 
     pub(super) fn from_event(event: &HistoryEvent) -> Option<Self> {
         if !event.adjacent
+            || !event.recent
             || event.kind != "assistant_turn"
+            || event.content["interrupted"] == true
             || event.content["guard"]["replaced"] != false
             || !event.content["stopped"].is_null()
         {
@@ -102,13 +111,25 @@ impl Prompt {
             Some(value) => Some(serde_json::from_value(value.clone()).ok()?),
             None => None,
         };
+        let mut reviewed = None;
         let terms = match event.evidence_cards.as_array()?.as_slice() {
             [card]
                 if card["artifact_type"] == "port_comparison"
                     && (card["voyage_linked"] == true) == voyage.is_some()
+                    && card.get("voyage") == tool.get("voyage")
+                    && (card.get("voyage").is_none() || voyage.is_some())
                     && card["comparison"].is_object()
                     && card["comparison"] == tool["port_comparison"] =>
             {
+                if tool["input_source"] == "spot_book_with_buyer_costs"
+                    && tool["executable"] == false
+                    && event.content["guard"]["unverified"] == json!([])
+                    && event.content["tool_calls"] == json!([ToolName::ComparePortOffers.as_str()])
+                {
+                    reviewed = serde_json::from_value(card["comparison"].clone())
+                        .ok()
+                        .map(Arc::new);
+                }
                 &card["comparison"]["terms"]
             }
             [] if tool["input_source"] == "buyer_port_terms" => &tool["port_terms"],
@@ -118,6 +139,7 @@ impl Prompt {
             fields: serde_json::from_value(terms.clone()).ok()?,
             zh: contains_cjk(event.content["reply"].as_str()?),
             voyage,
+            reviewed,
         })
     }
 
@@ -674,16 +696,20 @@ fn apply(prompt: &mut Prompt, policy: &MarketPolicy, text: &mut String) -> Resul
     Ok(fresh || edited)
 }
 
+fn normalized(input: &str) -> String {
+    input
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(in crate::desk) fn resolve(
     policy: &MarketPolicy,
     input: &str,
     previous: Option<&Prompt>,
 ) -> Option<Request> {
-    let mut text = input
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut text = normalized(input);
     if text.contains('@') || text.is_empty() {
         return None;
     }
@@ -859,6 +885,10 @@ pub(in crate::desk) fn spoken_reply(e: &Evidence, zh: bool, previous: Option<&Pr
 /// the price ceiling, target and cost inputs available without a second
 /// burst of figures competing with the buyer's next correction.
 pub(in crate::desk) fn spoken_lead(e: &Evidence, zh: bool) -> String {
+    decision(e, zh, false)
+}
+
+fn decision(e: &Evidence, zh: bool, revised: bool) -> String {
     let t = &e.terms;
     let p = &t.planned_port;
     let a = &t.alternate_port;
@@ -883,34 +913,77 @@ pub(in crate::desk) fn spoken_lead(e: &Evidence, zh: bool) -> String {
     match (saving == "0", zh) {
         (true, true) => format!("{p} 和 {a} 的总成本相同。"),
         (true, false) => format!("{p} and {a} cost the same."),
+        (_, true) if revised => format!(
+            "{}现在便宜 {difference} 美元。",
+            port_voyage::label(winner).unwrap_or(winner)
+        ),
+        (_, false) if revised => format!("{winner} is now ${difference} cheaper."),
         (_, true) => format!("计入绕航成本后，{winner} 便宜 {difference} 美元。"),
         (_, false) => format!("{winner} is ${difference} cheaper with the detour included."),
     }
 }
 
-pub(in crate::desk) fn lead(e: &Evidence, zh: bool) -> String {
-    let decision = spoken_lead(e, zh);
+// Name only the revised charges. Either offer may have moved as well.
+fn attribution(change: &DetourChange, zh: bool) -> String {
+    let (en, cn) = match (change.fuel, change.fees, change.time) {
+        (true, false, false) => ("fuel", "燃料费"),
+        (false, true, false) => ("port fees", "港杂费"),
+        (false, false, true) => ("time", "时间成本"),
+        (true, true, false) => ("fuel and port fees", "燃料费和港杂费合计"),
+        (true, false, true) => ("fuel and time", "燃料费和时间成本合计"),
+        (false, true, true) => ("port fees and time", "港杂费和时间成本合计"),
+        (true, true, true) => ("fuel, port fees and time", "燃料费、港杂费和时间成本合计"),
+        _ => return String::new(),
+    };
+    let amount = grouped(&amounts::plain_text(change.amount.abs()));
+    match (zh, change.amount.is_sign_positive()) {
+        (true, true) => format!("绕航{cn}增加了 {amount} 美元。"),
+        (true, false) => format!("绕航{cn}减少了 {amount} 美元。"),
+        (false, true) => format!("Your detour estimate for {en} rose by ${amount}."),
+        (false, false) => format!("Your detour estimate for {en} fell by ${amount}."),
+    }
+}
+
+pub(in crate::desk) fn lead(e: &Evidence, zh: bool, change: Option<DetourChange>) -> String {
+    let revised = change.is_some();
+    let mut decision = decision(e, zh, revised);
+    if let Some(change) = change {
+        if !zh {
+            decision.push(' ');
+        }
+        decision.push_str(&attribution(&change, zh));
+    }
     let Some(result) = &e.result else {
         return decision;
     };
     let t = &e.terms;
     let a = &t.alternate_port;
+    let quote = || match port_voyage::label(a) {
+        Some(name) if revised => format!("{name}的报价"),
+        _ => format!("{a} 的报价"),
+    };
     let floor = t
         .min_net_savings_usd
         .as_deref()
         .filter(|s| amounts::parse_exact(s).is_some_and(|v| v.is_sign_positive() && !v.is_zero()))
         .map(grouped);
     let next = match (zh, floor, &result.max_alternate_ask_usd_per_mt) {
-        (true, _, None) => format!("{a} 的报价即使低至每公吨 0.01 美元也达不到目标。"),
+        (true, _, None) => format!("{}即使低至每公吨 0.01 美元也达不到目标。", quote()),
         (false, _, None) => format!("Even at $0.01/MT, {a} wouldn’t clear the target."),
         (true, Some(goal), Some(limit)) if result.meets_target => {
-            format!("已达到净省 {goal} 美元的目标。{a} 的报价上限为每公吨 {limit} 美元。")
+            format!(
+                "已达到净省 {goal} 美元的目标。{}上限为每公吨 {limit} 美元。",
+                quote()
+            )
         }
         (false, Some(goal), Some(limit)) if result.meets_target => {
             format!("You’d meet your ${goal} target at up to ${limit}/MT in {a}.")
         }
         (true, Some(goal), Some(limit)) => {
-            format!("要净省 {goal} 美元，{a} 的报价不能高于每公吨 {limit} 美元。")
+            format!(
+                "要净省 {goal} 美元，{}不能高于每公吨 {limit} 美元。",
+                quote()
+            )
         }
         (false, Some(goal), Some(limit)) => {
             format!("To save ${goal}, you’d need an offer in {a} at ${limit}/MT or less.")
@@ -933,11 +1006,12 @@ pub(super) async fn typed(
     if !bound && let Some(resolved) = port_voyage::resolve(context).await? {
         return match resolved {
             port_voyage::Resolution::Ask(reply) => Ok(Some((reply, LoopOutcome::default()))),
-            port_voyage::Resolution::Seed(seed) => {
+            port_voyage::Resolution::Seed(seed, voyage) => {
                 let prompt = Prompt {
                     fields: seed.fields(),
                     zh: seed.zh,
                     voyage: Some(seed.source),
+                    reviewed: None,
                 };
                 let question = prompt.missing().ok_or_else(ApiError::internal)?;
                 let reply = format!(
@@ -945,9 +1019,14 @@ pub(super) async fn typed(
                     seed.intro(),
                     if seed.zh { "" } else { " " }
                 );
-                answer(context, prompt.question(&reply), Some(seed.source))
-                    .await
-                    .map(Some)
+                answer(
+                    context,
+                    prompt.question(&reply),
+                    Some((seed.source, voyage)),
+                    None,
+                )
+                .await
+                .map(Some)
             }
         };
     }
@@ -957,10 +1036,9 @@ pub(super) async fn typed(
     if bound && !matches!(request, Request::Check(..)) {
         return Err(changed());
     }
-    let source = previous
-        .and_then(|p| p.voyage)
-        .filter(|_| !initial(&context.source_text.to_lowercase()));
-    if let Some(source) = source {
+    let previous = previous.filter(|_| !initial(&normalized(&context.source_text)));
+    let source = previous.and_then(|p| p.voyage);
+    let link = if let Some(source) = source {
         let (fields, zh) = match &request {
             Request::Ask(p, _) => (p.fields.clone(), p.zh),
             Request::Check(terms, zh) => (
@@ -968,7 +1046,7 @@ pub(super) async fn typed(
                 *zh,
             ),
         };
-        if !port_voyage::current(context, &source, &fields).await? {
+        let Some(voyage) = port_voyage::current(context, &source, &fields).await? else {
             if bound {
                 return Err(changed());
             }
@@ -978,15 +1056,26 @@ pub(super) async fn typed(
                 "The voyage has changed or is no longer active. Check the current stem before comparing again."
             };
             return Ok(Some((reply.to_owned(), LoopOutcome::default())));
-        }
-    }
-    answer(context, request, source).await.map(Some)
+        };
+        Some((source, voyage))
+    } else {
+        None
+    };
+    let prior = previous
+        .filter(|_| {
+            !bound
+                && context.mode == crate::desk::audit::ActorMode::Type
+                && !context.untrusted_input
+        })
+        .and_then(|p| p.reviewed.as_deref());
+    answer(context, request, link, prior).await.map(Some)
 }
 
 async fn answer(
     context: &ToolContext,
     request: Request,
-    source: Option<port_voyage::Source>,
+    source: Option<(port_voyage::Source, Voyage)>,
+    prior: Option<&Evidence>,
 ) -> Result<(String, LoopOutcome), ApiError> {
     let (reply, mut outcome) = match request {
         Request::Ask(prompt, question) => (
@@ -1007,7 +1096,10 @@ async fn answer(
                 })
             })
             .await?;
-            let reply = lead(&evidence, zh);
+            let change = prior.and_then(|before| {
+                evidence.detour_change(before, &context.app.policy, chrono::Utc::now())
+            });
+            let reply = lead(&evidence, zh, change);
             let output = evidence.output();
             (
                 reply,
@@ -1020,12 +1112,26 @@ async fn answer(
             )
         }
     };
-    if let Some(link) = source {
+    if let Some((link, display)) = source {
         outcome.evidence[0]["voyage_source"] = json!(link);
         for card in &mut outcome.artifacts {
-            if let crate::desk::artifacts::DeskArtifact::PortComparison { voyage_linked, .. } = card
+            if let crate::desk::artifacts::DeskArtifact::PortComparison {
+                voyage_linked,
+                voyage,
+                ..
+            } = card
             {
                 *voyage_linked = Some(true);
+                if context
+                    .app
+                    .config
+                    .phase2
+                    .desk
+                    .port_voyage_savings_configured()
+                {
+                    outcome.evidence[0]["voyage"] = json!(display);
+                    *voyage = Some(display.clone());
+                }
             }
         }
     }

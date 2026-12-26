@@ -23,9 +23,9 @@ static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
 static RATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)^
-    (?:每吨\s*)?(?P<usd>\$|usd\s+)?\s*
+    (?:每公?吨\s*)?(?P<usd>\$|usd\s+)?\s*
     (?P<price>(?:[0-9]{1,3},[0-9]{3}|[0-9]{1,6})(?:\.[0-9]{1,6})?)
-    \s*(?P<suffix>美元|usd)?\s*(?:/\s*(?:mt|吨|tonne)|per\s+(?:mt|tonne))?[.。]?$",
+    \s*(?P<suffix>美元|usd)?\s*(?:/\s*(?:mt|公?吨|tonne)|per\s+(?:mt|tonne))?[.。]?$",
     )
     .unwrap()
 });
@@ -91,9 +91,9 @@ impl Update {
 
 pub(super) fn clarify(zh: bool) -> &'static str {
     if zh {
-        "是要重算掉期价差吗？请把现货卖价、掉期平仓买价、配送费和其他费用一起发来，按美元/吨报价。"
+        "要算价差，请告诉我现货和掉期匹配的吨数，以及每吨的掉期开仓价、现货卖价、掉期平仓买价、配送费和其他费用（美元）。有目标价差也可以一起发来。"
     } else {
-        "Is this a swap spread check? Send the fuel ask, swap exit bid, delivery and other fees together in USD/MT."
+        "To check the spread, send the matched tonnage and your swap entry, fuel ask, swap exit bid, delivery and other fees in USD/MT. Include your target if you have one."
     }
 }
 
@@ -184,13 +184,13 @@ fn scenario(events: &[HistoryEvent]) -> Option<(DeskArtifact, Origin)> {
 fn manual(text: &str, card: &Value) -> bool {
     const NUMBER: &str = r"(?:[0-9]{1,3},[0-9]{3}|[0-9]{1,6})(?:\.[0-9]{1,6})?";
     static FIELDS: LazyLock<Regex> = LazyLock::new(|| {
-        let unit = r"\s*(?:usd|美元)?(?:\s*(?:/\s*(?:mt|吨|tonne)|per\s+tonne))?";
-        let rate = format!(r"(?:\$|usd|每吨)?\s*{NUMBER}{unit}");
-        let target = format!(r"(?:(?:\$|usd|每吨)\s*-?|-\s*\$?)?\s*{NUMBER}{unit}");
+        let unit = r"\s*(?:usd|美元)?(?:\s*(?:/\s*(?:mt|公?吨|tonne)|per\s+(?:mt|tonne)))?";
+        let rate = format!(r"(?:\$|usd|每公?吨)?\s*{NUMBER}{unit}");
+        let target = format!(r"(?:(?:\$|usd|每公?吨)\s*-?|-\s*\$?)?\s*{NUMBER}{unit}");
         Regex::new(&format!(r"(?ix)
             (?P<quantity_mt>
                 (?:(?:i['’]m|i\s+am)\s+)?(?:matched\s+)?long(?:\s+swap)?(?:\s+for)?\s*{NUMBER}\s*(?:mt|tonnes?)
-                |(?:掉期)?多头\s*{NUMBER}\s*吨)
+                |(?:掉期)?多头\s*{NUMBER}\s*公?吨)
           | (?P<entry_usd_per_mt>(?:at|@|entry|开仓价|建仓价)\s*{rate})
           | (?P<physical_ask_usd_per_mt>(?:physical(?:\s+ask)?|fuel\s+ask|现货(?:卖价|价)?)\s*{rate}|{rate}\s+physical)
           | (?P<exit_bid_usd_per_mt>(?:(?:swap\s+(?:exit\s+)?|exit\s+)bid|(?:掉期(?:平仓)?|平仓)买价)\s*{rate}|{rate}\s+swap\s+bid)
@@ -300,7 +300,9 @@ fn lead(facts: &Value, zh: bool) -> Option<String> {
             if zh {
                 format!("价差比目标高 {gap} 美元/吨。掉期平仓买价至少要达到 {minimum} 美元/吨。")
             } else {
-                format!("${gap}/MT over target. A ${minimum}/MT swap bid would get you there.")
+                format!(
+                    "That puts you ${gap}/MT over target. A ${minimum}/MT swap bid would get you there."
+                )
             }
         }
     } else {
@@ -448,10 +450,10 @@ mod tests {
         original["target_usd_per_mt"] = Value::Null;
         original["target_met"] = Value::Null;
         let events = pair(
-            "掉期多头 250.125 吨，开仓价 2000，现货卖价 2060，交付费 20，其他费用 0.25，平仓买价 2050。",
+            "掉期多头 250.125 公吨，开仓价 2000，现货卖价 2060，交付费 20，其他费用 0.25，平仓买价 2050。",
             original,
         );
-        let (zh, out) = Update::parse("掉期平仓买价改为 2052 美元/吨")
+        let (zh, out) = Update::parse("掉期平仓买价改为 2052 美元/公吨")
             .unwrap()
             .answer(&events, false);
         assert!(

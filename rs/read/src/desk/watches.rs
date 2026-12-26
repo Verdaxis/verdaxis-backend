@@ -699,6 +699,7 @@ async fn persist(
             "Use a new command ID for different terms.",
         ));
     }
+    let revised = !matches!(&command, Command::Create(_));
     let id = match command {
         // Rollbacks disable new saves, never retries of accepted commands.
         Command::Create(input) if input.terms.physical() && !allow_new => {
@@ -747,6 +748,9 @@ async fn persist(
             id
         }
     };
+    if revised {
+        super::triggers::port_savings::revoke(conn, actor, id).await?;
+    }
     let watch = load(conn, actor, id).await?;
     let response = json!(watch);
     sqlx::query(

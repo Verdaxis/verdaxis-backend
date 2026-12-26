@@ -873,7 +873,12 @@ repeated identifiers and mixing a filter with a page limit.
 
 **Triggers, feed and reactor.** `triggers.rs` stores six recurring trigger
 kinds with a cooldown of at least 60 s and a one-time `port_savings` alert.
-Each kind has its own configuration. The feed
+The optional `DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED` switch allows an
+approved two-port comparison to follow a saved SPOT voyage up to its
+booking deadline. The server binds the private source and coverage revision,
+rechecks both at evaluation and push time, and retires pending alerts in
+the same transaction as a hold or a revision change. Cancelling a port
+alert leaves the voyage unchanged. The feed
 lists the caller's proactive events (`proactive_card`, and `system_event` for
 mandate receipts) newest first by the feed thread's `seq`, which writers take
 under the thread lock and so follows the commit order, with an opaque `seq`

@@ -12,10 +12,14 @@ use crate::{
     desk::{
         DeskActor, amounts,
         artifacts::{DeskArtifact, Provenance},
+        audit::AuditKind,
         conflict, invalid_request,
-        orchestrator::DeskRuntime,
-        routes::{Gate, authenticated, body, desk_actor, respond},
-        tools::port_comparison::{self, Baseline, Evidence, Terms},
+        orchestrator::{
+            DeskRuntime,
+            port_voyage::{self, Source},
+        },
+        routes::{Gate, append_audit, authenticated, body, desk_actor, respond, user_event},
+        tools::port_comparison::{self, Baseline, Evidence, Terms, Voyage},
     },
 };
 use axum::{
@@ -38,6 +42,8 @@ pub struct Notice {
     pub trigger_id: Uuid,
     pub expires_at: DateTime<Utc>,
     pub comparison: Evidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voyage: Option<Voyage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<Baseline>,
 }
@@ -74,6 +80,54 @@ pub(super) fn enabled(app: &AppState, actor: DeskActor) -> bool {
     desk.proactive_enabled && port_comparison::eligible(desk, actor)
 }
 
+fn unavailable() -> ApiError {
+    conflict(
+        "PORT_SAVINGS_UNAVAILABLE",
+        "Port alerts are unavailable for this account.",
+    )
+}
+
+// Source remains private. The buyer approves the exact SPOT terms and
+// booking deadline. Never derive identity from the displayed vessel name.
+struct Link {
+    source: Source,
+    voyage: Voyage,
+}
+
+impl Link {
+    fn read(config: &Value) -> Result<Option<Self>, ApiError> {
+        match (config.get("voyage_source"), config.get("voyage")) {
+            (None, None) => Ok(None),
+            (Some(source), Some(voyage)) => Ok(Some(Self {
+                source: serde_json::from_value(source.clone()).map_err(|_| changed())?,
+                voyage: serde_json::from_value(voyage.clone()).map_err(|_| changed())?,
+            })),
+            _ => Err(changed()),
+        }
+    }
+
+    async fn current(
+        &self,
+        conn: &mut PgConnection,
+        app: &AppState,
+        actor: DeskActor,
+        terms: &Terms,
+        deadline: DateTime<Utc>,
+    ) -> Result<bool, ApiError> {
+        if !app.config.phase2.desk.port_voyage_savings_configured()
+            || deadline > self.voyage.cutoff_at
+            || deadline <= Utc::now()
+        {
+            return Ok(false);
+        }
+        port_voyage::matches(conn, app, actor, self.source, &self.voyage, terms).await
+    }
+}
+
+pub(super) fn display(config: &Value) -> Option<Voyage> {
+    Link::read(config).ok().flatten().map(|link| link.voyage)
+}
+
 fn receipt(trigger: &StoredTrigger, deadline: DateTime<Utc>) -> Result<Value, ApiError> {
     if trigger.kind != TriggerKind::PortSavings || trigger.expires_at != Some(deadline) {
         return Err(conflict(
@@ -106,10 +160,7 @@ pub(super) async fn save(
             Box::pin(async move {
                 let actor = desk_actor(tx)?;
                 if !enabled(&app, actor) {
-                    return Err(conflict(
-                        "PORT_SAVINGS_UNAVAILABLE",
-                        "Port alerts are unavailable for this account.",
-                    ));
+                    return Err(unavailable());
                 }
                 save_in(tx, &app, actor, id, input?).await
             })
@@ -139,7 +190,7 @@ async fn save_in(
     {
         return receipt(&existing, deadline);
     }
-    let (terms, observed) = saved_terms(tx.connection(), actor, id).await?;
+    let (terms, observed, link) = saved_terms(tx.connection(), actor, id).await?;
     if !has_target(&terms) {
         return Err(invalid_request(
             "Choose a positive net savings target in USD before starting an alert.",
@@ -155,6 +206,19 @@ async fn save_in(
     // Retries above are receipts for an earlier decision, never new starts.
     if observed > now || deadline - observed > Duration::hours(24) {
         return Err(changed());
+    }
+    if let Some(link) = &link {
+        if !app.config.phase2.desk.port_voyage_savings_configured()
+            || !one_shot::controls_ready(tx.connection()).await?
+        {
+            return Err(unavailable());
+        }
+        if !link
+            .current(tx.connection(), app, actor, &terms, deadline)
+            .await?
+        {
+            return Err(changed());
+        }
     }
     for row in owned_triggers(tx.connection(), &actor).await? {
         if row.kind == TriggerKind::PortSavings {
@@ -176,6 +240,10 @@ async fn save_in(
     }
     let met = comparison.qualifies(decision_at);
     let mut config = json!({"terms":comparison.terms});
+    if let Some(link) = link {
+        config["voyage_source"] = json!(link.source);
+        config["voyage"] = json!(link.voyage);
+    }
     if met {
         // A successful comparison is already the answer. Store it once for a
         // lost HTTP reply. It never acquires a wake or an active alert slot.
@@ -197,9 +265,16 @@ async fn save_in(
     )
     .await?;
     if met
-        && recheck(tx.connection(), app, actor, &comparison, deadline)
-            .await?
-            .is_none()
+        && recheck(
+            tx.connection(),
+            app,
+            actor,
+            &comparison,
+            deadline,
+            &trigger.config,
+        )
+        .await?
+        .is_none()
     {
         return Err(changed());
     }
@@ -231,22 +306,34 @@ fn same_route(left: &Terms, right: &Terms) -> bool {
 
 /// The user's click chooses one saved artifact. A correction in this thread
 /// makes the earlier comparison ineligible even if its quotes are still fresh.
-/// A named voyage can change independently. Only fixed buyer assumptions
-/// may back this one-shot alert, never a snapshot of a mutable voyage.
+/// A mutable voyage also needs its original identity and displayed booking
+/// deadline. Older linked comparisons lack that scope and need a fresh check.
 async fn saved_terms(
     conn: &mut PgConnection,
     actor: DeskActor,
     id: Uuid,
-) -> Result<(Terms, DateTime<Utc>), ApiError> {
-    let DeskArtifact::PortComparison { comparison, .. } =
-        one_shot::saved_card(conn, actor, id, TriggerKind::PortSavings).await?
+) -> Result<(Terms, DateTime<Utc>, Option<Link>), ApiError> {
+    let (
+        DeskArtifact::PortComparison {
+            comparison,
+            voyage_linked,
+            voyage,
+            ..
+        },
+        source,
+    ) = one_shot::saved_card(conn, actor, id, TriggerKind::PortSavings).await?
     else {
         return Err(changed());
     };
     if comparison.availability_window != "SPOT" {
         return Err(changed());
     }
-    Ok((comparison.terms, comparison.as_of))
+    let link = match (voyage_linked, source, voyage) {
+        (Some(true), Some(source), Some(voyage)) => Some(Link { source, voyage }),
+        (None | Some(false), None, None) => None,
+        _ => return Err(changed()),
+    };
+    Ok((comparison.terms, comparison.as_of, link))
 }
 
 pub(in crate::desk) fn validity(
@@ -288,13 +375,51 @@ pub(in crate::desk) async fn recheck(
     actor: DeskActor,
     original: &Evidence,
     deadline: DateTime<Utc>,
+    config: &Value,
 ) -> Result<Option<DateTime<Utc>>, ApiError> {
     let now = Utc::now();
     if !enabled(app, actor) || validity(original, deadline, now).is_none() {
         return Ok(None);
     }
+    if let Some(link) = Link::read(config)?
+        && !link
+            .current(conn, app, actor, &original.terms, deadline)
+            .await?
+    {
+        return Ok(None);
+    }
     let fresh = port_comparison::read(conn, app, actor, now, original.terms.clone()).await?;
     Ok(confirmed(original, fresh, deadline, Utc::now()))
+}
+
+/// A watch change permanently ends its unspent alerts, including when
+/// setup is switched off. Spent outcomes retain their original receipts.
+pub(in crate::desk) async fn revoke(
+    conn: &mut PgConnection,
+    actor: DeskActor,
+    watch_id: Uuid,
+) -> Result<(), ApiError> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE public.desk_proactive_triggers SET enabled=false, updated_at=clock_timestamp()
+          WHERE user_id=$1 AND organization_id=$2 AND kind='port_savings'
+            AND enabled AND last_fired_at IS NULL AND expires_at>clock_timestamp()
+            AND config->'voyage_source'->>'watch_id'=$3 RETURNING id",
+    )
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .bind(watch_id.to_string())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    for id in ids {
+        let event = user_event(
+            &actor,
+            AuditKind::TriggerUpdated,
+            json!({"trigger":{"id":id,"kind":TriggerKind::PortSavings,"watch_status":"inactive"},"reason":"voyage_changed"}),
+        );
+        append_audit(conn, event).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn opportunity(
@@ -310,6 +435,12 @@ pub(super) async fn opportunity(
     let terms: Terms =
         serde_json::from_value(trigger.config["terms"].clone()).map_err(|_| changed())?;
     if !has_target(&terms) {
+        return Ok(None);
+    }
+    let link = Link::read(&trigger.config)?;
+    if let Some(link) = &link
+        && !link.current(conn, app, actor, &terms, deadline).await?
+    {
         return Ok(None);
     }
     let comparison = port_comparison::read(conn, app, actor, now.max(Utc::now()), terms).await?;
@@ -343,6 +474,7 @@ pub(super) async fn opportunity(
         port_savings: Some(Box::new(Notice {
             trigger_id: trigger.id,
             expires_at: deadline,
+            voyage: link.map(|saved| saved.voyage),
             baseline: Baseline::verified(
                 &trigger.config["baseline"],
                 trigger.created_at,
@@ -363,6 +495,25 @@ pub(super) async fn opportunity(
 mod tests {
     use super::*;
     use crate::desk::triggers::{MIN_COOLDOWN_SECONDS, one_shot::project};
+
+    #[test]
+    fn a_partial_voyage_binding_never_becomes_a_standalone_alert() {
+        let voyage = json!({"vessel":"Aurora","timezone":"Asia/Singapore","cutoff_at":"2027-01-01T12:00:00Z"});
+        let source = json!({"watch_id":Uuid::new_v4(),"revision":3});
+        let config = json!({"voyage_source":source,"voyage":voyage});
+        assert_eq!(json!(display(&config)), voyage);
+        assert!(Link::read(&json!({"terms":{}})).unwrap().is_none());
+        for broken in [
+            json!({"voyage":voyage}),
+            json!({"voyage_source":source}),
+            json!({"voyage":voyage,"voyage_source":null}),
+            json!({"voyage":{"vessel":"Aurora"},"voyage_source":source}),
+            json!({"voyage":voyage,"voyage_source":{"revision":3}}),
+        ] {
+            assert!(Link::read(&broken).is_err());
+            assert_eq!(display(&broken), None);
+        }
+    }
 
     #[test]
     fn one_shot_requires_an_unambiguous_exact_deadline() {

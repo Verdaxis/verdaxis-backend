@@ -886,13 +886,21 @@ impl DeliveryWindow {
                     return Ok(None);
                 };
                 let expiry = if kind == TriggerKind::PhysicalOffer {
-                    let notice = serde_json::from_value(approved.0.clone())
+                    let notice = serde_json::from_value(approved.evidence.clone())
                         .map_err(|_| ApiError::internal())?;
                     triggers::physical_offer::recheck(conn, &state, actor, &notice).await?
                 } else {
-                    let comparison = serde_json::from_value(approved.0.clone())
+                    let comparison = serde_json::from_value(approved.evidence.clone())
                         .map_err(|_| ApiError::internal())?;
-                    triggers::port_savings::recheck(conn, &state, actor, &comparison, until).await?
+                    triggers::port_savings::recheck(
+                        conn,
+                        &state,
+                        actor,
+                        &comparison,
+                        until,
+                        &approved.config,
+                    )
+                    .await?
                 };
                 let Some(valid_until) = expiry.map(|value| value.min(until)) else {
                     return Ok(None);
@@ -906,6 +914,14 @@ impl DeliveryWindow {
     }
 }
 
+#[derive(sqlx::FromRow, PartialEq)]
+struct OneShotConsent {
+    quiet: Value,
+    evidence: Value,
+    max_age: Option<String>,
+    config: Value,
+}
+
 /// One statement snapshot per check. A different buyer preference can
 /// invalidate a quote even when neither the alert nor the device changed.
 async fn one_shot_consent(
@@ -915,12 +931,12 @@ async fn one_shot_consent(
     kind: TriggerKind,
     trigger_id: Uuid,
     event_id: Uuid,
-) -> Result<Option<(Value, Option<String>)>, ApiError> {
-    let row: Option<(Value, Value, Option<String>)> = sqlx::query_as(
-        "SELECT coalesce(p.quiet_hours, '{}'::jsonb),
+) -> Result<Option<OneShotConsent>, ApiError> {
+    let row: Option<OneShotConsent> = sqlx::query_as(
+        "SELECT coalesce(p.quiet_hours, '{}'::jsonb) AS quiet,
                     CASE WHEN t.kind='physical_offer' THEN e.artifacts->0->'physical_offer_alert'
-                         ELSE e.artifacts->0->'port_savings'->'comparison' END,
-                    p.compliance_posture #>> '{procurement,max_quote_age_minutes}'
+                         ELSE e.artifacts->0->'port_savings'->'comparison' END AS evidence,
+                    p.compliance_posture #>> '{procurement,max_quote_age_minutes}' AS max_age, t.config
                    FROM public.desk_proactive_triggers t
                    JOIN public.users u ON u.id=t.user_id AND u.organization_id=t.organization_id
                    JOIN public.organizations g ON g.id=t.organization_id
@@ -933,7 +949,9 @@ async fn one_shot_consent(
                          e.artifacts->0->'physical_offer_alert'->>'trigger_id'=t.id::text
                          AND e.artifacts->0->'physical_offer_alert'->'terms'=t.config->'terms'
                        ELSE e.artifacts->0->'port_savings'->>'trigger_id'=t.id::text
-                         AND e.artifacts->0->'port_savings'->'comparison'->'terms'=t.config->'terms' END
+                         AND e.artifacts->0->'port_savings'->'comparison'->'terms'=t.config->'terms'
+                         AND (e.artifacts->0->'port_savings'->'voyage') IS NOT DISTINCT FROM (t.config->'voyage')
+                         AND (e.artifacts->0->'port_savings'->>'expires_at')::timestamptz=t.expires_at END
                   WHERE t.id=$1 AND t.user_id=$2 AND t.organization_id=$3
                     AND t.kind=$9 AND NOT t.enabled AND t.last_fired_at IS NOT NULL
                     AND t.expires_at>clock_timestamp()
@@ -948,6 +966,17 @@ async fn one_shot_consent(
                            AND w.user_id=t.user_id AND w.organization_id=t.organization_id
                            AND w.status='active' AND w.cutoff_at=t.expires_at
                            AND w.revision=(t.config->'terms'->>'revision')::integer))
+                    AND (t.kind<>'port_savings' OR NOT t.config ?| ARRAY['voyage_source','voyage'] OR EXISTS (
+                       SELECT FROM public.desk_spread_watches w
+                         WHERE w.id=(t.config->'voyage_source'->>'watch_id')::uuid
+                           AND w.user_id=t.user_id AND w.organization_id=t.organization_id
+                           AND w.status='active' AND w.cutoff_at>=t.expires_at
+                           AND w.cutoff_at=(t.config->'voyage'->>'cutoff_at')::timestamptz
+                           AND w.revision=(t.config->'voyage_source'->>'revision')::integer
+                           AND (w.coverage_hold_id IS NULL OR w.coverage_confirmed_at IS NOT NULL)
+                           AND w.balance_review_id IS NULL AND w.fuel_needed_mt IS NULL AND w.swap_open_mt IS NULL
+                           AND w.coverage_confirmed_at IS NOT DISTINCT FROM
+                               (t.config->'voyage_source'->>'coverage_confirmed_at')::timestamptz))
                     AND EXISTS (SELECT 1 FROM public.desk_push_subscriptions d WHERE d.id=$5
                       AND d.user_id=t.user_id AND d.revoked_at IS NULL AND d.endpoint=$6 AND d.p256dh=$7 AND d.auth=$8)"
     )
@@ -963,9 +992,7 @@ async fn one_shot_consent(
     .fetch_optional(conn)
     .await
     .map_err(|_| ApiError::database())?;
-    Ok(row.and_then(|(quiet, terms, max_age)| {
-        (!super::reactor::in_quiet_hours(&quiet, Utc::now())).then_some((terms, max_age))
-    }))
+    Ok(row.filter(|consent| !super::reactor::in_quiet_hours(&consent.quiet, Utc::now())))
 }
 
 /// The URL identifies the committed event. All commercial terms stay in

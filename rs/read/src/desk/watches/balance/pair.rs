@@ -199,7 +199,16 @@ pub(super) fn partial(text: &str) -> bool {
         )
         .unwrap()
     });
-    text.len() <= 300 && text.bytes().any(|b| b.is_ascii_digit()) && PARTIAL.is_match(text)
+    // A rate has units too. In “$2,060/MT” the MT is a denominator,
+    // not a quantity report. After the buyer approves a new match, route
+    // the next price check to that match instead of the old review.
+    static PRICE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)[$€£¥￥]|\b(?:usd|eur|cny|rmb|price|prices|pricing|quote|quotes|ask|bid|spread|delivery|barging|fees?|costs?|per\s+(?:mt|tonne))\b|/\s*(?:mt\b|tonne\b|公?吨)|美元|元/|每公?吨|报价|买价|卖价|价差|费用|配送费|驳船费|交付费").unwrap()
+    });
+    text.len() <= 300
+        && text.bytes().any(|b| b.is_ascii_digit())
+        && PARTIAL.is_match(text)
+        && !PRICE.is_match(text)
 }
 
 #[cfg(test)]
@@ -289,6 +298,28 @@ mod tests {
         assert!(partial("300 MT"));
         assert!(partial("300 needed"));
         assert!(!partial("Is booking at 14:00 tomorrow?"));
+    }
+
+    #[test]
+    fn a_price_after_review_does_not_reopen_the_quantity_question() {
+        for text in [
+            "Check Aurora for me at 2060 physical, 20 delivery, 2052 exit bid, zero other costs in USD/MT.",
+            "Recheck Aurora. Physical $2060/MT plus $20 delivery, exit bid $2052/MT. No other costs.",
+            "2052 swap bid, physical 2060 plus 20 barging",
+            "Swap bid 2052 per tonne",
+            "再算一下 Aurora，实货每公吨 2060 美元，运费 20，掉期买价 2052。",
+            "实货 2060 美元/吨，掉期平仓买价 2052",
+        ] {
+            assert!(!partial(text), "{text}");
+        }
+        for text in [
+            "300 MT",
+            "300 needed, 500 swap",
+            "各剩 300 公吨",
+            "300 tonnes of each",
+        ] {
+            assert!(partial(text), "{text}");
+        }
         assert!(named_report("Aurora Bio Methanol: still 500 of both"));
         assert!(!named_report("Book 500 MT for Aurora at 14:00 UTC."));
         assert!(!named_report("Swap exit bid: $950/MT"));

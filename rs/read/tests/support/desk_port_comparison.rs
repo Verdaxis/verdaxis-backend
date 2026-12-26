@@ -344,6 +344,16 @@ async fn paired_port_dialogue_reprices_then_changes_costs_without_rewriting_hist
         "Actually, make that 400 hours total and $260,000 extra fuel",
     )
     .await;
+    assert_eq!(
+        third["assistant_event"]["content"]["reply"],
+        "Rotterdam is now $19,000 cheaper. Your detour estimate for fuel and time rose by $67,000. To save $25,000, you’d need an offer in Houston at $785.33/MT or less."
+    );
+    assert!(
+        !second["assistant_event"]["content"]["reply"]
+            .as_str()
+            .unwrap()
+            .contains("estimate")
+    );
     let mut expected = terms();
     let mut prior = None;
     for (index, turn) in [&first, &second, &third].iter().enumerate() {
