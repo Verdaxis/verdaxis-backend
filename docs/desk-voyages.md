@@ -74,13 +74,17 @@ On an interrupted command, retry the same body and command ID. A retry can retur
 
 ## Returning to a booking
 
-The ranking helps Vela decide what to surface. The buyer can steer the conversation to a particular ship, compare deadlines, or ask whether a reminder went out. Vela can check the current records again for a follow-up. A sent reminder means it appeared in the conversation. Phone delivery and booking status are separate. When the closing reminder was skipped, the daily alert limit had been reached. The early check-in record leaves two possibilities, an exhausted allowance or alerts held for closing bookings.
+The ranking helps Vela decide what to surface. The buyer can steer the conversation to a particular ship, compare deadlines, or ask whether a reminder went out. Vela can check the current records again for a follow-up. A sent reminder means it appeared in the conversation. Phone delivery and booking status are separate. When the closing reminder was skipped, the daily alert limit had been reached. For a skipped early check-in, the worker records whether the allowance was exhausted or the remaining alerts were reserved for closing bookings. Older early records combine the two causes. They cannot tell us which one applied.
 
-A buyer can ask “Which bookings need me today?” The dated answer uses the local calendar at each port. A closing booking in the next 30 minutes comes first, even across midnight. A booking with an early reminder today stays on the list between the early check ending and the final 30 minutes beginning. A skipped early check can also mean that the remaining daily alerts were reserved for closing bookings.
+A buyer can ask “Which bookings need me today?” The dated answer uses the local calendar at each port. A closing booking in the next 30 minutes comes first, even across midnight. A booking with an early reminder today stays on the list between the early check ending and the final 30 minutes beginning.
 
 An unpaused buyer with manual watches gets `booking_attention: true`. On a proactive Desk, opening or resuming the conversation can surface the nearest active cutoff above an empty composer. Tapping it opens that one booking. Writing a message, taking a call or reading the same closing reminder leaves the conversation clear. A paused or expired deadline never leads the prompt. The summary is independent of the notification budget. Seeing a deadline says nothing about whether the buyer booked fuel.
 
-The private `GET /api/desk/watches?view=attention` returns `as_of`, `total` and at most ten ranked items. Only this owner response includes `watch_id` and `revision` for navigation. The conversation keeps a historical snapshot without those links. This request reads no prices, creates no messages and consumes no reminder allowance. On older servers the client skips the request. Opening the detail view always reads current terms.
+The private `GET /api/desk/watches?view=attention` returns `as_of`, `total` and at most ten ranked items. Only this owner response includes `watch_id` and `revision` for navigation. The conversation keeps a historical snapshot without those links. When an early check-in was skipped, the optional `check_in_skip_reason` is `daily_limit`, `reserved_for_closing` or `unknown`. A legacy skip can omit the field. This request reads no prices, creates no messages and consumes no reminder allowance. On older servers the client skips the request. Opening the detail view always reads current terms.
+
+A read in chat or a call shares the current booking evidence with the reply checker. The saved voyage lookup omits navigation identifiers from that check. A dated handover retains the reasons recorded at lookup time. Reading the same deadline list twice in one turn leaves the latest snapshot on screen. If a reply cannot be verified, the dated list remains visible when available.
+
+Roll out clients and readers that understand these reasons before enabling the updated reminder worker. The notice table already stores text. The worker continues to use the same unique notice key and daily allowance.
 
 ## When only one side changes
 

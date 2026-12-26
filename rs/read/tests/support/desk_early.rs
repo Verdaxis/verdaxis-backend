@@ -99,18 +99,10 @@ async fn early_check_in_leaves_the_last_daily_wake_for_the_final_but_allows_a_di
     let f = fixture().await;
     let cutoff = tomorrow(12);
     let watch = early_watch(&f, cutoff, 4).await;
-    sqlx::query(
-        "INSERT INTO desk_controls (scope,scope_id,max_daily_proactive_wakes,updated_by)
-        VALUES ('user',$1,1,$2)",
-    )
-    .bind(f.buyer)
-    .bind(f.administrator)
-    .execute(&f.admin)
-    .await
-    .unwrap();
+    wake_limit(&f, 1).await;
     assert_eq!(pass(&f, cutoff - Duration::hours(4)).await, 0);
     assert_eq!(
-        f.count("SELECT count(*) FROM desk_watch_notices WHERE suppression_reason='daily_cap'")
+        f.count("SELECT count(*) FROM desk_watch_notices WHERE suppression_reason='early_reserved_for_closing'")
             .await,
         1
     );
@@ -155,7 +147,7 @@ async fn an_early_check_for_tomorrow_leaves_todays_last_wake_for_another_voyage(
     let early = early_watch(&f, noon + Duration::hours(24), 24).await;
     assert_eq!(pass(&f, noon).await, 0);
     assert_eq!(
-        f.count("SELECT count(*) FROM desk_watch_notices WHERE suppression_reason='daily_cap'")
+        f.count("SELECT count(*) FROM desk_watch_notices WHERE suppression_reason='early_reserved_for_closing'")
             .await,
         1
     );

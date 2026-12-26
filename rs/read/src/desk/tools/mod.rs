@@ -517,6 +517,34 @@ impl ToolName {
             && !(untrusted_input && (proposes || self == Self::ComparePortOffers))
     }
 
+    /// Keep current account lookups separate from price evidence and chat
+    /// history. The verifier needs the terms and outcomes, never internal
+    /// handles used to act on a record. An unsuccessful refresh supersedes
+    /// the previous lookup too.
+    pub(super) fn record_settings(
+        self,
+        content: &Value,
+        settings: &mut serde_json::Map<String, Value>,
+    ) {
+        let key = match self {
+            Self::ListAlerts => "alerts",
+            Self::ListMandates => "mandates",
+            Self::FindVoyages => "watches",
+            _ => return,
+        };
+        settings.remove(key);
+        if let Some(mut rows) = content[key].as_array().cloned() {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                row.remove("id");
+                if self == Self::FindVoyages {
+                    row.remove("watch_id");
+                    row.remove("revision");
+                }
+            }
+            settings.insert(key.into(), Value::Array(rows));
+        }
+    }
+
     /// True for a tool in [`VOICE_SAFE_TOOLS`].
     pub fn is_voice_safe(self) -> bool {
         VOICE_SAFE_TOOLS.contains(&self)

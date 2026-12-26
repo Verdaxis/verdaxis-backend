@@ -130,6 +130,10 @@ enum Stage {
     Early,
 }
 
+// Older early notices used "daily_cap" for both decisions.
+pub(in crate::desk) const EARLY_DAILY_CAP: &str = "early_daily_cap";
+pub(in crate::desk) const EARLY_RESERVED: &str = "early_reserved_for_closing";
+
 async fn pass(
     app: &AppState,
     now: DateTime<Utc>,
@@ -397,7 +401,12 @@ async fn store(
     let (event, event_id, suppression) =
         if reserve_for_finals || matches!(budget, WakeBudget::Capped) {
             // Record suppression once, never replay a capped reminder after midnight.
-            (None, None, Some("daily_cap"))
+            let reason = match stage {
+                Stage::Closing => "daily_cap",
+                Stage::Early if reserve_for_finals => EARLY_RESERVED,
+                Stage::Early => EARLY_DAILY_CAP,
+            };
+            (None, None, Some(reason))
         } else {
             let (text, artifact) = reminder.card(id, hours);
             let event = feed::append_feed_event(

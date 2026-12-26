@@ -100,6 +100,34 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay["artifacts"], turn["artifacts"]);
 
+    // A named lookup need not create a card. The current outcome and the
+    // earlier dated evidence still belong in the check, outside market data.
+    let (status, follow_up) = f.turn(
+        f.buyer,
+        thread,
+        json!({"text":"Did Aurora's reminder go out?", "mode":"type", "client_turn_id":Uuid::new_v4()}),
+        vec![tool_reply("find_voyages", json!({"vessel":"Aurora"})), text_reply("It was skipped.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let verified = f.model.last_verifier_payload();
+    let lookup = &verified["desk_context"]["saved_settings"]["watches"][0];
+    assert_eq!(lookup["vessel"], "Aurora");
+    assert_eq!(
+        lookup["reminder_skip_reason"],
+        evidence[0]["reminder_skip_reason"]
+    );
+    assert!(lookup.get("watch_id").is_none() && lookup.get("revision").is_none());
+    assert_eq!(
+        verified["shown_cards_in_history"][0]["summary"]["items"],
+        evidence
+    );
+    assert_eq!(verified["evidence"], json!([]));
+    assert_eq!(follow_up["artifacts"], json!([]));
+    assert_eq!(
+        follow_up["assistant_event"]["content"]["turn_evidence"],
+        json!([])
+    );
+
     let other = f.thread(f.other_buyer).await;
     let (status, answer) = f
         .turn(
@@ -221,4 +249,32 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     assert!(!rows.to_string().contains("watch_id"));
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 3);
+
+    // Advance the worker to the pending check-in with no allowance left.
+    // The sent check-in and closing reminders must stay unchanged.
+    buyer_control(&f, json!({"max_daily_proactive_wakes": 0})).await;
+    assert_eq!(reminder_pass(&f.state, upcoming).await.unwrap(), 0);
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM desk_watch_notices WHERE suppression_reason='early_daily_cap'"
+        )
+        .await,
+        1
+    );
+    let (status, turn) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"What happened to the early reminder?","client_turn_id":Uuid::new_v4()}),
+        vec![tool_reply("voyage_attention",json!({})),text_reply("The daily alert limit was reached.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let updated = voyage_tool_result(&f, "voyage_attention");
+    let mut expected = rows.clone();
+    expected[0]["check_in_reminder"] = json!("suppressed");
+    expected[0]["check_in_skip_reason"] = json!("daily_limit");
+    assert_eq!(turn["artifacts"][0]["summary"]["items"], expected);
+    expected[0]["check_in_skip_reason"] = json!("daily alert limit reached");
+    assert_eq!(updated["items"], expected);
+    assert_eq!(
+        f.model.last_verifier_payload()["current_cards"][0]["summary"],
+        updated
+    );
 }
