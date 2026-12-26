@@ -112,7 +112,7 @@ pub const EVALUATE_COMPLIANT_OPTIONS: (&str, &str) = (
     "Rank open offers for one supported product by Total Compliant Cost (fuel + EU ETS + FuelEU) \
      per tonne and for the whole quantity. Queries offers directly; do not scan with find_offers \
      first. All numbers are computed exactly from stated assumptions. Call list_markets for \
-     compliant_cost_products. Lead with the loading port and whether a single offer covers \
+     compliant_cost_products. Identify the loading port and whether one offer covers \
      the full quantity. A cheaper partial quote does not. Compare fuel and compliance only. \
      Include alternative loading ports or a region only if the buyer requested them. \
      Specialist products are informational only and require review in the full order form. For a split, \

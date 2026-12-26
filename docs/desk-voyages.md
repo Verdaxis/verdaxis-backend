@@ -74,6 +74,8 @@ On an interrupted command, retry the same body and command ID. A retry can retur
 
 ## Returning to a booking
 
+The ranking helps Vela decide what to surface. The buyer can steer the conversation to a particular ship, compare deadlines, or ask whether a reminder went out. Vela can check the current records again for a follow-up. A check-in and the final booking deadline are separate events. A skipped reminder alone gives no reason for the skip.
+
 A buyer can ask “Which bookings need me today?” The dated answer uses the local calendar at each port. A closing booking in the next 30 minutes comes first, even across midnight. A booking with an early reminder today stays on the list between the early check ending and the final 30 minutes beginning. A skipped early check can also mean that the remaining daily alerts were reserved for closing bookings.
 
 An unpaused buyer with manual watches gets `booking_attention: true`. On a proactive Desk, opening or resuming the conversation can surface the nearest active cutoff above an empty composer. Tapping it opens that one booking. Writing a message, taking a call or reading the same closing reminder leaves the conversation clear. A paused or expired deadline never leads the prompt. The summary is independent of the notification budget. Seeing a deadline says nothing about whether the buyer booked fuel.
