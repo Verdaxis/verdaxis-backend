@@ -9,10 +9,10 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?ix)
     (?:(?:^|[^\d:+−-])(?:
-        (?P<h>[01]?[0-9]|2[0-3]):(?P<m>[0-5][0-9])(?::00)?\s*(?P<ampm>[ap]\.?m\.?)?
+        (?P<h>[01]?[0-9]|2[0-3]):(?P<m>[0-5][0-9])(?::00)?\s*(?:(?P<ampm>[ap]\.?m\.?)|z|utc)?
         |(?P<twelve>1[0-2]|0?[1-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(?P<ap>[ap]\.?m\.?)
         |(?P<compact>[01][0-9]|2[0-3])(?P<minutes>[0-5][0-9])\s*(?:hrs?|hours|h)
-    )(?:$|[^a-z0-9]))
+    )(?:$|[^a-z0-9:]))
     |\b(?P<word>noon|midnight)\b
     |(?P<period>上午|下午|晚上|中午|凌晨|早上)?\s*(?P<zh>[01]?[0-9]|2[0-3]|十二|十一|十|[一二两三四五六七八九])\s*[点時时](?:(?P<half>半)|(?P<minute>[0-5]?[0-9])分?)?"
 ).expect("booking clock")
@@ -121,6 +121,28 @@ mod tests {
             assert_eq!(latest_clock(s), Some(clock), "{s}");
         }
     }
+    #[test]
+    fn an_early_reminder_never_supplies_or_changes_an_explicit_booking_clock() {
+        let cutoff = "2027-01-08T14:30:00Z".parse().unwrap();
+        for clock in [
+            "2027-01-08T14:30:00Z UTC",
+            "2027-01-08T14:30Z",
+            "2027-01-08 14:30 UTC",
+            "14:30UTC",
+        ] {
+            for lead in ["Give me 24 hours’ notice.", "请提前 24 小时提醒我。"] {
+                assert!(supported(
+                    &format!("Aurora {clock}. {lead}"),
+                    &[],
+                    "Aurora",
+                    cutoff
+                ));
+                assert!(!supported(lead, &[], "Aurora", cutoff));
+            }
+        }
+        assert_eq!(latest_clock("2027-01-08T14:30:45Z"), None);
+    }
+
     #[test]
     fn corrections_override_earlier_times_and_other_vessels_do_not_supply_them() {
         let recent = vec!["Aurora closes at 3 PM".into()];

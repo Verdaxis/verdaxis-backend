@@ -75,3 +75,71 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn attention_shows_todays_early_check_in_separately_from_the_later_booking() {
+    use chrono::{Duration, Timelike};
+    use verdaxis_read::desk::proactive::booking::reminder_pass;
+
+    let mut f = Fixture::with_watches(true).await;
+    super::desk_physical_booking::physical(&mut f, true);
+    // Pick a zone where the local hour is always between 06:00 and 18:00.
+    // These future cutoffs and earlier reminders then cannot straddle today
+    // by accident when the suite starts near midnight UTC.
+    let now = Utc::now().with_nanosecond(0).unwrap();
+    let zone = if (6..18).contains(&now.hour()) {
+        "UTC"
+    } else {
+        "Etc/GMT-12"
+    };
+    let upcoming = now + Duration::minutes(15);
+    let previous = now - Duration::minutes(5);
+    for (vessel, when, hours) in [("Aurora", upcoming, 24), ("Vega", previous, 168)] {
+        let mut terms = super::desk_physical_booking::request(when + Duration::hours(hours));
+        terms["vessel"] = json!(vessel);
+        terms["timezone"] = json!(zone);
+        terms["heads_up_hours"] = json!(hours);
+        terms["command_id"] = json!(Uuid::new_v4());
+        let (status, reply) = f
+            .send(
+                Method::POST,
+                &format!("{DESK}/watches"),
+                Some(f.buyer),
+                Some(terms),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+    }
+    let mut later = voyage_arguments();
+    later["vessel"] = json!("Later today");
+    later["timezone"] = json!(zone);
+    later["cutoff_at"] = json!(now + Duration::hours(3));
+    save_voyage(&f, later, &json!(Uuid::new_v4())).await;
+    assert_eq!(reminder_pass(&f.state, now).await.unwrap(), 1);
+    let thread = f.thread(f.buyer).await;
+    let (status,turn)=f.turn(f.buyer,thread,
+        json!({"mode":"type","text":"Which voyages need attention today?","client_turn_id":Uuid::new_v4()}),
+        vec![tool_reply("voyage_attention",json!({})),text_reply("Aurora has a check-in first.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let summary = &turn["artifacts"][0]["summary"];
+    assert_eq!(summary["total"], 3, "{turn}");
+    let rows = &summary["items"];
+    assert_eq!(rows[0]["vessel"], "Aurora");
+    assert_eq!(rows[0]["objective"], "physical");
+    assert_eq!(rows[0]["priority"], "today");
+    assert_eq!(rows[0]["check_in_at"], json!(upcoming));
+    assert_eq!(rows[0]["check_in_reminder"], "pending");
+    assert_eq!(rows[0]["cutoff_at"], json!(upcoming + Duration::hours(24)));
+    assert_eq!(rows[1]["vessel"], "Later today");
+    assert!(rows[1].get("check_in_at").is_none());
+    assert!(rows[1].get("objective").is_none());
+    assert_eq!(rows[2]["vessel"], "Vega");
+    assert_eq!(rows[2]["check_in_at"], json!(previous));
+    assert_eq!(rows[2]["check_in_reminder"], "sent");
+    assert_eq!(rows[2]["reminder"], "pending");
+    assert!(!rows.to_string().contains("watch_id"));
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 3);
+}

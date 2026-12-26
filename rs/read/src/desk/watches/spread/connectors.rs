@@ -141,6 +141,7 @@ pub(super) async fn subscriptions(
                JOIN public.desk_requirements r ON r.id=w.requirement_id
                   AND r.organization_id=w.organization_id AND r.user_id=w.user_id
               WHERE m.user_id=$1 AND m.organization_id=$2 AND m.enabled AND m.mode='firm'
+                AND r.terms->'matched_long'='true'::jsonb AND NOT (r.terms ? 'objective')
                 AND w.status='active' AND w.cutoff_at > clock_timestamp()
               ORDER BY m.subscription_id LIMIT 50"
         ).bind(actor.user_id).bind(actor.organization_id).bind(leg.name())
@@ -346,6 +347,7 @@ async fn apply(
     let watch = load(&mut tx, actor, row.watch_id).await?;
     let now = db_now(&mut tx).await?;
     if watch.status != "active"
+        || watch.terms.physical()
         || watch.terms.cutoff_at <= now
         || row.watch_revision != watch.revision
     {
@@ -495,7 +497,7 @@ mod tests {
             "status":"firm","quote_id":"private","unit":"USD/MT",
             "observed_at":now,"valid_until":now+Duration::seconds(60),
             "quantity_mt":w.terms.quantity_mt,"side":"bid","open_long":true,"prior_fixings":false,
-            "entry_usd_per_mt":w.terms.entry_usd_per_mt,"hedge_period":w.terms.hedge_period,
+            "entry_usd_per_mt":w.terms.hedge().unwrap().entry_usd_per_mt,"hedge_period":w.terms.hedge().unwrap().hedge_period,
             "exit_bid_usd_per_mt":"2052","broker_fees_included":true,"broker_fees_usd_per_mt":"0"
         })
     }

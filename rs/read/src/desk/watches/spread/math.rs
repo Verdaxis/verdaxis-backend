@@ -78,6 +78,7 @@ fn active(watch: &Watch, now: DateTime<Utc>) -> Checked<()> {
     if watch.status != "active" || watch.terms.cutoff_at <= now {
         return Err("inactive");
     }
+    watch.terms.hedge().map_err(|_| "invalid")?;
     watch.terms.validate(now).map_err(|_| "invalid")
 }
 
@@ -117,13 +118,14 @@ fn read(leg: &str, q: &Value, watch: &Watch, now: DateTime<Utc>) -> Checked<Opti
     // exact object sizes also reject any unsupported or cross-leg terms.
     let (price, delivery, fees) = match leg {
         "swap" => {
+            let hedge = terms.hedge().map_err(|_| "invalid")?;
             if fields.len() != 14
                 || q["side"] != "bid"
                 || q["open_long"] != true
                 || q["prior_fixings"] != false
-                || q["hedge_period"] != terms.hedge_period
+                || q["hedge_period"] != hedge.hedge_period
                 || Some(amount(&q["entry_usd_per_mt"], false)?)
-                    != parse_exact(&terms.entry_usd_per_mt)
+                    != parse_exact(&hedge.entry_usd_per_mt)
             {
                 return Err("mismatch");
             }
@@ -234,7 +236,7 @@ mod tests {
             "status":"firm","quote_id":"broker-private-19","unit":"USD/MT",
             "observed_at":now,"valid_until":now+Duration::seconds(90),
             "quantity_mt":"500.00","side":"bid","open_long":true,"prior_fixings":false,
-            "entry_usd_per_mt":"2000.00","hedge_period":w.terms.hedge_period,
+            "entry_usd_per_mt":"2000.00","hedge_period":w.terms.hedge().unwrap().hedge_period,
             "exit_bid_usd_per_mt":"2052.00","broker_fees_included":false,"broker_fees_usd_per_mt":"1.50"
         });
         let supply = json!({
@@ -247,6 +249,18 @@ mod tests {
             "other_costs_included":false,"other_costs_usd_per_mt":"0.50"
         });
         (w, now, swap, supply)
+    }
+
+    #[test]
+    fn even_two_fresh_quotes_cannot_trigger_a_physical_booking() {
+        let (_, now, bid, ask) = setup();
+        let watch = crate::desk::watches::tests::physical_watch();
+        assert_eq!(validate("swap", &bid, &watch, now), Err("invalid"));
+        assert_eq!(validate("supply", &ask, &watch, now), Err("invalid"));
+        assert_eq!(
+            evaluate(Some(&bid), Some(&ask), &watch, now),
+            json!({"state":"waiting","reason":"invalid"})
+        );
     }
 
     #[test]
@@ -409,13 +423,13 @@ mod tests {
         bid["quantity_mt"] = json!(w.terms.quantity_mt);
         ask["quantity_mt"] = json!(w.terms.quantity_mt);
         bid["exit_bid_usd_per_mt"] = json!("2082.000001");
-        w.terms.target_usd_per_mt = "-0.000001".into();
+        w.terms.hedge_mut().target_usd_per_mt = "-0.000001".into();
         let result = evaluate(Some(&bid), Some(&ask), &w, now);
         assert_eq!(result["spread_usd_per_mt"], "-0.000001");
         assert_eq!(result["effective_usd_per_mt"], "1999.999999");
         assert_eq!(result["effective_total_usd"], "1000000.001499999999");
         assert_eq!(result["state"], "outside");
-        w.terms.comparator = Comparator::Lte;
+        w.terms.hedge_mut().comparator = Comparator::Lte;
         assert_eq!(evaluate(Some(&bid), Some(&ask), &w, now)["state"], "inside");
     }
 

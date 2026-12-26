@@ -1,5 +1,7 @@
 //! A one-off calculation against a reviewed voyage. The buyer supplies all
 //! four prices together. No stored quote, market query or order path is used.
+mod coverage;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -26,9 +28,28 @@ pub(super) struct ReviewRequest {
 }
 
 impl ReviewRequest {
+    /// Guard the saved position separately from the four new prices. Both
+    /// creation and historical recap must reject a conflicting buyer message.
+    pub(super) fn verify(
+        &self,
+        watch: &Watch,
+        source: &str,
+        recent: &[String],
+    ) -> Result<(), &'static str> {
+        let prices = coverage::prices(
+            &watch.terms.vessel,
+            &watch.terms.quantity_mt,
+            source,
+            recent,
+        )?;
+        self.supported_by(&prices).then_some(()).ok_or(
+            "Ask for a fresh physical ask, swap exit bid and any uncovered charges together. Use numeric prices and confirm when costs are included or zero.",
+        )
+    }
+
     /// The model assigns the roles. Require separate evidence for each
     /// amount in this message, even when two of the figures coincide.
-    pub(super) fn supported_by(&self, text: &str) -> bool {
+    fn supported_by(&self, text: &str) -> bool {
         Self::evidence(
             text,
             Some(&self.physical_ask_usd_per_mt),
@@ -139,12 +160,13 @@ pub(super) fn calculate(
     request: &ReviewRequest,
 ) -> Result<ReviewResponse, ApiError> {
     let terms = &watch.terms;
+    let hedge = terms.hedge()?;
     let saved = |value: &str| {
         parse_exact(value).ok_or_else(|| invalid_request("Check the saved voyage terms."))
     };
     let quantity = saved(&terms.quantity_mt)?;
-    let entry = saved(&terms.entry_usd_per_mt)?;
-    let target = saved(&terms.target_usd_per_mt)?;
+    let entry = saved(&hedge.entry_usd_per_mt)?;
+    let target = saved(&hedge.target_usd_per_mt)?;
     for field in [
         &request.physical_ask_usd_per_mt,
         &request.delivery_usd_per_mt,
@@ -173,12 +195,12 @@ pub(super) fn calculate(
         spread_usd_per_mt: plain_text(spread),
         effective_usd_per_mt: plain_text(effective),
         effective_total_usd: plain_text(quantity * effective),
-        target_met: match terms.comparator {
+        target_met: match hedge.comparator {
             Comparator::Lt => spread < target,
             Comparator::Lte => spread <= target,
         },
         required_bid_usd_per_mt: plain_text(quotes.bid_boundary(target)),
-        comparator: terms.comparator,
+        comparator: hedge.comparator,
     })
 }
 
@@ -301,11 +323,11 @@ mod tests {
             ("2045.000002", true, true),
         ] {
             request.exit_bid_usd_per_mt = bid.into();
-            saved.terms.comparator = Comparator::Lt;
+            saved.terms.hedge_mut().comparator = Comparator::Lt;
             let result = calculate(&saved, &request).unwrap();
             assert_eq!(result.required_bid_usd_per_mt, "2045.000001");
             assert_eq!(result.target_met, strict);
-            saved.terms.comparator = Comparator::Lte;
+            saved.terms.hedge_mut().comparator = Comparator::Lte;
             assert_eq!(calculate(&saved, &request).unwrap().target_met, inclusive);
         }
     }
@@ -313,7 +335,7 @@ mod tests {
     #[test]
     fn signed_spreads_and_fractional_lots_keep_full_precision() {
         let mut saved = watch();
-        saved.terms.target_usd_per_mt = "-20".into();
+        saved.terms.hedge_mut().target_usd_per_mt = "-20".into();
         saved.terms.quantity_mt = "1.000001".into();
         let mut request = quote();
         request.exit_bid_usd_per_mt = "2100.000001".into();
@@ -324,7 +346,7 @@ mod tests {
         assert_eq!(result.effective_total_usd, "1980.001978999999");
 
         request.physical_ask_usd_per_mt = "10".into();
-        saved.terms.target_usd_per_mt = "35".into();
+        saved.terms.hedge_mut().target_usd_per_mt = "35".into();
         let result = calculate(&saved, &request).unwrap();
         assert_eq!(result.required_bid_usd_per_mt, "-5");
     }

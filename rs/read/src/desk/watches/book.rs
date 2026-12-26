@@ -9,6 +9,26 @@ use chrono::{SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
+/// Drafts from chat and voice use the same catalog names as the book.
+/// A free-form reminder for another product keeps the buyer's label.
+pub(super) fn catalog_grade<'a>(
+    policy: &'a crate::MarketPolicy,
+    label: &str,
+) -> Option<&'a crate::ProductPolicy> {
+    let mut products = policy.products.iter().filter(|p| {
+        p.code.eq_ignore_ascii_case(label)
+            || p.name.eq_ignore_ascii_case(label)
+            // The voyage conversation uses the common one-word fuel names.
+            // Only map a known spelling to one exact catalog product.
+            || (p.code == "BIO_METHANOL"
+                && ["biomethanol", "bio-methanol", "生物甲醇"].iter().any(|s| s.eq_ignore_ascii_case(label)))
+            || (p.code == "BIO_ETHANOL"
+                && ["bioethanol", "bio-ethanol", "生物乙醇"].iter().any(|s| s.eq_ignore_ascii_case(label)))
+    });
+    let p = products.next()?;
+    products.next().is_none().then_some(p)
+}
+
 pub(super) fn market_key<'a>(
     policy: &'a crate::MarketPolicy,
     terms: &VoyageTerms,
@@ -23,19 +43,8 @@ pub(super) fn market_key<'a>(
         .points
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(&terms.port))?;
-    let mut products = policy.products.iter().filter(|p| {
-        p.code.eq_ignore_ascii_case(&terms.product)
-            || p.name.eq_ignore_ascii_case(&terms.product)
-            // The voyage conversation uses the common one-word fuel names.
-            // Only map a known spelling to one exact catalog product.
-            || (p.code == "BIO_METHANOL"
-                && ["biomethanol", "bio-methanol", "生物甲醇"].iter().any(|s| s.eq_ignore_ascii_case(&terms.product)))
-            || (p.code == "BIO_ETHANOL"
-                && ["bioethanol", "bio-ethanol", "生物乙醇"].iter().any(|s| s.eq_ignore_ascii_case(&terms.product)))
-    });
-    let p = products.next()?;
-    if products.next().is_some() || p.execution_mode != "ORDERBOOK" || !p.lanes.contains(&point.id)
-    {
+    let p = catalog_grade(policy, &terms.product)?;
+    if p.execution_mode != "ORDERBOOK" || !p.lanes.contains(&point.id) {
         return None;
     }
     Some((&p.code, &point.name, window))
@@ -47,6 +56,7 @@ pub(super) async fn snapshot(
     (product, point, window): (&str, &str, String),
 ) -> Option<Value> {
     let terms = &watch.terms;
+    let hedge = terms.hedge().ok()?;
     let now = Utc::now();
     if watch.status != "active" || terms.cutoff_at <= now {
         return None;
@@ -70,7 +80,7 @@ pub(super) async fn snapshot(
         return None;
     }
     // ask + excluded costs - bid <(=) target, hence bid >(=) ask - target + costs.
-    let boundary = ask - parse_exact(&terms.target_usd_per_mt)?;
+    let boundary = ask - parse_exact(&hedge.target_usd_per_mt)?;
     Some(json!({
         "market_product":product, "delivery_point":point, "availability_window":window,
         "observed_at":now.to_rfc3339_opts(SecondsFormat::Millis,true),

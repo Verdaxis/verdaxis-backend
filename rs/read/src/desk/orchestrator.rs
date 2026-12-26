@@ -20,6 +20,7 @@
 //! `rejected`), so only the attempt that answers the user event leaves
 //! confirmable cards, also when a retry chose other terms.
 mod annual;
+mod booking_chat;
 mod mandate_statuses;
 pub(super) mod port_chat;
 mod port_voyage;
@@ -1210,15 +1211,20 @@ async fn answer_turn(
         write_deadline: None,
         write_cancel: None,
     };
-    if quick
-        && ToolName::ComparePortOffers.available_for(&tool_context)
-        && let Some((reply, outcome)) = port_chat::typed(
+    let mut direct = if quick && input.port_comparison_id.is_none() {
+        booking_chat::typed(&tool_context, context.booking_prompt.as_ref()).await?
+    } else {
+        None
+    };
+    if direct.is_none() && quick && ToolName::ComparePortOffers.available_for(&tool_context) {
+        direct = port_chat::typed(
             &tool_context,
             context.port_prompt.as_ref(),
             input.port_comparison_id.is_some(),
         )
-        .await?
-    {
+        .await?;
+    }
+    if let Some((reply, outcome)) = direct {
         let checked = GuardedReply {
             reply,
             replaced: false,
@@ -1305,6 +1311,11 @@ async fn answer_turn(
     }
     let role = attempt.actor.role;
     let mut desk_context = desk_context(role, &context, tool_context.now);
+    if runtime.app.config.phase2.desk.physical_voyages_enabled
+        && ToolName::DraftVoyage.available_for(&tool_context)
+    {
+        desk_context["physical_voyages"] = json!(true);
+    }
     if role == DeskRole::Buyer && runtime.app.config.phase2.desk.procurement_configured() {
         desk_context["procurement_enabled"] = json!(true);
     }
@@ -1458,6 +1469,7 @@ struct TurnContext {
     /// Only the preceding trusted review can ask for an unqualified price reply.
     spread_prompt: Option<spread_chat::Prompt>,
     port_prompt: Option<port_chat::Prompt>,
+    booking_prompt: Option<booking_chat::Prompt>,
     quote_texts: Vec<String>,
     awaiting_prices: bool,
     /// The user's own text of the typed and dictated events in the history
@@ -1546,6 +1558,9 @@ async fn read_context(
             let spread_prompt = events.last()
                 .filter(|event| event.adjacent && event.kind == "assistant_turn" && choice.is_none())
                 .and_then(|event| spread_chat::Prompt::from_cards(&event.evidence_cards));
+            let booking_prompt = events.last()
+                .filter(|_| choice.is_none())
+                .and_then(booking_chat::Prompt::from_event);
             let port_prompt = events.last()
                 .filter(|_| choice.is_none())
                 .and_then(port_chat::Prompt::from_event);
@@ -1567,6 +1582,7 @@ async fn read_context(
                 earlier_evidence,
                 shown_cards_history,
                 spread_prompt,
+                booking_prompt,
                 port_prompt,
                 quote_texts: recent_quote_texts(&events),
                 awaiting_prices: events.last().is_some_and(|response| {
@@ -1808,6 +1824,7 @@ fn history_evidence(events: &[HistoryEvent]) -> Vec<Value> {
                 && value["artifact_type"] != "port_comparison"
                 && value.get("port_comparison").is_none()
                 && value.get("port_terms").is_none()
+                && value.get("booking_terms").is_none()
                 && value["input_source"] != "scenario"
                 && value["needs_clarification"] != true
         })
@@ -2341,11 +2358,11 @@ pub(super) fn voyage_guidance(role: DeskRole, enabled: bool) -> &'static str {
      Use a catalog product code and canonical delivery window when explicitly specified. Never infer SPOT. \
      A delivery date is never a booking deadline. When the buyer \
      gives delivery dates without a cutoff, ask when booking closes before calling any tool. \
-     如果只给出交付日期，先问“预订在当地时间几月几日几点截止？” 不要假定截止时间或调用工具。 \
+     Ask this one short question in the language the buyer just used. Include the booking date, time and time zone. \
      Resolve relative dates from today_utc, ask if the day, time zone, \
      product, index or coverage is ambiguous. Preserve below (lt) versus at most (lte). Never guess \
-     fees, coverage, a cutoff or an acceptable spread. Only a full matched long is supported. \
-     The inline summary asks them to confirm the match and save. Keep your own reply brief. A chat \
+     fees, coverage, a cutoff or an acceptable spread. Only compare a hedge with a full matched long. \
+     The inline summary asks them to review and save. Keep your own reply brief. A chat \
      yes is not confirmation. Correcting a draft calls for a new draft, never a mandate or memory. \
      When asked which voyages need attention today or which bookings are urgent, call voyage_attention. \
      Use the cutoff date in each booking timezone. Lead with the first priority only, leaving the list \
@@ -2365,6 +2382,8 @@ pub(super) fn voyage_guidance(role: DeskRole, enabled: bool) -> &'static str {
      spreads only between supplied scenarios. A smaller spread is better even at a higher physical price. \
      The result shows the numbers. Say what changed or which price matters without repeating the summary."
 }
+
+pub(super) const PHYSICAL_BOOKING: &str = " If the buyer wants a booking reminder with no swap, use objective physical. Ask when booking closes if missing. Do not ask for a swap, spread or target on a fuel-only requirement. If a hedge is mentioned, keep its terms and clarify the coverage. Never use physical to bypass a missing hedge detail. For a physical-only voyage do not call check_voyage or offer a spread monitor.";
 
 fn system_prompt(role: DeskRole) -> &'static str {
     match role {
@@ -2410,6 +2429,9 @@ fn initial_messages(
     if role == DeskRole::Buyer {
         prompt.push_str(BUYER_SCENARIOS);
         prompt.push_str(voyage_guidance(role, manual_voyages));
+        if manual_voyages && desk_context["physical_voyages"] == true {
+            prompt.push_str(PHYSICAL_BOOKING);
+        }
         match desk_context["spread_source"].as_str() {
             Some("firm") => prompt.push_str(super::watches::spread::chat::FIRM_GUIDANCE),
             Some("book") => prompt.push_str(super::watches::spread::chat::BOOK_GUIDANCE),
@@ -2583,6 +2605,9 @@ async fn tool_loop(
         // Persist only the review invitation, including on replay. Never
         // accept model-written claims that the owner approved the change.
         if let Some((en, zh)) = outcome.artifacts.iter().find_map(|card| match card {
+            DeskArtifact::VoyageDraft { terms, .. } if terms["objective"] == "physical" => {
+                Some(booking_chat::REVIEW)
+            }
             DeskArtifact::SpreadMonitor {
                 reference: Some(_), ..
             } => Some(spread_chat::CHECK_PRICES),
@@ -3746,6 +3771,7 @@ mod tests {
             shown_cards_history: Vec::new(),
             spread_prompt: None,
             port_prompt: None,
+            booking_prompt: None,
             quote_texts: Vec::new(),
             awaiting_prices: false,
             earlier_user_texts: Vec::new(),

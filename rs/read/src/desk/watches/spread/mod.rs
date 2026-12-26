@@ -7,7 +7,7 @@ mod connectors;
 mod evidence;
 mod lifetime;
 mod math;
-mod physical;
+pub(super) mod physical;
 mod question;
 pub(in crate::desk) mod reference;
 pub(in crate::desk) mod retention;
@@ -88,6 +88,7 @@ struct Monitor {
 impl Monitor {
     fn live(&self, mode: &str, watch: &Watch, now: DateTime<Utc>) -> bool {
         self.enabled
+            && !watch.terms.physical()
             && self.mode == mode
             && self.watch_revision == watch.revision
             && (mode == "firm" || self.reference_until.is_some_and(|end| end > now))
@@ -173,14 +174,15 @@ async fn view(
     if watch.status != "active" || watch.terms.cutoff_at <= now {
         return Err(inactive());
     }
+    let hedge = watch.terms.hedge()?;
     let live = row.filter(|r| r.live(mode, watch, now));
     let mut value = json!({
         "watch_id":watch.id, "revision":watch.revision, "version":row.map_or(0, |m| m.version),
         "mode":mode,"enabled":live.is_some(), "state":"off", "server_time":now,
         "vessel":watch.terms.vessel, "port":watch.terms.port, "product":watch.terms.product,
-        "delivery_window":watch.terms.delivery_window, "hedge_period":watch.terms.hedge_period,
-        "quantity_mt":watch.terms.quantity_mt, "entry_usd_per_mt":watch.terms.entry_usd_per_mt,
-        "target_usd_per_mt":watch.terms.target_usd_per_mt, "comparator":watch.terms.comparator,
+        "delivery_window":watch.terms.delivery_window, "hedge_period":hedge.hedge_period,
+        "quantity_mt":watch.terms.quantity_mt, "entry_usd_per_mt":hedge.entry_usd_per_mt,
+        "target_usd_per_mt":hedge.target_usd_per_mt, "comparator":hedge.comparator,
         "cutoff_at":watch.terms.cutoff_at, "timezone":watch.terms.timezone
     });
     if mode == "book" {
@@ -230,7 +232,11 @@ pub(in crate::desk) async fn crossing_until(
 ) -> Result<Option<DateTime<Utc>>, ApiError> {
     let options = &app.config.phase2.desk;
     let watch = load(conn, actor, id).await?;
-    if watch.status != "active" || watch.revision != revision || !can_monitor(options, actor) {
+    if watch.status != "active"
+        || watch.terms.physical()
+        || watch.revision != revision
+        || !can_monitor(options, actor)
+    {
         return Ok(None);
     }
     let Some(row) = monitor(conn, actor, id).await? else {
@@ -300,6 +306,7 @@ async fn access(
             if watch.status != "active" {
                 return Err(inactive());
             }
+            watch.terms.hedge()?;
             let mut row = monitor(conn, actor, id).await?;
             let mode = if stop && row.as_ref().is_some_and(|m| m.mode == "book") {
                 "book"

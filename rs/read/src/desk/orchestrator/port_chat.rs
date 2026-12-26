@@ -371,7 +371,7 @@ static COST_AFTER: LazyLock<Regex> = LazyLock::new(|| {
         r"^(?:usd\s*)?(?:(?:for|in|of)\s+)?(?:extra |added |additional |total )?",
         r"(?:(?P<rate>(?:/|per |an )\s*(?:h|hr|hour)\b)|",
         r"(?P<hours>(?:h|hrs?|hours?)\b|小时)|(?P<mt>(?:mt|metric ton(?:ne)?s?|tonnes?)\b|公吨)|",
-        r"(?P<delivery>(?:/|per |a )\s*(?:mt|tonne)\b)|",
+        r"(?P<delivery>(?:/|per |a )\s*(?:mt|(?:metric )?ton(?:ne)?)\b)|",
         r"(?P<fuel>fuel\b)|(?P<ports>port (?:fees?|charges?|costs?)\b)|",
         r"(?P<goal>(?:minimum |net )*(?:savings?|saving target)\b))"
     ))
@@ -389,7 +389,7 @@ static COST_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
 static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"[%€£¥￥]|(?:人民币|欧元|英镑|不要|取消|掉期|实际报价|按船收|每船|按船|每公斤|每升|每加仑)|",
-        r"\b(?:kg|kilograms?|gallons?|litres?|liters?|barrels?|bbl|lb|pounds?|million|thousand|lump sum|per stem)\b|",
+        r"\b(?:(?:short|long|imperial|us|u\.s\.) tons?|kg|kilograms?|gallons?|litres?|liters?|barrels?|bbl|lb|pounds?|million|thousand|lump sum|per stem)\b|",
         r"\b(?:eur|gbp|cny|sgd|cad|aud|percent|per day|ton miles|days?|knots?|not|don.t|cancel|",
         r"swap|hedge|minus|reduce by|increase by|add another|lower by|higher by|more than|less than|double|halve|",
         r"tomorrow|forward|futures|limit bid|place (?:an?|the) (?:order|bid))\b"
@@ -402,14 +402,14 @@ static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
 static DELIVERY_REPLY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:@planned@|@alternate@|[0-9$.,，。:：\s]|['’]s|at\b|in\b|is\b|and\b|usd\b|美元|",
-        r"(?:/\s*|per |a )(?:mt|tonne)\b|每公?吨)+$"
+        r"(?:/\s*|per |a )(?:mt|(?:metric )?ton(?:ne)?)\b|每公?吨)+$"
     ))
     .unwrap()
 });
 static QUOTED_PRICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"\b(?:ask|quoted|quote|price|offers? at|fuel is|fuel costs?)\b(?:\s+(?:is|of|at|was|in|@planned@|@alternate@)){0,3}",
-        r"\s*[:=]?\s*(?:usd\s*)?\$?\s*[0-9]+(?:[,.][0-9]+)*\s*(?:/|per |a )\s*(?:mt|tonne)\b|",
+        r"\s*[:=]?\s*(?:usd\s*)?\$?\s*[0-9]+(?:[,.][0-9]+)*\s*(?:/|per |a )\s*(?:mt|(?:metric )?ton(?:ne)?)\b|",
         r"报价(?:为|是)?\s*(?:每公?吨)?\s*[0-9]"
     )).unwrap()
 });
@@ -490,11 +490,13 @@ fn figures(text: &str, awaiting_delivery: bool) -> Result<Fields, Issue> {
         && mentions(
             text,
             &[
-                "a tonne",
+                "a ton",
+                "a metric ton",
                 "/mt",
-                "/tonne",
+                "/ton",
                 "per mt",
-                "per tonne",
+                "per ton",
+                "per metric ton",
                 "每公吨",
                 "每吨",
             ],
@@ -508,7 +510,10 @@ fn figures(text: &str, awaiting_delivery: bool) -> Result<Fields, Issue> {
         let after = text[m.end()..end].trim_start();
         let prev = before.trim_end_matches([' ', '$']);
         if !DECIMAL.is_match(m.as_str())
-            || prev.ends_with(['-', '+', '−', '–', '.', '~', '<', '>', '/'])
+            || prev.ends_with(['-', '+', '−', '–', '~', '<', '>', '/'])
+            // A decimal missing its leading zero is different from a
+            // sentence boundary followed by another labelled amount.
+            || text[..m.start()].ends_with('.')
             || after.starts_with(['-', '+', '−', '–', '%', '~'])
             || after.starts_with("to ")
             || after.starts_with("more ")
@@ -621,8 +626,14 @@ fn initial(text: &str) -> bool {
 }
 
 fn recheck(text: &str) -> bool {
+    let request = text.trim_end_matches(['?', '.', '!', '。', '？', '！']);
+    let request = request
+        .strip_suffix(" please")
+        .unwrap_or(request)
+        .trim_end_matches(',');
+    let request = request.strip_prefix("please ").unwrap_or(request);
     matches!(
-        text.trim_end_matches(['?', '.', '!', '。', '？', '！']),
+        request,
         "recheck"
             | "recheck both"
             | "check both again"
@@ -802,7 +813,10 @@ pub(in crate::desk) fn resolve(
     })
 }
 
-pub(in crate::desk) fn lead(e: &Evidence, zh: bool) -> String {
+/// On a call, read the outcome first. The accompanying comparison keeps
+/// the price ceiling, target and cost inputs available without a second
+/// burst of figures competing with the buyer's next correction.
+pub(in crate::desk) fn spoken_lead(e: &Evidence, zh: bool) -> String {
     let t = &e.terms;
     let p = &t.planned_port;
     let a = &t.alternate_port;
@@ -824,12 +838,21 @@ pub(in crate::desk) fn lead(e: &Evidence, zh: bool) -> String {
     let saving = &result.net_savings_usd;
     let winner = if saving.starts_with('-') { p } else { a };
     let difference = grouped(saving.trim_start_matches('-'));
-    let decision = match (saving == "0", zh) {
+    match (saving == "0", zh) {
         (true, true) => format!("{p} 和 {a} 的总成本相同。"),
         (true, false) => format!("{p} and {a} cost the same."),
         (_, true) => format!("计入绕航成本后，{winner} 便宜 {difference} 美元。"),
         (_, false) => format!("{winner} is ${difference} cheaper with the detour included."),
+    }
+}
+
+pub(in crate::desk) fn lead(e: &Evidence, zh: bool) -> String {
+    let decision = spoken_lead(e, zh);
+    let Some(result) = &e.result else {
+        return decision;
     };
+    let t = &e.terms;
+    let a = &t.alternate_port;
     let floor = t
         .min_net_savings_usd
         .as_deref()

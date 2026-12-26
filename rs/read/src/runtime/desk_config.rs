@@ -2,6 +2,7 @@
 //!
 //! The deployed environment names are `DESK_V2_ENABLED`, `DESK_V2_VOICE_ENABLED`,
 //! `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
+//! `DESK_V2_PHYSICAL_VOYAGES_ENABLED`,
 //! `DESK_MODEL`, `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`,
 //! `DESK_V2_BOOK_WATCHES_ENABLED`, `DESK_V2_SPREADS_ENABLED`, `DESK_SPREAD_CONNECTORS`,
 //! `DESK_VAPID_PUBLIC_KEY`, `DESK_VAPID_PRIVATE_KEY`, `DESK_WEBAUTHN_RP_ID` and
@@ -21,6 +22,7 @@ pub const VOICE_SWITCH: &str = "DESK_V2_VOICE_ENABLED";
 pub const PROACTIVE_SWITCH: &str = "DESK_V2_PROACTIVE_ENABLED";
 pub const PROCUREMENT_SWITCH: &str = "DESK_V2_PROCUREMENT_ENABLED";
 pub const WATCHES_SWITCH: &str = "DESK_V2_WATCHES_ENABLED";
+pub const PHYSICAL_VOYAGES_SWITCH: &str = "DESK_V2_PHYSICAL_VOYAGES_ENABLED";
 pub const BOOK_WATCHES_SWITCH: &str = "DESK_V2_BOOK_WATCHES_ENABLED";
 pub const SPREADS_SWITCH: &str = "DESK_V2_SPREADS_ENABLED";
 pub const SPREAD_CONNECTORS: &str = "DESK_SPREAD_CONNECTORS";
@@ -67,6 +69,8 @@ pub struct DeskOptions {
     /// Buy-side recommendations and preferences. This grants no trading authority.
     pub procurement_enabled: bool,
     pub watches_enabled: bool,
+    /// Enable new physical reminders after readers understand both term shapes.
+    pub physical_voyages_enabled: bool,
     pub book_watches_enabled: bool,
     pub spreads_enabled: bool,
     pub spread_connectors: Vec<SpreadConnector>,
@@ -87,6 +91,7 @@ impl Default for DeskOptions {
             proactive_enabled: false,
             procurement_enabled: false,
             watches_enabled: false,
+            physical_voyages_enabled: false,
             book_watches_enabled: false,
             spreads_enabled: false,
             spread_connectors: Vec::new(),
@@ -193,6 +198,7 @@ impl DeskOptions {
             proactive_enabled: switch(environment, PROACTIVE_SWITCH)?,
             procurement_enabled: switch(environment, PROCUREMENT_SWITCH)?,
             watches_enabled: switch(environment, WATCHES_SWITCH)?,
+            physical_voyages_enabled: switch(environment, PHYSICAL_VOYAGES_SWITCH)?,
             book_watches_enabled: switch(environment, BOOK_WATCHES_SWITCH)?,
             spreads_enabled: switch(environment, SPREADS_SWITCH)?,
             spread_connectors: Vec::new(),
@@ -262,6 +268,7 @@ mod tests {
         assert!(!options.proactive_enabled);
         assert!(!options.procurement_enabled);
         assert!(!options.watches_enabled);
+        assert!(!options.physical_voyages_enabled);
         assert!(!options.book_watches_enabled);
         assert!(!options.spreads_enabled);
         assert!(options.spread_connectors.is_empty());
@@ -319,6 +326,7 @@ mod tests {
         let watches = DeskOptions::from_environment(&environment(&[
             (SWITCH, "on"),
             (WATCHES_SWITCH, "on"),
+            (PHYSICAL_VOYAGES_SWITCH, "on"),
             (BOOK_WATCHES_SWITCH, "yes"),
         ]))
         .unwrap();
@@ -329,6 +337,11 @@ mod tests {
             DeskOptions::from_environment(&environment(&[(BOOK_WATCHES_SWITCH, "maybe")])).is_err()
         );
         assert!(watches.watches_enabled);
+        assert!(watches.physical_voyages_enabled);
+        assert!(
+            DeskOptions::from_environment(&environment(&[(PHYSICAL_VOYAGES_SWITCH, "unknown")]))
+                .is_err()
+        );
         assert!(!watches.proactive_enabled);
         assert!(DeskOptions::from_environment(&environment(&[(WATCHES_SWITCH, "maybe")])).is_err());
         assert!(DeskOptions::from_environment(&environment(&[(SWITCH, "maybe")])).is_err());

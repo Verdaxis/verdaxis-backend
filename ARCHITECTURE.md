@@ -866,8 +866,9 @@ rule has expired or was revoked. This read takes no mutation lock. A
 missing or inaccessible ID yields an empty list. Reject malformed or
 repeated identifiers and mixing a filter with a page limit.
 
-**Triggers, feed and reactor.** `triggers.rs` stores the six trigger kinds
-with their exact config shapes and a cooldown of at least 60 s. The feed
+**Triggers, feed and reactor.** `triggers.rs` stores six recurring trigger
+kinds with a cooldown of at least 60 s and a one-time `port_savings` alert.
+Each kind has its own configuration. The feed
 lists the caller's proactive events (`proactive_card`, and `system_event` for
 mandate receipts) newest first by the feed thread's `seq`, which writers take
 under the thread lock and so follows the commit order, with an opaque `seq`
@@ -882,10 +883,13 @@ shutdown, checking the stop between work items. It wakes on stream hub market
 changes (after a 5 s pause) and every 60 s, runs the mandate engine and the
 triggers, and sends the morning brief at the profile's brief time. Market and
 scheduled triggers are read 200 at a time from separate round-robin
-positions; `last_fired_at` is only the cooldown. A card is stored only
-without a pause, after the trigger's cooldown (claimed atomically) and under
-the daily wake cap, counted under one lock per user and organization; it is
-not pushed during the user's quiet hours unless it needs the user. A
+positions. Port alerts run first within each market page. A recurring
+trigger claims its cooldown using `last_fired_at`. A port alert disables
+itself in the same transaction that records its single feed card. Both
+respect pauses and the daily wake cap, counted under one lock per user
+and organization. Push delivery respects the user's quiet hours unless
+the card needs the user. See [port savings alerts](docs/desk-voyages.md#one-time-port-savings-alerts)
+for the activation, expiry and quote checks. A
 `compliant_savings` trigger compares Total Compliant Cost (fuel, EU ETS and
 FuelEU, as `evaluate_compliant_options` prices it) of the best live offer with
 the benchmark index on the profile's voyage (`fleet_defaults.from_port` and

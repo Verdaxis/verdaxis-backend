@@ -89,6 +89,8 @@ fn question(text: &str) -> Option<(String, String, bool)> {
 pub(in crate::desk) struct Source {
     watch_id: Uuid,
     revision: i32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unhedged: bool,
 }
 
 pub(in crate::desk) struct Seed {
@@ -112,8 +114,17 @@ impl Seed {
             let grade = fuel_zh(&self.fields["market_product"]).unwrap_or(grade);
             let planned = label(planned).unwrap_or(planned);
             let alternate = label(alternate).unwrap_or(alternate);
+            if self.source.unhedged {
+                return format!(
+                    "已存航次计划在{planned}加注 {qty} 公吨{grade}。我会按现货价比较绕航到{alternate}的成本。"
+                );
+            }
             format!(
                 "已存航次计划在{planned}加注 {qty} 公吨{grade}。这里只比较绕航到{alternate}的现货成本，船期和套保需另行核对。"
+            )
+        } else if self.source.unhedged {
+            format!(
+                "You planned {qty} MT of {grade} in {planned}. I’ll check the detour to {alternate} at SPOT prices."
             )
         } else {
             format!(
@@ -203,8 +214,8 @@ async fn lookup(
         profile::ensure_not_paused(&mut *conn, &actor).await?;
         // SELECT only the physical terms. The owner and active deadline are
         // checked again on each continuation, never via a draft or command receipt.
-        let rows: Vec<(Uuid, i32, serde_json::Value)> = sqlx::query_as(
-            "SELECT w.id, w.revision, jsonb_build_object('port',r.terms->'port',
+        let rows: Vec<(Uuid, i32, bool, serde_json::Value)> = sqlx::query_as(
+            "SELECT w.id, w.revision, r.terms ? 'objective', jsonb_build_object('port',r.terms->'port',
                      'product',r.terms->'product','quantity_mt',r.terms->'quantity_mt')
                FROM public.desk_spread_watches w
                JOIN public.desk_requirements r ON r.id=w.requirement_id
@@ -215,14 +226,17 @@ async fn lookup(
                JOIN public.organizations g ON g.id=w.organization_id
                  AND g.verification_status='APPROVED' AND g.provenance='REAL'
               WHERE w.user_id=$1 AND w.organization_id=$2 AND w.status='active'
-                AND w.cutoff_at>clock_timestamp() AND r.terms->'matched_long'='true'::jsonb
+                AND w.cutoff_at>clock_timestamp()
+                AND ((NOT r.terms ? 'objective' AND r.terms->'matched_long'='true'::jsonb)
+                  OR (r.terms->>'objective'='physical' AND NOT r.terms ?| ARRAY[
+                     'matched_long','comparator','hedge_period','entry_usd_per_mt','target_usd_per_mt']))
                 AND (lower(r.terms->>'vessel')=lower($3::text) OR (w.id=$4 AND w.revision=$5))
               LIMIT 2"
         ).bind(actor.user_id).bind(actor.organization_id).bind(vessel)
          .bind(prior.map(|s| s.watch_id)).bind(prior.map(|s| s.revision))
          .fetch_all(&mut *conn).await.map_err(|_| ApiError::database())?;
         let ask = |en: &str, cn: &str| Resolution::Ask(if zh { cn } else { en }.to_owned());
-        let [(watch_id, revision, terms)] = rows.as_slice() else {
+        let [(watch_id, revision, unhedged, terms)] = rows.as_slice() else {
             return Ok(if rows.is_empty() {
                 ask("I couldn’t find an active voyage for that exact vessel name. Check the name or tell me the planned port, fuel and tonnes.",
                     "没有找到船名完全相符的有效航次。请核对船名，或告诉我原定港口、燃料和吨数。")
@@ -231,7 +245,7 @@ async fn lookup(
                     "这艘船有多个有效航次。要比较哪一趟？请告诉我原定港口、燃料和吨数。")
             });
         };
-        let source = Source { watch_id:*watch_id, revision:*revision };
+        let source = Source { watch_id:*watch_id, revision:*revision,unhedged:*unhedged };
         let seed = serde_json::from_value(terms.clone()).ok()
             .and_then(|stem| physical(&app.policy,stem,&alternate,source,zh));
         if let Some((seed, product, qty)) = seed {
@@ -301,6 +315,7 @@ mod tests {
         Source {
             watch_id: Uuid::new_v4(),
             revision: 1,
+            unhedged: false,
         }
     }
 

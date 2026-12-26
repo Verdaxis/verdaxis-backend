@@ -394,6 +394,69 @@ pub async fn read(
         ));
     }
     let inputs = terms.inputs(&app.policy)?;
+    let AskResult {
+        asks,
+        max_age_minutes,
+        ..
+    } = full_asks(
+        conn,
+        app,
+        actor,
+        now,
+        AskScreen {
+            product: inputs.product,
+            points: inputs.points,
+            quantity: inputs.quantity,
+            window: WINDOW,
+        },
+    )
+    .await?;
+    let [planned, alternate] = asks;
+    let result = planned
+        .as_ref()
+        .zip(alternate.as_ref())
+        .map(|(p, a)| inputs.compare(p.0, a.0));
+    Ok(Evidence {
+        terms,
+        availability_window: WINDOW.to_owned(),
+        as_of: now,
+        max_age_minutes,
+        planned: planned.map(|(_, ask)| ask),
+        alternate: alternate.map(|(_, ask)| ask),
+        result,
+    })
+}
+
+// Both callers resolve exact scalar markets first. The single-port recap
+// and the two-port comparison must agree on owner eligibility, freshness,
+// lot size and seller screening. A paired read uses one statement snapshot.
+pub(in crate::desk) struct AskScreen<'a, const N: usize> {
+    pub product: Uuid,
+    pub points: [Uuid; N],
+    pub quantity: Decimal,
+    pub window: &'a str,
+}
+
+pub(in crate::desk) struct AskResult<const N: usize> {
+    pub asks: [Option<(Decimal, PortAsk)>; N],
+    pub max_age_minutes: i32,
+    /// A price changed after the observation clock or expired in transit.
+    /// Its absence cannot establish that no matching offer exists.
+    pub transient: bool,
+}
+
+pub(in crate::desk) async fn full_asks<const N: usize>(
+    conn: &mut PgConnection,
+    app: &AppState,
+    actor: DeskActor,
+    now: DateTime<Utc>,
+    inputs: AskScreen<'_, N>,
+) -> Result<AskResult<N>, ApiError> {
+    if !eligible(&app.config.phase2.desk, actor) {
+        return Err(invalid_request(
+            "Physical offers are unavailable for this account.",
+        ));
+    }
     profile::ensure_not_paused(&mut *conn, &actor).await?;
     // Re-read the buyer's freshness preference on each check, including
     // background checks. Split settings never apply to this comparison.
@@ -429,7 +492,7 @@ pub async fn read(
     let filters = PublicOrderFilters {
         side: Some("ASK"),
         product_id: Some(inputs.product),
-        availability_window: Some(WINDOW),
+        availability_window: Some(inputs.window),
         ..Default::default()
     };
     let rows = bind_order_query(
@@ -454,12 +517,14 @@ pub async fn read(
     .await
     .map_err(|_| ApiError::database())?;
     let bad = |_| ApiError::internal();
-    let mut asks = [None, None];
+    let mut asks = std::array::from_fn(|_| None);
+    let mut transient = false;
     for row in rows {
         let expires_at = row.try_get("valid_until").map_err(bad)?;
         // If the best ask changed after the observation clock, wait for a
         // fresh read. Falling through could make the planned port look dearer.
         if !row.try_get::<bool, _>("observed").map_err(bad)? || expires_at <= Utc::now() {
+            transient = true;
             continue;
         }
         let id: Uuid = row.try_get("delivery_point_id").map_err(bad)?;
@@ -479,19 +544,10 @@ pub async fn read(
             },
         ));
     }
-    let [planned, alternate] = asks;
-    let result = planned
-        .as_ref()
-        .zip(alternate.as_ref())
-        .map(|(p, a)| inputs.compare(p.0, a.0));
-    Ok(Evidence {
-        terms,
-        availability_window: WINDOW.to_owned(),
-        as_of: now,
+    Ok(AskResult {
+        asks,
         max_age_minutes,
-        planned: planned.map(|(_, ask)| ask),
-        alternate: alternate.map(|(_, ask)| ask),
-        result,
+        transient,
     })
 }
 

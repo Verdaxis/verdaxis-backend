@@ -7,6 +7,7 @@ pub(super) mod chat;
 mod recap;
 mod review;
 pub(super) mod spread;
+mod terms;
 
 use axum::{
     Router,
@@ -27,7 +28,8 @@ use uuid::Uuid;
 use super::audit::AuditKind;
 use super::orchestrator::DeskRuntime;
 use super::routes::{
-    Gate, append_audit, authenticated, body, created, desk_actor, respond, user_event,
+    Gate, QueryResult, append_audit, authenticated, body, created, desk_actor, query_value,
+    respond, user_event,
 };
 use super::{
     DeskActor, DeskRole, amounts, conflict, invalid_request, is_bounded_text, not_found, refusal,
@@ -61,19 +63,39 @@ enum Comparator {
     Lte,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Objective {
+    Physical,
+}
+
+// This field order is part of the command digest for existing hedged voyages.
+#[derive(Debug, Serialize)]
+struct Hedge {
+    entry_usd_per_mt: String,
+    hedge_period: String,
+    matched_long: bool,
+    target_usd_per_mt: String,
+    comparator: Comparator,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Coverage {
+    Hedged(Hedge),
+    Physical { objective: Objective },
+}
+
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "terms::Input")]
 struct VoyageTerms {
     vessel: String,
     port: String,
     product: String,
     delivery_window: String,
     quantity_mt: String,
-    entry_usd_per_mt: String,
-    hedge_period: String,
-    matched_long: bool,
-    target_usd_per_mt: String,
-    comparator: Comparator,
+    #[serde(flatten)]
+    coverage: Coverage,
     cutoff_at: DateTime<Utc>,
     timezone: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,17 +113,34 @@ fn valid_decimal_shape(value: &str) -> bool {
 }
 
 impl VoyageTerms {
+    fn physical(&self) -> bool {
+        matches!(self.coverage, Coverage::Physical { .. })
+    }
+
+    fn hedge(&self) -> Result<&Hedge, ApiError> {
+        match &self.coverage {
+            Coverage::Hedged(hedge) if hedge.matched_long => Ok(hedge),
+            _ => Err(invalid_request(
+                "Spread checks require a matched long swap.",
+            )),
+        }
+    }
+
+    #[cfg(test)]
+    fn hedge_mut(&mut self) -> &mut Hedge {
+        let Coverage::Hedged(hedge) = &mut self.coverage else {
+            panic!("expected hedged voyage")
+        };
+        hedge
+    }
+
     fn validate(&self, now: DateTime<Utc>) -> Result<(), ApiError> {
         for text in [
             &self.vessel,
             &self.port,
             &self.product,
             &self.delivery_window,
-            &self.hedge_period,
             &self.timezone,
-            &self.quantity_mt,
-            &self.entry_usd_per_mt,
-            &self.target_usd_per_mt,
         ] {
             if text.trim() != text || !is_bounded_text(text, 120) {
                 return Err(invalid_request(
@@ -117,28 +156,30 @@ impl VoyageTerms {
                 "Choose an earlier check-in from 1 to 168 hours before booking closes.",
             ));
         }
-        if !self.matched_long {
-            return Err(invalid_request(
-                "Confirm the hedge matches this full volume, index and pricing period.",
-            ));
-        }
-        for (field, max, signed) in [
-            (&self.quantity_mt, amounts::MAX_QUANTITY_MT, false),
-            (&self.entry_usd_per_mt, amounts::MAX_PRICE_USD, false),
-            (&self.target_usd_per_mt, amounts::MAX_PRICE_USD, true),
-        ] {
+        let valid = |field: &str, max: Decimal, signed: bool| {
             let unsigned = if signed {
                 field.strip_prefix('-').unwrap_or(field)
             } else {
                 field
             };
-            let valid = valid_decimal_shape(unsigned)
-                && amounts::parse_exact(field).is_some_and(|n| {
-                    n <= max && if signed { n >= -max } else { n > Decimal::ZERO }
-                });
-            if !valid {
+            valid_decimal_shape(unsigned)
+                && amounts::parse_exact(field)
+                    .is_some_and(|n| n <= max && if signed { n >= -max } else { n > Decimal::ZERO })
+        };
+        if !valid(&self.quantity_mt, amounts::MAX_QUANTITY_MT, false) {
+            return Err(invalid_request(
+                "Use a positive quantity up to 100000 MT with at most six decimal places.",
+            ));
+        }
+        if !self.physical() {
+            let hedge = self.hedge()?;
+            if hedge.hedge_period.trim() != hedge.hedge_period
+                || !is_bounded_text(&hedge.hedge_period, 120)
+                || !valid(&hedge.entry_usd_per_mt, amounts::MAX_PRICE_USD, false)
+                || !valid(&hedge.target_usd_per_mt, amounts::MAX_PRICE_USD, true)
+            {
                 return Err(invalid_request(
-                    "Use a positive quantity and entry and a signed target, up to 100000 in magnitude and six decimal places.",
+                    "Use a matched hedge period, positive entry and signed target up to 100000 with at most six decimal places.",
                 ));
             }
         }
@@ -366,6 +407,9 @@ pub(super) async fn needs_check_in(
     if watch.status != "active" || watch.revision != revision {
         return Ok(false);
     }
+    if watch.terms.physical() {
+        return Ok(true);
+    }
     let last = recap::latest(conn, actor, &watch).await?;
     let checked_at = last
         .as_ref()
@@ -409,17 +453,34 @@ async fn open_watches(conn: &mut PgConnection, actor: DeskActor) -> Result<Vec<W
         .map_err(|_| ApiError::database())
 }
 
-async fn list(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
+// Older clients validate the whole list and assume every entry has a swap.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListOptions {
+    #[serde(default)]
+    include_physical: bool,
+}
+
+async fn list(
+    State(runtime): State<DeskRuntime>,
+    headers: HeaderMap,
+    query: QueryResult<ListOptions>,
+) -> Response {
+    let options = query_value(query);
     let result = authenticated(
         &runtime,
         &headers,
         "GET",
         COLLECTION,
         Gate::ActiveTrader,
-        |tx| {
+        move |tx| {
             Box::pin(async move {
                 let actor = buyer(tx)?;
-                let watches = open_watches(tx.connection(), actor).await?;
+                let options = options?;
+                let mut watches = open_watches(tx.connection(), actor).await?;
+                if !options.include_physical {
+                    watches.retain(|watch| !watch.terms.physical());
+                }
                 Ok(json!({"watches": watches}))
             })
         },
@@ -470,6 +531,8 @@ async fn review_quote(
 async fn create(State(runtime): State<DeskRuntime>, request: Request) -> Response {
     let headers = request.headers().clone();
     let parsed = body::<Create>(request).await;
+    let options = &runtime.app.config.phase2.desk;
+    let allow_physical = options.watches_enabled && options.physical_voyages_enabled;
     let result = authenticated(
         &runtime,
         &headers,
@@ -480,7 +543,13 @@ async fn create(State(runtime): State<DeskRuntime>, request: Request) -> Respons
             Box::pin(async move {
                 let actor = buyer(tx)?;
                 let input = parsed?;
-                persist(tx.connection(), actor, Command::Create(Box::new(input))).await
+                persist(
+                    tx.connection(),
+                    actor,
+                    Command::Create(Box::new(input)),
+                    allow_physical,
+                )
+                .await
             })
         },
     )
@@ -501,7 +570,13 @@ fn change_route(action: Action, path: &'static str) -> MethodRouter<DeskRuntime>
             let result = authenticated(&runtime, &headers, "POST", path, gate, move |tx| {
                 Box::pin(async move {
                     let actor = buyer(tx)?;
-                    persist(tx.connection(), actor, Command::Change(id, action, parsed?)).await
+                    persist(
+                        tx.connection(),
+                        actor,
+                        Command::Change(id, action, parsed?),
+                        false,
+                    )
+                    .await
                 })
             })
             .await;
@@ -533,6 +608,7 @@ async fn persist(
     conn: &mut PgConnection,
     actor: DeskActor,
     command: Command,
+    allow_physical: bool,
 ) -> Result<Value, ApiError> {
     let (command_id, operation) = match &command {
         Command::Create(input) => (input.command_id, "create"),
@@ -562,6 +638,13 @@ async fn persist(
         ));
     }
     let id = match command {
+        // Rollbacks disable new saves, never retries of accepted commands.
+        Command::Create(input) if input.terms.physical() && !allow_physical => {
+            return Err(not_found(
+                "PHYSICAL_VOYAGE_UNAVAILABLE",
+                "New physical voyage reminders are unavailable.",
+            ));
+        }
         Command::Create(input) => insert_watch(conn, actor, &input.terms).await?,
         Command::Change(id, action, input) => {
             let watch = load(conn, actor, id).await?;
@@ -687,11 +770,13 @@ mod tests {
                 product: "Biomethanol".into(),
                 delivery_window: "Friday afternoon".into(),
                 quantity_mt: "500".into(),
-                entry_usd_per_mt: "2000".into(),
-                hedge_period: "January matched index".into(),
-                matched_long: true,
-                target_usd_per_mt: "35".into(),
-                comparator: Comparator::Lt,
+                coverage: Coverage::Hedged(Hedge {
+                    entry_usd_per_mt: "2000".into(),
+                    hedge_period: "January matched index".into(),
+                    matched_long: true,
+                    target_usd_per_mt: "35".into(),
+                    comparator: Comparator::Lt,
+                }),
                 cutoff_at,
                 timezone: "Europe/Amsterdam".into(),
                 heads_up_hours: None,
@@ -700,6 +785,86 @@ mod tests {
             reminded_at: None,
             reminder_suppressed: false,
         }
+    }
+
+    pub(super) fn physical_watch() -> Watch {
+        let mut physical = watch();
+        physical.terms.coverage = Coverage::Physical {
+            objective: Objective::Physical,
+        };
+        physical
+    }
+
+    #[test]
+    fn a_physical_requirement_is_explicit_and_never_partially_hedged() {
+        let saved = physical_watch();
+        let mut value = json!(saved.terms);
+        value["command_id"] = json!(Uuid::new_v4());
+        value["heads_up_hours"] = json!(24);
+        let create = serde_json::from_value::<Create>(value.clone()).unwrap();
+        assert_eq!(json!(create), value);
+        assert!(create.terms.validate(saved.remind_at).is_ok());
+        assert!(create.terms.hedge().is_err());
+        assert!(create.terms.validate(saved.terms.cutoff_at).is_err());
+        let mut empty_lead = value.clone();
+        empty_lead["heads_up_hours"] = Value::Null;
+        assert!(serde_json::from_value::<Create>(empty_lead).is_err());
+        let legacy = json!(watch().terms);
+        for field in [
+            "entry_usd_per_mt",
+            "hedge_period",
+            "target_usd_per_mt",
+            "matched_long",
+            "comparator",
+        ] {
+            assert!(value.get(field).is_none());
+            for extra in [legacy[field].clone(), Value::Null] {
+                let mut mixed = value.clone();
+                mixed[field] = extra;
+                assert!(serde_json::from_value::<Create>(mixed).is_err(), "{field}");
+            }
+        }
+        for bad in [
+            Value::Null,
+            json!("Physical"),
+            json!("hedge"),
+            json!(false),
+            json!({"physical":null}),
+        ] {
+            let mut malformed = value.clone();
+            malformed["objective"] = bad;
+            assert!(serde_json::from_value::<Create>(malformed).is_err());
+        }
+        value.as_object_mut().unwrap().remove("objective");
+        assert!(serde_json::from_value::<Create>(value.clone()).is_err());
+        value["matched_long"] = json!(false);
+        assert!(serde_json::from_value::<Create>(value).is_err());
+        let mut old = legacy;
+        old["matched_long"] = json!(false);
+        assert!(serde_json::from_value::<VoyageTerms>(old).is_err());
+    }
+
+    #[test]
+    fn legacy_hedge_command_bytes_survive_the_new_variant() {
+        let mut old = create_value();
+        old["heads_up_hours"] = Value::Null;
+        let accepted: Create = serde_json::from_value(old).unwrap();
+        assert!(json!(accepted).get("heads_up_hours").is_none());
+        let mut terms = watch().terms;
+        terms.heads_up_hours = Some(24);
+        terms.hedge_mut().target_usd_per_mt = "-0.25".into();
+        let command = Command::Create(Box::new(Create {
+            command_id: Uuid::from_u128(1),
+            terms,
+        }));
+        let legacy = concat!(
+            r#"{"create":{"command_id":"00000000-0000-0000-0000-000000000001","vessel":"Aurora","port":"Rotterdam","product":"Biomethanol","#,
+            r#""delivery_window":"Friday afternoon","quantity_mt":"500","entry_usd_per_mt":"2000","hedge_period":"January matched index","#,
+            r#""matched_long":true,"target_usd_per_mt":"-0.25","comparator":"lt","cutoff_at":"2030-03-17T17:46:40Z","#,
+            r#""timezone":"Europe/Amsterdam","heads_up_hours":24}}"#,
+        );
+        assert_eq!(serde_json::to_string(&command).unwrap(), legacy);
+        assert_eq!(command.digest().unwrap(), Sha256::digest(legacy).to_vec());
     }
 
     fn create_value() -> Value {
@@ -813,7 +978,7 @@ mod tests {
         }
         terms.vessel = "舶".repeat(120);
         assert!(terms.validate(now).is_ok());
-        terms.matched_long = false;
+        terms.hedge_mut().matched_long = false;
         assert!(terms.validate(now).is_err());
     }
 

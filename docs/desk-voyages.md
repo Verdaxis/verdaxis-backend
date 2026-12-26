@@ -1,6 +1,6 @@
 # Vela voyages and spread monitoring
 
-A buyer can save a delivery requirement and a matched long swap, schedule booking reminders, check quotes and opt into a separate spread watch. Typed and dictated chat can prepare a review. A live voice session can explain how to continue in chat.
+Buyers can save a fuel requirement and get booking reminders with or without a swap. Buyers with a full matching long can also check delivered spreads and opt into a separate spread watch. Chat, dictation and calls can prepare terms. Saving requires the buyer to review the terms on screen.
 
 ## How the conversation works
 
@@ -13,6 +13,20 @@ A buyer can start with “Remind me to book 500 MT of biomethanol for Aurora in 
 
 These tools are available to buyers only when the pilot is enabled. None can write a watch or place an order. Chat questions, their quote inputs and the calculated replies are part of normal chat history. They do not refresh the saved terms or become live market data. Manual entry remains available from the saved voyage list.
 
+## A booking reminder without a swap
+
+> Remind me to book 500 MT of Bio Methanol for Aurora in Rotterdam for 12 January 2027. Give me a day’s notice.
+>
+> When does booking close? Include the date, time and time zone.
+>
+> 8 January 2027 at 3 pm Rotterdam time.
+
+The review shows a 15:00 local cutoff on 8 January, a check-in on 7 January at 15:00 and the final reminder at 14:30 on 8 January. The owner can correct the amount before saving. Delivery on 12 January alone supplies no deadline. A reminder does not place an order or select a hedge.
+
+With the buyer procurement pilot enabled, **Check offers** on a saved physical requirement reads fresh offers for its exact market. A due reminder can show the current offer automatically. A single eligible ask must cover the entire amount. Delivery, barging and other charges are separate. A 25 MT offer cannot price a 500 MT stem. Only an explicitly supported trading window is eligible. An exact delivery date or a free-form range never becomes SPOT automatically.
+
+The private `GET /api/desk/watches/{watch_id}/recap` response carries `physical_offer` with observation and expiry times, or `physical_offer_status` when absent. `needs_window` means a trading window was not specified. `unsupported` indicates a market or amount outside the quote check. `no_match` means the check completed without an eligible ask. `unavailable` means a check could not be completed. A saved reminder remains valid through a market outage.
+
 ## Enabling the pilot
 
 1. Deploy to `sqlx_8` using the release migration runner and refresh the application grants. Apply pending migrations through 8 from `sqlx_5`, `sqlx_6` or `sqlx_7`. A redeploy at 8 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
@@ -21,19 +35,23 @@ These tools are available to buyers only when the pilot is enabled. None can wri
 4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.
 5. In an isolated test workspace, send a booking reminder request in chat and supply a cutoff 20 minutes from now. Confirm the displayed terms. Expect a single in-app reminder after the next eligible worker pass. Refresh, open it, check the example below and stop the voyage. Confirm the active list is empty.
 
+For fuel-only reminders, deploy the server readers and booking workers first. Leave `DESK_V2_PHYSICAL_VOYAGES_ENABLED` off while old servers can still handle requests. Deploy clients that request `GET /api/desk/watches?include_physical=true` and understand both kinds of terms. Then enable the switch on servers with manual watches and verify the buyer’s `physical_voyages` capability. Legacy collection reads return only matched voyages. No migration or extra provider credential is needed for fuel-only reminders.
+
+Turning the physical switch off stops new physical drafts and saves. Keep the dual readers and ordinary watches enabled after the first save so reminders, existing controls and retries of completed commands still work.
+
 To turn off the pilot, unset the watches switch and restart all serving processes. Watch routes and the timer turn off. Leave the migrated tables intact. Before switching off, account for pending reminders. Re-enabling can still deliver a due reminder before the cutoff. Existing activity remains part of feed history.
 
 ## What gets saved
 
-The authenticated account and current organization determine ownership. An immutable requirement holds vessel, port, delivery window, grade, full quantity, swap entry, index and period, an explicit full-match confirmation, spread target, comparison, cutoff instant and time zone. There can be up to 50 open voyages per owner including paused ones. To change terms, stop the voyage and save a new one.
+The authenticated account and current organization determine ownership. An immutable requirement holds vessel, port, delivery window, grade, full quantity, cutoff instant and time zone. A physical requirement sets `objective` to `physical` and omits hedge fields. A matched one omits `objective` and includes swap entry, index and period, an explicit full-match confirmation, spread target and comparison. There can be up to 50 open voyages per owner including paused ones. To change terms, stop the voyage and save a new one.
 
 | Method and path under `/api/desk/watches` | Purpose |
 |---|---|
-| GET on the collection | List active and paused voyages before cutoff, earliest first |
+| GET on the collection | List open matched voyages before cutoff, earliest first. Use `include_physical=true` for both kinds |
 | POST on the collection | Save reviewed terms with a fresh UUID `command_id` |
 | GET `/{watch_id}` | Read the latest status, including closed or stopped voyages |
 | POST `/{watch_id}/pause`, `/resume` or `/stop` | Send `expected_revision` and a new `command_id` for each decision |
-| POST `/{watch_id}/review` | Send `expected_revision` and four current decimal strings for one calculation |
+| POST `/{watch_id}/review` | For a matched voyage, send `expected_revision` and four current decimal strings for one calculation |
 
 On an interrupted command, retry the same body and command ID. A retry can return the original receipt. Fetch the watch again to learn its present status. A conflicting revision requires a fresh read. A standalone review writes no quotes, orders or new watch revisions. A conversational check persists its inputs and answer in the chat as described above.
 
@@ -148,6 +166,26 @@ The adapter scripts are `scripts/vela_fix_bid.py` and `scripts/vela_supply_quote
 - Pausing or stopping the voyage revokes the monitor and clears its active terms. Resuming the voyage needs a fresh opt-in. Turning a deployment switch off is not a buyer cancellation. Withdraw both firm legs and stop active subscriptions before retiring a source. Revoking access requires consistent configuration on all replicas.
 - An administrator pause blocks updates, including withdrawals. On pause and resume the server invalidates both affected firm prices. A delayed observation from before resume cannot restore either leg. Sequence numbers and the last crossing state survive. Reconnect both sources and send genuinely new observations before relying on the comparison again.
 - The server independently sweeps up to 100 due rows every 30 seconds, including while Desk or the model is unavailable. It removes expired quote payloads, retaining only sequence and time information needed for replay protection, and clears expired active references. Read checks enforce expiry immediately. The worker schedule is a cleanup cadence. It does not guarantee physical erasure at the instant of expiry. Messages and explicitly supplied assumptions remain in the buyer’s normal chat history.
+
+## One-time port savings alerts
+
+An approved buyer can compare a planned port with a detour and choose **Alert me once**. The comparison alone creates no alert. Each check prices the entire quantity at each port using one eligible, full-size REAL SPOT ask from an approved independent supplier. Both asks must still be open and within 15 minutes of their last update, or the buyer’s shorter age limit. Earlier quote expiry wins. A missing ask prevents a signal.
+
+Vela adds the buyer’s delivery rate per MT at each port. The alternate port also incurs the stated extra fuel, port fees and extra hours at the buyer’s hourly rate. The planned total less this alternate total must reach the buyer’s **positive minimum net savings in USD**. Equality qualifies. This is a snapshot using fixed assumptions. It excludes any unpriced costs, reserves no volume and never submits a bid.
+
+### Enable and manage
+
+Deploy `sqlx_8` as above. `DESK_V2_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` all default off. The first two enable comparisons. All three must be on for new alerts and evaluation. Restart all serving processes with matching settings. The voyage and spread switches are independent. Check for `port_savings: true` in the buyer’s capabilities. Upgrading or turning on a switch enrolls nobody.
+
+- **Start.** `POST /api/desk/triggers/from-comparison/{artifact_id}` takes only `expires_at`, a UTC deadline after now and at most 24 hours from the comparison. Use the latest verified typed or dictated comparison in its thread. Comparisons tied to a saved voyage are ineligible. The server rereads both ports. If the target is already met, it returns the stamped result as `already_met` and starts no alert.
+- **Retry or correct.** The same ID and deadline replay a decision without extending it. Each buyer and organization can have one active alert per ordered pair of ports, fuel and quantity. Active port alerts share the 20-trigger limit with recurring rules. To change the costs, cancel the alert and review a new comparison. A retry or PATCH cannot rearm it.
+- **Inspect or cancel.** `GET /api/desk/triggers?comparison_id={artifact_id}` adds the owner’s decision ID and status when present. The possible states are `active`, `already_met`, `fired`, `expired` and `inactive` after cancellation. Use `DELETE /api/desk/triggers/{id}` to cancel. With Desk running, `manage_port_savings` allows owners to find active alerts even if procurement or proactive checks are off. A Desk pause blocks these routes with HTTP 423.
+
+### Timing and delivery
+
+The worker waits 5 seconds after a market signal and also checks on a 60-second timer. Each pass reads up to 200 market triggers in rotation, with port alerts first within that page. Load and page position can delay a check. A short-lived price change can be missed. The daily in-app alert budget defaults to 24 per user and organization per UTC day, subject to tighter controls and reserved closing reminders. A pause, disabled switch or exhausted budget leaves the alert eligible for a fresh check until its deadline. No check at or after expiry can fire it.
+
+One successful check disables the alert and records the in-app comparison atomically. Push requires opt-in, respects quiet hours and carries a generic heading without prices or route details. The in-app card can explain a change using the earlier asks captured when the buyer activated the alert. If coverage was incomplete then, the card can report newly available coverage. For older alerts or inconsistent earlier data, Vela shows the qualifying snapshot without attributing a change. Recheck both ports before acting.
 
 ## Regression checks
 

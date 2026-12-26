@@ -649,7 +649,15 @@ async fn spoken_detour_uses_the_final_buyer_words_even_when_the_model_supplies_o
     // A model can skip the tool on a short correction. The final transcript
     // must still drive a new book read, using only completed call terms.
     f.script_turn(vec![
-        heard("Recheck both ports"),
+        heard("Check again, please."),
+        // A live model sometimes asks for a generic order book on this
+        // short turn. It must never supersede the two-port comparison.
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "single-market".into(),
+            name: "find_offers".into(),
+            arguments: json!({"market_product":PRODUCT,"delivery_point":"Rotterdam"}),
+        }])),
+        Step::AwaitToolResults,
         audio(),
         spoken_claim("There are no prices."),
         Step::Event(UpstreamEvent::TurnComplete),
@@ -686,6 +694,8 @@ async fn spoken_detour_uses_the_final_buyer_words_even_when_the_model_supplies_o
         assert_eq!(audio, 0, "unverified provider speech");
         let reply = spoken_reply(&frames).join("");
         assert!(reply.contains(shown), "{reply} {frames:?}");
+        assert_eq!(reply.matches('$').count(), 1, "speak only the verdict");
+        assert!(!reply.contains("/MT"));
         let cards: Vec<_> = frames
             .iter()
             .filter(|fr| fr["type"] == "artifact")
@@ -698,11 +708,20 @@ async fn spoken_detour_uses_the_final_buyer_words_even_when_the_model_supplies_o
     send_json(&mut socket, json!({"type":"hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
     let results = f.voice.tool_results();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
     assert_eq!(results[0].response["port_comparison"]["terms"], terms());
-    assert!(results[1].response["error"].is_object());
     assert_eq!(
-        results[2].response["port_comparison"]["result"]["net_savings_usd"],
+        results[0].response["read_verbatim"],
+        "Rotterdam is $87,000 cheaper with the detour included."
+    );
+    assert_eq!(
+        results[0].response["port_comparison"]["result"]["max_alternate_ask_usd_per_mt"],
+        "807.66"
+    );
+    assert!(results[1].response["error"].is_object());
+    assert_eq!(results[2].response["error"]["code"], "paired_lookup");
+    assert_eq!(
+        results[3].response["port_comparison"]["result"]["net_savings_usd"],
         "31000"
     );
     let events = f.events(f.buyer, thread).await;

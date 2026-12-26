@@ -672,18 +672,50 @@ pub(in crate::desk) fn call_tool_specs(
     screen: bool,
     port_comparisons: bool,
 ) -> Vec<ToolSpec> {
-    tools_for(|tool| {
+    let mut specs = tools_for(|tool| {
         tool.available(role, true, untrusted)
             && (!tool.is_manual_voyage() || watches)
             && (*tool != ToolName::ComparePortOffers || port_comparisons)
             && (*tool != ToolName::OpenView || screen)
-    })
+    });
+    if let Some(tool) = specs
+        .iter_mut()
+        .find(|s| s.name == ToolName::ComparePortOffers.as_str())
+    {
+        // In a call the server resolves the final transcript. Requiring
+        // model-written prices here encourages the model to invent a zero.
+        tool.description = "Use for any question comparing a detour with the planned port, each cost follow-up, correction, savings goal or recheck. Pass no arguments. The server reads the buyer’s words. Speak only read_verbatim, exactly as returned, even if a cost is missing.";
+        tool.parameters = json!({"type":"object","properties":{},"additionalProperties":false});
+    }
+    specs
 }
 
 /// The tools of one turn: also without `save_memory` when the turn carries
 /// forwarded text.
 pub fn tool_specs_for(context: &ToolContext) -> Vec<ToolSpec> {
-    tools_for(|tool| tool.available_for(context))
+    with_physical_bookings(
+        tools_for(|tool| tool.available_for(context)),
+        context.app.config.phase2.desk.physical_voyages_enabled,
+    )
+}
+
+/// The legacy tool requires all four hedge fields. Do not relax its
+/// schema on calls, turns or servers that cannot draft a physical reminder.
+pub(in crate::desk) fn with_physical_bookings(
+    mut specs: Vec<ToolSpec>,
+    enabled: bool,
+) -> Vec<ToolSpec> {
+    if enabled
+        && let Some(draft) = specs
+            .iter_mut()
+            .find(|s| s.name == ToolName::DraftVoyage.as_str())
+    {
+        let (description, parameters) = chat::DRAFT_VOYAGE_PHYSICAL;
+        draft.description = description;
+        draft.parameters =
+            serde_json::from_str(parameters).expect("reviewed physical booking schema");
+    }
+    specs
 }
 
 fn tools_for(available: impl Fn(&ToolName) -> bool) -> Vec<ToolSpec> {
@@ -954,6 +986,35 @@ mod tests {
         assert!(!buyer.contains(&ports.as_str()) && !forwarded.contains(&ports.as_str()));
         assert!(voice.contains(&ports.as_str()) && !ports.writes());
         assert!(ports.verifies_prices(false) && !ports.verifies_prices(true));
+        let spoken = call_tool_specs(DeskRole::Buyer, false, false, false, true)
+            .into_iter()
+            .find(|s| s.name == ports.as_str())
+            .unwrap();
+        assert_eq!(spoken.parameters["properties"], json!({}));
+        assert!(
+            !ports.spec().parameters["required"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        for enabled in [false, true] {
+            let specs = with_physical_bookings(
+                call_tool_specs(DeskRole::Buyer, true, false, false, false),
+                enabled,
+            );
+            let voyage = specs.iter().find(|s| s.name == "draft_voyage").unwrap();
+            assert_eq!(
+                voyage.parameters["properties"]["objective"].is_object(),
+                enabled
+            );
+            assert_eq!(
+                voyage.parameters["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("entry_usd_per_mt")),
+                !enabled
+            );
+        }
         for (role, enabled, untrusted, offered) in [
             (DeskRole::Buyer, true, false, true),
             (DeskRole::Buyer, false, false, false),

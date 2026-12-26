@@ -1,5 +1,7 @@
-//! Historical buyer-supplied scenarios only. Neither the worker nor its
-//! proactive event receives these figures. A manual review is never stored.
+//! Price details are read privately only when the buyer opens a reminder.
+//! A physical-only recap has no swap history or target. Neither the worker
+//! nor the proactive event receives any prices.
+use super::spread::physical::{self, OfferStatus};
 use super::*;
 use crate::desk::artifacts::DeskArtifact;
 use axum::response::IntoResponse;
@@ -22,23 +24,41 @@ pub(super) async fn read(
                 let actor = buyer(tx)?;
                 let watch = load(tx.connection(), actor, id).await?;
                 let last = latest(tx.connection(), actor, &watch).await?;
-                let value = json!({
-                    "watch_id":watch.id, "revision":watch.revision,
-                    "comparator":watch.terms.comparator, "target_usd_per_mt":watch.terms.target_usd_per_mt,
-                    "last_check":last
-                });
+                let value = if watch.terms.physical() {
+                    json!({"watch_id":watch.id, "revision":watch.revision,
+                        "objective":"physical","last_check":null})
+                } else {
+                    let hedge = watch.terms.hedge()?;
+                    json!({
+                        "watch_id":watch.id, "revision":watch.revision,
+                        "comparator":hedge.comparator, "target_usd_per_mt":hedge.target_usd_per_mt,
+                        "last_check":last
+                    })
+                };
                 Ok((value, watch, actor))
             })
         },
-    ).await;
+    )
+    .await;
     let (mut value, watch, actor) = match result {
         Ok(found) => found,
         Err(response) => return private(response),
     };
     // Release the authenticated transaction before requesting a separate,
     // optional read slot. The book is never attached to saved chat events.
-    if let Some(key) = super::book::market_key(&runtime.app.policy, &watch.terms) {
-        let book = super::book::snapshot(&runtime.app, &watch, key).await;
+    if watch.terms.physical()
+        && !crate::desk::tools::port_comparison::eligible(&runtime.app.config.phase2.desk, actor)
+    {
+        value["physical_offer_status"] = json!(OfferStatus::Unavailable);
+    } else if let Some(key) = super::book::market_key(&runtime.app.policy, &watch.terms) {
+        let (book, offer) = if watch.terms.physical() {
+            (
+                None,
+                Some(physical::recap(&runtime.app, actor, &watch, key).await),
+            )
+        } else {
+            (super::book::snapshot(&runtime.app, &watch, key).await, None)
+        };
         // The buyer can pause or stop from a second device while the independent
         // book read is pending. Recheck even when the market read timed out.
         let revision = watch.revision;
@@ -59,6 +79,16 @@ pub(super) async fn read(
         if let Some(book) = book {
             value["physical_book"] = book;
         }
+        if let Some(result) = offer {
+            match result {
+                Ok((end, price)) if Utc::now() < end => value["physical_offer"] = price,
+                Ok(_) => value["physical_offer_status"] = json!(OfferStatus::Unavailable),
+                Err(status) => value["physical_offer_status"] = json!(status),
+            }
+        }
+    } else if watch.terms.physical() {
+        value["physical_offer_status"] =
+            json!(physical::missing_market(&watch.terms.delivery_window));
     }
     if watch.terms.cutoff_at <= Utc::now() {
         return private(inactive().into_response());
@@ -80,6 +110,9 @@ pub(super) async fn latest(
         return Err(inactive());
     }
     watch.terms.validate(Utc::now())?;
+    if watch.terms.physical() {
+        return Ok(None);
+    }
     let selector = json!({"artifact_type":"voyage_quote", "watch":{"watch_id":watch.id,"revision":watch.revision}});
     let rows: Vec<(DateTime<Utc>, Value, String)> = sqlx::query_as(
         r#"WITH candidates AS MATERIALIZED (
@@ -154,9 +187,7 @@ fn historical(watch: &Watch, at: DateTime<Utc>, card: Value, question: &str) -> 
         return None;
     }
     let input: review::ReviewRequest = serde_json::from_value(quote).ok()?;
-    if !input.supported_by(question) {
-        return None;
-    }
+    input.verify(watch, question, &[]).ok()?;
     let expected = json!(reviewed(watch, &input, at).ok()?);
     if expected != result {
         return None;
@@ -187,6 +218,21 @@ mod tests {
         });
         let question = "Physical 2060, delivery 20, other costs 0.000001, swap bid 2045.000001";
         assert!(historical(&watch, at, card.clone(), "Check again").is_none());
+        for correction in [
+            "Only 200 MT left.",
+            "I partly unwound my swap.",
+            "For Vega, not Aurora.",
+        ] {
+            assert!(
+                historical(
+                    &watch,
+                    at,
+                    card.clone(),
+                    &format!("{correction} {question}")
+                )
+                .is_none()
+            );
+        }
         watch.reminded_at = Some(at + Duration::minutes(90));
         assert_eq!(
             historical(&watch, at, card.clone(), question),
@@ -196,7 +242,7 @@ mod tests {
             }))
         );
         assert!(historical(&watch, watch.terms.cutoff_at, card.clone(), question).is_none());
-        watch.terms.comparator = Comparator::Lte;
+        watch.terms.hedge_mut().comparator = Comparator::Lte;
         assert!(historical(&watch, at, card, question).is_none());
     }
 }

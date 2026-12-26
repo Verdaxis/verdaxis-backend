@@ -389,6 +389,13 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
                 let actor = desk_actor(tx)?;
                 let eligible = super::tools::port_comparison::eligible(&config.phase2.desk, actor);
                 let mut value = capabilities_in(tx, switches, eligible).await?;
+                // Omitted on older servers. A false value means existing
+                // physical reminders can be read, changed and stopped.
+                if value["watch_mode"] == "manual" {
+                    value["physical_voyages"] = json!(
+                        config.phase2.desk.physical_voyages_enabled && value["paused"] == false
+                    );
+                }
                 if value["paused"] == false
                     && actor.role == super::DeskRole::Buyer
                     && config.phase2.desk.procurement_configured()

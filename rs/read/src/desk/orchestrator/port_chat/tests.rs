@@ -33,6 +33,12 @@ fn answer(text: &str, prev: &Prompt) -> Terms {
 fn complete() -> Prompt {
     let a = ask(FIRST, None);
     let b = ask("Rotterdam’s $15 a tonne. Houston’s $12.", Some(&a));
+    for text in [
+        "Delivery is $15 a ton in Rotterdam and $12 a ton in Houston.",
+        "Delivery is $15 per metric tonne in Rotterdam and $12/MT in Houston.",
+    ] {
+        assert_eq!(ask(text, Some(&a)).fields, b.fields, "{text}");
+    }
     let c = ask("$210k for fuel and $28k in port fees.", Some(&b));
     Prompt::checked(&answer("380 hours at $850 an hour.", &c), false).unwrap()
 }
@@ -62,11 +68,20 @@ fn named_port_units_and_shorthand_have_the_same_meaning_in_both_languages() {
 #[test]
 fn a_delivery_question_cannot_turn_raw_asks_or_incompatible_units_into_barging_costs() {
     let original = ask(FIRST, None);
+    let together = answer(
+        "Delivery is $15/MT at Rotterdam and $12/MT at Houston. $210,000 extra fuel and $28,000 extra port fees. 380 extra hours at $850/hour.",
+        &original,
+    );
+    assert_eq!(together, answer("Recheck both ports", &complete()));
     for text in [
         "Rotterdam’s ask is $1,000/MT and Houston’s ask is $845/MT.",
         "The fuel is $1,000/MT Rotterdam and $845/MT Houston.",
         "Rotterdam $15 a tonne, Houston $12 a gallon.",
+        "Delivery is $15 a short ton in Rotterdam and $12/MT in Houston.",
+        "Rotterdam’s ask is $1,000 a ton and Houston is $845 a ton.",
+        "Rotterdam $15 a ton and Houston $12 a US ton.",
         "$15/MT in Rotterdam and $12/kg in Houston",
+        "Delivery is $.15/MT in Rotterdam and $12/MT in Houston",
         "Delivery is $15/MT in Rotterdam and the price is $845/MT in Houston.",
         "Rotterdam is €15/MT, Houston is $12/MT.",
         "鹿特丹每吨15美元，休斯敦按船收12美元。",

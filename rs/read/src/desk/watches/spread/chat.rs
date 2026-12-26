@@ -5,10 +5,10 @@ use super::*;
 use crate::desk::tools::{ToolContext, ToolError, ToolOutput};
 
 pub(in crate::desk) const FIRM_GUIDANCE: &str = " For a request to monitor a spread, check its current status, or stop watching, first use find_voyages, \
-      then spread_monitor without reference for one matching active voyage. If the buyer has no voyage, \
+      then spread_monitor without reference for one active matched hedge. If the buyer has no voyage, \
       offer to save one with draft_voyage. Their broker bid and supplier quote must both be current. \
       The buyer controls the watch from the review in this chat. Never claim it started, stopped or hit the target.";
-pub(in crate::desk) const BOOK_GUIDANCE: &str = " For requests to watch a spread or check a saved watch, first use find_voyages, then spread_monitor for a unique active voyage. \
+pub(in crate::desk) const BOOK_GUIDANCE: &str = " For requests to watch a spread or check a saved watch, first use find_voyages, then spread_monitor for a unique active matched hedge. \
       This buyer has no connected dealer. Offer a 15-minute check of Verdaxis physical offers against an assumed exit \
       bid, delivery and other costs. Honor a buyer's shorter limit in minutes or seconds from their message. \
       This is an estimate. The buyer must recheck the bid. Include reference only if \
@@ -22,7 +22,7 @@ pub(in crate::desk) const BOOK_GUIDANCE: &str = " For requests to watch a spread
       Never turn a berth date into a spot or monthly market. Only the buyer can enable or stop the watch in chat.";
 
 pub(in crate::desk) const REVIEW: (&str, &str) = (
-    "Open a buyer's spread watch for a saved voyage when they want to monitor, check live status, or stop monitoring. First call find_voyages. Use the current watch_id and revision for one matching active voyage. Optional reference ONLY for an assumed exit bid and costs in a book comparison. All decimal strings USD/MT, zero only for explicitly included or zero charges. The buyer controls monitoring in chat. This cannot enable, disable or trade.",
+    "Open a buyer's spread watch for a saved voyage when they want to monitor, check live status, or stop monitoring. First call find_voyages. Use the current watch_id and revision for one active matched hedge. Never use a physical-only voyage. Optional reference ONLY for an assumed exit bid and costs in a book comparison. All decimal strings USD/MT, zero only for explicitly included or zero charges. The buyer controls monitoring in chat. This cannot enable, disable or trade.",
     r#"{"type":"object","properties":{
     "watch_id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},
     "reference":{"type":"object","properties":{"exit_bid_usd_per_mt":{"type":"string"},"delivery_usd_per_mt":{"type":"string"},"other_costs_usd_per_mt":{"type":"string"}},
@@ -382,6 +382,7 @@ async fn prepare(
             profile::ensure_not_paused(conn, &actor).await?;
             let watch = load(conn, actor, input.watch_id).await?;
             check_revision(&watch, input.expected_revision)?;
+            watch.terms.hedge()?;
             if watch.status != "active" || watch.terms.cutoff_at <= Utc::now() {
                 return Err(inactive());
             }

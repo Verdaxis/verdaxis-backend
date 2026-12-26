@@ -42,7 +42,7 @@ impl<C: ClientChannel> Session<'_, C> {
     pub(super) fn hold_port_quote(&mut self, mut output: ToolOutput) -> Value {
         if let [DeskArtifact::PortComparison { comparison, .. }] = output.artifacts.as_slice() {
             output.content["read_verbatim"] =
-                json!(port_chat::lead(comparison, self.turn.prefer_zh()));
+                json!(port_chat::spoken_lead(comparison, self.turn.prefer_zh()));
             self.turn.port_quote = output.artifacts.pop();
         }
         output.content
@@ -98,7 +98,7 @@ impl<C: ClientChannel> Session<'_, C> {
                     let DeskArtifact::PortComparison { comparison, .. } = &value else {
                         unreachable!()
                     };
-                    let reply = port_chat::lead(comparison, zh);
+                    let reply = port_chat::spoken_lead(comparison, zh);
                     self.turn.artifacts.push(value.clone());
                     card = Some(value);
                     reply

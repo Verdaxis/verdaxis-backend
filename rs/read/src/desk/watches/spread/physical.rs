@@ -13,6 +13,7 @@ use crate::{
     desk::{
         DeskActor, DeskRole,
         amounts::{self, plain_text},
+        tools::port_comparison::{self, AskScreen},
     },
     market::{
         visibility::{
@@ -65,7 +66,92 @@ fn market(policy: &MarketPolicy, watch: &Watch, now: DateTime<Utc>) -> Option<Ma
 }
 
 pub(super) fn supported(policy: &MarketPolicy, watch: &Watch, now: DateTime<Utc>) -> bool {
-    market(policy, watch, now).is_some()
+    !watch.terms.physical() && market(policy, watch, now).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::desk::watches) enum OfferStatus {
+    NeedsWindow,
+    Unsupported,
+    NoMatch,
+    Unavailable,
+}
+
+pub(in crate::desk::watches) fn missing_market(window: &str) -> OfferStatus {
+    if windows::is_canonical_window(&window.to_ascii_uppercase()) {
+        OfferStatus::Unsupported
+    } else {
+        OfferStatus::NeedsWindow
+    }
+}
+
+/// Private, optional quote on opening a physical booking reminder. Reuse
+/// exact-window resolution without arming a monitor or fetching a swap leg.
+pub(in crate::desk::watches) async fn recap(
+    app: &AppState,
+    actor: DeskActor,
+    watch: &Watch,
+    (product, point, window): (&str, &str, String),
+) -> Result<(DateTime<Utc>, serde_json::Value), OfferStatus> {
+    let now = Utc::now();
+    if !watch.terms.physical()
+        || watch.status != "active"
+        || watch.terms.cutoff_at <= now
+        || !port_comparison::eligible(&app.config.phase2.desk, actor)
+    {
+        return Err(OfferStatus::Unavailable);
+    }
+    let market = market(&app.policy, watch, now).ok_or(OfferStatus::Unsupported)?;
+    let state = app.clone();
+    let read = crate::run_admitted(app, move |conn| {
+        Box::pin(async move {
+            port_comparison::full_asks(
+                conn,
+                &state,
+                actor,
+                now,
+                AskScreen {
+                    product: market.product,
+                    points: [market.point],
+                    quantity: market.quantity,
+                    window: &market.window,
+                },
+            )
+            .await
+        })
+    });
+    let screen = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+        .await
+        .map_err(|_| OfferStatus::Unavailable)?
+        .map_err(|error| {
+            if error.status == axum::http::StatusCode::UNPROCESSABLE_ENTITY {
+                OfferStatus::Unsupported
+            } else {
+                OfferStatus::Unavailable
+            }
+        })?;
+    if screen.transient {
+        return Err(OfferStatus::Unavailable);
+    }
+    let [offer] = screen.asks;
+    let (_, ask) = offer.ok_or(OfferStatus::NoMatch)?;
+    let expires_at = ask
+        .expires_at
+        .min(watch.terms.cutoff_at)
+        .min(market.window_end);
+    if expires_at <= Utc::now() {
+        return Err(OfferStatus::Unavailable);
+    }
+    Ok((
+        expires_at,
+        serde_json::json!({
+            "market_product":product,"delivery_point":point,"availability_window":window,
+            "quantity_mt":plain_text(market.quantity),"as_of":now,"updated_at":ask.updated_at,
+            "expires_at":expires_at,"max_age_minutes":screen.max_age_minutes,
+            "ask_usd_per_mt":ask.ask_usd_per_mt,"available_mt":ask.available_mt,
+        }),
+    ))
 }
 
 /// Use the same UTC date as the market board. A live order cannot extend
@@ -125,6 +211,9 @@ pub(super) async fn best(
     watch: &Watch,
     now: DateTime<Utc>,
 ) -> Result<Option<Offer>, ApiError> {
+    if watch.terms.physical() {
+        return Ok(None);
+    }
     let Some(market) = market(&app.policy, watch, now) else {
         return Ok(None);
     };
@@ -185,6 +274,10 @@ mod tests {
 
     #[test]
     fn only_an_exact_scalar_market_and_trade_size_are_supported() {
+        assert_eq!(missing_market("2028-04-21"), OfferStatus::NeedsWindow);
+        assert_eq!(missing_market("Friday"), OfferStatus::NeedsWindow);
+        assert_eq!(missing_market("Spot"), OfferStatus::Unsupported);
+        assert_eq!(missing_market("2028-Q2"), OfferStatus::Unsupported);
         let mut policy: MarketPolicy = serde_json::from_str(include_str!(
             "../../../../../../deploy/rust/market-policy.json"
         ))
