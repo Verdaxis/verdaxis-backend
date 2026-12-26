@@ -1667,8 +1667,18 @@ impl CallTurn {
     /// Keep what one tool call stored and returned. This comes before any
     /// frame is sent, so a partial turn always links its proposals. The
     /// verifier handles conditional scenario math separately from price evidence.
-    fn record(&mut self, output: &ToolOutput, tool: ToolName, untrusted: bool) {
-        for card in &output.artifacts {
+    fn record(&mut self, output: &mut ToolOutput, tool: ToolName, untrusted: bool) {
+        for card in &mut output.artifacts {
+            // The client replaces live cards by ID. A refresh in this turn
+            // must update the card already on screen and save that same ID.
+            if let DeskArtifact::VoyageAttention { artifact_id, .. } = card
+                && let Some(previous) = self.artifacts.iter().find_map(|earlier| match earlier {
+                    DeskArtifact::VoyageAttention { artifact_id, .. } => Some(*artifact_id),
+                    _ => None,
+                })
+            {
+                *artifact_id = previous;
+            }
             orchestrator::merge_card(&mut self.artifacts, card.clone());
         }
         for id in &output.proposal_ids {
@@ -2462,17 +2472,17 @@ impl<C: ClientChannel> Session<'_, C> {
             deadline,
             write_withdrawn,
         );
-        let output = match self.during(&mut work).await {
+        let mut output = match self.during(&mut work).await {
             Ok(output) => output,
             Err(ending) => {
                 // A read is left to end on its own. A write is never left
                 // running, and its outcome is awaited, so a proposal that
                 // committed first is part of the partial turn.
                 if tool.writes() {
-                    let output = self
+                    let mut output = self
                         .drain_write(&mut work, &withdraw_write, ending.cancels_writes())
                         .await;
-                    self.turn.record(&output, tool, opened.untrusted);
+                    self.turn.record(&mut output, tool, opened.untrusted);
                 }
                 return Err(ending);
             }
@@ -2480,7 +2490,7 @@ impl<C: ClientChannel> Session<'_, C> {
         if tool == ToolName::ComparePortOffers {
             return Ok((self.hold_port_quote(output), None));
         }
-        self.turn.record(&output, tool, opened.untrusted);
+        self.turn.record(&mut output, tool, opened.untrusted);
         for card in output.artifacts {
             let frame = ServerFrame::Artifact {
                 artifact: Box::new(card),
@@ -4130,6 +4140,31 @@ mod tests {
         let parts = frame_parts(&"z".repeat(MAX_UTTERANCE_CHARS + 1));
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[1], "z");
+    }
+
+    #[test]
+    fn a_voice_refresh_updates_the_same_live_and_saved_deadline_list() {
+        let read = |id: u128, reminder: &str| {
+            let summary = json!({"items":[{"vessel":"Aurora","reminder":reminder}]});
+            ToolOutput::with_artifact(
+                summary.clone(),
+                DeskArtifact::VoyageAttention {
+                    artifact_id: Uuid::from_u128(id),
+                    summary,
+                },
+            )
+        };
+        let mut turn = CallTurn::default();
+        let mut first = read(1, "pending");
+        let mut refresh = read(2, "sent");
+        turn.record(&mut first, ToolName::VoyageAttention, false);
+        turn.record(&mut refresh, ToolName::VoyageAttention, false);
+        assert_eq!(refresh.artifacts, read(1, "sent").artifacts);
+        assert_eq!(turn.artifacts, refresh.artifacts);
+
+        let mut next = read(3, "sent");
+        CallTurn::default().record(&mut next, ToolName::VoyageAttention, false);
+        assert_ne!(next.artifacts, refresh.artifacts);
     }
 
     #[test]
