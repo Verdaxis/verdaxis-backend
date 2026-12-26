@@ -69,8 +69,13 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     let summary = &card["summary"];
     let mut evidence = summary["items"].clone();
     assert!(evidence[0].get("reminder_skip_reason").is_none());
-    evidence[0]["reminder_skip_reason"] = json!("daily_alert_limit_reached");
+    evidence[0]["reminder_skip_reason"] = json!("daily alert limit reached");
     assert_eq!(content["items"], evidence);
+    // This turn has no digits. The same dated facts should still reach the
+    // verifier, with no private keys or change to stored history.
+    let checked = f.model.last_verifier_payload();
+    assert_eq!(checked["current_cards"][0]["summary"], content);
+    assert_eq!(checked["evidence"], json!([]));
     assert_eq!(summary["total"], 1);
     assert_eq!(summary["items"][0]["vessel"], "Aurora");
     assert_eq!(summary["items"][0]["priority"], "urgent");
@@ -110,10 +115,13 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["artifacts"][0]["summary"]["items"], json!([]));
     assert!(!f.model.last_messages().contains("Aurora"));
+    let empty = f.model.last_verifier_payload();
+    assert_eq!(empty["current_cards"][0]["summary"]["items"], json!([]));
+    assert!(!empty.to_string().contains("Aurora"));
     assert!(
         !f.model
             .last_messages()
-            .contains("daily_alert_limit_reached")
+            .contains("daily alert limit reached")
     );
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
@@ -192,7 +200,11 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     // Pending and sent notices have no skip reason, even in the tool output.
     let content = voyage_tool_result(&f, "voyage_attention");
     assert_eq!(&content["items"], rows);
-    assert!(!content.to_string().contains("daily_alert_limit_reached"));
+    assert_eq!(
+        f.model.last_verifier_payload()["current_cards"][0]["summary"],
+        content
+    );
+    assert!(!content.to_string().contains("daily alert limit reached"));
     assert_eq!(rows[0]["vessel"], "Aurora");
     assert_eq!(rows[0]["objective"], "physical");
     assert_eq!(rows[0]["priority"], "today");

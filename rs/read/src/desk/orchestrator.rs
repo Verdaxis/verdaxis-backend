@@ -3137,7 +3137,8 @@ Rewrite ONLY for these errors:\n\
 best ask, spread, sum, total, or backwards direction such as calling a higher price lower).\n\
 2) Hallucinated or contradicted prices, totals, quantities, spreads, dates, products, delivery \
 points, windows, provenance (LIVE, MIXED, DEMO, BENCHMARK, EMPTY, CALCULATED), or false claims \
-about the existence or status of a card, mandate or quote rule.\n\
+about the existence or status of a card, mandate, quote rule or reminder. This includes \
+presenting a possible cause or future reminder delivery as certain.\n\
 3) Misleading chat-confirmation promises asking the user to say or reply 'confirm' in chat or \
 claiming the assistant will place, submit, send, or treat an order as confirmed (direct the user \
 to review and confirm or discard a pending order in the app only if that card exists).\n\
@@ -3576,7 +3577,14 @@ async fn verify_with_history(
         replaced: false,
         unverified: Vec::new(),
     };
-    if !needs_verification(&draft_reply) {
+    // “It went out” and “It was skipped” are operational claims even
+    // without a number. Check the current record in any language.
+    let verify_reminders = !draft_reply.trim().is_empty()
+        && input
+            .current_cards
+            .iter()
+            .any(|card| matches!(card, DeskArtifact::VoyageAttention { .. }));
+    if !verify_reminders && !needs_verification(&draft_reply) {
         return (unchanged, Usage::default());
     }
     let user_text = if input.untrusted_user_text {
@@ -3624,7 +3632,12 @@ async fn verify_with_history(
         "earlier_evidence",
     ] {
         if let Some(items) = payload[key].as_array_mut() {
-            items.iter_mut().for_each(tools::advisor::model_view);
+            for item in items {
+                tools::advisor::model_view(item);
+                if key == "current_cards" && item["artifact_type"] == "voyage_attention" {
+                    super::watches::chat::add_attention_evidence(&mut item["summary"]);
+                }
+            }
         }
     }
     let request = ChatRequest {
