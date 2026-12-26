@@ -950,10 +950,12 @@ challenges, the desk audit chain and desk controls. Migration `6` adds voyage
 requirements, manual watches, command receipts and reminder notices.
 Migration `7` adds optional spread monitors and append-only crossing receipts.
 Existing voyages keep their booking reminders and have monitoring off.
-Upgrade from `sqlx_5` (apply both 6 and 7) or `sqlx_6`, or redeploy on `sqlx_7`.
+Migration `8` extends the existing trigger table for one-shot port savings
+alerts. Existing rules retain their schedules and no account is enrolled.
+Upgrade from `sqlx_5`, `sqlx_6` or `sqlx_7`, or redeploy on `sqlx_8`.
 Refresh grants before starting services. Keep monitoring disabled until all
 replicas use the new release. To suspend monitoring, keep the schema and
-receipts intact. Runtime admission accepts only `sqlx_7` and binds the environment, full source SHA and
+receipts intact. Runtime admission accepts only `sqlx_8` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.

@@ -133,7 +133,7 @@ fn select(rows: &[OfferRow], need: Decimal) -> Result<Option<&OfferRow>, ApiErro
     Ok(best.map(|(_, row)| row))
 }
 
-fn grouped(text: &str) -> String {
+pub(super) fn grouped(text: &str) -> String {
     let mut shown = text.to_owned();
     let mut digits = text.find('.').unwrap_or(text.len());
     while digits > 3 {

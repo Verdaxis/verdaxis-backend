@@ -565,10 +565,20 @@ impl Fixture {
     // Confirm needs two connections within its admission deadline. Keep
     // cold PostgreSQL login time out of price and row outcome assertions.
     async fn warm_confirm_connections(&self) {
-        let mut transaction = self.app.acquire().await.unwrap();
-        let mut order = self.app.acquire().await.unwrap();
-        transaction.return_to_pool().await;
-        order.return_to_pool().await;
+        self.warm_order_lanes(1).await;
+    }
+
+    async fn warm_order_lanes(&self, rows: usize) {
+        // A committed row releases its pool connections asynchronously.
+        // The next row can need both its slots before the first two return.
+        let mut connections = Vec::new();
+        assert!(rows * 2 <= self.app.options().get_max_connections() as usize);
+        for _ in 0..rows * 2 {
+            connections.push(self.app.acquire().await.unwrap());
+        }
+        for mut connection in connections {
+            connection.return_to_pool().await;
+        }
     }
 
     async fn supply_profile(&self) -> Uuid {
@@ -3718,6 +3728,7 @@ async fn exercise_ladder_confirmation(first_attempt_busy: bool) {
         assert_eq!(f.count(BUYER_BIDS).await, 0);
         assert!(buyer.recv().now_or_never().is_none());
     }
+    f.warm_order_lanes(rows.len()).await;
     let (status, result) = f
         .send(Method::POST, &path, Some(f.buyer), Some(json!({})))
         .await;
@@ -10686,6 +10697,13 @@ mod desk_delivered;
 
 #[path = "support/desk_annual_brief.rs"]
 mod desk_annual_brief;
+
+#[path = "support/desk_port_comparison.rs"]
+mod desk_port_comparison;
+#[path = "support/desk_port_voyage.rs"]
+mod desk_port_voyage;
+#[path = "support/desk_port_savings.rs"]
+mod desk_port_savings;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]

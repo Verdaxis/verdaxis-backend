@@ -60,6 +60,7 @@ fn opportunity(headline: &str) -> DeskArtifact {
     DeskArtifact::ProactiveOpportunity {
         morning_brief: None,
         annual_availability: None,
+        port_savings: None,
         price_alert: None,
         artifact_id: Uuid::new_v4(),
         trigger_kind: "price_below".to_owned(),

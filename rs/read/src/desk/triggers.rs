@@ -11,7 +11,7 @@
 use axum::{
     Router,
     extract::{Path, Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, header},
     response::Response,
     routing::get,
 };
@@ -26,11 +26,14 @@ use super::audit::AuditKind;
 use super::orchestrator::DeskRuntime;
 use super::proactive::scan::ScanCursor;
 use super::routes::{
-    Gate, append_audit, authenticated, body, created, desk_actor, respond, user_event,
+    Gate, QueryResult, append_audit, authenticated, body, created, desk_actor, query_value,
+    respond, user_event,
 };
 use super::{DeskActor, DeskRole, amounts, conflict, invalid_request, not_found};
 use super::{artifacts::DeskArtifact, profile};
 use crate::{ApiError, MarketPolicy, auth::AuthenticatedTransaction};
+
+pub(in crate::desk) mod port_savings;
 
 pub const TRIGGERS: &str = "/api/desk/triggers";
 const CHAT_TRIGGER: &str = "/api/desk/triggers/from-chat/{artifact_id}";
@@ -54,7 +57,7 @@ const THRESHOLD_USD_PER_MT: &str = "threshold_usd_per_mt";
 const MIN_SAVINGS_USD_PER_MT: &str = "min_savings_usd_per_mt";
 const MIN_QUANTITY_MT: &str = "min_quantity_mt";
 
-/// The six trigger kinds of `desk_proactive_triggers.kind`.
+/// The trigger kinds of `desk_proactive_triggers.kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerKind {
@@ -70,16 +73,19 @@ pub enum TriggerKind {
     MatchApproval,
     /// The scheduled morning brief.
     MorningBrief,
+    /// A full-stem alternate SPOT call beats a saved comparison after all supplied costs.
+    PortSavings,
 }
 
 impl TriggerKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::PriceBelow,
         Self::PriceAbove,
         Self::CompliantSavings,
         Self::BidDemand,
         Self::MatchApproval,
         Self::MorningBrief,
+        Self::PortSavings,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -90,6 +96,7 @@ impl TriggerKind {
             Self::BidDemand => "bid_demand",
             Self::MatchApproval => "match_approval",
             Self::MorningBrief => "morning_brief",
+            Self::PortSavings => "port_savings",
         }
     }
 
@@ -116,7 +123,7 @@ impl TriggerKind {
                 hub: true,
                 threshold: Some(MIN_QUANTITY_MT),
             },
-            Self::MatchApproval | Self::MorningBrief => ConfigShape {
+            Self::MatchApproval | Self::MorningBrief | Self::PortSavings => ConfigShape {
                 product: false,
                 hub: false,
                 threshold: None,
@@ -149,6 +156,9 @@ pub fn validate_config(
     config: &Value,
     policy: &MarketPolicy,
 ) -> Result<Value, ApiError> {
+    if kind == TriggerKind::PortSavings {
+        return Err(port_savings::immutable());
+    }
     let Some(entries) = config.as_object() else {
         return Err(invalid_request("A trigger config is a JSON object."));
     };
@@ -226,6 +236,7 @@ pub struct StoredTrigger {
     pub enabled: bool,
     pub cooldown_seconds: i32,
     pub last_fired_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -240,7 +251,7 @@ impl StoredTrigger {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut row = json!({
             "id": self.id,
             "kind": self.kind,
             "config": self.config,
@@ -249,7 +260,11 @@ impl StoredTrigger {
             "last_fired_at": self.last_fired_at,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
-        })
+        });
+        if self.kind == TriggerKind::PortSavings {
+            port_savings::project(self, &mut row, Utc::now());
+        }
+        row
     }
 
     pub fn market_product(&self) -> Option<&str> {
@@ -272,7 +287,7 @@ impl StoredTrigger {
 }
 
 const TRIGGER_COLUMNS: &str = "t.id, t.user_id, t.organization_id, t.kind, t.config, t.enabled, \
-     t.cooldown_seconds, t.last_fired_at, t.created_at, t.updated_at";
+     t.cooldown_seconds, t.last_fired_at, t.expires_at, t.created_at, t.updated_at";
 
 fn trigger_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredTrigger, ApiError> {
     let read = |_| ApiError::database();
@@ -286,6 +301,7 @@ fn trigger_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredTrigger, ApiErr
         enabled: row.try_get("enabled").map_err(read)?,
         cooldown_seconds: row.try_get("cooldown_seconds").map_err(read)?,
         last_fired_at: row.try_get("last_fired_at").map_err(read)?,
+        expires_at: row.try_get("expires_at").map_err(read)?,
         created_at: row.try_get("created_at").map_err(read)?,
         updated_at: row.try_get("updated_at").map_err(read)?,
     })
@@ -321,6 +337,8 @@ pub async fn scan_due_triggers(
         "SELECT {TRIGGER_COLUMNS}, u.role::text AS role FROM public.desk_proactive_triggers t \
          JOIN public.users u ON u.id = t.user_id AND u.organization_id = t.organization_id \
          WHERE t.enabled AND t.kind = ANY($1::text[]) \
+         AND (t.kind <> 'port_savings' OR (t.expires_at > GREATEST($2, statement_timestamp()) \
+              AND t.last_fired_at IS NULL AND u.role::text='BUYER' AND NOT u.must_change_password)) \
          AND u.status::text = 'APPROVED' AND u.offboarded_at IS NULL \
          AND u.role::text IN ('BUYER', 'SUPPLIER') \
          AND (t.last_fired_at IS NULL \
@@ -363,6 +381,10 @@ pub async fn claim_fire(
     trigger: &StoredTrigger,
     now: DateTime<Utc>,
 ) -> Result<bool, ApiError> {
+    // One-shot port savings require a fresh paired book read and a terminal claim.
+    if trigger.kind == TriggerKind::PortSavings {
+        return Ok(false);
+    }
     let claimed: Option<Uuid> = sqlx::query_scalar(
         "UPDATE public.desk_proactive_triggers SET last_fired_at = $2 \
          WHERE id = $1 AND enabled AND user_id = $3 AND organization_id = $4 \
@@ -409,6 +431,7 @@ async fn lock_owned_trigger(
     row.as_ref()
         .map(trigger_from_row)
         .transpose()?
+        .filter(|row| row.kind != TriggerKind::PortSavings || actor.role == DeskRole::Buyer)
         .ok_or_else(trigger_not_found)
 }
 
@@ -416,6 +439,7 @@ async fn lock_owned_trigger(
 
 pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
+        .route(port_savings::PATH, axum::routing::post(port_savings::save))
         .route(CHAT_TRIGGER, axum::routing::post(confirm_alert))
         .route(CHAT_CHANGE, axum::routing::post(confirm_change))
         .route(TRIGGERS, get(list_triggers).post(create_trigger))
@@ -442,23 +466,50 @@ struct TriggerUpdate {
     cooldown_seconds: Option<i32>,
 }
 
-async fn list_triggers(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct TriggerQuery {
+    comparison_id: Option<Uuid>,
+}
+
+async fn list_triggers(
+    State(runtime): State<DeskRuntime>,
+    query: QueryResult<TriggerQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let query = query_value(query);
     let result = authenticated(
         &runtime,
         &headers,
         "GET",
         TRIGGERS,
         Gate::ActiveTrader,
-        |tx| Box::pin(list_triggers_in(tx)),
+        move |tx| Box::pin(list_triggers_in(tx, query)),
     )
     .await;
-    respond(result)
+    let mut response = respond(result);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
-async fn list_triggers_in(tx: &mut AuthenticatedTransaction<'_>) -> Result<Value, ApiError> {
+async fn list_triggers_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    query: Result<TriggerQuery, ApiError>,
+) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
+    let comparison = query?.comparison_id;
     let triggers = owned_triggers(tx.connection(), &actor).await?;
-    Ok(json!({"triggers": triggers.iter().map(StoredTrigger::to_json).collect::<Vec<_>>()}))
+    let mut result =
+        json!({"triggers": triggers.iter().map(StoredTrigger::to_json).collect::<Vec<_>>()});
+    if actor.role == DeskRole::Buyer
+        && let Some(id) = comparison
+        && let Some(decision) = port_savings::decision(tx.connection(), actor, id).await?
+    {
+        result["decision"] = decision;
+    }
+    Ok(result)
 }
 
 pub(super) async fn owned_triggers(
@@ -468,12 +519,14 @@ pub(super) async fn owned_triggers(
     let sql = format!(
         "SELECT {TRIGGER_COLUMNS} FROM public.desk_proactive_triggers t \
          WHERE t.user_id = $1 AND t.organization_id = $2 \
+         AND (t.kind <> 'port_savings' OR (t.enabled AND t.last_fired_at IS NULL AND t.expires_at > statement_timestamp() AND $4)) \
          ORDER BY t.created_at DESC, t.id DESC LIMIT $3"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(actor.user_id)
         .bind(actor.organization_id)
         .bind(MAX_TRIGGERS_PER_USER)
+        .bind(actor.role == DeskRole::Buyer)
         .fetch_all(conn)
         .await
         .map_err(|_| ApiError::database())?;
@@ -617,6 +670,9 @@ impl StoredTrigger {
         time: Option<(u8, u8)>,
         policy: &MarketPolicy,
     ) -> Result<Value, ApiError> {
+        if self.kind == TriggerKind::PortSavings {
+            return Err(port_savings::immutable());
+        }
         let mut after = self.review(clock);
         if let Some(enabled) = enabled {
             after["enabled"] = json!(enabled);
@@ -865,6 +921,26 @@ async fn validate_savings_route(
     Ok(())
 }
 
+async fn check_limit(conn: &mut PgConnection, actor: &DeskActor) -> Result<(), ApiError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.desk_proactive_triggers \
+         WHERE user_id = $1 AND organization_id = $2 \
+           AND (kind <> 'port_savings' OR (enabled AND last_fired_at IS NULL AND expires_at > statement_timestamp()))",
+    )
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    if count >= MAX_TRIGGERS_PER_USER {
+        return Err(conflict(
+            "TRIGGER_LIMIT",
+            "Delete a trigger before you add another; the limit is 20.",
+        ));
+    }
+    Ok(())
+}
+
 async fn insert_trigger(
     tx: &mut AuthenticatedTransaction<'_>,
     actor: DeskActor,
@@ -874,21 +950,7 @@ async fn insert_trigger(
     enabled: bool,
     cooldown: i32,
 ) -> Result<Value, ApiError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM public.desk_proactive_triggers \
-         WHERE user_id = $1 AND organization_id = $2",
-    )
-    .bind(actor.user_id)
-    .bind(actor.organization_id)
-    .fetch_one(tx.connection())
-    .await
-    .map_err(|_| ApiError::database())?;
-    if count >= MAX_TRIGGERS_PER_USER {
-        return Err(conflict(
-            "TRIGGER_LIMIT",
-            "Delete a trigger before you add another; the limit is 20.",
-        ));
-    }
+    check_limit(tx.connection(), &actor).await?;
     let sql = format!(
         "INSERT INTO public.desk_proactive_triggers AS t \
          (id, user_id, organization_id, kind, config, enabled, cooldown_seconds) \
@@ -944,6 +1006,9 @@ async fn update_trigger_in(
     let actor = desk_actor(tx)?;
     let update = parsed?;
     let stored = lock_owned_trigger(tx.connection(), &actor, trigger_id).await?;
+    if stored.kind == TriggerKind::PortSavings {
+        return Err(port_savings::immutable());
+    }
     let config = match &update.config {
         Some(config) => validate_config(stored.kind, config, &policy)?,
         None => stored.config.clone(),
@@ -1017,11 +1082,20 @@ async fn delete_trigger_in(
         .execute(tx.connection())
         .await
         .map_err(|_| ApiError::database())?;
-    let deleted = stored.to_json();
+    let mut deleted = stored.to_json();
+    let evidence = if stored.kind == TriggerKind::PortSavings {
+        if deleted["enabled"] == true {
+            deleted["enabled"] = json!(false);
+            deleted["watch_status"] = json!("inactive");
+        }
+        json!({"id": stored.id, "kind":stored.kind})
+    } else {
+        deleted.clone()
+    };
     let event = user_event(
         &actor,
         AuditKind::TriggerDeleted,
-        json!({"trigger": deleted}),
+        json!({"trigger": evidence}),
     );
     append_audit(tx.connection(), event).await?;
     Ok(json!({"deleted": deleted}))
@@ -1129,6 +1203,7 @@ mod tests {
             enabled: true,
             cooldown_seconds: 60,
             last_fired_at: None,
+            expires_at: None,
             created_at: now,
             updated_at: now,
         };

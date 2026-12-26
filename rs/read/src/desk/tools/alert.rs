@@ -183,6 +183,10 @@ pub(super) async fn list_alerts(
     let summaries: Vec<_> = alerts
         .iter()
         .map(|a| {
+            if a.kind == TriggerKind::PortSavings {
+                // Pricing assumptions stay with the buyer. The model cannot change this rule.
+                return json!({"id":a.id,"kind":a.kind,"enabled":a.enabled,"expires_at":a.expires_at});
+            }
             let mut summary = json!({"id":a.id, "kind":a.kind, "config":a.config,
             "enabled":a.enabled, "cooldown_seconds":a.cooldown_seconds});
             if a.kind == TriggerKind::MorningBrief {
@@ -386,6 +390,7 @@ mod tests {
             enabled: true,
             cooldown_seconds: 1800,
             last_fired_at: None,
+            expires_at: None,
             created_at: now,
             updated_at: now,
             config: if kind == TriggerKind::PriceBelow {

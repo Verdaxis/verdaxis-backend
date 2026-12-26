@@ -78,11 +78,12 @@ const WAKE_BUDGET_SPACE: i32 = i32::from_be_bytes(*b"DWAK");
 const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 
 /// The trigger kinds that a market change can fire.
-const MARKET_KINDS: [TriggerKind; 4] = [
+const MARKET_KINDS: [TriggerKind; 5] = [
     TriggerKind::PriceBelow,
     TriggerKind::PriceAbove,
     TriggerKind::CompliantSavings,
     TriggerKind::BidDemand,
+    TriggerKind::PortSavings,
 ];
 /// The trigger kinds of the scheduled pass.
 const SCHEDULED_KINDS: [TriggerKind; 2] = [TriggerKind::MorningBrief, TriggerKind::MatchApproval];
@@ -253,12 +254,33 @@ pub async fn market_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassSt
         tracing::warn!("desk trigger read failed");
         return;
     };
+    // On this page only, check expiring one-shots before a repeating rule
+    // can take the owner's last wake. A miss reserves nothing. The cursor
+    // still advances in the original scan order, including across a wrap.
+    for (actor, trigger) in &due {
+        if trigger.kind != TriggerKind::PortSavings {
+            continue;
+        }
+        if stop.requested(app) {
+            return;
+        }
+        if let Err(err) = triggers::port_savings::evaluate(app, *actor, trigger.clone(), now).await
+        {
+            tracing::warn!(
+                status = err.status.as_u16(),
+                "desk port comparison check failed"
+            );
+        }
+    }
     let mut markets = MarketCache::default();
     for (actor, trigger) in due {
         if stop.requested(app) {
             break;
         }
         app.desk_scans.advance(lane, trigger.scan_cursor());
+        if trigger.kind == TriggerKind::PortSavings {
+            continue;
+        }
         if let Some(card) = market_card(app, actor, &trigger, &mut markets, now).await {
             fire_logged(app, actor, &trigger, card, None, now).await;
         }
@@ -1026,6 +1048,7 @@ async fn store_card(
     let artifact = DeskArtifact::ProactiveOpportunity {
         morning_brief: brief.map(|b| b.snapshot),
         annual_availability,
+        port_savings: None,
         price_alert: card.price_alert,
         artifact_id: Uuid::new_v4(),
         trigger_kind: trigger_kind.as_str().to_owned(),

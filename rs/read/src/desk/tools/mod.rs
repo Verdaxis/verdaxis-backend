@@ -13,6 +13,7 @@ pub(super) mod hedge;
 mod mandate;
 pub mod market;
 mod pause;
+pub mod port_comparison;
 pub mod proposals;
 pub mod screen;
 pub(in crate::desk) mod voyage;
@@ -358,7 +359,7 @@ impl From<sqlx::Error> for ToolError {
 /// one misheard number would change every row, and a ladder needs the user to
 /// read its rows. No desk tool creates a mandate or places, amends or cancels
 /// an order, so none of those can run in a call either.
-pub const VOICE_SAFE_TOOLS: [ToolName; 21] = [
+pub const VOICE_SAFE_TOOLS: [ToolName; 22] = [
     ToolName::ListMarkets,
     ToolName::GetMarketSlice,
     ToolName::FindOffers,
@@ -375,6 +376,7 @@ pub const VOICE_SAFE_TOOLS: [ToolName; 21] = [
     ToolName::CheckVoyage,
     ToolName::VoyageAttention,
     ToolName::ComparePortCosts,
+    ToolName::ComparePortOffers,
     ToolName::CheckAnnualVolume,
     ToolName::CreateProposal,
     ToolName::SaveMemory,
@@ -397,6 +399,7 @@ pub enum ToolName {
     CheckDeliveredSpread,
     CheckHedge,
     ComparePortCosts,
+    ComparePortOffers,
     CheckAnnualVolume,
     CreateProposal,
     CreateLadderProposal,
@@ -417,7 +420,7 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::ListMarkets,
         Self::GetMarketSlice,
         Self::FindOffers,
@@ -430,6 +433,7 @@ impl ToolName {
         Self::CheckDeliveredSpread,
         Self::CheckHedge,
         Self::ComparePortCosts,
+        Self::ComparePortOffers,
         Self::CheckAnnualVolume,
         Self::CreateProposal,
         Self::CreateLadderProposal,
@@ -462,6 +466,7 @@ impl ToolName {
             Self::CheckDeliveredSpread => "check_delivered_spread",
             Self::CheckHedge => "check_hedge",
             Self::ComparePortCosts => "compare_port_costs",
+            Self::ComparePortOffers => "compare_port_offers",
             Self::CheckAnnualVolume => "check_annual_volume",
             Self::EvaluateCompliantOptions => "evaluate_compliant_options",
             Self::CreateProposal => "create_proposal",
@@ -504,10 +509,12 @@ impl ToolName {
     pub fn verifies_prices(self, untrusted_input: bool) -> bool {
         let proposes = matches!(self, Self::CreateProposal | Self::CreateLadderProposal);
         // A mandate sets the user's bounds. It cannot verify a market price.
+        // The paired tool independently reads both asks. Only those fields
+        // establish book prices. Its cost assumptions still belong to the buyer.
         !self.is_scenario()
             && !self.alert_tool()
             && !self.mandate_tool()
-            && !(untrusted_input && proposes)
+            && !(untrusted_input && (proposes || self == Self::ComparePortOffers))
     }
 
     /// True for a tool in [`VOICE_SAFE_TOOLS`].
@@ -561,7 +568,7 @@ impl ToolName {
     /// Supply profiles belong to suppliers. Procurement scenarios belong to buyers.
     pub fn allowed_for(self, role: DeskRole) -> bool {
         match role {
-            DeskRole::Supplier => !self.is_scenario(),
+            DeskRole::Supplier => !self.is_scenario() && self != Self::ComparePortOffers,
             DeskRole::Buyer => self != Self::ListSupplyProfiles,
         }
     }
@@ -589,6 +596,7 @@ impl ToolName {
             Self::CheckVoyage => chat::CHECK_VOYAGE,
             Self::SpreadMonitor => spread::chat::REVIEW,
             Self::ComparePortCosts => voyage::COMPARE_PORT_COSTS,
+            Self::ComparePortOffers => port_comparison::COMPARE_PORT_OFFERS,
             Self::CheckAnnualVolume => voyage::CHECK_ANNUAL_VOLUME,
             Self::EvaluateCompliantOptions => advisor::EVALUATE_COMPLIANT_OPTIONS,
             Self::CreateProposal => proposals::CREATE_PROPOSAL,
@@ -607,8 +615,10 @@ impl ToolName {
 
     fn available(self, role: DeskRole, voice: bool, untrusted_input: bool) -> bool {
         let blocked = untrusted_input
-            && (matches!(self, Self::SaveMemory | Self::SpreadMonitor)
-                || self.mandate_tool()
+            && (matches!(
+                self,
+                Self::SaveMemory | Self::SpreadMonitor | Self::ComparePortOffers
+            ) || self.mandate_tool()
                 || self.alert_tool());
         let in_mode = if voice {
             self.is_voice_safe()
@@ -623,6 +633,11 @@ impl ToolName {
     pub(crate) fn available_for(self, context: &ToolContext) -> bool {
         let desk = &context.app.config.phase2.desk;
         self.available(context.actor.role, context.voice, context.untrusted_input)
+            && (self != Self::ComparePortOffers
+                || (matches!(
+                    context.mode,
+                    ActorMode::Type | ActorMode::Dictate | ActorMode::Call
+                ) && port_comparison::eligible(desk, context.actor)))
             && (!self.is_manual_voyage() || (desk.enabled && desk.watches_enabled))
             && (self != Self::SpreadMonitor
                 || (matches!(context.mode, ActorMode::Type | ActorMode::Dictate)
@@ -641,6 +656,7 @@ pub fn tool_specs(role: DeskRole, voice: bool) -> Vec<ToolSpec> {
     // A role alone cannot authorize a mandate draft.
     tools_for(|tool| {
         !tool.is_manual_voyage()
+            && *tool != ToolName::ComparePortOffers
             && !tool.alert_tool()
             && !tool.mandate_tool()
             && tool.available(role, voice, false)
@@ -654,10 +670,12 @@ pub(in crate::desk) fn call_tool_specs(
     watches: bool,
     untrusted: bool,
     screen: bool,
+    port_comparisons: bool,
 ) -> Vec<ToolSpec> {
     tools_for(|tool| {
         tool.available(role, true, untrusted)
             && (!tool.is_manual_voyage() || watches)
+            && (*tool != ToolName::ComparePortOffers || port_comparisons)
             && (*tool != ToolName::OpenView || screen)
     })
 }
@@ -750,6 +768,9 @@ async fn run(
         ToolName::CheckDeliveredSpread => delivered::check(parse_arguments(arguments)?),
         ToolName::CheckHedge => hedge::check_hedge(context, parse_arguments(arguments)?).await,
         ToolName::ComparePortCosts => voyage::compare_port_costs(parse_arguments(arguments)?),
+        ToolName::ComparePortOffers => {
+            port_comparison::compare(context, parse_arguments(arguments)?).await
+        }
         ToolName::CheckAnnualVolume => voyage::check_annual_volume(parse_arguments(arguments)?),
         ToolName::EvaluateCompliantOptions => {
             advisor::evaluate_compliant_options(context, parse_arguments(arguments)?).await
@@ -909,7 +930,7 @@ mod tests {
                 (DeskRole::Supplier, true, false),
             ] {
                 assert_eq!(
-                    call_tool_specs(role, enabled, false, false)
+                    call_tool_specs(role, enabled, false, false, false)
                         .iter()
                         .any(|spec| spec.name == tool.as_str()),
                     offered
@@ -929,6 +950,23 @@ mod tests {
         assert!(!forwarded.contains(&"draft_mandate"));
         assert!(!forwarded.contains(&"draft_alert"));
         assert!(!forwarded.contains(&"spread_monitor"));
+        let ports = ToolName::ComparePortOffers;
+        assert!(!buyer.contains(&ports.as_str()) && !forwarded.contains(&ports.as_str()));
+        assert!(voice.contains(&ports.as_str()) && !ports.writes());
+        assert!(ports.verifies_prices(false) && !ports.verifies_prices(true));
+        for (role, enabled, untrusted, offered) in [
+            (DeskRole::Buyer, true, false, true),
+            (DeskRole::Buyer, false, false, false),
+            (DeskRole::Buyer, true, true, false),
+            (DeskRole::Supplier, true, false, false),
+        ] {
+            assert_eq!(
+                call_tool_specs(role, false, untrusted, false, enabled)
+                    .iter()
+                    .any(|spec| spec.name == ports.as_str()),
+                offered
+            );
+        }
         assert!(forwarded.contains(&"find_offers"));
         for tool in [
             ToolName::CheckDeliveredSpread,

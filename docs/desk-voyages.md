@@ -15,7 +15,7 @@ These tools are available to buyers only when the pilot is enabled. None can wri
 
 ## Enabling the pilot
 
-1. Deploy to `sqlx_7` using the release migration runner and refresh the application grants. From `sqlx_5`, apply migrations 6 and 7. From `sqlx_6`, apply 7. A redeploy at 7 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
+1. Deploy to `sqlx_8` using the release migration runner and refresh the application grants. Apply pending migrations through 8 from `sqlx_5`, `sqlx_6` or `sqlx_7`. A redeploy at 8 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
 2. Use an environment where Phase 2 and Desk are already mounted (`DESK_V2_ENABLED=true` and the existing server-side `MISTRAL_API_KEY`). No new credentials are required.
 3. Set `DESK_V2_WATCHES_ENABLED=true` in the runtime environment and restart the serving processes. This enables all eligible buyers on those processes. Keep the value consistent across replicas. The switch works independently of `DESK_V2_PROACTIVE_ENABLED`. Web Push and voice configuration are optional and unrelated to delivery.
 4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.

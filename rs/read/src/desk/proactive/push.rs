@@ -818,8 +818,120 @@ pub(in crate::desk) fn dispatch_watch(
         return;
     }
     if let Some(window) = WatchDelivery::from_event(event, until) {
-        dispatch_notice(app, actor, window.notice(), Some(window));
+        dispatch_notice(
+            app,
+            actor,
+            window.notice(),
+            Some(DeliveryWindow::Watch(window)),
+        );
     }
+}
+
+#[derive(Clone, Copy)]
+enum DeliveryWindow {
+    Watch(WatchDelivery),
+    PortSavings {
+        trigger_id: Uuid,
+        event_id: Uuid,
+        until: DateTime<Utc>,
+    },
+}
+
+impl DeliveryWindow {
+    fn body_zh(self) -> &'static str {
+        match self {
+            Self::Watch(watch) => watch.kind.copy().1,
+            Self::PortSavings { .. } => "请查看最新消息。",
+        }
+    }
+
+    fn until(self) -> DateTime<Utc> {
+        match self {
+            Self::Watch(watch) => watch.until,
+            Self::PortSavings { until, .. } => until,
+        }
+    }
+
+    async fn delivery_until(
+        self,
+        app: &AppState,
+        actor: DeskActor,
+        device: &StoredSubscription,
+    ) -> Result<Option<DateTime<Utc>>, ApiError> {
+        let (trigger_id, event_id, until) = match self {
+            Self::Watch(watch) => return watch.delivery_until(app, actor, device).await,
+            Self::PortSavings {
+                trigger_id,
+                event_id,
+                until,
+            } => (trigger_id, event_id, until),
+        };
+        let device = device.clone();
+        let state = app.clone();
+        // Check each device after the previous send completes. No sector,
+        // account, date, price, costs or ports enter the browser notification.
+        crate::run_admitted(app, move |conn| Box::pin(async move {
+            if profile::pause_reason(&mut *conn, actor.user_id, actor.organization_id).await?.is_some() {
+                return Ok(None);
+            }
+            let row: Option<(Value, Value)> = sqlx::query_as(
+                "SELECT coalesce(p.quiet_hours, '{}'::jsonb), t.config->'terms'
+                   FROM public.desk_proactive_triggers t
+                   JOIN public.users u ON u.id=t.user_id AND u.organization_id=t.organization_id
+                   LEFT JOIN public.trader_desk_profiles p ON p.user_id=u.id AND p.organization_id=u.organization_id
+                   JOIN public.desk_events e ON e.user_id=t.user_id AND e.organization_id=t.organization_id
+                     AND e.id=$4 AND e.kind='proactive_card' AND e.mode='proactive'
+                     AND e.artifacts->0->'port_savings'->>'trigger_id'=t.id::text
+                  WHERE t.id=$1 AND t.user_id=$2 AND t.organization_id=$3
+                    AND t.kind='port_savings' AND NOT t.enabled AND t.last_fired_at IS NOT NULL
+                    AND t.expires_at>clock_timestamp()
+                    AND u.role='BUYER' AND u.status='APPROVED' AND u.offboarded_at IS NULL
+                    AND NOT u.must_change_password
+                    AND EXISTS (SELECT 1 FROM public.desk_push_subscriptions d WHERE d.id=$5
+                      AND d.user_id=t.user_id AND d.revoked_at IS NULL AND d.endpoint=$6 AND d.p256dh=$7 AND d.auth=$8)"
+            ).bind(trigger_id).bind(actor.user_id).bind(actor.organization_id).bind(event_id)
+             .bind(device.id).bind(device.endpoint).bind(device.p256dh).bind(device.auth)
+             .fetch_optional(&mut *conn).await.map_err(|_| ApiError::database())?;
+            let Some((quiet, terms)) = row else { return Ok(None) };
+            if super::reactor::in_quiet_hours(&quiet, Utc::now()) {
+                return Ok(None);
+            }
+            let terms = serde_json::from_value(terms).map_err(|_| ApiError::internal())?;
+            let comparison = crate::desk::tools::port_comparison::read(conn, &state, actor, Utc::now(), terms).await?;
+            Ok(crate::desk::triggers::port_savings::validity(&comparison, until, Utc::now()))
+        })).await
+    }
+}
+
+/// The URL identifies the committed event. All commercial terms stay in
+/// authenticated storage, even if the device queues a push while offline.
+pub(in crate::desk) fn dispatch_port_savings(
+    app: &AppState,
+    actor: DeskActor,
+    trigger_id: Uuid,
+    event_id: Uuid,
+    until: DateTime<Utc>,
+) {
+    let desk = &app.config.phase2.desk;
+    if actor.role != DeskRole::Buyer || !desk.procurement_configured() || !desk.proactive_enabled {
+        return;
+    }
+    let notice = PushNotice {
+        title: "Vela".to_owned(),
+        body: "Review the latest update.".to_owned(),
+        url: format!("/m/desk?event={event_id}"),
+        tag: format!("desk-event-{event_id}"),
+    };
+    dispatch_notice(
+        app,
+        actor,
+        notice,
+        Some(DeliveryWindow::PortSavings {
+            trigger_id,
+            event_id,
+            until,
+        }),
+    );
 }
 
 /// Send `notice` to every active subscription of the user in a task of its
@@ -833,7 +945,7 @@ fn dispatch_notice(
     app: &AppState,
     actor: DeskActor,
     notice: PushNotice,
-    watch: Option<WatchDelivery>,
+    watch: Option<DeliveryWindow>,
 ) {
     if app.desk_push.is_none() {
         return;
@@ -861,7 +973,7 @@ async fn deliver_notice(
     app: &AppState,
     actor: DeskActor,
     notice: &PushNotice,
-    watch: Option<WatchDelivery>,
+    watch: Option<DeliveryWindow>,
 ) -> Result<DeliveryReport, ApiError> {
     let Some(service) = app.desk_push.clone() else {
         return Ok(DeliveryReport::default());
@@ -872,7 +984,7 @@ async fn deliver_notice(
         // A slow endpoint can give the owner time to revoke another
         // subscription, mute the watch or change quiet hours between sends.
         let ttl = if let Some(window) = watch {
-            if window.until <= Utc::now() {
+            if window.until() <= Utc::now() {
                 break;
             }
             let Some(until) = window.delivery_until(app, actor, &subscription).await? else {
@@ -888,7 +1000,7 @@ async fn deliver_notice(
         };
         let payload = serde_json::to_vec(&BrowserNotice {
             notice,
-            body_zh: watch.map(|window| window.kind.copy().1),
+            body_zh: watch.map(DeliveryWindow::body_zh),
             subscription_sha256: lower_hex(&Sha256::digest(subscription.endpoint.as_bytes())),
             subscription_binding: subscription_binding(
                 actor,

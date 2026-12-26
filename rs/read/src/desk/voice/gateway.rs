@@ -90,6 +90,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod ports;
+
 use super::{
     BoxFuture, ClientFrame, LiveVoiceSession, ServerFrame, SlotRefusal, ToolInvocation, ToolResult,
     UpstreamError, UpstreamEvent, UpstreamInput, VoiceMode, VoiceRuntime, VoiceSessionFactory,
@@ -108,7 +110,7 @@ use crate::{
         audit_unavailable, confirm, invalid_request, not_found,
         orchestrator::{
             self, BEGIN_READ_WRITE, CONVERSATION_CHANGED, DeskRuntime, GuardedReply, NewEvent,
-            VerifierInput,
+            VerifierInput, port_chat,
         },
         profile, refusal,
         routes::{self, Gate},
@@ -1062,6 +1064,8 @@ impl FinishedTurn {
     /// the answer, no proposal, and every pending card `rejected`, as the
     /// withdrawal left its proposals.
     fn expired(mut self) -> (Self, TurnFinishOutcome) {
+        self.artifacts
+            .retain(|card| !matches!(card, DeskArtifact::PortComparison { .. }));
         let mut withdrawn = Vec::new();
         for card in &mut self.artifacts {
             if withdraw_card(card) {
@@ -1105,6 +1109,10 @@ fn withdraw_card(card: &mut DeskArtifact) -> bool {
 /// The desk side of a session: setup, turn persistence, tools and the
 /// periodic access check.
 pub(crate) trait VoiceDesk: Send + Sync {
+    /// Only opted-in buyer calls can compare two fresh full-size asks.
+    fn port_policy(&self) -> Option<&crate::MarketPolicy> {
+        None
+    }
     /// The setup of a call: the role's instruction with the desk context, and
     /// the voice-safe tools of the role.
     fn call_setup(&self) -> BoxFuture<'_, Result<VoiceSetup, ApiError>>;
@@ -1570,6 +1578,8 @@ struct CallTurn {
     tool_responses: Vec<(ToolInvocation, Value)>,
     /// The tool content that the price guard accepts.
     evidence: Vec<Value>,
+    /// Held until the caller's final words agree with the comparison.
+    port_quote: Option<DeskArtifact>,
     /// The markets that the lookups of this turn read.
     looked_up: Vec<ScreenView>,
     /// True after the user asked for an app view in this turn.
@@ -1821,6 +1831,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
         input_line: Utterance::default(),
         turn: CallTurn::default(),
         recent: Vec::new(),
+        port_prompt: None,
         awaiting_prices: false,
         generation_ended: false,
         audio: AudioGate::new(Instant::now()),
@@ -1865,6 +1876,7 @@ struct Session<'a, C> {
     input_line: Utterance,
     turn: CallTurn,
     recent: Vec<String>,
+    port_prompt: Option<port_chat::Prompt>,
     /// A misheard price is not a basis for the next charge or target.
     awaiting_prices: bool,
     /// True from the model's `GenerationComplete` to its `TurnComplete`,
@@ -2214,6 +2226,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 if self.turn.answering {
                     self.finish_input().await?;
                     self.recent.clear();
+                    self.port_prompt = None;
                     let (withdrawn, marker) = self.store_partial_turn(None).await?;
                     self.show_withdrawn(withdrawn).await?;
                     self.release(marker, Vec::new()).await?;
@@ -2262,12 +2275,20 @@ impl<C: ClientChannel> Session<'_, C> {
     /// can compare markets with one batch after the other.
     async fn run_tools(&mut self, calls: Vec<ToolInvocation>) -> Result<Next, Ending> {
         let mut results = Vec::with_capacity(calls.len());
+        let comparing = calls
+            .iter()
+            .any(|c| c.name == ToolName::ComparePortOffers.as_str());
         for call in calls {
             // An ended session starts no more tool work.
             if let Some(ending) = self.due_ending() {
                 return Err(ending);
             }
-            let response = self.answer_tool(&call).await?;
+            let response = if comparing && voice_tool(&call.name).is_some_and(ports::changes_state)
+            {
+                ports::separate_request()
+            } else {
+                self.answer_tool(&call).await?
+            };
             results.push(ToolResult {
                 id: call.id,
                 name: call.name,
@@ -2378,7 +2399,32 @@ impl<C: ClientChannel> Session<'_, C> {
                 None,
             ));
         }
+        if ports::changes_state(tool)
+            && (self.turn.port_quote.is_some() || self.port_request().is_some())
+        {
+            return Ok((ports::separate_request(), None));
+        }
         let opened = self.open_turn().await?;
+        let arguments = if tool == ToolName::ComparePortOffers {
+            match self.port_request() {
+                Some(port_chat::Request::Check(terms, _))
+                    if !opened.untrusted && self.turn.artifacts.is_empty() =>
+                {
+                    json!(terms)
+                }
+                Some(port_chat::Request::Ask(_, question)) => {
+                    return Ok((tool_error("missing_port_terms", &question), None));
+                }
+                _ => {
+                    return Ok((
+                        tool_error("missing_port_terms", port_chat::clarify(&self.turn.heard)),
+                        None,
+                    ));
+                }
+            }
+        } else {
+            call.arguments.clone()
+        };
         let verifies_prices = tool.verifies_prices(opened.untrusted);
         let deadline = self.tool_deadline();
         let desk = self.desk;
@@ -2387,7 +2433,7 @@ impl<C: ClientChannel> Session<'_, C> {
             opened,
             self.call_words(),
             tool,
-            call.arguments.clone(),
+            arguments,
             deadline,
             write_withdrawn,
         );
@@ -2406,6 +2452,9 @@ impl<C: ClientChannel> Session<'_, C> {
                 return Err(ending);
             }
         };
+        if tool == ToolName::ComparePortOffers {
+            return Ok((self.hold_port_quote(output), None));
+        }
         self.turn.record(&output, verifies_prices);
         for card in output.artifacts {
             let frame = ServerFrame::Artifact {
@@ -2591,7 +2640,10 @@ impl<C: ClientChannel> Session<'_, C> {
     async fn complete_turn(&mut self) -> Result<(), Ending> {
         self.finish_input().await?;
         if !self.turn.is_empty() {
-            let answer = self.verify_turn().await?;
+            let (answer, port_card) = match self.complete_ports().await? {
+                Some(verified) => verified,
+                None => (self.verify_turn().await?, None),
+            };
             let speech = if answer.replaced || answer.reply != self.turn.said.trim() {
                 Vec::new()
             } else {
@@ -2620,6 +2672,12 @@ impl<C: ClientChannel> Session<'_, C> {
             }
             match self.store_turn(answer.clone(), None).await? {
                 TurnFinishOutcome::Completed => {
+                    if let Some(card) = port_card {
+                        self.deliver(Outgoing::Frame(ServerFrame::Artifact {
+                            artifact: Box::new(card),
+                        }))
+                        .await?;
+                    }
                     if let Some(view) = view {
                         let requested = false;
                         let frame = ServerFrame::ShowView { view, requested };
@@ -2629,6 +2687,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 }
                 TurnFinishOutcome::AttemptExpired { withdrawn, reply } => {
                     self.recent.clear();
+                    self.port_prompt = None;
                     self.show_withdrawn(withdrawn).await?;
                     self.release(reply, Vec::new()).await?;
                 }
@@ -2718,6 +2777,7 @@ impl<C: ClientChannel> Session<'_, C> {
         }
         self.mode = mode;
         self.recent.clear();
+        self.port_prompt = None;
         self.generation_ended = false;
         self.audio_closed = false;
         self.flush_at = None;
@@ -2965,6 +3025,10 @@ async fn append_user_voice(
 }
 
 impl VoiceDesk for PgVoiceDesk {
+    fn port_policy(&self) -> Option<&crate::MarketPolicy> {
+        tools::port_comparison::eligible(&self.runtime.app.config.phase2.desk, self.actor)
+            .then_some(&self.runtime.app.policy)
+    }
     fn call_setup(&self) -> BoxFuture<'_, Result<VoiceSetup, ApiError>> {
         Box::pin(async move {
             let actor = self.actor;
@@ -3019,7 +3083,13 @@ impl VoiceDesk for PgVoiceDesk {
                 orchestrator::voyage_guidance(actor.role, watches),
                 orchestrator::CONVERSATION_STYLE
             );
-            let tools = tools::call_tool_specs(actor.role, watches, untrusted, self.screen);
+            let tools = tools::call_tool_specs(
+                actor.role,
+                watches,
+                untrusted,
+                self.screen,
+                tools::port_comparison::eligible(&self.runtime.app.config.phase2.desk, actor),
+            );
             Ok(VoiceSetup {
                 mode: VoiceMode::Call,
                 instruction: Some(instruction),

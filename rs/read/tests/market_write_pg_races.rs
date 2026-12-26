@@ -122,12 +122,12 @@ impl Fixture {
         let mut admin = PgConnection::connect(&admin_url).await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, String>(
-                "SELECT 'sqlx_7'::text FROM _sqlx_migrations WHERE version=7 AND success"
+                "SELECT 'sqlx_8'::text FROM _sqlx_migrations WHERE version=8 AND success"
             )
             .fetch_one(&mut admin)
             .await
             .unwrap(),
-            "sqlx_7"
+            "sqlx_8"
         );
         for source in [
             include_str!("fixtures/market_write_matching.sql"),

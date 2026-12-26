@@ -288,6 +288,12 @@ pub enum DeskArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recommendation: Option<Box<super::tools::advisor::plan::ProcurementPlan>>,
     },
+    PortComparison {
+        artifact_id: Uuid,
+        comparison: Box<super::tools::port_comparison::Evidence>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voyage_linked: Option<bool>,
+    },
     HedgeCheck {
         artifact_id: Uuid,
         provenance: Provenance,
@@ -468,6 +474,8 @@ pub enum DeskArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         morning_brief: Option<Box<MorningBrief>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_savings: Option<Box<super::triggers::port_savings::Notice>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         annual_availability: Option<Box<AnnualAvailability>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         price_alert: Option<Box<PriceAlert>>,
@@ -501,6 +509,7 @@ impl DeskArtifact {
         match self {
             Self::OfferTable { .. } => "offer_table",
             Self::CompliantCostRanking { .. } => "compliant_cost_ranking",
+            Self::PortComparison { .. } => "port_comparison",
             Self::HedgeCheck { .. } => "hedge_check",
             Self::SpreadSnapshot { .. } => "spread_snapshot",
             Self::TradeDigest { .. } => "trade_digest",

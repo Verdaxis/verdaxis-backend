@@ -345,7 +345,7 @@ async fn watch_upgrade_preserves_desk_rows_and_can_be_redeployed() {
 async fn spread_monitor_upgrade_preserves_manual_watches_and_starts_disabled() {
     use verdaxis_read::cli::migrate::fingerprint;
 
-    let fresh = migrated_database("spread_fresh").await;
+    let fresh = database_at("spread_fresh", 7).await;
     let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
     drop_database(&fresh).await;
 
@@ -407,6 +407,76 @@ async fn spread_monitor_upgrade_preserves_manual_watches_and_starts_disabled() {
             assert!(disabled);
             assert_crossing_receipts(&mut conn).await;
         }
+        drop(conn);
+        drop_database(&database).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn port_savings_upgrade_keeps_existing_alerts_and_requires_one_shot_expiry() {
+    use verdaxis_read::cli::migrate::fingerprint;
+
+    let fresh = migrated_database("ports_fresh").await;
+    let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
+    drop_database(&fresh).await;
+
+    let policy = TransitionPolicy::compiled();
+    for (version, due) in [(5, vec![6, 7, 8]), (6, vec![7, 8]), (7, vec![8])] {
+        let database = database_at("ports", version).await;
+        let mut conn = as_migrator(&database).await;
+        sqlx::raw_sql(SQLX_4_ROWS).execute(&mut conn).await.unwrap();
+        let id = sqlx::query_scalar::<_, uuid::Uuid>(
+            "INSERT INTO public.desk_proactive_triggers (id, user_id, organization_id, kind, config)
+             SELECT gen_random_uuid(), id, organization_id, 'morning_brief', '{}'::jsonb
+             FROM public.users WHERE email='desk@example.invalid' RETURNING id",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let source = format!("sqlx_{version}");
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, &source, "sqlx_8", true).await,
+            Ok(RunOutcome::Applied(due))
+        );
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, "sqlx_8", "sqlx_8", true).await,
+            Ok(RunOutcome::AtTarget)
+        );
+        assert_eq!(fingerprint(&mut conn).await.unwrap(), catalog);
+        let unchanged = sqlx::query_scalar::<_, bool>(
+            "SELECT id=$1 AND kind='morning_brief' AND enabled AND expires_at IS NULL
+             AND last_fired_at IS NULL AND cooldown_seconds=1800 FROM public.desk_proactive_triggers",
+        )
+        .bind(id)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, [true]);
+        for stmt in [
+            "UPDATE public.desk_proactive_triggers SET kind='unknown'",
+            "UPDATE public.desk_proactive_triggers SET expires_at=created_at + interval '1 hour'",
+            "UPDATE public.desk_proactive_triggers SET kind='port_savings'",
+            "UPDATE public.desk_proactive_triggers SET kind='port_savings',expires_at=created_at",
+            "UPDATE public.desk_proactive_triggers SET kind='port_savings',expires_at=created_at + interval '25 hours'",
+            "UPDATE public.desk_proactive_triggers SET kind='port_savings',expires_at=created_at + interval '24 hours',last_fired_at=now()",
+        ] {
+            let error = sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut conn)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("23514")
+            );
+        }
+        sqlx::query(
+            "UPDATE public.desk_proactive_triggers SET kind='port_savings',
+             expires_at=created_at + interval '24 hours', last_fired_at=now(), enabled=false",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
         drop(conn);
         drop_database(&database).await;
     }
@@ -670,7 +740,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
     let report = status_with(&mut connect(&database).await, &MIGRATOR)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_7".into()));
+    assert_eq!(report.revision(), Some("sqlx_8".into()));
     assert!(report.pending.is_empty());
     assert!(report.foreign.is_empty());
     drop_database(&database).await;
@@ -682,7 +752,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         .await
         .expect("status");
     assert_eq!(report.revision(), None);
-    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(report.foreign.is_empty());
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
@@ -1021,6 +1091,10 @@ fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     assert!(compiled.allows("sqlx_6", "sqlx_7"));
     assert!(compiled.allows("sqlx_7", "sqlx_7"));
     assert!(!compiled.allows("sqlx_4", "sqlx_7"));
+    for source in ["sqlx_5", "sqlx_6", "sqlx_7", "sqlx_8"] {
+        assert!(compiled.allows(source, "sqlx_8"));
+    }
+    assert!(!compiled.allows("sqlx_4", "sqlx_8"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));

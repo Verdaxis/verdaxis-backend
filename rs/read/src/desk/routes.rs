@@ -387,7 +387,8 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
         move |tx| {
             Box::pin(async move {
                 let actor = desk_actor(tx)?;
-                let mut value = capabilities_in(tx, switches).await?;
+                let eligible = super::tools::port_comparison::eligible(&config.phase2.desk, actor);
+                let mut value = capabilities_in(tx, switches, eligible).await?;
                 if value["paused"] == false
                     && actor.role == super::DeskRole::Buyer
                     && config.phase2.desk.procurement_configured()
@@ -426,23 +427,31 @@ struct CapabilitySwitches {
 async fn capabilities_in(
     tx: &mut AuthenticatedTransaction<'_>,
     switches: CapabilitySwitches,
+    port_eligible: bool,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
     let pause_reason =
         profile::pause_reason(tx.connection(), actor.user_id, actor.organization_id).await?;
-    let (has_passkey, has_push): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM public.desk_webauthn_credentials \
+    let (has_passkey, has_push, approved_org, port_alerts): (bool, bool, bool, bool) =
+        sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM public.desk_webauthn_credentials \
          WHERE user_id = $1 AND revoked_at IS NULL), \
          EXISTS (SELECT 1 FROM public.desk_push_subscriptions \
-         WHERE user_id = $1 AND revoked_at IS NULL)",
-    )
-    .bind(actor.user_id)
-    .fetch_one(tx.connection())
-    .await
-    .map_err(|_| ApiError::database())?;
+         WHERE user_id = $1 AND revoked_at IS NULL),
+         EXISTS (SELECT 1 FROM public.organizations
+           WHERE id=$2 AND provenance='REAL' AND verification_status='APPROVED'),
+         EXISTS (SELECT 1 FROM public.desk_proactive_triggers
+           WHERE user_id=$1 AND organization_id=$2 AND kind='port_savings'
+             AND enabled AND last_fired_at IS NULL AND expires_at>statement_timestamp())",
+        )
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .fetch_one(tx.connection())
+        .await
+        .map_err(|_| ApiError::database())?;
     let paused = pause_reason.is_some();
     let proactive_enabled = switches.enabled && switches.proactive_switch && !paused;
-    Ok(json!({
+    let mut value = json!({
         "enabled": switches.enabled,
         "idempotent_thread_creation": true,
         "first_thread_guard": true,
@@ -457,7 +466,18 @@ async fn capabilities_in(
         "has_passkey": has_passkey,
         "has_push": has_push,
         "vapid_public_key": switches.vapid_public_key,
-    }))
+    });
+    if switches.enabled && !paused && port_eligible && approved_org {
+        value["port_comparison_replies"] = json!(true);
+    }
+    if proactive_enabled && port_eligible && approved_org {
+        value["port_savings"] = json!(true);
+    }
+    // Stopping an alert still works if the buyer's market pilot was switched off.
+    if !paused && actor.role == super::DeskRole::Buyer && port_alerts {
+        value["manage_port_savings"] = json!(true);
+    }
+    Ok(value)
 }
 
 async fn read_profile(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
