@@ -9,7 +9,7 @@ import stat
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from email.message import Message
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -65,8 +65,10 @@ class Publisher(unittest.TestCase):
         self.path = Path(directory.name, "test-keys")
         self.digests = feed.initialize(self.path)
         self.keys = json.loads(self.path.read_text())
-        self.http = self.enterContext(patch.object(feed.http.client, "HTTPConnection"))
-        self.https = self.enterContext(
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.http = stack.enter_context(patch.object(feed.http.client, "HTTPConnection"))
+        self.https = stack.enter_context(
             patch.object(feed.http.client, "HTTPSConnection")
         )
         self.conn = self.https.return_value
@@ -368,7 +370,9 @@ class ContinuousFeed(unittest.TestCase):
                 "62": "20350228-12:00:45",
             },
         }
-        self.enterContext(
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(
             patch.object(
                 feed,
                 "utc_now",
@@ -379,7 +383,7 @@ class ContinuousFeed(unittest.TestCase):
         self.posts = []
         self.leg = "swap"
         self.remote = ROW
-        self.enterContext(patch.object(feed, "request", side_effect=self.request))
+        stack.enter_context(patch.object(feed, "request", side_effect=self.request))
 
     def request(self, args, keys, payload=None):
         if payload is None:

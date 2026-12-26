@@ -55,7 +55,12 @@ def instant(value, *, fix=False):
             value,
         )
     )
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # Python 3.10's fromisoformat accepts only three or six fractional digits.
+    # Keep the exact time of all valid dealer and delivery quote revisions.
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    if "." in value:
+        fmt += ".%f"
+    return datetime.strptime(value, fmt + "%z")
 
 
 def timestamp(value):

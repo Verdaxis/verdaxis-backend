@@ -76,6 +76,20 @@ def convert(*rows, config=None, raw=None):
 
 
 class SupplyReport(unittest.TestCase):
+    def test_utc_quote_times_preserve_each_supported_fractional_precision(self):
+        for suffix in ("Z", "+00:00"):
+            for digits in range(1, 7):
+                fraction = "123456"[:digits]
+                raw = f"2026-12-19T08:59:50.{fraction}{suffix}"
+                [event] = convert(dict(QUOTE, observed_at=raw))
+                self.assertEqual(
+                    event["quote"]["observed_at"],
+                    f"2026-12-19T08:59:50.{fraction.ljust(6, '0')}Z",
+                )
+        for bad in (".1234567Z", ".5+08:00", ".Z"):
+            with self.assertRaises(ValueError):
+                supply.instant("2026-12-19T08:59:50" + bad)
+
     def test_custom_columns_and_exact_per_tonne_charge(self):
         config = mapping()
         config["columns"] = {
