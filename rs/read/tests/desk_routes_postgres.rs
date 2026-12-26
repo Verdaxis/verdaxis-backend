@@ -8035,6 +8035,9 @@ async fn a_human_confirm_never_records_an_unresolved_automatic_reservation() {
     let automatic = proposal_reads(&f, proposal).await;
     assert!(automatic["event_id"].is_null());
     assert!(automatic.get("order_recovery_required").is_none());
+    // The interrupted order closed its writer. Both consecutive confirms
+    // must reach the reservation check, even with a slow database login.
+    f.warm_order_lanes(2).await;
     let (status, refused) = f
         .send(
             Method::POST,
