@@ -428,6 +428,18 @@ pub enum DeskArtifact {
         artifact_id: Uuid,
         terms: serde_json::Value,
     },
+    /// The saved pair needs an explicit check. This is never evidence of a fill.
+    VoyageCoverage {
+        artifact_id: Uuid,
+        watch_id: Uuid,
+        revision: i32,
+        coverage_hold_id: Uuid,
+        vessel: String,
+        port: String,
+        quantity_mt: String,
+        cutoff_at: chrono::DateTime<chrono::Utc>,
+        timezone: String,
+    },
     /// A one-off calculation. No market feed or order is implied.
     VoyageQuote {
         artifact_id: Uuid,
@@ -530,6 +542,7 @@ impl DeskArtifact {
             Self::AlertDraft { .. } => "alert_draft",
             Self::VoyageDraft { .. } => "voyage_draft",
             Self::VoyageQuote { .. } => "voyage_quote",
+            Self::VoyageCoverage { .. } => "voyage_coverage",
             Self::SpreadMonitor { .. } => "spread_monitor",
             Self::BookingReminder { .. } => "booking_reminder",
             Self::ProactiveOpportunity { .. } => "proactive_opportunity",

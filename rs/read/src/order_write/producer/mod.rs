@@ -161,6 +161,7 @@ pub fn schema_has_producer(revision: &str) -> bool {
             | "sqlx_7"
             | "sqlx_8"
             | "sqlx_9"
+            | "sqlx_10"
     )
 }
 

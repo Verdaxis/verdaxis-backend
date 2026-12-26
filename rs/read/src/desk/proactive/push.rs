@@ -759,7 +759,8 @@ impl WatchDelivery {
                        SELECT 1 FROM public.desk_spread_monitors m
                        JOIN public.desk_spread_crossings c ON c.subscription_id=m.subscription_id AND c.episode=m.episode
                        WHERE m.watch_id=w.id AND m.watch_revision=w.revision AND m.enabled AND m.latched
-                         AND c.event_id=$6))
+                         AND c.event_id=$6
+                         AND (w.coverage_hold_id IS NULL OR c.created_at > w.coverage_confirmed_at)))
                    AND EXISTS (
                        SELECT 1 FROM public.desk_push_subscriptions d
                        WHERE d.id=$7 AND d.user_id=w.user_id AND d.revoked_at IS NULL

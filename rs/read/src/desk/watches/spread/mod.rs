@@ -188,6 +188,11 @@ async fn view(
     if mode == "book" {
         value["book_supported"] = json!(physical::supported(&app.policy, watch, now));
     }
+    if let Some(id) = watch.coverage_hold_id {
+        value["state"] = json!("coverage_hold");
+        value["coverage_hold_id"] = json!(id);
+        return Ok(value);
+    }
     if let Some(current) = live {
         let prices = if mode == "book" {
             let quote = reference::snapshot(conn, app, actor, watch, current, now).await?;
@@ -234,6 +239,7 @@ pub(in crate::desk) async fn crossing_until(
     let watch = load(conn, actor, id).await?;
     if watch.status != "active"
         || watch.terms.physical()
+        || watch.coverage_hold_id.is_some()
         || watch.revision != revision
         || !can_monitor(options, actor)
     {
@@ -319,6 +325,9 @@ async fn access(
             };
             if let Some(mut request) = change {
                 check_revision(&watch, request.expected_revision)?;
+                if request.enabled {
+                    watch.require_coverage()?;
+                }
                 if request.expected_version < 0 {
                     return Err(invalid_request("Use the current spread watch version."));
                 }

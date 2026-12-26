@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FINAL_ALEMBIC = "ob_20261031_offboarding"
-SQLX_REVISIONS = ["sqlx_9"]
+SQLX_REVISIONS = ["sqlx_10"]
 
 
 def string_constant(path: str, name: str) -> list[str]:
@@ -47,10 +47,11 @@ def test_policy_rows_move_hosts_to_the_head_sqlx_revision():
     assert {source for source, target in rows if target == "sqlx_7"} == {"sqlx_5", "sqlx_6", "sqlx_7"}
     assert {source for source, target in rows if target == "sqlx_8"} == {"sqlx_5", "sqlx_6", "sqlx_7", "sqlx_8"}
     assert {source for source, target in rows if target == "sqlx_9"} == {"sqlx_5", "sqlx_6", "sqlx_7", "sqlx_8", "sqlx_9"}
+    assert {source for source, target in rows if target == "sqlx_10"} == {"sqlx_5", "sqlx_6", "sqlx_7", "sqlx_8", "sqlx_9", "sqlx_10"}
     assert (FINAL_ALEMBIC, "sqlx_1") not in rows
     assert ("sqlx_1", "sqlx_1") not in rows
     assert all("head" not in pair and "latest" not in pair for pair in rows)
-    assert sorted(path.name for path in (ROOT / "rs/read/migrations").glob("*.sql")) == [
+    assert sorted((path.name for path in (ROOT / "rs/read/migrations").glob("*.sql")), key=lambda name: int(name.split("_", 1)[0])) == [
         "1_baseline.sql",
         "2_drop_alembic_version.sql",
         "3_agent_foundation.sql",
@@ -60,6 +61,7 @@ def test_policy_rows_move_hosts_to_the_head_sqlx_revision():
         "7_desk_spread_monitors.sql",
         "8_desk_port_savings.sql",
         "9_desk_physical_offers.sql",
+        "10_desk_coverage.sql",
     ]
 
 

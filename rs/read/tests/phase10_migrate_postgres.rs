@@ -486,7 +486,7 @@ async fn port_savings_upgrade_keeps_existing_alerts_and_requires_one_shot_expiry
 #[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
 async fn offer_alert_upgrade_keeps_bookings_and_existing_trigger_decisions_separate() {
     use verdaxis_read::cli::migrate::fingerprint;
-    let fresh = migrated_database("offers_fresh").await;
+    let fresh = database_at("offers_fresh", 9).await;
     let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
     drop_database(&fresh).await;
 
@@ -553,6 +553,102 @@ async fn offer_alert_upgrade_keeps_bookings_and_existing_trigger_decisions_separ
             .bind(id).execute(&mut conn).await.unwrap();
         drop(conn);
         drop_database(&database).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn coverage_upgrade_keeps_due_state_and_requires_two_exact_unmatched_balances() {
+    use verdaxis_read::cli::migrate::fingerprint;
+
+    let fresh = migrated_database("coverage_fresh").await;
+    let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
+    drop_database(&fresh).await;
+    let policy = TransitionPolicy::compiled();
+    for version in 5..=9 {
+        let db = database_at("coverage", version).await;
+        let mut conn = as_migrator(&db).await;
+        sqlx::raw_sql(SQLX_4_ROWS).execute(&mut conn).await.unwrap();
+        if version >= 6 {
+            sqlx::raw_sql(
+                "WITH saved AS (
+                   INSERT INTO public.desk_requirements (id, user_id, organization_id, terms)
+                   SELECT gen_random_uuid(), id, organization_id, jsonb_build_object('quantity_mt','500')
+                   FROM public.users WHERE email='desk@example.invalid'
+                   RETURNING *
+                 ), watch AS (
+                   INSERT INTO public.desk_spread_watches
+                       (id,user_id,organization_id,requirement_id,cutoff_at,reminder_at,reminder_sent)
+                   SELECT gen_random_uuid(),user_id,organization_id,id,
+                          now()+interval '1 hour',now()-interval '1 hour',true FROM saved
+                   RETURNING *
+                 ) INSERT INTO public.desk_watch_commands
+                     (user_id,organization_id,command_id,watch_id,revision,operation,request_digest,response)
+                   SELECT user_id,organization_id,gen_random_uuid(),id,1,'create',
+                          decode(repeat('00',32),'hex'),jsonb_build_object('quantity_mt','500') FROM watch",
+            ).execute(&mut conn).await.unwrap();
+        }
+        let source = format!("sqlx_{version}");
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, &source, "sqlx_10", true).await,
+            Ok(RunOutcome::Applied(((version + 1)..=10).collect()))
+        );
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, "sqlx_10", "sqlx_10", true).await,
+            Ok(RunOutcome::AtTarget)
+        );
+        assert_eq!(fingerprint(&mut conn).await.unwrap(), catalog);
+        let original: Vec<bool> = sqlx::query_scalar(
+            "SELECT w.revision=1 AND w.reminder_sent AND w.status='active'
+                 AND w.coverage_hold_id IS NULL AND w.coverage_confirmed_at IS NULL
+                 AND w.fuel_needed_mt IS NULL AND w.swap_open_mt IS NULL AND w.balance_review_id IS NULL
+                 AND c.operation='create' AND c.response->>'quantity_mt'='500'
+             FROM public.desk_spread_watches w JOIN public.desk_watch_commands c ON c.watch_id=w.id"
+        ).fetch_all(&mut conn).await.unwrap();
+        assert_eq!(original, vec![true; usize::from(version >= 6)]);
+        if version == 9 {
+            for assignment in [
+                "coverage_confirmed_at=now()",
+                "balance_review_id=gen_random_uuid()",
+                "fuel_needed_mt=300,swap_open_mt=500",
+                "coverage_hold_id=gen_random_uuid(),fuel_needed_mt=300",
+                "coverage_hold_id=gen_random_uuid(),swap_open_mt=500",
+                "coverage_hold_id=gen_random_uuid(),fuel_needed_mt=300,swap_open_mt=300",
+                "coverage_hold_id=gen_random_uuid(),fuel_needed_mt=-1,swap_open_mt=300",
+                "coverage_hold_id=gen_random_uuid(),fuel_needed_mt=1.0000001,swap_open_mt=500",
+                "coverage_hold_id=gen_random_uuid(),fuel_needed_mt=300,swap_open_mt=100001",
+                "coverage_hold_id=gen_random_uuid(),fuel_needed_mt=300,swap_open_mt='NaN'",
+                "coverage_hold_id=gen_random_uuid(),coverage_confirmed_at=now(),balance_review_id=gen_random_uuid()",
+                "coverage_hold_id=gen_random_uuid(),coverage_confirmed_at=now(),fuel_needed_mt=300,swap_open_mt=500",
+            ] {
+                let stmt = format!("UPDATE public.desk_spread_watches SET {assignment}");
+                let error = sqlx::query(sqlx::AssertSqlSafe(stmt))
+                    .execute(&mut conn)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.as_database_error().unwrap().code().as_deref(),
+                    Some("23514"),
+                    "{assignment}"
+                );
+            }
+            let valid = sqlx::query(
+                "UPDATE public.desk_spread_watches SET coverage_hold_id=gen_random_uuid(),
+                 fuel_needed_mt=0,swap_open_mt=500.000001,balance_review_id=gen_random_uuid()",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            assert_eq!(valid.rows_affected(), 1);
+            sqlx::query(
+                "INSERT INTO public.desk_watch_commands
+                   (user_id,organization_id,command_id,watch_id,revision,operation,request_digest,response)
+                 SELECT user_id,organization_id,gen_random_uuid(),watch_id,2,'confirm_balance',
+                   request_digest,'{}'::jsonb FROM public.desk_watch_commands"
+            ).execute(&mut conn).await.unwrap();
+        }
+        drop(conn);
+        drop_database(&db).await;
     }
 }
 
@@ -814,7 +910,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
     let report = status_with(&mut connect(&database).await, &MIGRATOR)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_9".into()));
+    assert_eq!(report.revision(), Some("sqlx_10".into()));
     assert!(report.pending.is_empty());
     assert!(report.foreign.is_empty());
     drop_database(&database).await;
@@ -826,7 +922,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         .await
         .expect("status");
     assert_eq!(report.revision(), None);
-    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert!(report.foreign.is_empty());
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
@@ -1185,6 +1281,10 @@ fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
         assert!(compiled.allows(source, "sqlx_9"));
     }
     assert!(!compiled.allows("sqlx_4", "sqlx_9"));
+    for source in ["sqlx_5", "sqlx_6", "sqlx_7", "sqlx_8", "sqlx_9", "sqlx_10"] {
+        assert!(compiled.allows(source, "sqlx_10"));
+    }
+    assert!(!compiled.allows("sqlx_4", "sqlx_10"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));

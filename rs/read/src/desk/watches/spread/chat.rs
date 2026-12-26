@@ -382,6 +382,7 @@ async fn prepare(
             profile::ensure_not_paused(conn, &actor).await?;
             let watch = load(conn, actor, input.watch_id).await?;
             check_revision(&watch, input.expected_revision)?;
+            watch.require_coverage()?;
             watch.terms.hedge()?;
             if watch.status != "active" || watch.terms.cutoff_at <= Utc::now() {
                 return Err(inactive());

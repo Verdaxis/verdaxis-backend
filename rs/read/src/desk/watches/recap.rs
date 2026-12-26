@@ -24,7 +24,10 @@ pub(super) async fn read(
                 let actor = buyer(tx)?;
                 let watch = load(tx.connection(), actor, id).await?;
                 let last = latest(tx.connection(), actor, &watch).await?;
-                let value = if watch.terms.physical() {
+                let value = if let Some(hold) = watch.coverage_hold_id {
+                    json!({"watch_id":watch.id, "revision":watch.revision,
+                        "coverage_hold_id":hold, "last_check":null})
+                } else if watch.terms.physical() {
                     json!({"watch_id":watch.id, "revision":watch.revision,
                         "objective":"physical","last_check":null})
                 } else {
@@ -44,6 +47,9 @@ pub(super) async fn read(
         Ok(found) => found,
         Err(response) => return private(response),
     };
+    if watch.coverage_hold_id.is_some() {
+        return private(respond(Ok(value)));
+    }
     // Release the authenticated transaction before requesting a separate,
     // optional read slot. The book is never attached to saved chat events.
     if watch.terms.physical()
@@ -62,10 +68,15 @@ pub(super) async fn read(
         // The buyer can pause or stop from a second device while the independent
         // book read is pending. Recheck even when the market read timed out.
         let revision = watch.revision;
+        let prior_coverage = watch.coverage_confirmed_at;
         let current = crate::run_admitted(&runtime.app, move |conn| {
             Box::pin(async move {
                 let fresh = load(conn, actor, id).await?;
                 check_revision(&fresh, revision)?;
+                fresh.require_coverage()?;
+                if fresh.coverage_confirmed_at != prior_coverage {
+                    return Err(coverage_hold::changed());
+                }
                 if fresh.status != "active" {
                     return Err(inactive());
                 }
@@ -110,7 +121,7 @@ pub(super) async fn latest(
         return Err(inactive());
     }
     watch.terms.validate(Utc::now())?;
-    if watch.terms.physical() {
+    if watch.terms.physical() || watch.coverage_hold_id.is_some() {
         return Ok(None);
     }
     let selector = json!({"artifact_type":"voyage_quote", "watch":{"watch_id":watch.id,"revision":watch.revision}});
@@ -129,7 +140,7 @@ pub(super) async fn latest(
              WHERE e.user_id=$1 AND e.organization_id=$2 AND e.kind='assistant_turn'
                AND ((e.mode='type' AND u.kind='user_text') OR (e.mode='dictate' AND u.kind='user_voice'))
                AND e.created_at BETWEEN (
-                   SELECT w.created_at FROM public.desk_spread_watches w
+                   SELECT greatest(w.created_at,w.coverage_confirmed_at) FROM public.desk_spread_watches w
                     WHERE w.id=$4 AND w.user_id=$1 AND w.organization_id=$2
                       AND w.revision=$5 AND w.status='active'
                ) AND statement_timestamp()

@@ -3,7 +3,7 @@ use super::*;
 use crate::desk_push_postgres::{RecordingSender, install_recording_push, subscription_body};
 use verdaxis_read::desk::proactive::booking::book_pass;
 
-async fn endpoint(f: &Fixture, window: &str, minutes: i64) -> String {
+pub(super) async fn endpoint(f: &Fixture, window: &str, minutes: i64) -> String {
     endpoint_for_size(f, window, minutes, QUANTITY).await
 }
 
@@ -24,18 +24,18 @@ async fn endpoint_for_size(f: &Fixture, window: &str, minutes: i64, quantity: &s
     )
 }
 
-fn consent() -> Value {
+pub(super) fn consent() -> Value {
     json!({"enabled":true,"expected_revision":1,"expected_version":0,
         "reference":{"exit_bid_usd_per_mt":"900","delivery_usd_per_mt":"20","other_costs_usd_per_mt":"0"}})
 }
 
-async fn read(f: &Fixture, path: &str) -> Value {
+pub(super) async fn read(f: &Fixture, path: &str) -> Value {
     let (status, view) = f.send(Method::GET, path, Some(f.buyer), None).await;
     assert_eq!(status, StatusCode::OK, "{view}");
     view
 }
 
-async fn enable(f: &Fixture, path: &str) -> Value {
+pub(super) async fn enable(f: &Fixture, path: &str) -> Value {
     let (status, view) = f
         .send(Method::POST, path, Some(f.buyer), Some(consent()))
         .await;
@@ -430,7 +430,7 @@ async fn book_timed_model_review_cannot_override_validity_or_the_booking_cutoff(
     assert_eq!(read(&f, &path).await["version"], 1);
 }
 
-async fn ask(f: &Fixture, price: &str) -> Uuid {
+pub(super) async fn ask(f: &Fixture, price: &str) -> Uuid {
     let mut args = proposal_arguments_at(price);
     args["expires_in_hours"] = json!(1);
     let proposal = f.proposal(f.supplier, args).await;
@@ -650,7 +650,7 @@ async fn book_reference_never_prices_a_stem_below_the_tradable_lot() {
     assert_eq!(book_pass(&f.state).await.unwrap(), 1);
 }
 
-async fn reprice(f: &Fixture, id: Uuid, price: &str) {
+pub(super) async fn reprice(f: &Fixture, id: Uuid, price: &str) {
     sqlx::query(
         "UPDATE public.orderbook_orders SET price_per_mt_usd=$2::text::numeric,
                  version=version+1,updated_at=clock_timestamp() WHERE id=$1",

@@ -4,6 +4,7 @@
 mod book;
 mod booking_clock;
 pub(super) mod chat;
+pub(super) mod coverage_hold;
 pub(in crate::desk) mod offer;
 mod recap;
 mod review;
@@ -52,6 +53,7 @@ pub(super) fn user_routes() -> Router<DeskRuntime> {
         .route(ITEM, get(read))
         .route(recap::PATH, get(recap::read))
         .route(REVIEW, post(review_quote))
+        .route(coverage_hold::PATH, post(coverage_hold::confirm))
         .route(PAUSE, change_route(Action::Pause, PAUSE))
         .route(RESUME, change_route(Action::Resume, RESUME))
         .route(STOP, change_route(Action::Stop, STOP))
@@ -216,6 +218,10 @@ struct Watch {
     remind_at: DateTime<Utc>,
     reminded_at: Option<DateTime<Utc>>,
     reminder_suppressed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage_hold_id: Option<Uuid>,
+    #[serde(skip)]
+    coverage_confirmed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -299,6 +305,9 @@ fn private(mut response: Response) -> Response {
 
 const OWNER_WATCHES: &str = "
     SELECT w.id, w.revision,
+           CASE WHEN w.coverage_confirmed_at IS NULL AND w.status IN ('active','paused')
+                  AND w.cutoff_at > clock_timestamp() THEN w.coverage_hold_id END AS coverage_hold_id,
+           w.coverage_confirmed_at,
            CASE WHEN w.status <> 'stopped' AND w.cutoff_at <= clock_timestamp()
                 THEN 'expired' ELSE w.status END AS status,
            r.terms, w.reminder_at AS remind_at,
@@ -500,6 +509,7 @@ fn reviewed(
         return Err(inactive());
     }
     watch.terms.validate(now)?;
+    watch.require_coverage()?;
     review::calculate(watch, input)
 }
 
@@ -788,6 +798,8 @@ mod tests {
             remind_at: cutoff_at - LEAD_TIME,
             reminded_at: None,
             reminder_suppressed: false,
+            coverage_hold_id: None,
+            coverage_confirmed_at: None,
         }
     }
 

@@ -203,9 +203,16 @@ pub(in crate::desk) async fn pass(
                 .map_err(database)?;
             let due = sqlx::query_as(
                 "WITH due AS (
-                    SELECT watch_id FROM public.desk_spread_monitors
+                    SELECT watch_id FROM public.desk_spread_monitors candidate
                     WHERE enabled AND mode='book'
                       AND ($1 OR checked_at IS NULL OR checked_at<=now()-interval '4 seconds')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM public.desk_spread_watches w
+                          WHERE w.id=candidate.watch_id AND w.user_id=candidate.user_id
+                            AND w.organization_id=candidate.organization_id
+                            AND w.status='active' AND w.cutoff_at>now() AND candidate.reference_until>now()
+                            AND w.coverage_hold_id IS NOT NULL AND w.coverage_confirmed_at IS NULL
+                      )
                     ORDER BY checked_at NULLS FIRST,watch_id LIMIT 100 FOR UPDATE SKIP LOCKED
                  )
                  UPDATE public.desk_spread_monitors m SET checked_at=statement_timestamp()
@@ -310,6 +317,11 @@ async fn refresh(
     let watch = load(&mut tx, actor, row.watch_id).await?;
     if watch.status != "active" || !row.live("book", &watch, now) || watch.terms.cutoff_at <= now {
         revoke(&mut tx, actor, row.watch_id).await?;
+        tx.commit().await.map_err(database)?;
+        return Ok(None);
+    }
+    if watch.coverage_hold_id.is_some() {
+        // Do not consume the alert, change the latch or extend consent.
         tx.commit().await.map_err(database)?;
         return Ok(None);
     }

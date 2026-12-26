@@ -15,7 +15,7 @@
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-const REVISION: &str = "sqlx_9";
+const REVISION: &str = "sqlx_10";
 const APP_ROLE: &str = "verdaxis_app_staging";
 const MIGRATOR_ROLE: &str = "verdaxis_migrator_staging";
 const BACKUP_ROLE: &str = "verdaxis_backup_staging";
@@ -52,7 +52,7 @@ impl Database {
         .await
         .unwrap();
         let revision: String = sqlx::query_scalar(
-            "SELECT 'sqlx_9'::text FROM _sqlx_migrations WHERE version=9 AND success",
+            "SELECT 'sqlx_10'::text FROM _sqlx_migrations WHERE version=10 AND success",
         )
         .fetch_one(&mut migrator)
         .await

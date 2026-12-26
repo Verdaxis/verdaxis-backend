@@ -469,7 +469,7 @@ said() { grep -q -F -- "$1" "$H/stdout" "$H/stderr"; }
 approved_host() {
     new_host "$1" "${2:-staging}" "${3:-}"
     deploy --dry-run
-    approve "${4:-sqlx_5}" "${5:-sqlx_9}"
+    approve "${4:-sqlx_5}" "${5:-sqlx_10}"
 }
 
 # The real run was refused before any change: nonzero, the checkout still at
@@ -569,66 +569,79 @@ check cache_authority_failure_blocks_activation case_cache_failure
 case_binding() {
     approved_host binding && deploy \
         && called "migrate status .*--check --expected-current sqlx_5" \
-        && called "migrate run .*--expected-current sqlx_5 --target sqlx_9 .*--apply" \
-        && before 'migrate run' 'migrate status .*--expected-current sqlx_9' \
-        && grep -q '^MIGRATION_REVISION=sqlx_9$' "$BE/.runtime-release.env" \
-        && jq -e '.revision == "sqlx_9"' "$BE/.runtime-rust/revision.json" > /dev/null \
-        && [[ $(cat "$H/db-revision") == sqlx_9 ]]
+        && called "migrate run .*--expected-current sqlx_5 --target sqlx_10 .*--apply" \
+        && before 'migrate run' 'migrate status .*--expected-current sqlx_10' \
+        && grep -q '^MIGRATION_REVISION=sqlx_10$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_10"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_10 ]]
 }
 check dry_run_real_run_and_postcheck_bind_the_same_exact_transition case_binding
 
 case_binding_from_sqlx_6() {
-    approved_host binding-sqlx-6 staging '' sqlx_6 sqlx_9
+    approved_host binding-sqlx-6 staging '' sqlx_6 sqlx_10
     printf sqlx_6 > "$H/db-revision"
     deploy \
         && called "migrate status .*--check --expected-current sqlx_6" \
-        && called "migrate run .*--expected-current sqlx_6 --target sqlx_9 .*--apply" \
-        && before 'migrate run' 'migrate status .*--expected-current sqlx_9' \
-        && grep -q '^MIGRATION_REVISION=sqlx_9$' "$BE/.runtime-release.env" \
-        && jq -e '.revision == "sqlx_9"' "$BE/.runtime-rust/revision.json" > /dev/null \
-        && [[ $(cat "$H/db-revision") == sqlx_9 ]]
+        && called "migrate run .*--expected-current sqlx_6 --target sqlx_10 .*--apply" \
+        && before 'migrate run' 'migrate status .*--expected-current sqlx_10' \
+        && grep -q '^MIGRATION_REVISION=sqlx_10$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_10"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_10 ]]
 }
-check sqlx_6_host_upgrades_to_sqlx_9 case_binding_from_sqlx_6
+check sqlx_6_host_upgrades_to_sqlx_10 case_binding_from_sqlx_6
 
 case_binding_from_sqlx_7() {
-    approved_host binding-sqlx-7 staging '' sqlx_7 sqlx_9
+    approved_host binding-sqlx-7 staging '' sqlx_7 sqlx_10
     printf sqlx_7 > "$H/db-revision"
     deploy \
         && called "migrate status .*--check --expected-current sqlx_7" \
-        && called "migrate run .*--expected-current sqlx_7 --target sqlx_9 .*--apply" \
-        && before 'migrate run' 'migrate status .*--expected-current sqlx_9' \
-        && grep -q '^MIGRATION_REVISION=sqlx_9$' "$BE/.runtime-release.env" \
-        && jq -e '.revision == "sqlx_9"' "$BE/.runtime-rust/revision.json" > /dev/null \
-        && [[ $(cat "$H/db-revision") == sqlx_9 ]]
+        && called "migrate run .*--expected-current sqlx_7 --target sqlx_10 .*--apply" \
+        && before 'migrate run' 'migrate status .*--expected-current sqlx_10' \
+        && grep -q '^MIGRATION_REVISION=sqlx_10$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_10"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_10 ]]
 }
-check sqlx_7_host_upgrades_to_sqlx_9 case_binding_from_sqlx_7
+check sqlx_7_host_upgrades_to_sqlx_10 case_binding_from_sqlx_7
 
 case_binding_from_sqlx_8() {
-    approved_host binding-sqlx-8 staging '' sqlx_8 sqlx_9
+    approved_host binding-sqlx-8 staging '' sqlx_8 sqlx_10
     printf sqlx_8 > "$H/db-revision"
     deploy \
         && called "migrate status .*--check --expected-current sqlx_8" \
-        && called "migrate run .*--expected-current sqlx_8 --target sqlx_9 .*--apply" \
-        && before 'migrate run' 'migrate status .*--expected-current sqlx_9' \
-        && grep -q '^MIGRATION_REVISION=sqlx_9$' "$BE/.runtime-release.env" \
-        && jq -e '.revision == "sqlx_9"' "$BE/.runtime-rust/revision.json" > /dev/null \
-        && [[ $(cat "$H/db-revision") == sqlx_9 ]]
+        && called "migrate run .*--expected-current sqlx_8 --target sqlx_10 .*--apply" \
+        && before 'migrate run' 'migrate status .*--expected-current sqlx_10' \
+        && grep -q '^MIGRATION_REVISION=sqlx_10$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_10"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_10 ]]
 }
-check sqlx_8_host_upgrades_to_sqlx_9 case_binding_from_sqlx_8
+check sqlx_8_host_upgrades_to_sqlx_10 case_binding_from_sqlx_8
 
-case_binding_at_sqlx_9() {
-    # A second release reuses the existing schema.
-    approved_host binding-sqlx-9 staging '' sqlx_9 sqlx_9
+case_binding_from_sqlx_9() {
+    approved_host binding-sqlx-9 staging '' sqlx_9 sqlx_10
     printf sqlx_9 > "$H/db-revision"
     deploy \
         && called "migrate status .*--check --expected-current sqlx_9" \
-        && called "migrate run .*--expected-current sqlx_9 --target sqlx_9 .*--apply" \
-        && awk '/migrate run / { applied=1 } applied && /migrate status .*--expected-current sqlx_9/ { verified=1 } END { exit !verified }' "$H/calls.log" \
-        && grep -q '^MIGRATION_REVISION=sqlx_9$' "$BE/.runtime-release.env" \
-        && jq -e '.revision == "sqlx_9"' "$BE/.runtime-rust/revision.json" > /dev/null \
-        && [[ $(cat "$H/db-revision") == sqlx_9 ]]
+        && called "migrate run .*--expected-current sqlx_9 --target sqlx_10 .*--apply" \
+        && before 'migrate run' 'migrate status .*--expected-current sqlx_10' \
+        && grep -q '^MIGRATION_REVISION=sqlx_10$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_10"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_10 ]]
 }
-check sqlx_9_host_redeploys_without_a_schema_change case_binding_at_sqlx_9
+check sqlx_9_host_upgrades_to_sqlx_10 case_binding_from_sqlx_9
+
+case_binding_at_sqlx_10() {
+    # A second release reuses the existing schema.
+    approved_host binding-sqlx-10 staging '' sqlx_10 sqlx_10
+    printf sqlx_10 > "$H/db-revision"
+    deploy \
+        && called "migrate status .*--check --expected-current sqlx_10" \
+        && called "migrate run .*--expected-current sqlx_10 --target sqlx_10 .*--apply" \
+        && awk '/migrate run / { applied=1 } applied && /migrate status .*--expected-current sqlx_10/ { verified=1 } END { exit !verified }' "$H/calls.log" \
+        && grep -q '^MIGRATION_REVISION=sqlx_10$' "$BE/.runtime-release.env" \
+        && jq -e '.revision == "sqlx_10"' "$BE/.runtime-rust/revision.json" > /dev/null \
+        && [[ $(cat "$H/db-revision") == sqlx_10 ]]
+}
+check sqlx_10_host_redeploys_without_a_schema_change case_binding_at_sqlx_10
 
 case_failure_after_migrate() {
     approved_host acl-failure
@@ -660,7 +673,7 @@ case_interruptions() {
             echo "    the start guard allowed a start after a crash at: $point" >&2
             ok=1
         fi
-        if ! deploy || [[ -f $(state_file) ]] || [[ $(cat "$H/db-revision") != sqlx_9 ]]; then
+        if ! deploy || [[ -f $(state_file) ]] || [[ $(cat "$H/db-revision") != sqlx_10 ]]; then
             echo "    a rerun did not resume after a crash at: $point" >&2
             ok=1
         fi
@@ -687,7 +700,7 @@ case_publication_kills() {
             if bash "$BE/deploy/scripts/verify-deploy-start-guard.sh" --environment staging \
                 --expected-release-sha "$B" 2> /dev/null; then return 1; fi
             deploy && [[ ! -e $(state_file) && $(head_sha) == "$B" ]] \
-                && [[ $(cat "$H/db-revision") == sqlx_9 ]] \
+                && [[ $(cat "$H/db-revision") == sqlx_10 ]] \
                 && ! called '^systemctl restart verdaxis-backend' || return 1
         done
     done
@@ -749,7 +762,7 @@ case_dependency_change() {
     git -C "$H/src" push -q origin staging
     B=$(git -C "$H/src" rev-parse HEAD)
     sed -i "s/^RELEASE_SHA=.*/RELEASE_SHA=$B/" "$BE/.env"
-    approve sqlx_5 sqlx_9
+    approve sqlx_5 sqlx_10
     refused_before_any_change && ! called 'migrate run' && said 'installs no dependency'
 }
 check 'a backend dependency change is refused before any state' case_dependency_change
@@ -906,11 +919,11 @@ check test_dry_run_prints_the_producer_keys case_dry_run_producer_keys
 
 case_dry_run_checkpoint_pair() {
     new_host dry-pair
-    MIGRATION_EXPECTED_CURRENT_REVISION=sqlx_5 MIGRATION_TARGET_REVISION=sqlx_9 deploy --dry-run \
-        && said "APPROVED_MIGRATION_CURRENT=sqlx_5" && said 'APPROVED_MIGRATION_TARGET=sqlx_9' || return 1
+    MIGRATION_EXPECTED_CURRENT_REVISION=sqlx_5 MIGRATION_TARGET_REVISION=sqlx_10 deploy --dry-run \
+        && said "APPROVED_MIGRATION_CURRENT=sqlx_5" && said 'APPROVED_MIGRATION_TARGET=sqlx_10' || return 1
     MIGRATION_EXPECTED_CURRENT_REVISION=sqlx_5 MIGRATION_TARGET_REVISION='' deploy --dry-run && return 1
     said 'both literal migration current and target' || return 1
-    MIGRATION_EXPECTED_CURRENT_REVISION='' MIGRATION_TARGET_REVISION=sqlx_9 deploy --dry-run && return 1
+    MIGRATION_EXPECTED_CURRENT_REVISION='' MIGRATION_TARGET_REVISION=sqlx_10 deploy --dry-run && return 1
     said 'both literal migration current and target' || return 1
     MIGRATION_EXPECTED_CURRENT_REVISION=sqlx_5 MIGRATION_TARGET_REVISION=head deploy --dry-run && return 1
     [[ $(head_sha) == "$A" && ! -e $(state_file) ]] && ! called '^binary'
@@ -944,19 +957,19 @@ check test_moved_sha_refuses_before_source_mutation case_moved_remote
 case_unallowlisted() {
     approved_host unallowlisted
     export MIGRATION_TARGET_REVISION=pref_20260709_user_preferences
-    refused_before_any_change && said 'Deploy requires sqlx_5, sqlx_6, sqlx_7, sqlx_8 or sqlx_9 as the current revision and sqlx_9 as the target.'
+    refused_before_any_change && said 'Deploy requires sqlx_5, sqlx_6, sqlx_7, sqlx_8, sqlx_9 or sqlx_10 as the current revision and sqlx_10 as the target.'
 }
 check test_real_deploy_refuses_unallowlisted_checkpoint_before_source_mutation case_unallowlisted
 
 case_unsanctioned_sqlx_hop() {
     # A host older than Desk v2 needs an intermediate release.
-    approved_host unsanctioned-hop staging '' sqlx_2 sqlx_9
+    approved_host unsanctioned-hop staging '' sqlx_2 sqlx_10
     printf sqlx_2 > "$H/db-revision"
     refused_before_any_change \
-        && said 'Deploy requires sqlx_5, sqlx_6, sqlx_7, sqlx_8 or sqlx_9 as the current revision and sqlx_9 as the target.' \
+        && said 'Deploy requires sqlx_5, sqlx_6, sqlx_7, sqlx_8, sqlx_9 or sqlx_10 as the current revision and sqlx_10 as the target.' \
         && ! called 'migrate run'
 }
-check real_deploy_refuses_sqlx_2_to_sqlx_9_before_source_mutation case_unsanctioned_sqlx_hop
+check real_deploy_refuses_sqlx_2_to_sqlx_10_before_source_mutation case_unsanctioned_sqlx_hop
 
 case_unexpected_revision() {
     approved_host unexpected-revision
@@ -1041,7 +1054,7 @@ case_policy_off() {
     git -C "$H/src" push -q origin staging
     B=$(git -C "$H/src" rev-parse HEAD)
     sed -i "s/^RELEASE_SHA=.*/RELEASE_SHA=$B/" "$BE/.env"
-    approve sqlx_5 sqlx_9
+    approve sqlx_5 sqlx_10
     refused_before_any_change && said 'does not enable the Rust service' && ! called '^binary'
 }
 check test_policy_off_refuses_before_any_service_change case_policy_off staging
@@ -1058,7 +1071,7 @@ case_manifest_without_rust() {
     git -C "$H/src" push -q origin staging
     B=$(git -C "$H/src" rev-parse HEAD)
     sed -i "s/^RELEASE_SHA=.*/RELEASE_SHA=$B/" "$BE/.env"
-    approve sqlx_5 sqlx_9
+    approve sqlx_5 sqlx_10
     refused_before_any_change && said 'not manifest-selected'
 }
 check test_missing_rust_manifest_entry_refuses_before_service_change case_manifest_without_rust
@@ -1141,7 +1154,7 @@ case_post_restart_health() {
         && grep -q "^RELEASE_SHA=$B\$" "$BE/.runtime-release.env" \
         && (($(first_line '^systemctl restart verdaxis-rust-staging') < $(last_line '^systemctl stop verdaxis-rust-staging'))) \
         && python_retired_before_migration && ! called '^systemctl restart verdaxis-backend' \
-        && called "migrate run .*--expected-current sqlx_5 --target sqlx_9" \
+        && called "migrate run .*--expected-current sqlx_5 --target sqlx_10" \
         && before 'migrate run' 'acl converge' && before 'acl converge' '^systemctl restart'
 }
 check test_failed_post_restart_health_stops_service_and_restores_guard case_post_restart_health
@@ -1239,7 +1252,7 @@ case_rust_failure() {
     rm -f -- "$H/fail-at" "$H/rust-unready"
     deploy && [[ ! -e $(state_file) ]] || return 1
     push_release
-    approve sqlx_9 sqlx_9
+    approve sqlx_10 sqlx_10
     deploy && [[ ! -e $(state_file) && $(head_sha) == "$B" ]] \
         && ! called '^systemctl restart verdaxis-backend'
 }
@@ -1277,8 +1290,8 @@ check test_deploy_refuses_an_invalid_listener_value_before_schema_change case_in
 case_stream_listener() {
     approved_host stream-listener && deploy \
         && called 'ops prepare-budget --cache-listener 0 --stream-listener 1 ' || return 1
-    approved_host stream-self-loop staging '' sqlx_9 sqlx_9
-    printf sqlx_9 > "$H/db-revision"
+    approved_host stream-self-loop staging '' sqlx_10 sqlx_10
+    printf sqlx_10 > "$H/db-revision"
     deploy && called 'ops prepare-budget --cache-listener 0 --stream-listener 1 '
 }
 check test_canonical_stream_release_prepares_enabled_budget case_stream_listener
@@ -1340,7 +1353,7 @@ case_metadata_pause() {
         && [[ $(release_value WATCHLIST_EVENT_PRODUCER) == legacy-python ]] \
         && [[ $(release_value WATCHLIST_PRODUCER_ACTIVATED_AT) == "$INSTANT" ]] || return 1
     push_release
-    approve sqlx_9 sqlx_9
+    approve sqlx_10 sqlx_10
     DEPLOY_EXTRA_ENVIRONMENT='WATCHLIST_EVENT_PRODUCER=rust-market-v1' deploy \
         && [[ $(release_value WATCHLIST_EVENT_PRODUCER) == rust-market-v1 ]] \
         && [[ $(release_value WATCHLIST_PRODUCER_ACTIVATED_AT) == "$INSTANT" ]]

@@ -19,7 +19,13 @@ async fn recap(f: &Fixture, watch: &Value) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
 }
 
-async fn check(f: &Fixture, thread: Uuid, watch: &Value, delivery: &str, mode: &str) -> Value {
+pub(super) async fn check(
+    f: &Fixture,
+    thread: Uuid,
+    watch: &Value,
+    delivery: &str,
+    mode: &str,
+) -> Value {
     let mut quote = voyage_quote_args(watch);
     quote["delivery_usd_per_mt"] = json!(delivery);
     let body = json!({

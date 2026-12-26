@@ -100,6 +100,26 @@ fn normalized(text: &str) -> String {
         .to_lowercase()
 }
 
+// A prior question about a prospective delivery or a supplier's clip is
+// not a report about the buyer's open balance. Do not let it block a later
+// fresh quote. A conflicting amount in the *current* pricing request still
+// needs clarification before using the whole saved size.
+static CONDITIONAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+    r"\b(?:if|suppose|supposing|hypothetically|imagine|considering|might|would|could|plan to|intend to)\b",
+    r"|\b(?:did not|didn['’]t|have not|haven['’]t|never) (?:lift|take|buy|bought|exit|close|unwind|sell|sold)",
+    r"|如果|假设|假如|考虑|尚未(?:加注|平仓)|没有(?:加注|平仓)"
+)).unwrap()
+});
+static SUPPLIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:offer(?:s|ed)?|quotes?|suppliers?|sellers?|clip|lot)\b|报价|卖方|供应商")
+        .unwrap()
+});
+static COMPLETED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:lifted|closed|received|bought|sold|unwound|exited|filled)\b|已(?:经)?(?:加注|提货|平仓|成交)").unwrap()
+});
+static SHIP_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ [0-9]{1,3}(?: |$)").unwrap());
+
 pub(super) fn prices(
     vessel: &str,
     quantity: &str,
@@ -119,6 +139,12 @@ pub(super) fn prices(
             let end = at + label.len();
             let word = |c: char| c.is_ascii_alphanumeric();
             if text[..at].ends_with(word) || text[end..].starts_with(word) {
+                continue;
+            }
+            if !current
+                && SHIP_NUMBER.is_match(&text[end..])
+                && !SIZE.find(&text[end..]).is_some_and(|m| m.start() == 1)
+            {
                 continue;
             }
             if EXCLUDED.is_match(&text[..at]) {
@@ -162,9 +188,19 @@ pub(super) fn prices(
     // Earlier words can only block an inconsistent comparison or confirm
     // the original size. Never reuse their numbers in a price check.
     if !confirmed {
-        for line in recent.iter().rev().take(4) {
-            if inspect(line, false)?.1 {
-                break;
+        'history: for line in recent.iter().rev().take(4) {
+            // Sentence boundaries, not decimal points, separate other ships.
+            let clauses = line.replace(['。', '！', '？', '!', '?'], ". ");
+            for clause in clauses.split(". ").collect::<Vec<_>>().into_iter().rev() {
+                let clause = normalized(clause);
+                if CONDITIONAL.is_match(&clause)
+                    || (SUPPLIER.is_match(&clause) && !COMPLETED.is_match(&clause))
+                {
+                    continue;
+                }
+                if inspect(&clause, false)?.1 {
+                    break 'history;
+                }
             }
         }
     }
@@ -241,6 +277,36 @@ mod tests {
             prices("Blue Star 2", "500", "Not Blue Star 2. Use Vega.", &[]),
             Err(DIFFERENT)
         );
+    }
+
+    #[test]
+    fn an_offer_or_hypothetical_is_not_a_reported_change_of_position() {
+        let question = "Aurora: physical $2060, delivery $20, exit $2052, no other charges.";
+        for line in [
+            "For Aurora, the supplier could offer 200 MT. Is it enough?",
+            "Aurora: one offer is 300 MT but I still need 500 MT. Any alternatives?",
+            "Aurora still needs all 500 MT. I bought 200 MT on Vega.",
+            "Aurora 2 is down to 300 MT.",
+            "Aurora is unchanged. If I lifted 300 MT, what would happen?",
+            "I did not lift 300 MT on Aurora. I still need all 500 MT.",
+            "I sold 200 MT of a different hedge. Aurora has not changed.",
+            "Aurora 的掉期如果平仓40%，还剩多少？",
+        ] {
+            assert!(
+                prices("Aurora", "500", question, &[line.into()]).is_ok(),
+                "{line}"
+            );
+        }
+        for line in [
+            "I lifted 300.5 MT on Aurora. What if I get another offer?",
+            "I closed 40% of Aurora's swap. Would another supplier help?",
+            "I bought 200 MT for Aurora from that supplier. How much is open?",
+        ] {
+            assert_eq!(
+                prices("Aurora", "500", question, &[line.into()]),
+                Err(CHANGED)
+            );
+        }
     }
 
     #[test]

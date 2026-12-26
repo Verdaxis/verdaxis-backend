@@ -143,6 +143,7 @@ pub(super) async fn subscriptions(
               WHERE m.user_id=$1 AND m.organization_id=$2 AND m.enabled AND m.mode='firm'
                 AND r.terms->'matched_long'='true'::jsonb AND NOT (r.terms ? 'objective')
                 AND w.status='active' AND w.cutoff_at > clock_timestamp()
+                AND (w.coverage_hold_id IS NULL OR w.coverage_confirmed_at IS NOT NULL)
               ORDER BY m.subscription_id LIMIT 50"
         ).bind(actor.user_id).bind(actor.organization_id).bind(leg.name())
           .fetch_all(&mut *tx).await.map_err(database)?;
@@ -341,6 +342,7 @@ async fn apply(
              AND w.organization_id=m.organization_id AND w.revision=m.watch_revision
           WHERE m.subscription_id=$1 AND m.user_id=$2 AND m.organization_id=$3
             AND m.enabled AND m.mode='firm' AND w.status='active' AND w.cutoff_at > clock_timestamp()
+            AND (w.coverage_hold_id IS NULL OR w.coverage_confirmed_at IS NOT NULL)
           FOR UPDATE OF m FOR SHARE OF w"
     ).bind(update.subscription_id).bind(actor.user_id).bind(actor.organization_id)
      .fetch_optional(&mut *tx).await.map_err(database)?.ok_or_else(missing)?;

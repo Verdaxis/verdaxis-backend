@@ -94,6 +94,12 @@ fn read(leg: &str, q: &Value, watch: &Watch, now: DateTime<Utc>) -> Checked<Opti
         return Err("invalid");
     }
     let at = instant(&q["observed_at"])?;
+    if watch
+        .coverage_confirmed_at
+        .is_some_and(|cutoff| at <= cutoff)
+    {
+        return Err("stale");
+    }
     if at > now {
         return Err("invalid");
     }

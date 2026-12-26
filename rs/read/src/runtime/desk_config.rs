@@ -4,6 +4,8 @@
 //! `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
 //! `DESK_V2_PHYSICAL_VOYAGES_ENABLED`,
 //! `DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED`,
+//! `DESK_V2_COVERAGE_HOLDS_ENABLED`,
+//! `DESK_V2_VOYAGE_BALANCES_ENABLED`,
 //! `DESK_MODEL`, `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`,
 //! `DESK_V2_BOOK_WATCHES_ENABLED`, `DESK_V2_SPREADS_ENABLED`, `DESK_SPREAD_CONNECTORS`,
 //! `DESK_VAPID_PUBLIC_KEY`, `DESK_VAPID_PRIVATE_KEY`, `DESK_WEBAUTHN_RP_ID` and
@@ -25,6 +27,8 @@ pub const PROCUREMENT_SWITCH: &str = "DESK_V2_PROCUREMENT_ENABLED";
 pub const WATCHES_SWITCH: &str = "DESK_V2_WATCHES_ENABLED";
 pub const PHYSICAL_VOYAGES_SWITCH: &str = "DESK_V2_PHYSICAL_VOYAGES_ENABLED";
 pub const PHYSICAL_OFFER_ALERTS_SWITCH: &str = "DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED";
+pub const COVERAGE_HOLDS_SWITCH: &str = "DESK_V2_COVERAGE_HOLDS_ENABLED";
+pub const VOYAGE_BALANCES_SWITCH: &str = "DESK_V2_VOYAGE_BALANCES_ENABLED";
 pub const BOOK_WATCHES_SWITCH: &str = "DESK_V2_BOOK_WATCHES_ENABLED";
 pub const SPREADS_SWITCH: &str = "DESK_V2_SPREADS_ENABLED";
 pub const SPREAD_CONNECTORS: &str = "DESK_SPREAD_CONNECTORS";
@@ -75,6 +79,10 @@ pub struct DeskOptions {
     pub physical_voyages_enabled: bool,
     /// One-time full-size offers on explicitly approved SPOT reminders.
     pub physical_offer_alerts_enabled: bool,
+    /// Pause spread checks on a reported change to fuel or swap exposure.
+    pub coverage_holds_enabled: bool,
+    /// Review remaining fuel and swap quantities on a held voyage.
+    pub voyage_balances_enabled: bool,
     pub book_watches_enabled: bool,
     pub spreads_enabled: bool,
     pub spread_connectors: Vec<SpreadConnector>,
@@ -97,6 +105,8 @@ impl Default for DeskOptions {
             watches_enabled: false,
             physical_voyages_enabled: false,
             physical_offer_alerts_enabled: false,
+            coverage_holds_enabled: false,
+            voyage_balances_enabled: false,
             book_watches_enabled: false,
             spreads_enabled: false,
             spread_connectors: Vec::new(),
@@ -205,6 +215,8 @@ impl DeskOptions {
             watches_enabled: switch(environment, WATCHES_SWITCH)?,
             physical_voyages_enabled: switch(environment, PHYSICAL_VOYAGES_SWITCH)?,
             physical_offer_alerts_enabled: switch(environment, PHYSICAL_OFFER_ALERTS_SWITCH)?,
+            coverage_holds_enabled: switch(environment, COVERAGE_HOLDS_SWITCH)?,
+            voyage_balances_enabled: switch(environment, VOYAGE_BALANCES_SWITCH)?,
             book_watches_enabled: switch(environment, BOOK_WATCHES_SWITCH)?,
             spreads_enabled: switch(environment, SPREADS_SWITCH)?,
             spread_connectors: Vec::new(),
@@ -276,6 +288,8 @@ mod tests {
         assert!(!options.watches_enabled);
         assert!(!options.physical_voyages_enabled);
         assert!(!options.physical_offer_alerts_enabled);
+        assert!(!options.coverage_holds_enabled);
+        assert!(!options.voyage_balances_enabled);
         assert!(!options.book_watches_enabled);
         assert!(!options.spreads_enabled);
         assert!(options.spread_connectors.is_empty());
@@ -335,6 +349,8 @@ mod tests {
             (WATCHES_SWITCH, "on"),
             (PHYSICAL_VOYAGES_SWITCH, "on"),
             (PHYSICAL_OFFER_ALERTS_SWITCH, "on"),
+            (COVERAGE_HOLDS_SWITCH, "on"),
+            (VOYAGE_BALANCES_SWITCH, "on"),
             (BOOK_WATCHES_SWITCH, "yes"),
         ]))
         .unwrap();
@@ -347,6 +363,8 @@ mod tests {
         assert!(watches.watches_enabled);
         assert!(watches.physical_voyages_enabled);
         assert!(watches.physical_offer_alerts_enabled);
+        assert!(watches.coverage_holds_enabled);
+        assert!(watches.voyage_balances_enabled);
         assert!(
             DeskOptions::from_environment(&environment(&[(PHYSICAL_VOYAGES_SWITCH, "unknown")]))
                 .is_err()

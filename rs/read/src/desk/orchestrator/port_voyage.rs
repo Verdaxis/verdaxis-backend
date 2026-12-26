@@ -216,7 +216,8 @@ async fn lookup(
         // checked again on each continuation, never via a draft or command receipt.
         let rows: Vec<(Uuid, i32, bool, serde_json::Value)> = sqlx::query_as(
             "SELECT w.id, w.revision, r.terms ? 'objective', jsonb_build_object('port',r.terms->'port',
-                     'product',r.terms->'product','quantity_mt',r.terms->'quantity_mt')
+                     'product',r.terms->'product','quantity_mt',r.terms->'quantity_mt',
+                     'coverage_required',w.coverage_hold_id IS NOT NULL AND w.coverage_confirmed_at IS NULL)
                FROM public.desk_spread_watches w
                JOIN public.desk_requirements r ON r.id=w.requirement_id
                  AND r.user_id=w.user_id AND r.organization_id=w.organization_id
@@ -245,8 +246,14 @@ async fn lookup(
                     "这艘船有多个有效航次。要比较哪一趟？请告诉我原定港口、燃料和吨数。")
             });
         };
+        if terms["coverage_required"] == true {
+            return Ok(ask("Check the open amount on the saved voyage first, or give me the planned port, fuel and tonnes for this comparison.",
+                "请先核对已保存航次的剩余数量，或告诉我本次比较的原定港口、燃料和吨数。"));
+        }
         let source = Source { watch_id:*watch_id, revision:*revision,unhedged:*unhedged };
-        let seed = serde_json::from_value(terms.clone()).ok()
+        let seed = serde_json::from_value(serde_json::json!({
+            "port":terms["port"],"product":terms["product"],"quantity_mt":terms["quantity_mt"]
+        })).ok()
             .and_then(|stem| physical(&app.policy,stem,&alternate,source,zh));
         if let Some((seed, product, qty)) = seed {
             let valid: bool = sqlx::query_scalar("SELECT EXISTS(

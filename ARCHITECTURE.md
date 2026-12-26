@@ -958,10 +958,11 @@ Existing voyages keep their booking reminders and have monitoring off.
 Migration `8` extends the existing trigger table for one-shot port savings
 alerts. Existing rules retain their schedules and no account is enrolled.
 Migration `9` adds one-shot full-size SPOT alerts linked to an active fuel requirement.
-Upgrade from `sqlx_5`, `sqlx_6`, `sqlx_7` or `sqlx_8`, or redeploy on `sqlx_9`.
+Migration `10` preserves booking cutoffs and records coverage holds and reviewed fuel and swap balances.
+Upgrade from `sqlx_5`, `sqlx_6`, `sqlx_7`, `sqlx_8` or `sqlx_9`, or redeploy on `sqlx_10`.
 Refresh grants before starting services. Keep monitoring disabled until all
 replicas use the new release. To suspend monitoring, keep the schema and
-receipts intact. Runtime admission accepts only `sqlx_9` and binds the environment, full source SHA and
+receipts intact. Runtime admission accepts only `sqlx_10` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.

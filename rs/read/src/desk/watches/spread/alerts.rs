@@ -24,6 +24,7 @@ pub(super) async fn evaluate(
     now: DateTime<Utc>,
     prices: Prices<'_>,
 ) -> Result<Option<Value>, ApiError> {
+    watch.require_coverage()?;
     let (current, book) = match prices {
         Prices::Firm(value) => (value, None),
         Prices::Book(app, snapshot) => (&snapshot.body, Some((app, snapshot))),

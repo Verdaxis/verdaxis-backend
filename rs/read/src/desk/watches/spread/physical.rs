@@ -219,7 +219,8 @@ const ASK: &str = "
     SELECT o.id, o.version::bigint AS version, o.price_per_mt_usd,
            o.remaining_quantity_mt,
            least(o.expires_at, o.updated_at + make_interval(mins => $18)) AS valid_until,
-           (o.created_at <= o.updated_at AND o.updated_at <= $2) IS TRUE AS observed
+           (o.created_at <= o.updated_at AND o.updated_at <= $2
+            AND ($19::timestamptz IS NULL OR o.updated_at > $19)) IS TRUE AS observed
       FROM eligible_orders o
       JOIN products commodity ON commodity.id=o.product_id AND commodity.unit='MT'
       JOIN organizations seller ON seller.id=o.organization_id
@@ -292,6 +293,7 @@ pub(super) async fn best(
     .bind(market.quantity)
     .bind(amounts::MAX_PRICE_USD)
     .bind(max_age_minutes)
+    .bind(watch.coverage_confirmed_at)
     .fetch_optional(conn)
     .await
     .map_err(|_| ApiError::database())?;

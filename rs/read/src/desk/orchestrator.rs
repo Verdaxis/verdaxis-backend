@@ -1212,6 +1212,35 @@ async fn answer_turn(
         write_deadline: None,
         write_cancel: None,
     };
+    // Only a trusted, explicit typed report can put a matched comparison
+    // on hold. This path has no provider tool and never amends a quantity.
+    if quick
+        && input.mode == TurnMode::Type
+        && input.port_comparison_id.is_none()
+        && let Some((pending, card, reply)) =
+            super::watches::coverage_hold::prepare(&tool_context).await?
+    {
+        let outcome = LoopOutcome {
+            coverage: Some(pending),
+            artifacts: vec![card],
+            ..LoopOutcome::default()
+        };
+        let checked = GuardedReply {
+            reply,
+            replaced: false,
+            unverified: Vec::new(),
+        };
+        return Ok(finish_turn(
+            &runtime.app,
+            attempt,
+            input,
+            user_event,
+            outcome,
+            checked,
+            &runtime.app.config.phase2.desk.model,
+        )
+        .await?);
+    }
     let mut direct = if quick && input.port_comparison_id.is_none() {
         match offer_chat::typed(&tool_context, context.offer_prompt.as_ref()).await? {
             Some(review) => Some(review),
@@ -2508,6 +2537,7 @@ fn initial_messages(
 /// The result of the tool loop.
 #[derive(Default)]
 struct LoopOutcome {
+    coverage: Option<super::watches::coverage_hold::Pending>,
     reply: String,
     artifacts: Vec<DeskArtifact>,
     proposal_ids: Vec<Uuid>,
@@ -2850,6 +2880,7 @@ async fn finish_turn(
     checked: GuardedReply,
     model_id: &str,
 ) -> Result<Value, ApiError> {
+    let pricing = super::watches::coverage_hold::priced_watches(&outcome.artifacts)?;
     let artifacts = serde_json::to_value(&outcome.artifacts).map_err(|_| ApiError::internal())?;
     let ([stored], names) = bounded_evidence([&outcome.evidence], MAX_STORED_TURN_EVIDENCE_CHARS);
     let mut content = json!({
@@ -2889,6 +2920,9 @@ async fn finish_turn(
                 .begin_with(BEGIN_READ_WRITE)
                 .await
                 .map_err(|_| ApiError::database())?;
+            if let Some(change) = &outcome.coverage {
+                change.lock(&mut tx, actor).await?;
+            }
             lock_open_thread(&mut tx, &actor, thread_id).await?;
             if !complete_attempt(&mut tx, attempt_id).await? {
                 fail_attempt(&mut tx, attempt_id).await?;
@@ -2897,6 +2931,11 @@ async fn finish_turn(
                 let answered = stored_turn(&mut tx, &actor, &user_event).await?;
                 tx.commit().await.map_err(|_| ApiError::database())?;
                 return answered.ok_or_else(turn_expired);
+            }
+            super::watches::coverage_hold::verify_prices(&mut tx, actor, user_event_id, pricing)
+                .await?;
+            if let Some(change) = outcome.coverage {
+                change.apply(&mut tx, actor, user_event_id).await?;
             }
             let event = NewEvent {
                 kind: "assistant_turn",

@@ -10678,6 +10678,8 @@ mod desk_alert_changes;
 #[path = "support/desk_pauses.rs"]
 mod desk_pauses;
 
+#[path = "support/desk_coverage.rs"]
+mod desk_coverage;
 #[path = "support/desk_recap.rs"]
 mod desk_recap;
 

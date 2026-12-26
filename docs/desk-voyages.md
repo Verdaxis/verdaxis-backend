@@ -42,7 +42,7 @@ For a strict $950/MT ceiling, an offer of $950 does not qualify. A cheaper offer
 
 ## Enabling the pilot
 
-1. Deploy to `sqlx_9` using the release migration runner and refresh the application grants. Apply pending migrations through 9 from `sqlx_5`, `sqlx_6`, `sqlx_7` or `sqlx_8`. A redeploy at 9 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
+1. Deploy to `sqlx_10` using the release migration runner and refresh the application grants. Apply pending migrations through 10 from `sqlx_5`, `sqlx_6`, `sqlx_7`, `sqlx_8` or `sqlx_9`. A redeploy at 10 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
 2. Use an environment where Phase 2 and Desk are already mounted (`DESK_V2_ENABLED=true` and the existing server-side `MISTRAL_API_KEY`). No new credentials are required.
 3. Set `DESK_V2_WATCHES_ENABLED=true` in the runtime environment and restart the serving processes. This enables all eligible buyers on those processes. Keep the value consistent across replicas. The switch works independently of `DESK_V2_PROACTIVE_ENABLED`. Web Push and voice configuration are optional and unrelated to delivery.
 4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.
@@ -190,7 +190,7 @@ Vela adds the buyer’s delivery rate per MT at each port. The alternate port al
 
 ### Enable and manage
 
-Deploy `sqlx_9` as above. `DESK_V2_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` all default off. The first two enable comparisons. All three must be on for new alerts and evaluation. Restart all serving processes with matching settings. The voyage and spread switches are independent. Check for `port_savings: true` in the buyer’s capabilities. Upgrading or turning on a switch enrolls nobody.
+Deploy `sqlx_10` as above. `DESK_V2_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` all default off. The first two enable comparisons. All three must be on for new alerts and evaluation. Restart all serving processes with matching settings. The voyage and spread switches are independent. Check for `port_savings: true` in the buyer’s capabilities. Upgrading or turning on a switch enrolls nobody.
 
 - **Start.** `POST /api/desk/triggers/from-comparison/{artifact_id}` takes only `expires_at`, a UTC deadline after now and at most 24 hours from the comparison. Use the latest verified typed or dictated comparison in its thread. Comparisons tied to a saved voyage are ineligible. The server rereads both ports. If the target is already met, it returns the stamped result as `already_met` and starts no alert.
 - **Retry or correct.** The same ID and deadline replay a decision without extending it. Each buyer and organization can have one active alert per ordered pair of ports, fuel and quantity. Active port alerts share the 20-trigger limit with recurring rules. To change the costs, cancel the alert and review a new comparison. A retry or PATCH cannot rearm it.

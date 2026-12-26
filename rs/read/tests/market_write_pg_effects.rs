@@ -31,12 +31,12 @@ impl Fixture {
         assert!(url.path().ends_with("_test"));
         let mut admin = PgConnection::connect(&admin_url).await.unwrap();
         let revision: String = sqlx::query_scalar(
-            "SELECT 'sqlx_9'::text FROM _sqlx_migrations WHERE version=9 AND success",
+            "SELECT 'sqlx_10'::text FROM _sqlx_migrations WHERE version=10 AND success",
         )
         .fetch_one(&mut admin)
         .await
         .unwrap();
-        assert_eq!(revision, "sqlx_9");
+        assert_eq!(revision, "sqlx_10");
         let evidence_type: String = sqlx::query_scalar("SELECT data_type FROM information_schema.columns WHERE table_schema='public' AND table_name='market_event_outbox' AND column_name='producer_evidence'")
             .fetch_one(&mut admin).await.unwrap();
         assert_eq!(evidence_type, "jsonb");
