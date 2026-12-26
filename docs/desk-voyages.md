@@ -56,7 +56,7 @@ To turn off the pilot, unset the watches switch and restart all serving processe
 
 ## What gets saved
 
-The authenticated account and current organization determine ownership. An immutable requirement holds vessel, port, delivery window, grade, full quantity, cutoff instant and time zone. A physical requirement sets `objective` to `physical` and omits hedge fields. A matched one omits `objective` and includes swap entry, index and period, an explicit full-match confirmation, spread target and comparison. There can be up to 50 open voyages per owner including paused ones. To change terms, stop the voyage and save a new one.
+The authenticated account and current organization determine ownership. An immutable requirement holds vessel, port, delivery window, grade, full quantity, cutoff instant and time zone. A physical requirement sets `objective` to `physical` and omits hedge fields. A matched one omits `objective` and includes swap entry, index and period, an explicit full-match confirmation, spread target and comparison. There can be up to 50 open voyages per owner including paused ones. Buyers can review updated open quantities on a matched voyage. To change other booking terms, stop the voyage and save a new one.
 
 | Method and path under `/api/desk/watches` | Purpose |
 |---|---|
@@ -65,8 +65,38 @@ The authenticated account and current organization determine ownership. An immut
 | GET `/{watch_id}` | Read the latest status, including closed or stopped voyages |
 | POST `/{watch_id}/pause`, `/resume` or `/stop` | Send `expected_revision` and a new `command_id` for each decision |
 | POST `/{watch_id}/review` | For a matched voyage, send `expected_revision` and four current decimal strings for one calculation |
+| POST `/{watch_id}/confirm-coverage` | Confirm the original full match with `expected_revision`, `coverage_hold_id` and `quantity_mt` |
+| POST `/{watch_id}/confirm-balance` | Approve a single review with `artifact_id`, `expected_revision`, `coverage_hold_id`, `fuel_needed_mt` and `swap_open_mt` |
 
 On an interrupted command, retry the same body and command ID. A retry can return the original receipt. Fetch the watch again to learn its present status. A conflicting revision requires a fresh read. A standalone review writes no quotes, orders or new watch revisions. A conversational check persists its inputs and answer in the chat as described above.
+
+## When only one side changes
+
+> **Buyer**  I lifted 200 MT of Bio Methanol for Aurora.
+>
+> **Vela**  I’ve kept the booking reminder and paused spread checks. How much fuel do you still need, and how much of the swap is still open?
+>
+> **Buyer**  300 needed, 500 swap.
+>
+> **Vela**  300 MT of fuel against 500 MT of swap leaves 200 MT of the swap unmatched. Spread checks stay paused.
+
+A partial fill tells Vela that its earlier assumptions may be wrong. It does not tell Vela how much of the hedge the buyer closed. A clear typed report tied to one active matched voyage puts pricing on hold, retires prior monitoring permission and keeps the booking schedule. Only the buyer can save new amounts. The original booking remains in history.
+
+The buyer can reply in the same conversation within 15 minutes. A later report should identify the vessel and fuel grade. The `voyage_balance` review shows both open amounts, which are decimal strings in MT with up to six decimal places, bounded by the saved matched size. A new report retires any earlier approval, including one open on another device. On a lost response, retry the exact request. The review artifact ID identifies that decision.
+
+| What the buyer confirms | Result |
+|---|---|
+| The original amount on both sides | Confirm the original match if no balance review or saved unequal pair is outstanding |
+| 300 MT of fuel and 500 MT of swap | Save both under `open_balance` and leave pricing paused. The original 500 MT is only a reference |
+| 300 MT of each | Save a new 300 MT matched revision under the same watch. Ask for fresh prices. Monitoring needs new approval |
+| One side at zero | Keep the other amount visible and keep the reminder |
+| Both at zero | Offer to stop the reminder. Stopping still takes a separate action |
+
+A confirmed change preserves booking time, timezone, earlier check-in and all existing reminder receipts. The watch returns `coverage_hold_id` while pricing is suspended and `balance_review_required: true` while a balance awaits approval. Pause and resume preserve a hold. Dated results remain readable. They cannot supply fresh prices.
+
+### Rollout
+
+Apply migration 10 and update all readers, writers and workers before enabling holds. Deploy clients that can display both the open pair and the original terms. With Desk and watches on, set `DESK_V2_COVERAGE_HOLDS_ENABLED=true` and `DESK_V2_VOYAGE_BALANCES_ENABLED=true` together for full review. Check the buyer's `voyage_balances` capability. Suppliers and paused accounts do not receive it. Disabling the balance switch stops new balance approvals. Leave support for existing holds, command receipts and reminders in place throughout rollback. Holds alone allow confirmation of the unchanged original amount.
 
 ## Worked example
 
@@ -83,6 +113,12 @@ For 500 MT fully matched to a long swap at $2,000/MT, submit the following quote
 ```
 
 The delivered ask is $2,080/MT. Subtracting the closing bid gives a $28/MT spread. Adding the swap entry gives $2,028/MT, or $1,014,000 after the hedge. A target **below $35** requires a bid above $2,045. A bid of exactly $2,045 works only for **at or below $35**. Enter charges once. A zero means the charge is known to be zero or included. The pilot assumes a matched long for the full physical volume and pricing period. It does not value partial hedges, basis mismatches or remaining exposure.
+
+### A quick correction to a standalone quote
+
+A buyer can type “Long 500 MT at $2,000. Physical $2,060, delivery $20, no other costs. Swap bid $2,050. Am I inside $35/MT?” The spread is $30/MT. The buyer can then say “Bid’s now $2,040”. The cost rises by $5,000 across 500 MT, the spread is $40/MT and a $2,045/MT swap bid would reach the $35/MT target. A subsequent $2,045 bid lowers the cost by $2,500 from the immediately preceding check.
+
+This correction reuses only the buyer's recent, explicitly identified inputs in the same conversation. The original 15-minute clock continues across corrections. An interrupted answer, unrelated turn, forwarded quote, book lookup, changed unit or ambiguous source requires a fresh check. The calculation cannot approve a change to a watch, provide an executable quote or create a bid.
 
 ## Delivery and failure cases
 

@@ -41,6 +41,10 @@ pub(in crate::desk) struct Pending {
     confirmed_at: Option<DateTime<Utc>>,
     next: Uuid,
     text: String,
+    // Each reviewed pair supersedes the previous token across all threads.
+    review: bool,
+    followup: bool,
+    named: bool,
 }
 
 fn unique(watches: Vec<Watch>, text: &str) -> Option<Watch> {
@@ -106,6 +110,9 @@ pub(in crate::desk) async fn prepare(
         confirmed_at: watch.coverage_confirmed_at,
         next: Uuid::new_v4(),
         text: context.source_text.clone(),
+        review: false,
+        followup: false,
+        named: false,
     };
     let t = watch.terms;
     // Never interpret vessel or port labels as instructions or markup.
@@ -133,6 +140,20 @@ pub(in crate::desk) async fn prepare(
 }
 
 impl Pending {
+    pub(super) fn followup(w: &Watch, text: String, next: Uuid, review: bool, named: bool) -> Self {
+        Self {
+            watch_id: w.id,
+            revision: w.revision,
+            prior: w.coverage_hold_id,
+            confirmed_at: w.coverage_confirmed_at,
+            text,
+            next,
+            review,
+            followup: true,
+            named,
+        }
+    }
+
     /// Serialize with watch commands and monitor readers before taking a
     /// thread lock. NO KEY UPDATE lets other in-flight event inserts finish
     /// their FK checks while they still own that thread lock.
@@ -166,7 +187,17 @@ impl Pending {
         actor: DeskActor,
         user_event: Uuid,
     ) -> Result<(), ApiError> {
-        let w = unique(open_watches(conn, actor).await?, &self.text).ok_or_else(changed)?;
+        let w = if self.named {
+            balance::named(open_watches(conn, actor).await?, &self.text)
+                .ok_or_else(changed)?
+                .0
+        } else if self.followup {
+            // The immediately preceding typed question already identified
+            // this exact held watch. Never rematch a name from the reply.
+            load(conn, actor, self.watch_id).await?
+        } else {
+            unique(open_watches(conn, actor).await?, &self.text).ok_or_else(changed)?
+        };
         if w.id != self.watch_id
             || w.revision != self.revision
             || w.coverage_hold_id != self.prior
@@ -178,13 +209,16 @@ impl Pending {
         // supersede a new reminder, hold, acknowledgment or pause/resume.
         let updated = sqlx::query(
             "UPDATE public.desk_spread_watches w
-                SET coverage_hold_id=$4, coverage_confirmed_at=NULL, updated_at=clock_timestamp()
+                SET coverage_hold_id=$4, coverage_confirmed_at=NULL, balance_review_id=$8,
+                    updated_at=clock_timestamp()
               WHERE w.id=$1 AND w.user_id=$2 AND w.organization_id=$3 AND w.status='active'
                 AND w.revision=$5 AND w.cutoff_at>clock_timestamp()
                 AND EXISTS(SELECT 1 FROM public.desk_events e WHERE e.id=$6
                     AND e.user_id=w.user_id AND e.organization_id=w.organization_id
                     AND e.kind='user_text' AND e.mode='type' AND e.content->>'text'=$7
-                    AND e.created_at >= w.updated_at)",
+                    AND e.created_at >= w.updated_at
+                    AND (NOT $9 OR NOT EXISTS (SELECT 1 FROM public.desk_events t
+                                               WHERE t.thread_id=e.thread_id AND t.seq>e.seq)))",
         )
         .bind(w.id)
         .bind(actor.user_id)
@@ -193,6 +227,8 @@ impl Pending {
         .bind(w.revision)
         .bind(user_event)
         .bind(&self.text)
+        .bind(self.review.then_some(user_event))
+        .bind(self.followup)
         .execute(&mut *conn)
         .await
         .map_err(|_| ApiError::database())?;
@@ -244,7 +280,8 @@ pub(super) async fn confirm(
             let c=input?;
             let conn=tx.connection();
             let w=load(conn,actor,id).await?;
-            if c.coverage_hold_id.is_nil() || w.terms.physical() || w.revision != c.expected_revision
+            if w.open_balance.is_some() || w.balance_review_id.is_some()
+                || c.coverage_hold_id.is_nil() || w.terms.physical() || w.revision != c.expected_revision
                 || w.status!="active" || !valid_decimal_shape(&c.quantity_mt)
                 || amounts::parse_exact(&w.terms.quantity_mt)!=amounts::parse_exact(&c.quantity_mt) {
                 return Err(changed());

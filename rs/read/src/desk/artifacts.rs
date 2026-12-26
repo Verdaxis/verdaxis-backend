@@ -440,6 +440,21 @@ pub enum DeskArtifact {
         cutoff_at: chrono::DateTime<chrono::Utc>,
         timezone: String,
     },
+    /// A buyer's report of the two outstanding quantities. A separate
+    /// owner approval is required to change a saved requirement.
+    VoyageBalance {
+        artifact_id: Uuid,
+        watch_id: Uuid,
+        revision: i32,
+        coverage_hold_id: Uuid,
+        vessel: String,
+        port: String,
+        quantity_mt: String,
+        cutoff_at: chrono::DateTime<chrono::Utc>,
+        timezone: String,
+        fuel_needed_mt: String,
+        swap_open_mt: String,
+    },
     /// A one-off calculation. No market feed or order is implied.
     VoyageQuote {
         artifact_id: Uuid,
@@ -543,6 +558,7 @@ impl DeskArtifact {
             Self::VoyageDraft { .. } => "voyage_draft",
             Self::VoyageQuote { .. } => "voyage_quote",
             Self::VoyageCoverage { .. } => "voyage_coverage",
+            Self::VoyageBalance { .. } => "voyage_balance",
             Self::SpreadMonitor { .. } => "spread_monitor",
             Self::BookingReminder { .. } => "booking_reminder",
             Self::ProactiveOpportunity { .. } => "proactive_opportunity",

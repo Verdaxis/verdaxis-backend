@@ -1,6 +1,7 @@
 //! Buyer-owned voyage requirements. A watch schedules a final and optional early
 //! booking reminder. Quotes are supplied anew on each read-only review.
 //! Command retries return the response of that revision, not the latest state.
+pub(super) mod balance;
 mod book;
 mod booking_clock;
 pub(super) mod chat;
@@ -54,6 +55,7 @@ pub(super) fn user_routes() -> Router<DeskRuntime> {
         .route(recap::PATH, get(recap::read))
         .route(REVIEW, post(review_quote))
         .route(coverage_hold::PATH, post(coverage_hold::confirm))
+        .route(balance::PATH, post(balance::confirm))
         .route(PAUSE, change_route(Action::Pause, PAUSE))
         .route(RESUME, change_route(Action::Resume, RESUME))
         .route(STOP, change_route(Action::Stop, STOP))
@@ -220,6 +222,13 @@ struct Watch {
     reminder_suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage_hold_id: Option<Uuid>,
+    #[serde(skip_serializing)]
+    balance_review_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_review_required: Option<bool>,
+    #[sqlx(json)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_balance: Option<balance::Pair>,
     #[serde(skip)]
     coverage_confirmed_at: Option<DateTime<Utc>>,
 }
@@ -307,7 +316,14 @@ const OWNER_WATCHES: &str = "
     SELECT w.id, w.revision,
            CASE WHEN w.coverage_confirmed_at IS NULL AND w.status IN ('active','paused')
                   AND w.cutoff_at > clock_timestamp() THEN w.coverage_hold_id END AS coverage_hold_id,
-           w.coverage_confirmed_at,
+           w.coverage_confirmed_at, w.balance_review_id,
+           CASE WHEN w.balance_review_id IS NOT NULL AND w.status IN ('active','paused')
+                AND w.cutoff_at > clock_timestamp() THEN true END AS balance_review_required,
+           CASE WHEN w.fuel_needed_mt IS NOT NULL AND w.status IN ('active','paused')
+                AND w.cutoff_at > clock_timestamp()
+                THEN jsonb_build_object('fuel_needed_mt',trim_scale(w.fuel_needed_mt)::text,
+                                         'swap_open_mt',trim_scale(w.swap_open_mt)::text)
+                ELSE 'null'::jsonb END AS open_balance,
            CASE WHEN w.status <> 'stopped' AND w.cutoff_at <= clock_timestamp()
                 THEN 'expired' ELSE w.status END AS status,
            r.terms, w.reminder_at AS remind_at,
@@ -326,6 +342,8 @@ const OWNER_WATCHES: &str = "
 #[derive(sqlx::FromRow)]
 struct SavedDraft {
     command_id: Uuid,
+    command_revision: i32,
+    request_digest: Vec<u8>,
     #[sqlx(flatten)]
     watch: Watch,
 }
@@ -342,11 +360,16 @@ pub(super) async fn project_drafts(
         .filter_map(|event| event.get_mut("artifacts")?.as_array_mut())
         .flatten()
     {
-        if card["artifact_type"] != "voyage_draft" {
+        if !matches!(
+            card["artifact_type"].as_str(),
+            Some("voyage_draft" | "voyage_balance")
+        ) {
             continue;
         }
         if let Some(fields) = card.as_object_mut() {
             fields.remove("saved_watch");
+            fields.remove("superseded_watch");
+            fields.remove("confirmed_revision");
         }
         if enabled
             && actor.role == DeskRole::Buyer
@@ -361,10 +384,11 @@ pub(super) async fn project_drafts(
         return Ok(());
     }
     let sql = format!(
-        "SELECT c.command_id, owned.* FROM public.desk_watch_commands c
+        "SELECT c.command_id, c.revision AS command_revision, c.request_digest, owned.*
+        FROM public.desk_watch_commands c
         JOIN LATERAL ({OWNER_WATCHES} AND w.id = c.watch_id) owned ON true
         WHERE c.user_id = $1 AND c.organization_id = $2
-          AND c.operation = 'create' AND c.command_id = ANY($3::uuid[])"
+          AND c.operation IN ('create','confirm_balance') AND c.command_id = ANY($3::uuid[])"
     );
     let ids: Vec<Uuid> = cards.iter().map(|(id, _)| *id).collect();
     let rows: Vec<SavedDraft> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -379,15 +403,37 @@ pub(super) async fn project_drafts(
 }
 
 fn apply_saved(cards: Vec<(Uuid, &mut Value)>, rows: Vec<SavedDraft>) {
-    let saved: std::collections::HashMap<_, _> = rows
-        .into_iter()
-        .map(|row| (row.command_id, row.watch))
-        .collect();
+    let saved: std::collections::HashMap<_, _> =
+        rows.into_iter().map(|row| (row.command_id, row)).collect();
     for (id, card) in cards {
-        if let Some(watch) = saved.get(&id)
-            && card["terms"] == json!(watch.terms)
-        {
+        let Some(row) = saved.get(&id) else { continue };
+        let watch = &row.watch;
+        if card["artifact_type"] == "voyage_balance" {
+            if balance::approved(row, card) {
+                card["confirmed_revision"] = json!(row.command_revision);
+            }
+            continue;
+        }
+        if row.command_revision != 1 {
+            continue;
+        }
+        if card["terms"] == json!(watch.terms) {
             card["saved_watch"] = json!(watch);
+        } else if watch.revision > 1
+            && !watch.terms.physical()
+            && let Ok(terms) = serde_json::from_value::<VoyageTerms>(card["terms"].clone())
+            && Command::Create(Box::new(Create {
+                command_id: id,
+                terms,
+            }))
+            .digest()
+            .ok()
+            .as_ref()
+                == Some(&row.request_digest)
+        {
+            // Keep the original reviewed size immutable. Never attach a
+            // resized watch to the old terms or offer to create it again.
+            card["superseded_watch"] = json!({"watch_id":watch.id,"revision":watch.revision});
         }
     }
 }
@@ -603,6 +649,7 @@ fn change_route(action: Action, path: &'static str) -> MethodRouter<DeskRuntime>
 enum Command {
     Create(Box<Create>),
     Change(Uuid, Action, Change),
+    ConfirmBalance(Uuid, balance::Approval),
 }
 
 impl Command {
@@ -619,11 +666,12 @@ async fn persist(
     conn: &mut PgConnection,
     actor: DeskActor,
     command: Command,
-    allow_physical: bool,
+    allow_new: bool,
 ) -> Result<Value, ApiError> {
     let (command_id, operation) = match &command {
         Command::Create(input) => (input.command_id, "create"),
         Command::Change(_, action, input) => (input.command_id, action.operation()),
+        Command::ConfirmBalance(_, input) => (input.artifact_id, "confirm_balance"),
     };
     if command_id.is_nil() {
         return Err(invalid_request("Use a unique command ID."));
@@ -643,6 +691,9 @@ async fn persist(
         if previous == digest {
             return Ok(response);
         }
+        if matches!(&command, Command::ConfirmBalance(..)) {
+            return Err(coverage_hold::changed());
+        }
         return Err(conflict(
             "WATCH_COMMAND_CONFLICT",
             "Use a new command ID for different terms.",
@@ -650,13 +701,23 @@ async fn persist(
     }
     let id = match command {
         // Rollbacks disable new saves, never retries of accepted commands.
-        Command::Create(input) if input.terms.physical() && !allow_physical => {
+        Command::Create(input) if input.terms.physical() && !allow_new => {
             return Err(not_found(
                 "PHYSICAL_VOYAGE_UNAVAILABLE",
                 "New physical voyage reminders are unavailable.",
             ));
         }
         Command::Create(input) => insert_watch(conn, actor, &input.terms).await?,
+        Command::ConfirmBalance(id, input) => {
+            if !allow_new {
+                return Err(not_found(
+                    "VOYAGE_BALANCE_UNAVAILABLE",
+                    "New balance approvals are unavailable.",
+                ));
+            }
+            balance::apply(conn, actor, id, input).await?;
+            id
+        }
         Command::Change(id, action, input) => {
             let watch = load(conn, actor, id).await?;
             check_revision(&watch, input.expected_revision)?;
@@ -800,6 +861,9 @@ mod tests {
             reminder_suppressed: false,
             coverage_hold_id: None,
             coverage_confirmed_at: None,
+            balance_review_id: None,
+            balance_review_required: None,
+            open_balance: None,
         }
     }
 
@@ -908,6 +972,8 @@ mod tests {
             ],
             vec![SavedDraft {
                 command_id,
+                command_revision: 1,
+                request_digest: vec![],
                 watch: current,
             }],
         );

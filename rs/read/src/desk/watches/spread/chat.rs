@@ -46,6 +46,14 @@ pub(in crate::desk) const CHECK_WATCH: (&str, &str) = (
     "我会用这条提醒的最新价格来算。",
 );
 
+/// Keep a complete price reply or explicitly unchanged charges on the
+/// watch path, including when the buyer gives a shorter validity period.
+pub(in crate::desk) fn price_reply(text: &str) -> bool {
+    lifetime::parse(text).is_ok_and(|(prices, _)| {
+        evidence::prices_only(&prices) || evidence::revised_bid(&prices).is_some()
+    })
+}
+
 /// Identifiers and an in-memory equality check. No prices, quantities
 /// or model text from history.
 #[derive(Clone, Copy)]

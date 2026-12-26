@@ -127,6 +127,15 @@ impl DeskOptions {
         self.enabled && self.procurement_enabled
     }
 
+    /// New approvals require every reader to honor a coverage hold. Existing
+    /// receipts and booking timers remain readable during a feature rollback.
+    pub fn voyage_balances_configured(&self) -> bool {
+        self.enabled
+            && self.watches_enabled
+            && self.coverage_holds_enabled
+            && self.voyage_balances_enabled
+    }
+
     fn spreads_requested(&self) -> bool {
         self.enabled && self.watches_enabled && self.spreads_enabled
     }
@@ -365,6 +374,26 @@ mod tests {
         assert!(watches.physical_offer_alerts_enabled);
         assert!(watches.coverage_holds_enabled);
         assert!(watches.voyage_balances_enabled);
+        assert!(watches.voyage_balances_configured());
+        for missing in [
+            SWITCH,
+            WATCHES_SWITCH,
+            COVERAGE_HOLDS_SWITCH,
+            VOYAGE_BALANCES_SWITCH,
+        ] {
+            let mut settings = environment(&[
+                (SWITCH, "true"),
+                (WATCHES_SWITCH, "true"),
+                (COVERAGE_HOLDS_SWITCH, "true"),
+                (VOYAGE_BALANCES_SWITCH, "true"),
+            ]);
+            settings.remove(missing);
+            assert!(
+                !DeskOptions::from_environment(&settings)
+                    .unwrap()
+                    .voyage_balances_configured()
+            );
+        }
         assert!(
             DeskOptions::from_environment(&environment(&[(PHYSICAL_VOYAGES_SWITCH, "unknown")]))
                 .is_err()

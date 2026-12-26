@@ -277,6 +277,8 @@ drafts are USER_DATA. The catalog schemas are generated from argument types.
 `rs/read/src/desk/` is a separate desk for buyers and suppliers. It does not
 import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
 `DESK_V2_VOICE_ENABLED`, `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
+`DESK_V2_COVERAGE_HOLDS_ENABLED`, `DESK_V2_VOYAGE_BALANCES_ENABLED`,
+`DESK_V2_PHYSICAL_VOYAGES_ENABLED`, `DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED`,
 `DESK_V2_BOOK_WATCHES_ENABLED`, `DESK_V2_SPREADS_ENABLED`, `DESK_SPREAD_CONNECTORS`, `DESK_MODEL`,
 `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
 default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
@@ -295,6 +297,8 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `tools/` | Market, account, advisor and proposal tools. No tool places an order or activates a mandate. |
 | `watches.rs` and `watches/` | [Voyages, reminders and private quote reviews](docs/desk-voyages.md) |
 | `watches/spread/` | Consent, indicative book comparisons, paired firm quotes, crossing receipts and expiry |
+| `watches/coverage_hold.rs` and `watches/balance.rs` | [Hold pricing and review open fuel and swap quantities](docs/desk-voyages.md#when-only-one-side-changes) without moving the booking deadline |
+| `orchestrator/hedge_chat.rs` | Reprice a buyer-supplied matched long against a corrected swap bid, preserving the original 15-minute deadline |
 | `tools/hedge.rs` | Matched long swap spread, effective cost and optional earlier quote comparison |
 | `tools/voyage.rs` | Port cost comparison, annual volume screen and shared decimal validation |
 | `tools/mandate.rs` | Read-only mandate drafts with validated limits for review |

@@ -1244,6 +1244,20 @@ async fn answer_turn(
     }
     let mut direct = if let Some(reply) = context.hedge_reply.take() {
         Some(reply)
+    } else if quick
+        && input.port_comparison_id.is_none()
+        && let Some(answer) =
+            super::watches::balance::answer(&tool_context, context.balance_prompt).await?
+    {
+        Some((
+            answer.reply,
+            LoopOutcome {
+                coverage: answer.pending,
+                artifacts: answer.card.into_iter().collect(),
+                evidence: answer.proof.into_iter().collect(),
+                ..LoopOutcome::default()
+            },
+        ))
     } else if quick && input.port_comparison_id.is_none() {
         match offer_chat::typed(&tool_context, context.offer_prompt.as_ref()).await? {
             Some(review) => Some(review),
@@ -1325,9 +1339,9 @@ async fn answer_turn(
             ..LoopOutcome::default()
         };
         let reply = if contains_cjk(&input.text) {
-            "已重新核对报价。买单草稿等你确认，尚未下单。"
+            "刚核对过，这个价格仍能买足你要的量。"
         } else {
-            "I rechecked the offer. Your bid is ready to review."
+            "I checked again. The same price still covers the full amount."
         };
         let checked = GuardedReply {
             reply: reply.to_owned(),
@@ -1508,6 +1522,7 @@ struct TurnContext {
     port_prompt: Option<port_chat::Prompt>,
     booking_prompt: Option<booking_chat::Prompt>,
     offer_prompt: Option<offer_chat::Prompt>,
+    balance_prompt: Option<super::watches::balance::Prompt>,
     quote_texts: Vec<String>,
     awaiting_prices: bool,
     /// The user's own text of the typed and dictated events in the history
@@ -1597,6 +1612,15 @@ async fn read_context(
             let spread_prompt = events.last()
                 .filter(|event| event.adjacent && event.kind == "assistant_turn" && choice.is_none())
                 .and_then(|event| spread_chat::Prompt::from_cards(&event.evidence_cards));
+            // A complete watch update belongs to its adjacent review. Without
+            // that review it cannot borrow costs or an ask from a scenario.
+            let update = update.filter(|u| !u.watch_prices || spread_prompt.is_none());
+            let balance_prompt = events.last()
+                .filter(|event| choice.is_none() && event.adjacent && event.kind == "assistant_turn"
+                    && event.content["guard"]["replaced"] == false && event.content["stopped"].is_null()
+                    && event.content["interrupted"] != true)
+                .and_then(|event| super::watches::balance::Prompt::from_event(
+                    &event.evidence_cards, &event.evidence_tools));
             let offer_prompt = events.last()
                 .filter(|_| choice.is_none())
                 .and_then(offer_chat::Prompt::from_event);
@@ -1627,6 +1651,7 @@ async fn read_context(
                 hedge_reply: update.map(|update| update.answer(&events, untrusted_history)),
                 booking_prompt,
                 offer_prompt,
+                balance_prompt,
                 port_prompt,
                 quote_texts: recent_quote_texts(&events),
                 awaiting_prices: events.last().is_some_and(|response| {
@@ -3847,6 +3872,7 @@ mod tests {
             port_prompt: None,
             booking_prompt: None,
             offer_prompt: None,
+            balance_prompt: None,
             quote_texts: Vec::new(),
             awaiting_prices: false,
             earlier_user_texts: Vec::new(),

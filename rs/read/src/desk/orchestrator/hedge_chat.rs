@@ -31,6 +31,7 @@ static RATE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) struct Update {
+    pub(super) watch_prices: bool,
     bid: Option<String>,
     zh: bool,
 }
@@ -48,6 +49,7 @@ impl Update {
         let mut update = Self::parse(&input.text)?;
         if input.mode != TurnMode::Type || input.is_untrusted() {
             update.bid = None;
+            update.watch_prices = false;
         }
         Some(update)
     }
@@ -55,24 +57,12 @@ impl Update {
     fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
         let rest = &text[CHANGE.find(text)?.end()..];
-        // "Same costs" is a separate, explicit instruction on a saved
-        // watch. Its own handler checks the approved reference and version.
-        static KEEP: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"(?i)(?:\b(?:same (?:costs|fees|charges)|(?:costs|fees|charges) (?:unchanged|stay the same))\b",
-                r"|费用不变)[.。]?$"
-            )).unwrap()
-        });
-        if let Some(keep) = KEEP.find(rest)
-            && RATE.is_match(rest[..keep.start()].trim_end_matches([' ', ',', '，', '.']))
-        {
-            return None;
-        }
         let bid = RATE.captures(rest).and_then(|c| {
             (c.name("usd").is_some() || c.name("suffix").is_some())
                 .then(|| c["price"].replace(',', ""))
         });
         Some(Self {
+            watch_prices: bid.is_none() && super::spread_chat::price_reply(text),
             bid,
             zh: contains_cjk(text),
         })
@@ -188,75 +178,92 @@ fn scenario(events: &[HistoryEvent]) -> Option<(DeskArtifact, Origin)> {
     (*replay == *raw).then_some((card, origin))
 }
 
-// A calculated card alone cannot tell us whether the buyer supplied every
-// price in this turn. In particular it has only inclusive targets, so never
-// copy a strict "below" comparison into an inclusive calculation.
+// Match each amount to its own label. A bag of numbers would also match
+// a card with the ask and exit reversed. Unmatched words can name another
+// voyage, book, unit or a strict target that this card cannot represent.
 fn manual(text: &str, card: &Value) -> bool {
-    static UNSUPPORTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:below|under|less than|lower than|strictly|watch|voyage|vessel|order|supplier|",
-            r"book|verdaxis|benchmark|eur|gbp|cny|barrels?|bbl|kg|total)\b",
-            r"|[<＜€£¥￥]|低于|小于|少于|不到|以下|监控|提醒|航次|船名|订单|供应商|盘口|实盘|欧元|人民币|整船",
-        )).unwrap()
+    const NUMBER: &str = r"(?:[0-9]{1,3},[0-9]{3}|[0-9]{1,6})(?:\.[0-9]{1,6})?";
+    static FIELDS: LazyLock<Regex> = LazyLock::new(|| {
+        let unit = r"\s*(?:usd|美元)?(?:\s*(?:/\s*(?:mt|吨|tonne)|per\s+tonne))?";
+        let rate = format!(r"(?:\$|usd|每吨)?\s*{NUMBER}{unit}");
+        let target = format!(r"(?:(?:\$|usd|每吨)\s*-?|-\s*\$?)?\s*{NUMBER}{unit}");
+        Regex::new(&format!(r"(?ix)
+            (?P<quantity_mt>
+                (?:(?:i['’]m|i\s+am)\s+)?(?:matched\s+)?long(?:\s+swap)?(?:\s+for)?\s*{NUMBER}\s*(?:mt|tonnes?)
+                |(?:掉期)?多头\s*{NUMBER}\s*吨)
+          | (?P<entry_usd_per_mt>(?:at|@|entry|开仓价|建仓价)\s*{rate})
+          | (?P<physical_ask_usd_per_mt>(?:physical(?:\s+ask)?|fuel\s+ask|现货(?:卖价|价)?)\s*{rate}|{rate}\s+physical)
+          | (?P<exit_bid_usd_per_mt>(?:(?:swap\s+(?:exit\s+)?|exit\s+)bid|(?:掉期(?:平仓)?|平仓)买价)\s*{rate}|{rate}\s+swap\s+bid)
+          | (?P<delivery_usd_per_mt>
+                (?:delivery|barging|交付费|配送费|驳船费)\s*{rate}
+                |(?:{rate}|no|zero)\s+(?:delivery|barging)
+                |(?:delivery|barging)\s+(?:is\s+)?included|(?:没有|无|已含)(?:配送|交付|驳船)费)
+          | (?P<other_costs_usd_per_mt>
+                (?:other\s+(?:costs|fees|charges)|其[他它](?:费用|成本))\s*{rate}
+                |(?:{rate}|no|zero)\s+(?:other|extra|additional)\s+(?:fees|costs|charges)
+                |(?:没有|无)其[他它](?:费用|成本))
+          | (?P<included>all\s+(?:fees|costs|charges)\s+included|全部费用已含|费用全包)
+          | (?P<target_usd_per_mt>
+                (?:(?:am\s+i\s+)?inside|(?:spread\s+)?target(?:\s+is)?|目标(?:价差)?(?:不超过)?)\s*{target}
+                |is\s+my\s+{target}\s*spread\s+target\s+met|在\s*{target}的目标内吗)
+        ")).unwrap()
     });
-    static LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\blong\b|多头").unwrap());
-    static NUMBER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"-?(?:[0-9]{1,3},[0-9]{3}|[0-9]+)(?:\.[0-9]+)?").unwrap());
-    static INCLUDED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)\b(?:all (?:costs|fees|charges) included|all[- ]in)\b|全部费用已含|费用全包",
-        )
-        .unwrap()
+    static JOIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:[\s.,，。;；?？+]|and\b|what['’]s the spread|每吨价差多少美元)*$")
+            .unwrap()
     });
-    static NO_DELIVERY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:(?:no|zero) (?:delivery|barging)|(?:delivery|barging) (?:is )?included)\b",
-            r"|(?:没有|无|已含)(?:配送|交付|驳船)费"
-        ))
-        .unwrap()
-    });
-    static NO_OTHER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:no|zero) (?:other|extra|additional) (?:fees|costs|charges)\b",
-            r"|(?:没有|无)其[他它](?:费用|成本)"
-        ))
-        .unwrap()
-    });
-    if UNSUPPORTED.is_match(text) || !LONG.is_match(text) {
-        return false;
-    }
-    let mut values = NUMBER
-        .find_iter(text)
-        .filter_map(|m| amounts::parse_exact(&m.as_str().replace(',', "")))
-        .collect::<Vec<_>>();
-    for key in [
-        "quantity_mt",
-        "entry_usd_per_mt",
-        "physical_ask_usd_per_mt",
-        "exit_bid_usd_per_mt",
-        "delivery_usd_per_mt",
-        "other_costs_usd_per_mt",
-        "target_usd_per_mt",
-    ] {
-        if key == "target_usd_per_mt" && card[key].is_null() {
-            continue;
-        }
-        let Some(value) = card[key].as_str().and_then(amounts::parse_exact) else {
-            return false;
-        };
-        if let Some(index) = values.iter().position(|v| *v == value) {
-            values.swap_remove(index);
-        } else if !value.is_zero()
-            || !match key {
-                "delivery_usd_per_mt" => NO_DELIVERY.is_match(text) || INCLUDED.is_match(text),
-                "other_costs_usd_per_mt" => NO_OTHER.is_match(text) || INCLUDED.is_match(text),
-                _ => false,
-            }
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| Regex::new(NUMBER).unwrap());
+    let mut seen = std::collections::HashSet::new();
+    let mut end = 0;
+    for part in FIELDS.captures_iter(text) {
+        let whole = part.get(0).unwrap();
+        let gap = &text[end..whole.start()];
+        if !JOIN.is_match(gap)
+            || (gap.ends_with('.') && whole.as_str().starts_with(|c: char| c.is_ascii_digit()))
         {
             return false;
         }
+        end = whole.end();
+        // Only explicit zero or included charges can match without digits.
+        let number = VALUE
+            .find(whole.as_str())
+            .map_or("0", |v| v.as_str())
+            .replace(',', "");
+        let Some(amount) = amounts::parse_exact(&number) else {
+            return false;
+        };
+        // Only the target pattern permits a minus sign.
+        let amount = if whole.as_str().contains('-') {
+            -amount
+        } else {
+            amount
+        };
+        for key in [
+            "quantity_mt",
+            "entry_usd_per_mt",
+            "physical_ask_usd_per_mt",
+            "exit_bid_usd_per_mt",
+            "delivery_usd_per_mt",
+            "other_costs_usd_per_mt",
+            "target_usd_per_mt",
+        ] {
+            let both = matches!(key, "delivery_usd_per_mt" | "other_costs_usd_per_mt")
+                && part.name("included").is_some();
+            if (both || part.name(key).is_some())
+                && (!seen.insert(key)
+                    || card[key].as_str().and_then(amounts::parse_exact) != Some(amount))
+            {
+                return false;
+            }
+        }
     }
-    values.is_empty()
+    JOIN.is_match(&text[end..])
+        && seen.len()
+            == if card["target_usd_per_mt"].is_null() {
+                6
+            } else {
+                7
+            }
 }
 
 fn lead(facts: &Value, zh: bool) -> Option<String> {
@@ -272,7 +279,7 @@ fn lead(facts: &Value, zh: bool) -> Option<String> {
         } else {
             format!("${other}/MT in other fees")
         };
-        format!("That assumes ${ask}/MT for fuel, ${delivery}/MT for delivery and {fees}.")
+        format!("Still using ${ask}/MT for fuel, ${delivery}/MT for delivery and {fees}.")
     };
     let result = if let Some(gap) = facts["distance_to_target_usd_per_mt"].as_str() {
         let gap = grouped(gap);
@@ -293,12 +300,13 @@ fn lead(facts: &Value, zh: bool) -> Option<String> {
             if zh {
                 format!("价差比目标高 {gap} 美元/吨。掉期平仓买价至少要达到 {minimum} 美元/吨。")
             } else {
-                format!(
-                    "You’d be ${gap}/MT over target. You’d need a swap bid of at least ${minimum}/MT."
-                )
+                format!("${gap}/MT over target. A ${minimum}/MT swap bid would get you there.")
             }
         }
     } else {
+        String::new()
+    };
+    let impact = {
         let change = facts["comparison"]["effective_total_change_usd"].as_str()?;
         let size = grouped(card["quantity_mt"].as_str()?);
         let value = grouped(change.trim_start_matches('-'));
@@ -321,7 +329,14 @@ fn lead(facts: &Value, zh: bool) -> Option<String> {
             )
         }
     };
-    Some(format!("{result}{}{assumption}", if zh { "" } else { " " }))
+    let separator = if zh { "" } else { " " };
+    Some(
+        [impact, result, assumption]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(separator),
+    )
 }
 
 #[cfg(test)]
@@ -375,6 +390,8 @@ mod tests {
         let mut events = pair(LONG, card()).to_vec();
         let (reply, first) = Update::parse(CHANGE).unwrap().answer(&events, false);
         for part in [
+            "500 MT",
+            "$5,000 more",
             "$5/MT over target",
             "$2,045/MT",
             "$2,060/MT",
@@ -393,7 +410,15 @@ mod tests {
         events.extend(pair(CHANGE, json!(first.artifacts[0])));
         let update = || Update::parse("掉期买价现在是每吨 2,045 美元。").unwrap();
         let (reply, second) = update().answer(&events, false);
-        assert!(reply.contains("刚好达到目标"), "{reply}");
+        assert!(
+            reply.contains("刚好达到目标") && reply.contains("减少 2,500 美元"),
+            "{reply}"
+        );
+        let (same, _) = Update::parse(CHANGE).unwrap().answer(&events, false);
+        assert!(
+            same.contains("stays the same") && same.contains("$5/MT over target"),
+            "{same}"
+        );
         assert_eq!(
             second.evidence[0]["comparison"]["earlier_bid_usd_per_mt"],
             "2040"
@@ -520,14 +545,66 @@ mod tests {
                 .answer(&events, false),
         );
         for text in [
-            "My swap bid is now $905/MT, same costs",
             "Aurora’s swap bid is now $900",
-            "掉期买价改成每吨 905 美元，费用不变",
             "Supplier bid is now $900",
             "Change my order bid to $2,040",
             "Buy 500 MT at $2,040",
         ] {
             assert!(Update::parse(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn bind_each_amount_to_its_original_role_before_reusing_any_prices() {
+        for text in [
+            LONG,
+            "Matched long swap for 500 MT at 2000. Exit bid 2050, physical ask 2060, delivery 20, no other costs. Is my 35 USD/MT spread target met?",
+            "What’s the spread? Long 500 MT at $2000, physical $2060 + $20 delivery + $0 other costs, swap bid $2050/MT. Inside $35/MT?",
+            "掉期多头 500 吨，开仓价 2000，现货卖价 2060，交付费 20，其他费用 0，平仓买价 2050。每吨价差多少美元？在每吨 35 美元的目标内吗？",
+        ] {
+            assert!(manual(text, &card()), "{text}");
+        }
+        let mut discount = card();
+        discount["target_usd_per_mt"] = json!("-35");
+        assert!(manual(&LONG.replace("$35/MT", "-$35/MT"), &discount));
+        assert!(!manual(LONG, &discount));
+        for text in [
+            LONG.replace("2,060", "2,050").replace("bid $2,050", "bid $2,060"),
+            LONG.replace("delivery $20", "delivery $35").replace("inside $35", "inside $20"),
+            LONG.replace("500 MT at $2,000", "2000 MT at $500"),
+            LONG.replace("delivery $20, no other costs", "no delivery, $20 other fees"),
+            LONG.replace("Physical", "Latest offer"),
+            LONG.replace("Swap bid", "Supplier bid"),
+            LONG.replace("Physical", "Physical $2,060 or physical"),
+            LONG.replace("no other costs", "no other costs, no delivery"),
+            LONG.replace("no other costs", "no other costs, except 90000000000000000000000000000000"),
+            LONG.replace("delivery $20", "delivery $20/bbl"),
+            format!("For Aurora. {LONG}"),
+            format!("For today’s live offers. {LONG}"),
+            "掉期多头 500 吨，开仓价 2000，现货卖价 2050，交付费 20，其他费用 0，平仓买价 2060。目标 35 美元。".to_owned(),
+        ] {
+            unpriced(Update::parse(CHANGE).unwrap().answer(&pair(&text, card()), false));
+        }
+    }
+
+    #[test]
+    fn complete_watch_terms_stay_separate_from_manual_corrections() {
+        for text in [
+            "My swap bid is now $905/MT, same costs",
+            "Swap bid is now $905/MT, same costs, valid for five minutes.",
+            "掉期买价改成每吨 905 美元，费用不变",
+            "Swap bid is now $905, delivery $18 and other costs $2",
+        ] {
+            let update = Update::parse(text).unwrap();
+            assert!(update.watch_prices, "{text}");
+            unpriced(update.answer(&pair(LONG, card()), false));
+        }
+        for text in [
+            CHANGE,
+            "Bid’s now €2,040",
+            "Swap bid is now $905, same costs, place my order",
+        ] {
+            assert!(!Update::parse(text).unwrap().watch_prices, "{text}");
         }
     }
 }
