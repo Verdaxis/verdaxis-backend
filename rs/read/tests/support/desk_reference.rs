@@ -4,10 +4,14 @@ use crate::desk_push_postgres::{RecordingSender, install_recording_push, subscri
 use verdaxis_read::desk::proactive::booking::book_pass;
 
 async fn endpoint(f: &Fixture, window: &str, minutes: i64) -> String {
+    endpoint_for_size(f, window, minutes, QUANTITY).await
+}
+
+async fn endpoint_for_size(f: &Fixture, window: &str, minutes: i64, quantity: &str) -> String {
     let mut terms = voyage_arguments();
     terms["product"] = json!(PRODUCT);
     terms["delivery_window"] = json!(window);
-    terms["quantity_mt"] = json!(QUANTITY);
+    terms["quantity_mt"] = json!(quantity);
     terms["entry_usd_per_mt"] = json!("900");
     terms["cutoff_at"] = json!(
         (Utc::now() + chrono::Duration::minutes(minutes))
@@ -570,6 +574,80 @@ async fn book_reference_needs_one_external_real_expiring_ask_with_enough_remaini
     assert_eq!(view["reason"], "no_offer");
     assert!(view.get("physical_ask_usd_per_mt").is_none());
     assert_eq!(book_pass(&f.state).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn book_reference_skips_outdated_asks_before_ranking_and_respects_the_buyers_limit() {
+    let mut f = Fixture::with_watches(true).await;
+    f.approve_kyc(f.supplier, f.supplier_organization).await;
+    f.supply_profile().await;
+    let cheap = ask(&f, "908").await;
+    let fresh = ask(&f, "922").await;
+    let age = |minutes: i32| {
+        let pool = &f.admin;
+        async move {
+            sqlx::query(
+                "UPDATE public.orderbook_orders
+                SET created_at=now()-interval '1 hour', updated_at=now()-make_interval(mins=>$2)
+                WHERE id=$1",
+            )
+            .bind(cheap)
+            .bind(minutes)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    };
+    age(25).await;
+    let path = endpoint(&f, "SPOT", 120).await;
+    let first = enable(&f, &path).await;
+    assert_eq!(first["physical_ask_usd_per_mt"], "922", "{first}");
+    assert_eq!(first["spread_usd_per_mt"], "42");
+    assert_eq!(book_pass(&f.state).await.unwrap(), 0);
+    age(2).await;
+    assert_eq!(read(&f, &path).await["physical_ask_usd_per_mt"], "908");
+    // The procurement pilot controls editing preferences, not whether an
+    // already-approved book reference can still use them after rollback.
+    let regular = f.router.clone();
+    super::desk_procurement_profile::procurement_switch(&mut f, true);
+    let (status, body) = f
+        .send(
+            Method::PUT,
+            "/api/desk/profile",
+            Some(f.buyer),
+            Some(json!({"compliance_posture":{"procurement":{"max_quote_age_minutes":1}}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    f.router = regular;
+    assert_eq!(read(&f, &path).await["physical_ask_usd_per_mt"], "922");
+    assert_eq!(book_pass(&f.state).await.unwrap(), 0);
+    assert!(feed(&f, f.buyer).await.is_empty());
+    // Ignoring an old cheap ask must not consume the next valid crossing.
+    reprice(&f, fresh, "913").await;
+    assert_eq!(read(&f, &path).await["spread_usd_per_mt"], "33");
+    assert_eq!(book_pass(&f.state).await.unwrap(), 1);
+    assert_eq!(book_pass(&f.state).await.unwrap(), 0);
+    assert_eq!(feed(&f, f.buyer).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn book_reference_never_prices_a_stem_below_the_tradable_lot() {
+    let f = Fixture::with_watches(true).await;
+    f.approve_kyc(f.supplier, f.supplier_organization).await;
+    f.supply_profile().await;
+    ask(&f, "908").await;
+    let path = endpoint_for_size(&f, "SPOT", 120, "100").await;
+    assert_eq!(enable(&f, &path).await["reason"], "no_offer");
+    assert_eq!(read(&f, &path).await["state"], "waiting");
+    assert_eq!(book_pass(&f.state).await.unwrap(), 0);
+    assert!(feed(&f, f.buyer).await.is_empty());
+    // Whole-lot equality is valid.
+    let exact = endpoint_for_size(&f, "SPOT", 120, "200").await;
+    assert_eq!(enable(&f, &exact).await["state"], "inside");
+    assert_eq!(book_pass(&f.state).await.unwrap(), 1);
 }
 
 async fn reprice(f: &Fixture, id: Uuid, price: &str) {

@@ -391,6 +391,11 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
                 let mut value = capabilities_in(tx, switches, eligible).await?;
                 // Omitted on older servers. A false value means existing
                 // physical reminders can be read, changed and stopped.
+                if value["port_comparison_replies"] == true
+                    && super::triggers::physical_offer::eligible(&config.phase2.desk, actor)
+                {
+                    value["physical_offer_alerts"] = json!(true);
+                }
                 if value["watch_mode"] == "manual" {
                     value["physical_voyages"] = json!(
                         config.phase2.desk.physical_voyages_enabled && value["paused"] == false
@@ -439,9 +444,14 @@ async fn capabilities_in(
     let actor = desk_actor(tx)?;
     let pause_reason =
         profile::pause_reason(tx.connection(), actor.user_id, actor.organization_id).await?;
-    let (has_passkey, has_push, approved_org, port_alerts): (bool, bool, bool, bool) =
-        sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM public.desk_webauthn_credentials \
+    let (has_passkey, has_push, approved_org, port_alerts, offer_alerts): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM public.desk_webauthn_credentials \
          WHERE user_id = $1 AND revoked_at IS NULL), \
          EXISTS (SELECT 1 FROM public.desk_push_subscriptions \
          WHERE user_id = $1 AND revoked_at IS NULL),
@@ -449,13 +459,16 @@ async fn capabilities_in(
            WHERE id=$2 AND provenance='REAL' AND verification_status='APPROVED'),
          EXISTS (SELECT 1 FROM public.desk_proactive_triggers
            WHERE user_id=$1 AND organization_id=$2 AND kind='port_savings'
+             AND enabled AND last_fired_at IS NULL AND expires_at>statement_timestamp()),
+         EXISTS (SELECT 1 FROM public.desk_proactive_triggers
+           WHERE user_id=$1 AND organization_id=$2 AND kind='physical_offer'
              AND enabled AND last_fired_at IS NULL AND expires_at>statement_timestamp())",
-        )
-        .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .fetch_one(tx.connection())
-        .await
-        .map_err(|_| ApiError::database())?;
+    )
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_one(tx.connection())
+    .await
+    .map_err(|_| ApiError::database())?;
     let paused = pause_reason.is_some();
     let proactive_enabled = switches.enabled && switches.proactive_switch && !paused;
     let mut value = json!({
@@ -481,6 +494,9 @@ async fn capabilities_in(
         value["port_savings"] = json!(true);
     }
     // Stopping an alert still works if the buyer's market pilot was switched off.
+    if !paused && actor.role == super::DeskRole::Buyer && offer_alerts {
+        value["manage_physical_offer_alerts"] = json!(true);
+    }
     if !paused && actor.role == super::DeskRole::Buyer && port_alerts {
         value["manage_port_savings"] = json!(true);
     }

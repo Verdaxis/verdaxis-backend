@@ -628,7 +628,7 @@ write_monitor_identity() {
 # deploy/rust/allowed-revisions.json.
 revision_has_watchlist_producer() {
     case "$1" in
-        p89_20261022_watchlist_producer|p89_20261022_trade_freeze|ob_20261031_offboarding|sqlx_1|sqlx_2|sqlx_3|sqlx_4|sqlx_5|sqlx_6|sqlx_7|sqlx_8) return 0 ;;
+        p89_20261022_watchlist_producer|p89_20261022_trade_freeze|ob_20261031_offboarding|sqlx_1|sqlx_2|sqlx_3|sqlx_4|sqlx_5|sqlx_6|sqlx_7|sqlx_8|sqlx_9) return 0 ;;
     esac
     return 1
 }
@@ -1096,9 +1096,9 @@ fi
 # SQLx applies both additive migrations on hosts still at Desk v2.
 # Earlier hosts must first reach Desk v2 through an approved release.
 case "$MIGRATION_EXPECTED_CURRENT_REVISION:$MIGRATION_TARGET_REVISION" in
-    sqlx_5:sqlx_8|sqlx_6:sqlx_8|sqlx_7:sqlx_8|sqlx_8:sqlx_8) ;;
+    sqlx_5:sqlx_9|sqlx_6:sqlx_9|sqlx_7:sqlx_9|sqlx_8:sqlx_9|sqlx_9:sqlx_9) ;;
     *)
-        echo "Deploy requires sqlx_5, sqlx_6, sqlx_7 or sqlx_8 as the current revision and sqlx_8 as the target." >&2; exit 1
+        echo "Deploy requires sqlx_5, sqlx_6, sqlx_7, sqlx_8 or sqlx_9 as the current revision and sqlx_9 as the target." >&2; exit 1
         ;;
 esac
 if [[ -z "$DEPLOY_ACCEPTANCE_RECORD" || -z "$DEPLOY_ACCEPTANCE_SIGNATURE" ]]; then
@@ -1341,7 +1341,7 @@ if [[ "$RUST_SELECTED" == "1" ]]; then
     # list equal to that part of deploy/rust/allowed-revisions.json.
     RUST_STREAM_LISTENER="0"
     case "$MIGRATION_TARGET_REVISION" in
-        sse_20261021_replay_floor|p5_20261020_read_indexes|p89_20261022_watchlist_producer|p89_20261022_trade_freeze|ob_20261031_offboarding|sqlx_1|sqlx_2|sqlx_3|sqlx_4|sqlx_5|sqlx_6|sqlx_7|sqlx_8) RUST_STREAM_LISTENER="1" ;;
+        sse_20261021_replay_floor|p5_20261020_read_indexes|p89_20261022_watchlist_producer|p89_20261022_trade_freeze|ob_20261031_offboarding|sqlx_1|sqlx_2|sqlx_3|sqlx_4|sqlx_5|sqlx_6|sqlx_7|sqlx_8|sqlx_9) RUST_STREAM_LISTENER="1" ;;
     esac
     publication_boundary before budget
     if ! run_release_binary "$STAGED_BINARY" ops prepare-budget \

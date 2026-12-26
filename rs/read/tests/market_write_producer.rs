@@ -621,6 +621,7 @@ fn producer_is_inactive_when_activation_is_missing() {
     assert!(schema_has_producer("sqlx_6"));
     assert!(schema_has_producer("sqlx_7"));
     assert!(schema_has_producer("sqlx_8"));
+    assert!(schema_has_producer("sqlx_9"));
     assert!(!schema_has_producer("p5_20261020_read_indexes"));
     assert!(!schema_has_producer("unknown_revision"));
 }

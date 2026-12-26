@@ -702,27 +702,46 @@ async fn spoken_detour_uses_the_final_buyer_words_even_when_the_model_supplies_o
             .map(|fr| fr["artifact"].clone())
             .collect();
         assert_eq!(cards.len(), 1, "{cards:?}");
-        assert_eq!(cards[0]["comparison"]["result"]["net_savings_usd"], total);
+        let comparison = &cards[0]["comparison"];
+        let mut expected = terms();
+        if i == 2 {
+            expected["extra_hours"] = json!("400");
+            expected["extra_fuel_usd"] = json!("260000");
+        }
+        assert_eq!(comparison["terms"], expected);
+        assert_eq!(comparison["planned"]["ask_usd_per_mt"], "1000");
+        assert_eq!(
+            comparison["alternate"]["ask_usd_per_mt"],
+            if i == 0 { "845" } else { "800" }
+        );
+        assert_eq!(comparison["result"]["net_savings_usd"], total);
+        assert_eq!(
+            comparison["result"]["max_alternate_ask_usd_per_mt"],
+            if i == 2 { "785.33" } else { "807.66" }
+        );
+        let winner = if i == 1 { "Houston" } else { "Rotterdam" };
+        assert_eq!(
+            reply,
+            format!("{winner} is {shown} cheaper with the detour included.")
+        );
         saved.push((reply, cards));
     }
     send_json(&mut socket, json!({"type":"hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
     let results = f.voice.tool_results();
     assert_eq!(results.len(), 4);
-    assert_eq!(results[0].response["port_comparison"]["terms"], terms());
-    assert_eq!(
-        results[0].response["read_verbatim"],
-        "Rotterdam is $87,000 cheaper with the detour included."
-    );
-    assert_eq!(
-        results[0].response["port_comparison"]["result"]["max_alternate_ask_usd_per_mt"],
-        "807.66"
-    );
+    // Provider responses contain a single line, never quotes that can
+    // be mistaken for current data on the next turn.
+    assert_eq!(results[0].response, json!({"read_verbatim":saved[0].0}));
     assert!(results[1].response["error"].is_object());
     assert_eq!(results[2].response["error"]["code"], "paired_lookup");
+    // The model asked after "400 hours" but before the corrected fuel
+    // cost. Its provisional line must not become the final card or speech.
     assert_eq!(
-        results[3].response["port_comparison"]["result"]["net_savings_usd"],
-        "31000"
+        results[3].response,
+        json!({
+            "read_verbatim":"Houston is $31,000 cheaper with the detour included."
+        })
     );
     let events = f.events(f.buyer, thread).await;
     for (i, (reply, cards)) in saved.iter().enumerate() {

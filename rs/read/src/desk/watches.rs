@@ -4,6 +4,7 @@
 mod book;
 mod booking_clock;
 pub(super) mod chat;
+pub(in crate::desk) mod offer;
 mod recap;
 mod review;
 pub(super) mod spread;
@@ -669,6 +670,9 @@ async fn persist(
                 return Err(inactive());
             }
             spread::revoke(conn, actor, id).await?;
+            if watch.terms.physical() {
+                super::triggers::physical_offer::revoke(conn, actor, id).await?;
+            }
             id
         }
     };

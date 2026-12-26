@@ -2,8 +2,9 @@
 //! the decision, including an immediate result. A retry can neither change
 //! the deadline nor re-enable a spent or cancelled decision.
 use super::{
-    MIN_COOLDOWN_SECONDS, StoredTrigger, TRIGGER_COLUMNS, TriggerKind, check_limit, owned_triggers,
-    trigger_from_row, trigger_not_found,
+    StoredTrigger, TriggerKind,
+    one_shot::{self, Opportunity},
+    owned_triggers,
 };
 use crate::{
     ApiError, AppState,
@@ -11,18 +12,9 @@ use crate::{
     desk::{
         DeskActor, amounts,
         artifacts::{DeskArtifact, Provenance},
-        audit::{self, ActorMode, AuditEvent, AuditKind},
-        audit_unavailable, conflict,
-        feed::{self, FeedEventKind, FeedMessage, FeedScope},
-        invalid_request,
+        conflict, invalid_request,
         orchestrator::DeskRuntime,
-        proactive::{
-            booking, push,
-            reactor::{WakeBudget, wake_budget},
-        },
-        routes::{
-            CONTROL_LOCK, Gate, append_audit, authenticated, body, desk_actor, respond, user_event,
-        },
+        routes::{Gate, authenticated, body, desk_actor, respond},
         tools::port_comparison::{self, Baseline, Evidence, Terms},
     },
 };
@@ -34,7 +26,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Connection, PgConnection};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub(super) const PATH: &str = "/api/desk/triggers/from-comparison/{artifact_id}";
@@ -62,7 +54,7 @@ pub(super) fn immutable() -> ApiError {
     )
 }
 
-fn changed() -> ApiError {
+pub(super) fn changed() -> ApiError {
     conflict(
         "PORT_COMPARISON_CHANGED",
         "Recheck the comparison and its costs before starting an alert.",
@@ -77,76 +69,9 @@ fn has_target(terms: &Terms) -> bool {
         .is_some_and(|value| value > rust_decimal::Decimal::ZERO)
 }
 
-fn enabled(app: &AppState, actor: DeskActor) -> bool {
+pub(super) fn enabled(app: &AppState, actor: DeskActor) -> bool {
     let desk = &app.config.phase2.desk;
     desk.proactive_enabled && port_comparison::eligible(desk, actor)
-}
-
-// Audit tombstones establish cancellation only. Do not read prices or buyer
-// terms to restore a terminal state. All identifiers are scoped to this owner.
-const REMOVED: &str = "EXISTS(SELECT FROM public.desk_audit_events
-    WHERE user_id=$1 AND organization_id=$2 AND kind='trigger_deleted'
-      AND payload->'trigger'->>'kind'='port_savings' AND payload->'trigger'->>'id'=$3::uuid::text)";
-
-#[derive(sqlx::FromRow)]
-struct Decision {
-    enabled: bool,
-    last_fired_at: Option<DateTime<Utc>>,
-    expires_at: Option<DateTime<Utc>>,
-    already_met: bool,
-}
-
-impl Decision {
-    fn status(&self, now: DateTime<Utc>) -> &'static str {
-        if self.last_fired_at.is_some() {
-            "fired"
-        } else if !self.enabled && self.already_met {
-            "already_met"
-        } else if self.expires_at.is_some_and(|deadline| deadline <= now) {
-            "expired"
-        } else if self.enabled && self.expires_at.is_some() {
-            "active"
-        } else {
-            "inactive"
-        }
-    }
-}
-
-/// Restore exactly one comparison's state without returning old prices or
-/// admitting spent one-shots to the capped list of active alerts.
-pub(super) async fn decision(
-    conn: &mut PgConnection,
-    actor: DeskActor,
-    id: Uuid,
-) -> Result<Option<Value>, ApiError> {
-    let sql = format!(
-        "SELECT enabled, last_fired_at, expires_at, config ? 'decision' AS already_met
-           FROM public.desk_proactive_triggers
-          WHERE user_id=$1 AND organization_id=$2 AND id=$3 AND kind='port_savings'
-          UNION ALL SELECT false,NULL,NULL,false WHERE {REMOVED} LIMIT 1"
-    );
-    let state: Option<Decision> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .bind(id)
-        .fetch_optional(conn)
-        .await
-        .map_err(|_| ApiError::database())?;
-    Ok(state.map(|row| json!({"id":id,"watch_status":row.status(Utc::now())})))
-}
-
-pub(super) fn project(trigger: &StoredTrigger, row: &mut Value, now: DateTime<Utc>) {
-    let status = Decision {
-        enabled: trigger.enabled,
-        last_fired_at: trigger.last_fired_at,
-        expires_at: trigger.expires_at,
-        already_met: trigger.config["decision"].is_object(),
-    }
-    .status(now);
-    row["config"] = trigger.config["terms"].clone();
-    row["enabled"] = json!(status == "active");
-    row["watch_status"] = json!(status);
-    row["expires_at"] = json!(trigger.expires_at);
 }
 
 fn receipt(trigger: &StoredTrigger, deadline: DateTime<Utc>) -> Result<Value, ApiError> {
@@ -209,30 +134,10 @@ async fn save_in(
     input: Start,
 ) -> Result<Value, ApiError> {
     let deadline = parse_deadline(&input.expires_at)?;
-    let database = |_| ApiError::database();
-    let query = format!(
-        "SELECT {TRIGGER_COLUMNS} FROM public.desk_proactive_triggers t
-         WHERE t.id=$1 AND t.user_id=$2 AND t.organization_id=$3 FOR UPDATE"
-    );
-    if let Some(existing) = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(id)
-        .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(database)?
+    if let Some(existing) =
+        one_shot::prior(tx.connection(), actor, id, TriggerKind::PortSavings).await?
     {
-        return receipt(&trigger_from_row(&existing)?, deadline);
-    }
-    let deleted: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {REMOVED}")))
-        .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .bind(id)
-        .fetch_one(tx.connection())
-        .await
-        .map_err(database)?;
-    if deleted {
-        return Err(conflict("TRIGGER_REMOVED", "This alert was cancelled."));
+        return receipt(&existing, deadline);
     }
     let (terms, observed) = saved_terms(tx.connection(), actor, id).await?;
     if !has_target(&terms) {
@@ -276,37 +181,32 @@ async fn save_in(
         // lost HTTP reply. It never acquires a wake or an active alert slot.
         config["decision"] = json!(comparison);
     } else {
-        check_limit(tx.connection(), &actor).await?;
         config["baseline"] = json!(comparison.baseline(decision_at));
     }
 
-    let sql = format!(
-        "INSERT INTO public.desk_proactive_triggers AS t
-         (id,user_id,organization_id,kind,config,enabled,cooldown_seconds,expires_at,created_at,updated_at)
-         VALUES ($1,$2,$3,'port_savings',$4,$5,$6,$7,$8,$8) RETURNING {TRIGGER_COLUMNS}"
-    );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .bind(config)
-        .bind(!met)
-        .bind(MIN_COOLDOWN_SECONDS)
-        .bind(deadline)
-        .bind(decision_at)
-        .fetch_one(tx.connection())
-        .await
-        .map_err(database)?;
-    let trigger = trigger_from_row(&row)?;
-    let result = receipt(&trigger, deadline)?;
-    let event = user_event(
-        &actor,
-        AuditKind::TriggerCreated,
-        json!({"trigger":{"id":id,"kind":"port_savings","expires_at":deadline,
-            "watch_status":result["trigger"]["watch_status"]}}),
-    );
-    append_audit(tx.connection(), event).await?;
-    Ok(result)
+    let trigger = one_shot::insert(
+        tx.connection(),
+        actor,
+        one_shot::Approval {
+            id,
+            kind: TriggerKind::PortSavings,
+            config,
+            deadline,
+            decision_at,
+        },
+    )
+    .await?;
+    if met
+        && recheck(tx.connection(), app, actor, &comparison, deadline)
+            .await?
+            .is_none()
+    {
+        return Err(changed());
+    }
+    if deadline <= Utc::now() {
+        return Err(changed());
+    }
+    receipt(&trigger, deadline)
 }
 
 fn parse_deadline(text: &str) -> Result<DateTime<Utc>, ApiError> {
@@ -338,46 +238,8 @@ async fn saved_terms(
     actor: DeskActor,
     id: Uuid,
 ) -> Result<(Terms, DateTime<Utc>), ApiError> {
-    let records: Vec<(Value, bool)> = sqlx::query_as(
-        "SELECT e.artifacts->0,
-         coalesce(d.status='open' AND e.mode IN ('type','dictate')
-           AND e.content->>'stopped' IS NULL AND e.content->'guard'->'replaced'='false'::jsonb
-           AND jsonb_array_length(e.artifacts)=1
-           AND coalesce(e.artifacts->0->'voyage_linked', 'false'::jsonb)='false'::jsonb
-           AND e.content->'turn_evidence'->1 IS NULL
-           AND e.content->'turn_evidence'->0->>'voyage_source' IS NULL
-           AND e.content->'turn_evidence'->0->'port_comparison'=e.artifacts->0->'comparison'
-           AND NOT EXISTS (SELECT 1 FROM public.desk_events later
-               WHERE later.thread_id=e.thread_id AND later.seq>e.seq)
-           AND EXISTS (SELECT 1 FROM public.desk_turn_attempts a
-               JOIN public.desk_events source ON source.id=a.user_event_id AND source.thread_id=a.thread_id
-               WHERE source.id::text=e.content->>'reply_to' AND source.seq=e.seq-1
-                 AND source.kind IN ('user_text','user_voice') AND source.mode=e.mode
-                 AND source.content->>'attached_untrusted_text' IS NULL
-                 AND source.user_id=e.user_id AND source.organization_id=e.organization_id
-                 AND a.thread_id=e.thread_id
-                 AND a.user_id=e.user_id AND a.organization_id=e.organization_id
-                 AND a.status='completed'), false)
-        FROM public.desk_events e JOIN public.desk_threads d ON d.id=e.thread_id
-          AND d.user_id=e.user_id AND d.organization_id=e.organization_id
-        WHERE e.user_id=$1 AND e.organization_id=$2 AND e.kind='assistant_turn'
-          AND e.artifacts->0->>'artifact_type'='port_comparison' AND e.artifacts->0->>'artifact_id'=$3
-        LIMIT 2 FOR SHARE OF d",
-    )
-    .bind(actor.user_id)
-    .bind(actor.organization_id)
-    .bind(id.to_string())
-    .fetch_all(conn)
-    .await
-    .map_err(|_| ApiError::database())?;
-    let [(card, current)] = records.as_slice() else {
-        return Err(trigger_not_found());
-    };
-    if !current {
-        return Err(changed());
-    }
     let DeskArtifact::PortComparison { comparison, .. } =
-        serde_json::from_value(card.clone()).map_err(|_| changed())?
+        one_shot::saved_card(conn, actor, id, TriggerKind::PortSavings).await?
     else {
         return Err(changed());
     };
@@ -402,108 +264,55 @@ pub(in crate::desk) fn validity(
     )
 }
 
-/// Use the regular bounded market scan. It selects candidates, never their
-/// prices or authority. Only the transaction winning the claim can publish.
-pub(in crate::desk) async fn evaluate(
-    app: &AppState,
-    actor: DeskActor,
-    trigger: StoredTrigger,
+/// A second read may be later, but not cheaper, thinner, older or based
+/// on a different quote. The next pass can qualify the new economics.
+fn confirmed(
+    original: &Evidence,
+    mut fresh: Evidence,
+    deadline: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> Result<(), ApiError> {
-    if !enabled(app, actor)
-        || trigger.kind != TriggerKind::PortSavings
-        || trigger.user_id != actor.user_id
-        || trigger.organization_id != actor.organization_id
-        || !trigger.enabled
-        || trigger.last_fired_at.is_some()
-        || trigger.expires_at.is_none_or(|expiry| now >= expiry)
-    {
-        return Ok(());
+) -> Option<DateTime<Utc>> {
+    if fresh.as_of < original.as_of || fresh.as_of > now {
+        return None;
     }
-    let id = trigger.id;
-    let state = app.clone();
-    let posted = crate::run_admitted(app, move |conn| {
-        Box::pin(async move { store(conn, &state, actor, &trigger, now).await })
-    })
-    .await?;
-    if let Some((event, until)) = posted {
-        let event_id = event["id"].as_str().and_then(|s| s.parse().ok());
-        app.desk_feed
-            .publish(FeedScope::of(&actor), FeedMessage::ProactiveCard { event });
-        if let Some(event_id) = event_id {
-            push::dispatch_port_savings(app, actor, id, event_id, until);
-        }
+    fresh.as_of = original.as_of;
+    if fresh != *original {
+        return None;
     }
-    Ok(())
+    validity(original, deadline, now)
 }
 
-async fn store(
+pub(in crate::desk) async fn recheck(
+    conn: &mut PgConnection,
+    app: &AppState,
+    actor: DeskActor,
+    original: &Evidence,
+    deadline: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, ApiError> {
+    let now = Utc::now();
+    if !enabled(app, actor) || validity(original, deadline, now).is_none() {
+        return Ok(None);
+    }
+    let fresh = port_comparison::read(conn, app, actor, now, original.terms.clone()).await?;
+    Ok(confirmed(original, fresh, deadline, Utc::now()))
+}
+
+pub(super) async fn opportunity(
     conn: &mut PgConnection,
     app: &AppState,
     actor: DeskActor,
     trigger: &StoredTrigger,
     now: DateTime<Utc>,
-) -> Result<Option<(Value, DateTime<Utc>)>, ApiError> {
+) -> Result<Option<Opportunity>, ApiError> {
     let Some(deadline) = trigger.expires_at else {
         return Ok(None);
     };
-    let database = |_| ApiError::database();
-    let mut tx = conn
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE")
-        .await
-        .map_err(database)?;
-    let controls: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
-        .bind(CONTROL_LOCK)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(database)?;
-    if !controls {
-        return Ok(None);
-    }
-    // Leave a capped or paused comparison armed. It must qualify again on
-    // a later pass, and existing imminent bookings keep their reserved wakes.
-    let now = now.max(Utc::now());
-    let WakeBudget::Available { remaining } = wake_budget(&mut tx, actor, now).await? else {
-        return Ok(None);
-    };
-    if app.config.phase2.desk.watches_enabled
-        && booking::reserve_for_closing(&mut tx, actor, now, remaining).await?
-    {
-        return Ok(None);
-    }
-    // A save, cancellation, profile edit or offboarding in progress wins
-    // this pass. Reject stale scan rows and read the two asks after locking.
-    let locked: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.id FROM public.desk_proactive_triggers t
-         JOIN public.users u ON u.id=t.user_id AND u.organization_id=t.organization_id
-         JOIN public.organizations g ON g.id=t.organization_id
-         WHERE t.id=$1 AND t.user_id=$2 AND t.organization_id=$3
-           AND t.kind='port_savings' AND t.enabled AND t.last_fired_at IS NULL
-           AND t.config=$4 AND t.expires_at=$5 AND t.updated_at=$6
-           AND t.expires_at>GREATEST($7,clock_timestamp())
-           AND u.status='APPROVED' AND u.role='BUYER' AND NOT u.must_change_password
-           AND u.offboarded_at IS NULL AND g.verification_status='APPROVED' AND g.provenance='REAL'
-         FOR UPDATE OF t SKIP LOCKED FOR SHARE OF u, g SKIP LOCKED",
-    )
-    .bind(trigger.id)
-    .bind(actor.user_id)
-    .bind(actor.organization_id)
-    .bind(&trigger.config)
-    .bind(deadline)
-    .bind(trigger.updated_at)
-    .bind(now)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(database)?;
-    if locked.is_none() {
-        return Ok(None);
-    }
     let terms: Terms =
         serde_json::from_value(trigger.config["terms"].clone()).map_err(|_| changed())?;
     if !has_target(&terms) {
         return Ok(None);
     }
-    let comparison = port_comparison::read(&mut tx, app, actor, now.max(Utc::now()), terms).await?;
+    let comparison = port_comparison::read(conn, app, actor, now.max(Utc::now()), terms).await?;
     let fired = now.max(Utc::now());
     let Some(until) = validity(&comparison, deadline, fired) else {
         return Ok(None);
@@ -519,25 +328,13 @@ async fn store(
         comparison.terms.planned_port,
         comparison.terms.quantity_mt
     );
-    let claimed = sqlx::query(
-        "UPDATE public.desk_proactive_triggers SET enabled=false, last_fired_at=$2, updated_at=$2
-          WHERE id=$1 AND enabled AND last_fired_at IS NULL AND clock_timestamp()<$3",
-    )
-    .bind(trigger.id)
-    .bind(fired)
-    .bind(until)
-    .execute(&mut *tx)
-    .await
-    .map_err(database)?;
-    if claimed.rows_affected() != 1 {
-        return Ok(None);
-    }
     let card = DeskArtifact::ProactiveOpportunity {
         artifact_id: Uuid::new_v4(),
         trigger_kind: trigger.kind.as_str().to_owned(),
         headline: "Port comparison".to_owned(),
         summary: summary.clone(),
         morning_brief: None,
+        physical_offer_alert: None,
         annual_availability: None,
         price_alert: None,
         savings_usd_per_mt: None,
@@ -555,34 +352,17 @@ async fn store(
             comparison,
         })),
     };
-    let event = feed::append_feed_event(
-        &mut tx,
-        &actor,
-        FeedEventKind::ProactiveCard,
-        &summary,
-        &[card],
-    )
-    .await?;
-    audit::append(&mut tx, AuditEvent {
-        kind: AuditKind::ProactiveCardSent,
-        mode: ActorMode::Proactive,
-        user_id: Some(actor.user_id),
-        organization_id: Some(actor.organization_id),
-        thread_id: event["thread_id"].as_str().and_then(|id| id.parse().ok()),
-        payload: json!({"trigger_id":trigger.id, "trigger_kind":"port_savings","event_id":event["id"]}),
-    }).await.map_err(|_| audit_unavailable())?;
-    // A slow feed or audit lock can outlive an ask. Roll back the claim as
-    // well as the event in that case, leaving no stale one-shot decision.
-    if Utc::now() >= until {
-        return Ok(None);
-    }
-    tx.commit().await.map_err(database)?;
-    Ok(Some((event, until)))
+    Ok(Some(Opportunity {
+        until,
+        summary,
+        card,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desk::triggers::{MIN_COOLDOWN_SECONDS, one_shot::project};
 
     #[test]
     fn one_shot_requires_an_unambiguous_exact_deadline() {
@@ -637,5 +417,43 @@ mod tests {
         row.last_fired_at = Some(row.created_at);
         assert_eq!(row.to_json()["watch_status"], "fired");
         assert!(receipt(&row, now).unwrap().get("comparison").is_none());
+    }
+
+    #[test]
+    fn a_second_qualifying_pair_cannot_spend_the_alert_on_stale_evidence() {
+        let now = Utc::now();
+        let until = now + Duration::minutes(2);
+        let ask = |price: &str| {
+            json!({"ask_usd_per_mt":price,"available_mt":"600",
+            "updated_at":now,"expires_at":until})
+        };
+        let saved:Evidence=serde_json::from_value(json!({
+            "terms":{"market_product":"BIO_METHANOL","planned_port":"Rotterdam","alternate_port":"Houston",
+                "quantity_mt":"500","planned_delivery_usd_per_mt":"0","alternate_delivery_usd_per_mt":"0",
+                "extra_fuel_usd":"0","extra_port_fees_usd":"0","extra_hours":"0","hourly_cost_usd":"0",
+                "min_net_savings_usd":"40000"},
+            "availability_window":"SPOT","as_of":now,"max_age_minutes":15,
+            "planned":ask("1000"),"alternate":ask("900"),
+            "result":{"planned_delivered_usd_per_mt":"1000","alternate_delivered_usd_per_mt":"900",
+                "planned_total_usd":"500000","alternate_total_usd":"450000","time_cost_usd":"0",
+                "deviation_cost_usd":"0","net_savings_usd":"50000","meets_target":true,
+                "max_alternate_ask_usd_per_mt":"920"}
+        })).unwrap();
+        let later = now + Duration::seconds(1);
+        let mut fresh = Evidence {
+            as_of: later,
+            ..saved.clone()
+        };
+        assert_eq!(confirmed(&saved, fresh.clone(), until, later), Some(until));
+        assert_eq!(confirmed(&saved, fresh.clone(), until, until), None);
+        fresh.planned.as_mut().unwrap().available_mt = "599".into();
+        assert!(fresh.qualifies(later));
+        assert_eq!(confirmed(&saved, fresh.clone(), until, later), None);
+        fresh.planned = saved.planned.clone();
+        fresh.alternate.as_mut().unwrap().updated_at = later;
+        assert_eq!(confirmed(&saved, fresh.clone(), until, later), None);
+        fresh.alternate = None;
+        fresh.result = None;
+        assert_eq!(confirmed(&saved, fresh, until, later), None);
     }
 }

@@ -63,6 +63,7 @@ use crate::{
         routes::{
             Gate, append_audit, authenticated, body, created, desk_actor, respond, user_event,
         },
+        triggers::{self, TriggerKind},
         watches,
     },
     runtime::desk_config::DeskOptions,
@@ -830,7 +831,8 @@ pub(in crate::desk) fn dispatch_watch(
 #[derive(Clone, Copy)]
 enum DeliveryWindow {
     Watch(WatchDelivery),
-    PortSavings {
+    OneShot {
+        kind: TriggerKind,
         trigger_id: Uuid,
         event_id: Uuid,
         until: DateTime<Utc>,
@@ -841,14 +843,14 @@ impl DeliveryWindow {
     fn body_zh(self) -> &'static str {
         match self {
             Self::Watch(watch) => watch.kind.copy().1,
-            Self::PortSavings { .. } => "请查看最新消息。",
+            Self::OneShot { .. } => "请查看最新消息。",
         }
     }
 
     fn until(self) -> DateTime<Utc> {
         match self {
             Self::Watch(watch) => watch.until,
-            Self::PortSavings { until, .. } => until,
+            Self::OneShot { until, .. } => until,
         }
     }
 
@@ -858,62 +860,124 @@ impl DeliveryWindow {
         actor: DeskActor,
         device: &StoredSubscription,
     ) -> Result<Option<DateTime<Utc>>, ApiError> {
-        let (trigger_id, event_id, until) = match self {
+        let (kind, trigger_id, event_id, until) = match self {
             Self::Watch(watch) => return watch.delivery_until(app, actor, device).await,
-            Self::PortSavings {
+            Self::OneShot {
+                kind,
                 trigger_id,
                 event_id,
                 until,
-            } => (trigger_id, event_id, until),
+            } => (kind, trigger_id, event_id, until),
         };
+        if !triggers::one_shot::eligible(app, actor, kind) || until <= Utc::now() {
+            return Ok(None);
+        }
         let device = device.clone();
         let state = app.clone();
-        // Check each device after the previous send completes. No sector,
-        // account, date, price, costs or ports enter the browser notification.
-        crate::run_admitted(app, move |conn| Box::pin(async move {
-            if profile::pause_reason(&mut *conn, actor.user_id, actor.organization_id).await?.is_some() {
-                return Ok(None);
-            }
-            let row: Option<(Value, Value)> = sqlx::query_as(
-                "SELECT coalesce(p.quiet_hours, '{}'::jsonb), t.config->'terms'
+        // A save, cancellation or device revocation can commit during a
+        // slow book read. Recheck consent and the exact source afterwards.
+        // Neither the DB connection nor any lock survives the network send.
+        crate::run_admitted(app, move |conn| {
+            Box::pin(async move {
+                let Some(approved) =
+                    one_shot_consent(conn, actor, &device, kind, trigger_id, event_id).await?
+                else {
+                    return Ok(None);
+                };
+                let expiry = if kind == TriggerKind::PhysicalOffer {
+                    let notice = serde_json::from_value(approved.0.clone())
+                        .map_err(|_| ApiError::internal())?;
+                    triggers::physical_offer::recheck(conn, &state, actor, &notice).await?
+                } else {
+                    let comparison = serde_json::from_value(approved.0.clone())
+                        .map_err(|_| ApiError::internal())?;
+                    triggers::port_savings::recheck(conn, &state, actor, &comparison, until).await?
+                };
+                let Some(valid_until) = expiry.map(|value| value.min(until)) else {
+                    return Ok(None);
+                };
+                let after =
+                    one_shot_consent(conn, actor, &device, kind, trigger_id, event_id).await?;
+                Ok((after == Some(approved) && valid_until > Utc::now()).then_some(valid_until))
+            })
+        })
+        .await
+    }
+}
+
+/// One statement snapshot per check. A different buyer preference can
+/// invalidate a quote even when neither the alert nor the device changed.
+async fn one_shot_consent(
+    conn: &mut PgConnection,
+    actor: DeskActor,
+    device: &StoredSubscription,
+    kind: TriggerKind,
+    trigger_id: Uuid,
+    event_id: Uuid,
+) -> Result<Option<(Value, Option<String>)>, ApiError> {
+    let row: Option<(Value, Value, Option<String>)> = sqlx::query_as(
+        "SELECT coalesce(p.quiet_hours, '{}'::jsonb),
+                    CASE WHEN t.kind='physical_offer' THEN e.artifacts->0->'physical_offer_alert'
+                         ELSE e.artifacts->0->'port_savings'->'comparison' END,
+                    p.compliance_posture #>> '{procurement,max_quote_age_minutes}'
                    FROM public.desk_proactive_triggers t
                    JOIN public.users u ON u.id=t.user_id AND u.organization_id=t.organization_id
+                   JOIN public.organizations g ON g.id=t.organization_id
+                     AND g.verification_status='APPROVED' AND g.provenance='REAL'
                    LEFT JOIN public.trader_desk_profiles p ON p.user_id=u.id AND p.organization_id=u.organization_id
                    JOIN public.desk_events e ON e.user_id=t.user_id AND e.organization_id=t.organization_id
                      AND e.id=$4 AND e.kind='proactive_card' AND e.mode='proactive'
-                     AND e.artifacts->0->'port_savings'->>'trigger_id'=t.id::text
+                     AND e.artifacts->0->>'trigger_kind'=t.kind
+                     AND CASE WHEN t.kind='physical_offer' THEN
+                         e.artifacts->0->'physical_offer_alert'->>'trigger_id'=t.id::text
+                         AND e.artifacts->0->'physical_offer_alert'->'terms'=t.config->'terms'
+                       ELSE e.artifacts->0->'port_savings'->>'trigger_id'=t.id::text
+                         AND e.artifacts->0->'port_savings'->'comparison'->'terms'=t.config->'terms' END
                   WHERE t.id=$1 AND t.user_id=$2 AND t.organization_id=$3
-                    AND t.kind='port_savings' AND NOT t.enabled AND t.last_fired_at IS NOT NULL
+                    AND t.kind=$9 AND NOT t.enabled AND t.last_fired_at IS NOT NULL
                     AND t.expires_at>clock_timestamp()
                     AND u.role='BUYER' AND u.status='APPROVED' AND u.offboarded_at IS NULL
-                    AND NOT u.must_change_password
+                    AND u.email_verified AND NOT u.must_change_password
+                    AND NOT EXISTS (SELECT FROM public.desk_controls c WHERE c.paused
+                       AND (c.scope='global' OR (c.scope='organization' AND c.scope_id=t.organization_id)
+                            OR (c.scope='user' AND c.scope_id=t.user_id)))
+                    AND (t.kind<>'physical_offer' OR EXISTS (
+                       SELECT FROM public.desk_spread_watches w
+                         WHERE w.id=(t.config->'terms'->>'watch_id')::uuid
+                           AND w.user_id=t.user_id AND w.organization_id=t.organization_id
+                           AND w.status='active' AND w.cutoff_at=t.expires_at
+                           AND w.revision=(t.config->'terms'->>'revision')::integer))
                     AND EXISTS (SELECT 1 FROM public.desk_push_subscriptions d WHERE d.id=$5
                       AND d.user_id=t.user_id AND d.revoked_at IS NULL AND d.endpoint=$6 AND d.p256dh=$7 AND d.auth=$8)"
-            ).bind(trigger_id).bind(actor.user_id).bind(actor.organization_id).bind(event_id)
-             .bind(device.id).bind(device.endpoint).bind(device.p256dh).bind(device.auth)
-             .fetch_optional(&mut *conn).await.map_err(|_| ApiError::database())?;
-            let Some((quiet, terms)) = row else { return Ok(None) };
-            if super::reactor::in_quiet_hours(&quiet, Utc::now()) {
-                return Ok(None);
-            }
-            let terms = serde_json::from_value(terms).map_err(|_| ApiError::internal())?;
-            let comparison = crate::desk::tools::port_comparison::read(conn, &state, actor, Utc::now(), terms).await?;
-            Ok(crate::desk::triggers::port_savings::validity(&comparison, until, Utc::now()))
-        })).await
-    }
+    )
+    .bind(trigger_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .bind(event_id)
+    .bind(device.id)
+    .bind(&device.endpoint)
+    .bind(&device.p256dh)
+    .bind(&device.auth)
+    .bind(kind.as_str())
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    Ok(row.and_then(|(quiet, terms, max_age)| {
+        (!super::reactor::in_quiet_hours(&quiet, Utc::now())).then_some((terms, max_age))
+    }))
 }
 
 /// The URL identifies the committed event. All commercial terms stay in
 /// authenticated storage, even if the device queues a push while offline.
-pub(in crate::desk) fn dispatch_port_savings(
+pub(in crate::desk) fn dispatch_one_shot(
     app: &AppState,
     actor: DeskActor,
+    kind: TriggerKind,
     trigger_id: Uuid,
     event_id: Uuid,
     until: DateTime<Utc>,
 ) {
-    let desk = &app.config.phase2.desk;
-    if actor.role != DeskRole::Buyer || !desk.procurement_configured() || !desk.proactive_enabled {
+    if !triggers::one_shot::eligible(app, actor, kind) || until <= Utc::now() {
         return;
     }
     let notice = PushNotice {
@@ -926,7 +990,8 @@ pub(in crate::desk) fn dispatch_port_savings(
         app,
         actor,
         notice,
-        Some(DeliveryWindow::PortSavings {
+        Some(DeliveryWindow::OneShot {
+            kind,
             trigger_id,
             event_id,
             until,

@@ -22,6 +22,7 @@
 mod annual;
 mod booking_chat;
 mod mandate_statuses;
+pub(super) mod offer_chat;
 pub(super) mod port_chat;
 mod port_voyage;
 mod selection;
@@ -1212,7 +1213,10 @@ async fn answer_turn(
         write_cancel: None,
     };
     let mut direct = if quick && input.port_comparison_id.is_none() {
-        booking_chat::typed(&tool_context, context.booking_prompt.as_ref()).await?
+        match offer_chat::typed(&tool_context, context.offer_prompt.as_ref()).await? {
+            Some(review) => Some(review),
+            None => booking_chat::typed(&tool_context, context.booking_prompt.as_ref()).await?,
+        }
     } else {
         None
     };
@@ -1470,6 +1474,7 @@ struct TurnContext {
     spread_prompt: Option<spread_chat::Prompt>,
     port_prompt: Option<port_chat::Prompt>,
     booking_prompt: Option<booking_chat::Prompt>,
+    offer_prompt: Option<offer_chat::Prompt>,
     quote_texts: Vec<String>,
     awaiting_prices: bool,
     /// The user's own text of the typed and dictated events in the history
@@ -1558,6 +1563,9 @@ async fn read_context(
             let spread_prompt = events.last()
                 .filter(|event| event.adjacent && event.kind == "assistant_turn" && choice.is_none())
                 .and_then(|event| spread_chat::Prompt::from_cards(&event.evidence_cards));
+            let offer_prompt = events.last()
+                .filter(|_| choice.is_none())
+                .and_then(offer_chat::Prompt::from_event);
             let booking_prompt = events.last()
                 .filter(|_| choice.is_none())
                 .and_then(booking_chat::Prompt::from_event);
@@ -1583,6 +1591,7 @@ async fn read_context(
                 shown_cards_history,
                 spread_prompt,
                 booking_prompt,
+                offer_prompt,
                 port_prompt,
                 quote_texts: recent_quote_texts(&events),
                 awaiting_prices: events.last().is_some_and(|response| {
@@ -1825,6 +1834,9 @@ fn history_evidence(events: &[HistoryEvent]) -> Vec<Value> {
                 && value.get("port_comparison").is_none()
                 && value.get("port_terms").is_none()
                 && value.get("booking_terms").is_none()
+                && value["artifact_type"] != "physical_offer_draft"
+                && value.get("physical_offer").is_none()
+                && value.get("offer_request").is_none()
                 && value["input_source"] != "scenario"
                 && value["needs_clarification"] != true
         })
@@ -2334,7 +2346,7 @@ bid must exceed the boundary or may equal it. Do not call a quote live. If deliv
 If the buyer corrects a quote to exclude a fee, carry over the same base and exit bid from the \
 immediately preceding scenario, then call the calculator again using fuel plus delivery. If they \
 say the charge is already included, never add it twice. \
-For a standalone hedge scenario with matched volume and entry, use check_hedge to compare a delivered physical ask with the external bid to unwind a matched long swap. Lead with the signed spread versus the buyer's target and the effective cost. If asked for a Verdaxis physical quote pass physical_book with product, port and window instead of a manual ask. Identify that snapshot separately from the buyer's swap bid. Respect insufficient size or a missing ask. When helpful quote the minimum exit bid at the same ask. These are conditional calculations only. Ask for missing inputs, including uncovered charges, and clarify mismatched size, index or period. Never use a reference or a physical bid as a swap exit. Reuse historical terms only for an explicit what-if on the same stem. Never claim a live swap price, optimal time, saved watch or execution. For a detour use compare_port_costs with incremental fuel, fees and time. Check range and delivery feasibility separately. For annual supply, recheck find_offers for the same product, port and YYYY-CAL each turn. \
+For a standalone hedge scenario with matched volume and entry, use check_hedge to compare a delivered physical ask with the external bid to unwind a matched long swap. Lead with the signed spread versus the buyer's target and the effective cost. If asked for a Verdaxis physical quote pass physical_book with product, port and window instead of a manual ask. Identify that snapshot separately from the buyer's swap bid. Respect insufficient size or a missing ask. When helpful quote the minimum exit bid at the same ask. These are conditional calculations only. Ask for missing inputs, including uncovered charges, and clarify mismatched size, index or period. Never use a reference or a physical bid as a swap exit. Reuse historical terms only for an explicit what-if on the same stem. Never claim a live swap price, optimal time, saved watch or execution. Use compare_port_costs only when the buyer provides both ask prices, plus incremental fuel, fees and time. Check range and delivery feasibility separately. For annual supply, recheck find_offers for the same product, port and YYYY-CAL each turn. \
 Never substitute a spot price, benchmark, past receipt or prior quote for current annual availability. \
 Use each offer separately. A future annual_screen only covers fresh calendar offers without date restrictions. \
 If uncovered demand is missing ask how much the buyer still needs. For fit call check_annual_volume \
@@ -3772,6 +3784,7 @@ mod tests {
             spread_prompt: None,
             port_prompt: None,
             booking_prompt: None,
+            offer_prompt: None,
             quote_texts: Vec::new(),
             awaiting_prices: false,
             earlier_user_texts: Vec::new(),

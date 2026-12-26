@@ -417,7 +417,7 @@ async fn spread_monitor_upgrade_preserves_manual_watches_and_starts_disabled() {
 async fn port_savings_upgrade_keeps_existing_alerts_and_requires_one_shot_expiry() {
     use verdaxis_read::cli::migrate::fingerprint;
 
-    let fresh = migrated_database("ports_fresh").await;
+    let fresh = database_at("ports_fresh", 8).await;
     let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
     drop_database(&fresh).await;
 
@@ -477,6 +477,80 @@ async fn port_savings_upgrade_keeps_existing_alerts_and_requires_one_shot_expiry
         .execute(&mut conn)
         .await
         .unwrap();
+        drop(conn);
+        drop_database(&database).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn offer_alert_upgrade_keeps_bookings_and_existing_trigger_decisions_separate() {
+    use verdaxis_read::cli::migrate::fingerprint;
+    let fresh = migrated_database("offers_fresh").await;
+    let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
+    drop_database(&fresh).await;
+
+    let policy = TransitionPolicy::compiled();
+    for version in 5..=8 {
+        let database = database_at("offers", version).await;
+        let mut conn = as_migrator(&database).await;
+        sqlx::raw_sql(SQLX_4_ROWS).execute(&mut conn).await.unwrap();
+        // A live legacy rule. At 8 we also have a terminal port decision.
+        let id = sqlx::query_scalar::<_, uuid::Uuid>(
+            "INSERT INTO public.desk_proactive_triggers (id, user_id, organization_id, kind, config)
+             SELECT gen_random_uuid(), id, organization_id, 'morning_brief', '{}'::jsonb
+             FROM public.users WHERE email='desk@example.invalid' RETURNING id",
+        )
+        .fetch_one(&mut conn).await.unwrap();
+        if version == 8 {
+            sqlx::query(
+                "INSERT INTO public.desk_proactive_triggers
+                (id,user_id,organization_id,kind,config,enabled,last_fired_at,expires_at)
+                SELECT gen_random_uuid(),user_id,organization_id,'port_savings','{}'::jsonb,
+                 false,now(),now()+interval '20 hours'
+                 FROM public.desk_proactive_triggers WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let source = format!("sqlx_{version}");
+        let due = ((version + 1)..=9).collect();
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, &source, "sqlx_9", true).await,
+            Ok(RunOutcome::Applied(due))
+        );
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, "sqlx_9", "sqlx_9", true).await,
+            Ok(RunOutcome::AtTarget)
+        );
+        assert_eq!(fingerprint(&mut conn).await.unwrap(), catalog);
+        let kept = sqlx::query_scalar::<_, bool>(
+            "SELECT (id=$1 AND kind='morning_brief' AND enabled AND expires_at IS NULL
+             AND last_fired_at IS NULL AND cooldown_seconds=1800)
+             OR (kind='port_savings' AND NOT enabled AND expires_at IS NOT NULL AND last_fired_at IS NOT NULL)
+             FROM public.desk_proactive_triggers"
+        ).bind(id).fetch_all(&mut conn).await.unwrap();
+        assert_eq!(kept, vec![true; if version == 8 { 2 } else { 1 }]);
+        for stmt in [
+            "UPDATE public.desk_proactive_triggers SET kind='physical_offer' WHERE id=$1",
+            "UPDATE public.desk_proactive_triggers SET kind='physical_offer',expires_at=created_at WHERE id=$1",
+            "UPDATE public.desk_proactive_triggers SET kind='physical_offer',expires_at=created_at+interval '1 hour',last_fired_at=now() WHERE id=$1",
+        ] {
+            let error = sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .bind(id)
+                .execute(&mut conn)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("23514")
+            );
+        }
+        sqlx::query("UPDATE public.desk_proactive_triggers SET kind='physical_offer',
+                     expires_at=created_at+interval '12 hours',last_fired_at=now(),enabled=false WHERE id=$1")
+            .bind(id).execute(&mut conn).await.unwrap();
         drop(conn);
         drop_database(&database).await;
     }
@@ -740,7 +814,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
     let report = status_with(&mut connect(&database).await, &MIGRATOR)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_8".into()));
+    assert_eq!(report.revision(), Some("sqlx_9".into()));
     assert!(report.pending.is_empty());
     assert!(report.foreign.is_empty());
     drop_database(&database).await;
@@ -752,7 +826,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         .await
         .expect("status");
     assert_eq!(report.revision(), None);
-    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert!(report.foreign.is_empty());
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
@@ -762,6 +836,11 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         "status created the history table"
     );
     drop_database(&database).await;
+}
+
+// The test-only change must never collide with the newest embedded migration.
+fn probe_version() -> i64 {
+    MIGRATOR.iter().map(|m| m.version).max().unwrap() + 1
 }
 
 /// The embedded baseline plus a second migration, in a fresh folder.
@@ -785,7 +864,11 @@ async fn migrator_with_second_migration(sql: &str) -> Migrator {
         std::fs::write(folder.join(name), migration.sql.as_str())
             .expect("copy an embedded migration");
     }
-    std::fs::write(folder.join("9_migrate_probe.sql"), sql).expect("write the extra migration");
+    std::fs::write(
+        folder.join(format!("{}_migrate_probe.sql", probe_version())),
+        sql,
+    )
+    .expect("write the extra migration");
     let migrator = Migrator::new(folder.as_path())
         .await
         .expect("read the migration folder");
@@ -832,10 +915,11 @@ async fn migrated_database(label: &str) -> String {
 #[tokio::test]
 #[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
 async fn run_to_exact_approved_target_is_idempotent() {
+    let target = &*format!("sqlx_{}", probe_version());
     let database = migrated_database("run").await;
     let head = format!("sqlx_{}", MIGRATOR.iter().map(|m| m.version).max().unwrap());
     let second = migrator_with_second_version().await;
-    let rules = policy(&[(&head, &head), (&head, "sqlx_9"), ("sqlx_9", "sqlx_9")]);
+    let rules = policy(&[(&head, &head), (&head, target), (target, target)]);
 
     let at_head = run_to_target(
         &mut as_migrator(&database).await,
@@ -854,11 +938,11 @@ async fn run_to_exact_approved_target_is_idempotent() {
         &second,
         &rules,
         &head,
-        "sqlx_9",
+        target,
         false,
     )
     .await;
-    assert_eq!(dry, Ok(RunOutcome::WouldApply(vec![9])));
+    assert_eq!(dry, Ok(RunOutcome::WouldApply(vec![probe_version()])));
     assert_eq!(
         history_rows(&database).await,
         before,
@@ -874,16 +958,16 @@ async fn run_to_exact_approved_target_is_idempotent() {
         &second,
         &rules,
         &head,
-        "sqlx_9",
+        target,
         true,
     )
     .await;
-    assert_eq!(applied, Ok(RunOutcome::Applied(vec![9])));
+    assert_eq!(applied, Ok(RunOutcome::Applied(vec![probe_version()])));
     assert!(probe_exists(&database).await);
     let report = status_with(&mut connect(&database).await, &second)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_9".into()));
+    assert_eq!(report.revision(), Some(target.into()));
     assert!(report.pending.is_empty() && report.foreign.is_empty());
 
     let after = history_rows(&database).await;
@@ -891,8 +975,8 @@ async fn run_to_exact_approved_target_is_idempotent() {
         &mut as_migrator(&database).await,
         &second,
         &rules,
-        "sqlx_9",
-        "sqlx_9",
+        target,
+        target,
         true,
     )
     .await;
@@ -910,7 +994,7 @@ async fn run_to_exact_approved_target_is_idempotent() {
         &second,
         &rules,
         &head,
-        "sqlx_9",
+        target,
         true,
     )
     .await;
@@ -935,6 +1019,7 @@ type RefusalCase<'a> = (
 #[tokio::test]
 #[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
 async fn unapproved_transition_or_pending_version_refuses_before_mutation() {
+    let target = &*format!("sqlx_{}", probe_version());
     let head = format!("sqlx_{}", MIGRATOR.iter().map(|m| m.version).max().unwrap());
     let second = migrator_with_second_version().await;
     let database = migrated_database("refuse").await;
@@ -944,14 +1029,14 @@ async fn unapproved_transition_or_pending_version_refuses_before_mutation() {
             "unlisted pair",
             &[(&head, &head)],
             &head,
-            "sqlx_9",
+            target,
             RunRefusal::Transition,
         ),
         (
             "wrong current",
-            &[("sqlx_9", "sqlx_9")],
-            "sqlx_9",
-            "sqlx_9",
+            &[(target, target)],
+            target,
+            target,
             RunRefusal::CurrentRevision,
         ),
         (
@@ -991,21 +1076,22 @@ async fn unapproved_transition_or_pending_version_refuses_before_mutation() {
 
     // A failed row for a pending version makes the history foreign: refused.
     let database = migrated_database("foreign_run").await;
-    sqlx::raw_sql(
+    sqlx::query(
         "INSERT INTO public._sqlx_migrations (version, description, success, checksum, execution_time) \
-         VALUES (9, 'migrate probe', false, '\\x00', 0)",
+         VALUES ($1, 'migrate probe', false, '\\x00', 0)",
     )
+    .bind(probe_version())
     .execute(&mut as_migrator(&database).await)
     .await
     .expect("seed a failed row");
     let before = history_rows(&database).await;
-    let rules = policy(&[(&head, "sqlx_9")]);
+    let rules = policy(&[(&head, target)]);
     let outcome = run_to_target(
         &mut as_migrator(&database).await,
         &second,
         &rules,
         &head,
-        "sqlx_9",
+        target,
         true,
     )
     .await;
@@ -1095,6 +1181,10 @@ fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
         assert!(compiled.allows(source, "sqlx_8"));
     }
     assert!(!compiled.allows("sqlx_4", "sqlx_8"));
+    for source in ["sqlx_5", "sqlx_6", "sqlx_7", "sqlx_8", "sqlx_9"] {
+        assert!(compiled.allows(source, "sqlx_9"));
+    }
+    assert!(!compiled.allows("sqlx_4", "sqlx_9"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));
@@ -1271,11 +1361,12 @@ fn production_literal_and_allowlist_move_together() {
 #[tokio::test]
 #[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
 async fn migrate_and_app_request_do_not_half_apply() {
+    let target = &*format!("sqlx_{}", probe_version());
     let head = format!("sqlx_{}", MIGRATOR.iter().map(|m| m.version).max().unwrap());
     let two_changes = "CREATE TABLE public.migrate_probe (id integer);\n\
                        ALTER TABLE public.products ADD COLUMN migrate_probe_flag boolean;\n";
     let second = migrator_with_second_migration(two_changes).await;
-    let rules = policy(&[(&head, "sqlx_9")]);
+    let rules = policy(&[(&head, target)]);
     // Both changes, read by the application in one statement (one snapshot).
     // Both facts are read from the catalog tables under the statement's one
     // snapshot. `to_regclass` would consult the catalog cache instead, whose
@@ -1301,7 +1392,7 @@ async fn migrate_and_app_request_do_not_half_apply() {
         .execute(&mut migrator)
         .await
         .expect("a short lock wait");
-    let blocked = run_to_target(&mut migrator, &second, &rules, &head, "sqlx_9", true).await;
+    let blocked = run_to_target(&mut migrator, &second, &rules, &head, target, true).await;
     assert_eq!(
         blocked,
         Err(RunRefusal::Database),
@@ -1328,7 +1419,7 @@ async fn migrate_and_app_request_do_not_half_apply() {
         .await
         .expect("status");
     assert_eq!(report.revision(), Some(head.clone()));
-    assert_eq!(report.pending, vec![9]);
+    assert_eq!(report.pending, vec![probe_version()]);
     assert!(report.foreign.is_empty(), "a failed run left a history row");
 
     // 2. Once released, a retry applies both changes, and an application that
@@ -1358,13 +1449,13 @@ async fn migrate_and_app_request_do_not_half_apply() {
         &second,
         &rules,
         &head,
-        "sqlx_9",
+        target,
         true,
     )
     .await;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let seen = watcher.await.expect("the application watcher");
-    assert_eq!(applied, Ok(RunOutcome::Applied(vec![9])));
+    assert_eq!(applied, Ok(RunOutcome::Applied(vec![probe_version()])));
     for pair in &seen {
         assert!(
             pair.0 == pair.1,

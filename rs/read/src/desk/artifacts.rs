@@ -288,6 +288,10 @@ pub enum DeskArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recommendation: Option<Box<super::tools::advisor::plan::ProcurementPlan>>,
     },
+    PhysicalOfferDraft {
+        artifact_id: Uuid,
+        terms: super::triggers::physical_offer::Terms,
+    },
     PortComparison {
         artifact_id: Uuid,
         comparison: Box<super::tools::port_comparison::Evidence>,
@@ -476,6 +480,8 @@ pub enum DeskArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         port_savings: Option<Box<super::triggers::port_savings::Notice>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        physical_offer_alert: Option<Box<super::triggers::physical_offer::Notice>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         annual_availability: Option<Box<AnnualAvailability>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         price_alert: Option<Box<PriceAlert>>,
@@ -509,6 +515,7 @@ impl DeskArtifact {
         match self {
             Self::OfferTable { .. } => "offer_table",
             Self::CompliantCostRanking { .. } => "compliant_cost_ranking",
+            Self::PhysicalOfferDraft { .. } => "physical_offer_draft",
             Self::PortComparison { .. } => "port_comparison",
             Self::HedgeCheck { .. } => "hedge_check",
             Self::SpreadSnapshot { .. } => "spread_snapshot",

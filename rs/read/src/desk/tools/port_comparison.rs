@@ -445,19 +445,15 @@ pub(in crate::desk) struct AskResult<const N: usize> {
     pub transient: bool,
 }
 
-pub(in crate::desk) async fn full_asks<const N: usize>(
+/// Apply the same minimum trade size and buyer's quote lifetime to a
+/// port, a single fuel requirement and an existing hedge monitor. The
+/// caller owns feature availability and the delivery-window checks.
+pub(in crate::desk) async fn quote_age_limit(
     conn: &mut PgConnection,
-    app: &AppState,
     actor: DeskActor,
-    now: DateTime<Utc>,
-    inputs: AskScreen<'_, N>,
-) -> Result<AskResult<N>, ApiError> {
-    if !eligible(&app.config.phase2.desk, actor) {
-        return Err(invalid_request(
-            "Physical offers are unavailable for this account.",
-        ));
-    }
-    profile::ensure_not_paused(&mut *conn, &actor).await?;
+    product: Uuid,
+    quantity: Decimal,
+) -> Result<i32, ApiError> {
     // Re-read the buyer's freshness preference on each check, including
     // background checks. Split settings never apply to this comparison.
     let (lot, posture): (Option<Decimal>, Value) = sqlx::query_as(
@@ -474,12 +470,12 @@ pub(in crate::desk) async fn full_asks<const N: usize>(
     )
     .bind(actor.user_id)
     .bind(actor.organization_id)
-    .bind(inputs.product)
+    .bind(product)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|_| ApiError::database())?
     .ok_or_else(|| invalid_request("This market is unavailable for this account."))?;
-    if lot.is_none_or(|v| v <= Decimal::ZERO || v > inputs.quantity) {
+    if lot.is_none_or(|v| v <= Decimal::ZERO || v > quantity) {
         return Err(invalid_request(
             "Use a quantity that meets this product's minimum lot.",
         ));
@@ -488,6 +484,23 @@ pub(in crate::desk) async fn full_asks<const N: usize>(
     let max_age_minutes = preferences
         .max_quote_age_minutes
         .map_or(MAX_AGE_MINUTES, |n| (n as i32).min(MAX_AGE_MINUTES));
+    Ok(max_age_minutes)
+}
+
+pub(in crate::desk) async fn full_asks<const N: usize>(
+    conn: &mut PgConnection,
+    app: &AppState,
+    actor: DeskActor,
+    now: DateTime<Utc>,
+    inputs: AskScreen<'_, N>,
+) -> Result<AskResult<N>, ApiError> {
+    if !eligible(&app.config.phase2.desk, actor) {
+        return Err(invalid_request(
+            "Physical offers are unavailable for this account.",
+        ));
+    }
+    profile::ensure_not_paused(&mut *conn, &actor).await?;
+    let max_age_minutes = quote_age_limit(conn, actor, inputs.product, inputs.quantity).await?;
     static QUERY: LazyLock<OrderQuery> = LazyLock::new(|| order_query_sql(ASKS));
     let filters = PublicOrderFilters {
         side: Some("ASK"),
@@ -752,6 +765,47 @@ mod tests {
                 manual.content["cost_difference_usd"].as_str().unwrap()
             )
         );
+    }
+
+    #[test]
+    fn a_spoken_target_change_answers_with_the_checked_ceiling_only_for_the_same_trip() {
+        use crate::desk::orchestrator::port_chat::{Prompt, spoken_reply};
+        let now = Utc::now();
+        let ask = |price: &str| PortAsk {
+            ask_usd_per_mt: price.into(),
+            available_mt: "3200".into(),
+            updated_at: now,
+            expires_at: now + chrono::Duration::minutes(5),
+        };
+        let mut prior = terms();
+        prior.min_net_savings_usd = None;
+        let before = Prompt::checked(&prior, false).unwrap();
+        let mut value = Evidence {
+            terms: terms(),
+            availability_window: WINDOW.into(),
+            as_of: now,
+            max_age_minutes: MAX_AGE_MINUTES,
+            planned: Some(ask("1000")),
+            alternate: Some(ask("845")),
+            result: Some(compare(&terms(), "1000", "845")),
+        };
+        let line = spoken_reply(&value, false, Some(&before));
+        assert!(line.contains("$807.66 a tonne or less"), "{line}");
+        assert_eq!(line.matches('$').count(), 1);
+        assert!(spoken_reply(&value, true, Some(&before)).contains("不能超过每吨 807.66"));
+        assert!(spoken_reply(&value, false, None).contains("$87,000"));
+        let same = Prompt::checked(&value.terms, false).unwrap();
+        value.alternate = Some(ask("800"));
+        value.result = Some(compare(&terms(), "1000", "800"));
+        assert!(spoken_reply(&value, false, Some(&before)).contains("up to $807.66"));
+        assert!(spoken_reply(&value, false, Some(&same)).contains("$48,000"));
+        prior.extra_hours = "400".to_owned();
+        let other = Prompt::checked(&prior, false).unwrap();
+        assert!(spoken_reply(&value, false, Some(&other)).contains("$48,000"));
+        value.alternate = None;
+        value.result = None;
+        let missing = spoken_reply(&value, false, Some(&before));
+        assert!(missing.contains("No fresh offer") && !missing.contains('$'));
     }
 
     #[test]

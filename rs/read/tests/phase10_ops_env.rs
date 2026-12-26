@@ -20,7 +20,7 @@ use verdaxis_read::auth::{
 use verdaxis_read::runtime::config::config_from_deployed_environment;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-const STAGING_REVISION: &str = "sqlx_8";
+const STAGING_REVISION: &str = "sqlx_9";
 const PRECONDITION: i32 = 3;
 const DEPENDENCY: i32 = 4;
 
@@ -157,6 +157,7 @@ impl EnvFile {
             "DESK_V2_PROCUREMENT_ENABLED=0",
             "DESK_V2_WATCHES_ENABLED=0",
             "DESK_V2_PHYSICAL_VOYAGES_ENABLED=0",
+            "DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED=0",
             "DESK_V2_BOOK_WATCHES_ENABLED=0",
             "DESK_V2_SPREADS_ENABLED=0",
             "DESK_MODEL=deepseek-v4-1-flash-1017",
@@ -625,6 +626,7 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     assert_eq!(projected["DESK_V2_PROCUREMENT_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_WATCHES_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_PHYSICAL_VOYAGES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_BOOK_WATCHES_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_SPREADS_ENABLED"], "false");
     assert_eq!(projected["GEMINI_API_KEY"], GEMINI_KEY);
@@ -787,6 +789,7 @@ fn serve_env_refuses_invalid_desk_settings_without_logging_values() {
         ("DESK_V2_PROCUREMENT_ENABLED", "enabled"),
         ("DESK_V2_WATCHES_ENABLED", "enabled"),
         ("DESK_V2_PHYSICAL_VOYAGES_ENABLED", "enabled"),
+        ("DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED", "enabled"),
         ("DESK_V2_BOOK_WATCHES_ENABLED", "enabled"),
         ("DESK_V2_SPREADS_ENABLED", "enabled"),
         ("DESK_MODEL", "unlisted-desk-model"),

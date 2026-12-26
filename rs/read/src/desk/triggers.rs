@@ -33,6 +33,8 @@ use super::{DeskActor, DeskRole, amounts, conflict, invalid_request, not_found};
 use super::{artifacts::DeskArtifact, profile};
 use crate::{ApiError, MarketPolicy, auth::AuthenticatedTransaction};
 
+pub(in crate::desk) mod one_shot;
+pub(in crate::desk) mod physical_offer;
 pub(in crate::desk) mod port_savings;
 
 pub const TRIGGERS: &str = "/api/desk/triggers";
@@ -75,10 +77,12 @@ pub enum TriggerKind {
     MorningBrief,
     /// A full-stem alternate SPOT call beats a saved comparison after all supplied costs.
     PortSavings,
+    /// One qualifying SPOT ask covers an active physical voyage before booking closes.
+    PhysicalOffer,
 }
 
 impl TriggerKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::PriceBelow,
         Self::PriceAbove,
         Self::CompliantSavings,
@@ -86,6 +90,7 @@ impl TriggerKind {
         Self::MatchApproval,
         Self::MorningBrief,
         Self::PortSavings,
+        Self::PhysicalOffer,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -97,6 +102,19 @@ impl TriggerKind {
             Self::MatchApproval => "match_approval",
             Self::MorningBrief => "morning_brief",
             Self::PortSavings => "port_savings",
+            Self::PhysicalOffer => "physical_offer",
+        }
+    }
+
+    pub(in crate::desk) fn one_shot(self) -> bool {
+        matches!(self, Self::PortSavings | Self::PhysicalOffer)
+    }
+
+    fn require_editable(self) -> Result<(), ApiError> {
+        match self {
+            Self::PortSavings => Err(port_savings::immutable()),
+            Self::PhysicalOffer => Err(physical_offer::immutable()),
+            _ => Ok(()),
         }
     }
 
@@ -123,11 +141,13 @@ impl TriggerKind {
                 hub: true,
                 threshold: Some(MIN_QUANTITY_MT),
             },
-            Self::MatchApproval | Self::MorningBrief | Self::PortSavings => ConfigShape {
-                product: false,
-                hub: false,
-                threshold: None,
-            },
+            Self::MatchApproval | Self::MorningBrief | Self::PortSavings | Self::PhysicalOffer => {
+                ConfigShape {
+                    product: false,
+                    hub: false,
+                    threshold: None,
+                }
+            }
         }
     }
 }
@@ -156,9 +176,7 @@ pub fn validate_config(
     config: &Value,
     policy: &MarketPolicy,
 ) -> Result<Value, ApiError> {
-    if kind == TriggerKind::PortSavings {
-        return Err(port_savings::immutable());
-    }
+    kind.require_editable()?;
     let Some(entries) = config.as_object() else {
         return Err(invalid_request("A trigger config is a JSON object."));
     };
@@ -261,8 +279,8 @@ impl StoredTrigger {
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         });
-        if self.kind == TriggerKind::PortSavings {
-            port_savings::project(self, &mut row, Utc::now());
+        if self.kind.one_shot() {
+            one_shot::project(self, &mut row, Utc::now());
         }
         row
     }
@@ -337,7 +355,7 @@ pub async fn scan_due_triggers(
         "SELECT {TRIGGER_COLUMNS}, u.role::text AS role FROM public.desk_proactive_triggers t \
          JOIN public.users u ON u.id = t.user_id AND u.organization_id = t.organization_id \
          WHERE t.enabled AND t.kind = ANY($1::text[]) \
-         AND (t.kind <> 'port_savings' OR (t.expires_at > GREATEST($2, statement_timestamp()) \
+         AND (t.kind NOT IN ('port_savings','physical_offer') OR (t.expires_at > GREATEST($2, statement_timestamp()) \
               AND t.last_fired_at IS NULL AND u.role::text='BUYER' AND NOT u.must_change_password)) \
          AND u.status::text = 'APPROVED' AND u.offboarded_at IS NULL \
          AND u.role::text IN ('BUYER', 'SUPPLIER') \
@@ -381,8 +399,8 @@ pub async fn claim_fire(
     trigger: &StoredTrigger,
     now: DateTime<Utc>,
 ) -> Result<bool, ApiError> {
-    // One-shot port savings require a fresh paired book read and a terminal claim.
-    if trigger.kind == TriggerKind::PortSavings {
+    // One-shots require a fresh full-size book read and a terminal claim.
+    if trigger.kind.one_shot() {
         return Ok(false);
     }
     let claimed: Option<Uuid> = sqlx::query_scalar(
@@ -431,7 +449,7 @@ async fn lock_owned_trigger(
     row.as_ref()
         .map(trigger_from_row)
         .transpose()?
-        .filter(|row| row.kind != TriggerKind::PortSavings || actor.role == DeskRole::Buyer)
+        .filter(|row| !row.kind.one_shot() || actor.role == DeskRole::Buyer)
         .ok_or_else(trigger_not_found)
 }
 
@@ -439,6 +457,10 @@ async fn lock_owned_trigger(
 
 pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
+        .route(
+            physical_offer::PATH,
+            axum::routing::post(physical_offer::save),
+        )
         .route(port_savings::PATH, axum::routing::post(port_savings::save))
         .route(CHAT_TRIGGER, axum::routing::post(confirm_alert))
         .route(CHAT_CHANGE, axum::routing::post(confirm_change))
@@ -469,6 +491,19 @@ struct TriggerUpdate {
 #[derive(Deserialize)]
 struct TriggerQuery {
     comparison_id: Option<Uuid>,
+    physical_offer_id: Option<Uuid>,
+    #[serde(default)]
+    include_physical: bool,
+}
+
+impl TriggerQuery {
+    // Older settings panels index a fixed set of trigger shapes. Only
+    // project the new kind to clients that understand physical alerts.
+    fn includes(&self, kind: TriggerKind) -> bool {
+        kind != TriggerKind::PhysicalOffer
+            || self.include_physical
+            || self.physical_offer_id.is_some()
+    }
 }
 
 async fn list_triggers(
@@ -499,13 +534,23 @@ async fn list_triggers_in(
     query: Result<TriggerQuery, ApiError>,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
-    let comparison = query?.comparison_id;
+    let query = query?;
+    let requested = match (query.comparison_id, query.physical_offer_id) {
+        (Some(id), None) => Some((id, TriggerKind::PortSavings)),
+        (None, Some(id)) => Some((id, TriggerKind::PhysicalOffer)),
+        (None, None) => None,
+        _ => return Err(invalid_request("Choose one alert to check.")),
+    };
     let triggers = owned_triggers(tx.connection(), &actor).await?;
-    let mut result =
-        json!({"triggers": triggers.iter().map(StoredTrigger::to_json).collect::<Vec<_>>()});
+    let rows: Vec<_> = triggers
+        .iter()
+        .filter(|row| query.includes(row.kind))
+        .map(StoredTrigger::to_json)
+        .collect();
+    let mut result = json!({"triggers": rows});
     if actor.role == DeskRole::Buyer
-        && let Some(id) = comparison
-        && let Some(decision) = port_savings::decision(tx.connection(), actor, id).await?
+        && let Some((id, kind)) = requested
+        && let Some(decision) = one_shot::decision(tx.connection(), actor, id, kind).await?
     {
         result["decision"] = decision;
     }
@@ -519,7 +564,7 @@ pub(super) async fn owned_triggers(
     let sql = format!(
         "SELECT {TRIGGER_COLUMNS} FROM public.desk_proactive_triggers t \
          WHERE t.user_id = $1 AND t.organization_id = $2 \
-         AND (t.kind <> 'port_savings' OR (t.enabled AND t.last_fired_at IS NULL AND t.expires_at > statement_timestamp() AND $4)) \
+         AND (t.kind NOT IN ('port_savings','physical_offer') OR (t.enabled AND t.last_fired_at IS NULL AND t.expires_at > statement_timestamp() AND $4)) \
          ORDER BY t.created_at DESC, t.id DESC LIMIT $3"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -670,9 +715,7 @@ impl StoredTrigger {
         time: Option<(u8, u8)>,
         policy: &MarketPolicy,
     ) -> Result<Value, ApiError> {
-        if self.kind == TriggerKind::PortSavings {
-            return Err(port_savings::immutable());
-        }
+        self.kind.require_editable()?;
         let mut after = self.review(clock);
         if let Some(enabled) = enabled {
             after["enabled"] = json!(enabled);
@@ -925,7 +968,7 @@ async fn check_limit(conn: &mut PgConnection, actor: &DeskActor) -> Result<(), A
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.desk_proactive_triggers \
          WHERE user_id = $1 AND organization_id = $2 \
-           AND (kind <> 'port_savings' OR (enabled AND last_fired_at IS NULL AND expires_at > statement_timestamp()))",
+           AND (kind NOT IN ('port_savings','physical_offer') OR (enabled AND last_fired_at IS NULL AND expires_at > statement_timestamp()))",
     )
     .bind(actor.user_id)
     .bind(actor.organization_id)
@@ -1006,9 +1049,7 @@ async fn update_trigger_in(
     let actor = desk_actor(tx)?;
     let update = parsed?;
     let stored = lock_owned_trigger(tx.connection(), &actor, trigger_id).await?;
-    if stored.kind == TriggerKind::PortSavings {
-        return Err(port_savings::immutable());
-    }
+    stored.kind.require_editable()?;
     let config = match &update.config {
         Some(config) => validate_config(stored.kind, config, &policy)?,
         None => stored.config.clone(),
@@ -1083,12 +1124,12 @@ async fn delete_trigger_in(
         .await
         .map_err(|_| ApiError::database())?;
     let mut deleted = stored.to_json();
-    let evidence = if stored.kind == TriggerKind::PortSavings {
+    let evidence = if stored.kind.one_shot() {
         if deleted["enabled"] == true {
             deleted["enabled"] = json!(false);
             deleted["watch_status"] = json!("inactive");
         }
-        json!({"id": stored.id, "kind":stored.kind})
+        json!({"id":stored.id, "kind":stored.kind, "watch_status":deleted["watch_status"]})
     } else {
         deleted.clone()
     };
@@ -1124,6 +1165,26 @@ mod tests {
             assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
         }
         assert_eq!(TriggerKind::parse("price_drop"), None);
+    }
+
+    #[test]
+    fn legacy_lists_hide_only_physical_offers_until_the_client_opts_in() {
+        let id = Uuid::new_v4();
+        for (query, include) in [
+            (json!({}), false),
+            (json!({"comparison_id":id}), false),
+            (json!({"include_physical":false}), false),
+            (json!({"include_physical":true}), true),
+            (json!({"physical_offer_id":id}), true),
+        ] {
+            let query: TriggerQuery = serde_json::from_value(query).unwrap();
+            for kind in TriggerKind::ALL {
+                assert_eq!(
+                    query.includes(kind),
+                    include || kind != TriggerKind::PhysicalOffer
+                );
+            }
+        }
     }
 
     #[test]

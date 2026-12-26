@@ -5,7 +5,7 @@ use verdaxis_read::desk::profile::{ProcurementPreferences, procurement_preferenc
 const PROFILE: &str = "/api/desk/profile";
 const CAPABILITIES: &str = "/api/desk/capabilities";
 
-fn procurement_switch(f: &mut Fixture, enabled: bool) {
+pub(super) fn procurement_switch(f: &mut Fixture, enabled: bool) {
     let mut app = f.state.clone();
     let desk = &mut Arc::make_mut(&mut app.config).phase2.desk;
     desk.procurement_enabled = enabled;

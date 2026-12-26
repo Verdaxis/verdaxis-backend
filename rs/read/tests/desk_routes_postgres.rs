@@ -10699,6 +10699,8 @@ mod desk_delivered;
 #[path = "support/desk_annual_brief.rs"]
 mod desk_annual_brief;
 
+#[path = "support/desk_offer_alert.rs"]
+mod desk_offer_alert;
 #[path = "support/desk_physical_booking.rs"]
 mod desk_physical_booking;
 #[path = "support/desk_port_comparison.rs"]
@@ -10707,6 +10709,8 @@ mod desk_port_comparison;
 mod desk_port_savings;
 #[path = "support/desk_port_voyage.rs"]
 mod desk_port_voyage;
+#[path = "support/desk_trigger_races.rs"]
+mod desk_trigger_races;
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]

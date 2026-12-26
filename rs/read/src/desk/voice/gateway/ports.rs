@@ -41,9 +41,15 @@ impl<C: ClientChannel> Session<'_, C> {
 
     pub(super) fn hold_port_quote(&mut self, mut output: ToolOutput) -> Value {
         if let [DeskArtifact::PortComparison { comparison, .. }] = output.artifacts.as_slice() {
-            output.content["read_verbatim"] =
-                json!(port_chat::spoken_lead(comparison, self.turn.prefer_zh()));
+            // The model needs only the line to speak. Keep quotes and
+            // assumptions on the checked card, out of future tool context.
+            let reply = port_chat::spoken_reply(
+                comparison,
+                self.turn.prefer_zh(),
+                self.port_prompt.as_ref(),
+            );
             self.turn.port_quote = output.artifacts.pop();
+            return json!({"read_verbatim":reply});
         }
         output.content
     }
@@ -98,7 +104,7 @@ impl<C: ClientChannel> Session<'_, C> {
                     let DeskArtifact::PortComparison { comparison, .. } = &value else {
                         unreachable!()
                     };
-                    let reply = port_chat::spoken_lead(comparison, zh);
+                    let reply = port_chat::spoken_reply(comparison, zh, self.port_prompt.as_ref());
                     self.turn.artifacts.push(value.clone());
                     card = Some(value);
                     reply

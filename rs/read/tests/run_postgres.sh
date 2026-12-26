@@ -339,8 +339,8 @@ SQL
   if (( baseline_status != 0 )); then
     exit "$baseline_status"
   fi
-  if ! grep -Eq '^test result: ok\. 44 passed; 0 failed; 0 ignored;' "$baseline_log"; then
-    echo "expected exactly 44 baseline and migrate group tests" >&2
+  if ! grep -Eq '^test result: ok\. 45 passed; 0 failed; 0 ignored;' "$baseline_log"; then
+    echo "expected exactly 45 baseline and migrate group tests" >&2
     exit 1
   fi
   # Phase 10 Task 6: the sqlx history ACL on its own disposable server.

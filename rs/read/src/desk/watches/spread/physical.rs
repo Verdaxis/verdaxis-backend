@@ -7,13 +7,13 @@ use sqlx::{PgConnection, Row};
 use std::sync::LazyLock;
 use uuid::Uuid;
 
-use super::super::{Watch, book, valid_decimal_shape};
+use super::super::{Watch, book, offer::Quote, valid_decimal_shape};
 use crate::{
     ApiError, AppState, MarketPolicy,
     desk::{
         DeskActor, DeskRole,
         amounts::{self, plain_text},
-        tools::port_comparison::{self, AskScreen},
+        tools::port_comparison::{self, AskResult, AskScreen},
     },
     market::{
         visibility::{
@@ -35,15 +35,67 @@ pub(super) struct Offer {
     pub(super) version: i64,
 }
 
-struct Market {
+pub(in crate::desk::watches) struct Market {
     product: Uuid,
     point: Uuid,
     window: String,
-    quantity: Decimal,
+    pub(in crate::desk::watches) quantity: Decimal,
     window_end: DateTime<Utc>,
 }
 
-fn market(policy: &MarketPolicy, watch: &Watch, now: DateTime<Utc>) -> Option<Market> {
+impl Market {
+    pub(in crate::desk::watches) async fn read(
+        &self,
+        conn: &mut PgConnection,
+        app: &AppState,
+        actor: DeskActor,
+        now: DateTime<Utc>,
+    ) -> Result<AskResult<1>, ApiError> {
+        port_comparison::full_asks(
+            conn,
+            app,
+            actor,
+            now,
+            AskScreen {
+                product: self.product,
+                points: [self.point],
+                quantity: self.quantity,
+                window: &self.window,
+            },
+        )
+        .await
+    }
+
+    pub(in crate::desk::watches) fn quote(
+        &self,
+        screen: AskResult<1>,
+        now: DateTime<Utc>,
+        product: &str,
+        point: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Option<Quote> {
+        let [offer] = screen.asks;
+        let (_, ask) = offer?;
+        Some(Quote {
+            market_product: product.to_owned(),
+            delivery_point: point.to_owned(),
+            availability_window: self.window.clone(),
+            quantity_mt: plain_text(self.quantity),
+            as_of: now,
+            updated_at: ask.updated_at,
+            expires_at: ask.expires_at.min(cutoff).min(self.window_end),
+            max_age_minutes: screen.max_age_minutes,
+            ask_usd_per_mt: ask.ask_usd_per_mt,
+            available_mt: ask.available_mt,
+        })
+    }
+}
+
+pub(in crate::desk::watches) fn market(
+    policy: &MarketPolicy,
+    watch: &Watch,
+    now: DateTime<Utc>,
+) -> Option<Market> {
     let (code, point, window) = book::market_key(policy, &watch.terms)?;
     let product = policy.products.iter().find(|p| p.code == code)?;
     // FAME and LNG need a typed buyer declaration before comparing terms.
@@ -92,7 +144,7 @@ pub(in crate::desk::watches) async fn recap(
     app: &AppState,
     actor: DeskActor,
     watch: &Watch,
-    (product, point, window): (&str, &str, String),
+    (product, point, _window): (&str, &str, String),
 ) -> Result<(DateTime<Utc>, serde_json::Value), OfferStatus> {
     let now = Utc::now();
     if !watch.terms.physical()
@@ -106,22 +158,11 @@ pub(in crate::desk::watches) async fn recap(
     let state = app.clone();
     let read = crate::run_admitted(app, move |conn| {
         Box::pin(async move {
-            port_comparison::full_asks(
-                conn,
-                &state,
-                actor,
-                now,
-                AskScreen {
-                    product: market.product,
-                    points: [market.point],
-                    quantity: market.quantity,
-                    window: &market.window,
-                },
-            )
-            .await
+            let screen = market.read(conn, &state, actor, now).await?;
+            Ok((market, screen))
         })
     });
-    let screen = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+    let (market, screen) = tokio::time::timeout(std::time::Duration::from_secs(2), read)
         .await
         .map_err(|_| OfferStatus::Unavailable)?
         .map_err(|error| {
@@ -134,24 +175,13 @@ pub(in crate::desk::watches) async fn recap(
     if screen.transient {
         return Err(OfferStatus::Unavailable);
     }
-    let [offer] = screen.asks;
-    let (_, ask) = offer.ok_or(OfferStatus::NoMatch)?;
-    let expires_at = ask
-        .expires_at
-        .min(watch.terms.cutoff_at)
-        .min(market.window_end);
-    if expires_at <= Utc::now() {
+    let quote = market
+        .quote(screen, now, product, point, watch.terms.cutoff_at)
+        .ok_or(OfferStatus::NoMatch)?;
+    if quote.expires_at <= Utc::now() {
         return Err(OfferStatus::Unavailable);
     }
-    Ok((
-        expires_at,
-        serde_json::json!({
-            "market_product":product,"delivery_point":point,"availability_window":window,
-            "quantity_mt":plain_text(market.quantity),"as_of":now,"updated_at":ask.updated_at,
-            "expires_at":expires_at,"max_age_minutes":screen.max_age_minutes,
-            "ask_usd_per_mt":ask.ask_usd_per_mt,"available_mt":ask.available_mt,
-        }),
-    ))
+    Ok((quote.expires_at, serde_json::json!(quote)))
 }
 
 /// Use the same UTC date as the market board. A live order cannot extend
@@ -187,8 +217,9 @@ fn window_end(window: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 // smaller asks or let an undersized best price hide a deeper full-size one.
 const ASK: &str = "
     SELECT o.id, o.version::bigint AS version, o.price_per_mt_usd,
-           o.remaining_quantity_mt, o.expires_at,
-           (o.created_at <= $2 AND o.updated_at <= $2) IS TRUE AS observed
+           o.remaining_quantity_mt,
+           least(o.expires_at, o.updated_at + make_interval(mins => $18)) AS valid_until,
+           (o.created_at <= o.updated_at AND o.updated_at <= $2) IS TRUE AS observed
       FROM eligible_orders o
       JOIN products commodity ON commodity.id=o.product_id AND commodity.unit='MT'
       JOIN organizations seller ON seller.id=o.organization_id
@@ -199,7 +230,9 @@ const ASK: &str = "
        AND owner.offboarded_at IS NULL
        AND (owner.role='SUPPLIER' OR o.creation_method='MARKET_SUPPORT')
        AND o.remaining_quantity_mt >= $16 AND o.price_per_mt_usd BETWEEN 0.01 AND $17
-       AND o.expires_at > $2 AND o.expires_at > clock_timestamp()
+       AND $16 >= commodity.min_lot_size AND commodity.min_lot_size > 0
+       AND o.expires_at > greatest($2, clock_timestamp())
+       AND o.updated_at + make_interval(mins => $18) > greatest($2, clock_timestamp())
        AND o.delivery_window_start IS NULL AND o.delivery_window_end IS NULL
      ORDER BY o.price_per_mt_usd, o.acceptance_ordinal, o.id
      LIMIT 1";
@@ -220,6 +253,20 @@ pub(super) async fn best(
     if actor.role != DeskRole::Buyer || watch.status != "active" || watch.terms.cutoff_at <= now {
         return Ok(None);
     }
+    // The quote lifetime is independent of the approved exit bid. Read it
+    // again on each poll so editing the buyer profile takes effect at once.
+    let max_age_minutes = match port_comparison::quote_age_limit(
+        conn,
+        actor,
+        market.product,
+        market.quantity,
+    )
+    .await
+    {
+        Ok(age) => age,
+        Err(e) if e.status == axum::http::StatusCode::UNPROCESSABLE_ENTITY => return Ok(None),
+        Err(e) => return Err(e),
+    };
     static QUERY: LazyLock<OrderQuery> = LazyLock::new(|| order_query_sql(ASK));
     let filters = PublicOrderFilters {
         side: Some("ASK"),
@@ -244,6 +291,7 @@ pub(super) async fn best(
     .bind(actor.user_id)
     .bind(market.quantity)
     .bind(amounts::MAX_PRICE_USD)
+    .bind(max_age_minutes)
     .fetch_optional(conn)
     .await
     .map_err(|_| ApiError::database())?;
@@ -253,16 +301,17 @@ pub(super) async fn best(
     // we captured the eligibility clock. Never promote a deeper offer just
     // because its cheaper competitor changed during this check. Waiting for
     // the next snapshot also keeps this race from rearming a crossing.
-    if !row.try_get::<bool, _>("observed").map_err(bad)? {
+    let expires_at = market
+        .window_end
+        .min(row.try_get("valid_until").map_err(bad)?);
+    if !row.try_get::<bool, _>("observed").map_err(bad)? || expires_at <= Utc::now() {
         return Ok(None);
     }
     Ok(Some(Offer {
         id: row.try_get("id").map_err(bad)?,
         ask: plain_text(row.try_get("price_per_mt_usd").map_err(bad)?),
         available_mt: plain_text(row.try_get("remaining_quantity_mt").map_err(bad)?),
-        expires_at: market
-            .window_end
-            .min(row.try_get("expires_at").map_err(bad)?),
+        expires_at,
         version: row.try_get("version").map_err(bad)?,
     }))
 }

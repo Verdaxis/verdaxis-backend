@@ -813,6 +813,48 @@ pub(in crate::desk) fn resolve(
     })
 }
 
+/// A buyer who just gave a savings target already heard the cost difference.
+/// Answer with the actionable ceiling, computed from this turn's fresh pair.
+/// Never use the old price, or guess at a ceiling when a leg is missing.
+pub(in crate::desk) fn spoken_reply(e: &Evidence, zh: bool, previous: Option<&Prompt>) -> String {
+    if let Some(previous) = previous
+        && let Some(result) = &e.result
+        && let Some(goal) = &e.terms.min_net_savings_usd
+        && amounts::parse_exact(goal)
+            .is_some_and(|amount| amount.is_sign_positive() && !amount.is_zero())
+        && let Ok(mut before) = serde_json::from_value::<Terms>(json!(previous.fields))
+        && before.min_net_savings_usd.as_ref() != Some(goal)
+    {
+        before.min_net_savings_usd = Some(goal.clone());
+        if before == e.terms {
+            let port = &e.terms.alternate_port;
+            return match (
+                &result.max_alternate_ask_usd_per_mt,
+                zh,
+                result.meets_target,
+            ) {
+                (Some(limit), false, true) => {
+                    format!("That works. {port} can go up to ${limit} a tonne.")
+                }
+                (Some(limit), false, false) => {
+                    format!("For that saving, you’d need {port} at ${limit} a tonne or less.")
+                }
+                (Some(limit), true, true) => {
+                    format!("可以达到目标。{port} 的报价上限是每吨 {limit} 美元。")
+                }
+                (Some(limit), true, false) => {
+                    format!("要省下这笔钱，{port} 的报价不能超过每吨 {limit} 美元。")
+                }
+                (None, false, _) => {
+                    format!("Even at one cent a tonne, {port} wouldn’t meet that target.")
+                }
+                (None, true, _) => format!("即使 {port} 的报价低至每吨一美分，也达不到这个目标。"),
+            };
+        }
+    }
+    spoken_lead(e, zh)
+}
+
 /// On a call, read the outcome first. The accompanying comparison keeps
 /// the price ceiling, target and cost inputs available without a second
 /// burst of figures competing with the buyer's next correction.

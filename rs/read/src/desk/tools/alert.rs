@@ -50,10 +50,24 @@ pub(super) struct DraftAlert {
     minute_utc: Option<u8>,
 }
 
+// The price-only trigger has neither a volume nor a deadline. This also
+// applies when a specific request reaches the model on an older client.
+fn require_price_only(context: &ToolContext) -> Result<(), ToolError> {
+    if crate::desk::orchestrator::offer_chat::size_or_deadline(&context.source_text) {
+        return Err(ToolError::invalid(
+            "A price-only alert cannot enforce a quantity or booking cutoff. Ask which saved SPOT requirement to check.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn draft_alert(
     context: &ToolContext,
     input: DraftAlert,
 ) -> Result<ToolOutput, ToolError> {
+    if input.kind == TriggerKind::PriceBelow {
+        require_price_only(context)?;
+    }
     // The savings reactor needs a saved route. Do not offer an alert that
     // would silently do nothing, or expose profile data in the model reply.
     let settings = if input.kind == TriggerKind::CompliantSavings {
@@ -183,7 +197,7 @@ pub(super) async fn list_alerts(
     let summaries: Vec<_> = alerts
         .iter()
         .map(|a| {
-            if a.kind == TriggerKind::PortSavings {
+            if a.kind.one_shot() {
                 // Pricing assumptions stay with the buyer. The model cannot change this rule.
                 return json!({"id":a.id,"kind":a.kind,"enabled":a.enabled,"expires_at":a.expires_at});
             }
@@ -204,6 +218,13 @@ pub(super) async fn draft_alert_change(
     input: DraftAlertChange,
 ) -> Result<ToolOutput, ToolError> {
     let (alerts, clock) = alerts(context).await?;
+    if (input.threshold.is_some() || input.enabled == Some(true))
+        && alerts
+            .iter()
+            .any(|t| t.id == input.trigger_id && t.kind == TriggerKind::PriceBelow)
+    {
+        require_price_only(context)?;
+    }
     change(&context.app.policy, input, &alerts, &clock)
 }
 

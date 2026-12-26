@@ -996,6 +996,7 @@ async fn reserve_mandate_work(
         morning_brief: None,
         annual_availability: None,
         port_savings: None,
+        physical_offer_alert: None,
         price_alert: None,
         artifact_id: Uuid::new_v4(),
         trigger_kind: "mandate_last_look".to_owned(),

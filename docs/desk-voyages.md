@@ -27,9 +27,22 @@ With the buyer procurement pilot enabled, **Check offers** on a saved physical r
 
 The private `GET /api/desk/watches/{watch_id}/recap` response carries `physical_offer` with observation and expiry times, or `physical_offer_status` when absent. `needs_window` means a trading window was not specified. `unsupported` indicates a market or amount outside the quote check. `no_match` means the check completed without an eligible ask. `unavailable` means a check could not be completed. A saved reminder remains valid through a market outage.
 
+### A one-time alert for a full SPOT offer
+
+> Let me know if I can get all 500 MT for Aurora below $950 before booking closes.
+
+Vela matches the request to an active fuel-only SPOT booking. If two saved voyages use the same vessel name, Vela asks which port. If the amount differs, it asks the buyer to verify the saved amount. A reply such as “500 MT” prepares a review. **Save alert** gives consent for one notification. A named date, an unknown grade or a different port cannot silently become a price-only alert.
+
+For a strict $950/MT ceiling, an offer of $950 does not qualify. A cheaper offer for 499 MT is also ineligible. One offer of $945/MT covering all 500 MT qualifies. The separate wording “at or below” includes $950. Both checks use the fuel price before delivery. A later **Check offers** reads a new price and preserves the original alert. Neither action submits an order.
+
+- Enable `DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED=true` after the voyage, fuel-only, procurement and proactive readers are deployed. The `physical_offer_alerts` capability enables new requests. A buyer with an outstanding alert can still see and cancel it via `manage_physical_offer_alerts` during rollback. No new provider key is required.
+- Confirm the latest reviewed artifact with `POST /api/desk/triggers/from-physical-offer/{artifact_id}` and an empty JSON object. The server checks the saved voyage, its revision, the booking cutoff and the live order book. If a qualifying offer is already available, the receipt records it immediately and there is no further alert. Retrying the same approval preserves its decision.
+- Use `GET /api/desk/triggers?include_physical=true` for active alerts or `GET /api/desk/triggers?physical_offer_id={artifact_id}` to recover a decision. Cancel with `DELETE /api/desk/triggers/{id}` before changing the target. Stopping the booking retires its alert.
+- A qualifying offer is checked again before delivery. If it has changed, the worker can look again on a later pass. The booking deadline ends the alert. A short-lived offer can disappear between passes.
+
 ## Enabling the pilot
 
-1. Deploy to `sqlx_8` using the release migration runner and refresh the application grants. Apply pending migrations through 8 from `sqlx_5`, `sqlx_6` or `sqlx_7`. A redeploy at 8 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
+1. Deploy to `sqlx_9` using the release migration runner and refresh the application grants. Apply pending migrations through 9 from `sqlx_5`, `sqlx_6`, `sqlx_7` or `sqlx_8`. A redeploy at 9 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
 2. Use an environment where Phase 2 and Desk are already mounted (`DESK_V2_ENABLED=true` and the existing server-side `MISTRAL_API_KEY`). No new credentials are required.
 3. Set `DESK_V2_WATCHES_ENABLED=true` in the runtime environment and restart the serving processes. This enables all eligible buyers on those processes. Keep the value consistent across replicas. The switch works independently of `DESK_V2_PROACTIVE_ENABLED`. Web Push and voice configuration are optional and unrelated to delivery.
 4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.
@@ -109,6 +122,8 @@ An immediate follow-up to a proposed change checks whether the approved terms ma
 
 The worker tries to reserve up to 100 of the oldest due subscriptions every five seconds. Each replica skips locked subscriptions. The worker checks one watch at a time when fewer than eight read permits are available at the start of the page. With eight or more permits, it can check two watches concurrently. Each check still takes a read permit and its own transaction. Failed checks rotate to the back of the queue and abandoned reservations become eligible again after four seconds. Busy periods can lengthen the interval between checks. A separate status read checks the current book when the buyer opens the chat. Each price response is valid for at most 15 seconds. The assumed bid and charges last 15 minutes at most and end at the voyage cutoff if earlier. The buyer can stop the comparison and keep the booking reminder.
 
+The requested quantity must meet the product’s minimum lot. The buyer’s quote age limit applies on every check, with a maximum of 15 minutes. Filter older asks before ranking, even if the buyer’s approved bid is still valid. For example, a $908/MT offer last updated 25 minutes ago cannot displace a fresh $922/MT offer. With $20/MT delivery and a $900/MT exit bid, the checked spread is $42/MT. A fresh offer at $913/MT brings it down to $33/MT.
+
 Only a single eligible external seller’s REAL offer, with an expiry and enough remaining quantity for the full stem, qualifies. The approved product, lane, unit, order status, ownership, compliance and active calendar window must match. Supported scalar grades use the deployed catalog and market size rules. A named berth date cannot select a spot contract. Use an exact `SPOT`, `YYYY-MM`, `YYYY-Qn` or `YYYY-CAL` window for an order-book comparison. Other voyages still support a private quote check. A book offer does not confirm delivery capacity or a firm swap bid.
 
 For an ask of $908 with $18 delivery and $2 of other charges, the assumed $900 exit bid gives a $28 spread. With an entry of $850 and 250.5 MT the estimate is $878/MT or $219,939 in total. To get **below** $35 the broker needs to bid **above** $893. Exactly $893 works for an inclusive limit. If the ask changes or a charge changes, recompute the required bid before acting.
@@ -175,11 +190,13 @@ Vela adds the buyer’s delivery rate per MT at each port. The alternate port al
 
 ### Enable and manage
 
-Deploy `sqlx_8` as above. `DESK_V2_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` all default off. The first two enable comparisons. All three must be on for new alerts and evaluation. Restart all serving processes with matching settings. The voyage and spread switches are independent. Check for `port_savings: true` in the buyer’s capabilities. Upgrading or turning on a switch enrolls nobody.
+Deploy `sqlx_9` as above. `DESK_V2_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED` and `DESK_V2_PROACTIVE_ENABLED` all default off. The first two enable comparisons. All three must be on for new alerts and evaluation. Restart all serving processes with matching settings. The voyage and spread switches are independent. Check for `port_savings: true` in the buyer’s capabilities. Upgrading or turning on a switch enrolls nobody.
 
 - **Start.** `POST /api/desk/triggers/from-comparison/{artifact_id}` takes only `expires_at`, a UTC deadline after now and at most 24 hours from the comparison. Use the latest verified typed or dictated comparison in its thread. Comparisons tied to a saved voyage are ineligible. The server rereads both ports. If the target is already met, it returns the stamped result as `already_met` and starts no alert.
 - **Retry or correct.** The same ID and deadline replay a decision without extending it. Each buyer and organization can have one active alert per ordered pair of ports, fuel and quantity. Active port alerts share the 20-trigger limit with recurring rules. To change the costs, cancel the alert and review a new comparison. A retry or PATCH cannot rearm it.
 - **Inspect or cancel.** `GET /api/desk/triggers?comparison_id={artifact_id}` adds the owner’s decision ID and status when present. The possible states are `active`, `already_met`, `fired`, `expired` and `inactive` after cancellation. Use `DELETE /api/desk/triggers/{id}` to cancel. With Desk running, `manage_port_savings` allows owners to find active alerts even if procurement or proactive checks are off. A Desk pause blocks these routes with HTTP 423.
+
+A current comparison shows both fuel offers and the time to recheck them separately from the maximum detour price. If a matching alert arrives, **Recheck both ports** moves to that alert. For 15 minutes after the last eligible comparison, it sends the source comparison ID and the short request in the same conversation. The server checks the latest turn and reads both ports again. A manual edit or an older comparison leaves the question open for review. On a call, adding a savings target to an otherwise unchanged comparison gives the buyer the corresponding per-tonne ceiling.
 
 ### Timing and delivery
 

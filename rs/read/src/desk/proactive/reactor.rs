@@ -60,7 +60,7 @@ use crate::{
 pub const TICK: StdDuration = StdDuration::from_secs(60);
 /// The pause after a market change before the market pass runs.
 pub const MARKET_DEBOUNCE: StdDuration = StdDuration::from_secs(5);
-/// The most triggers that one pass reads.
+/// The most triggers in a cursor page or its one bounded buyer precheck.
 const MAX_TRIGGERS_PER_PASS: i64 = 200;
 /// A morning brief is sent at most this long after its scheduled time, so a
 /// process that was down does not send yesterday's brief late in the day.
@@ -77,14 +77,25 @@ const MAX_COMPARED_OFFERS: i64 = 10;
 const WAKE_BUDGET_SPACE: i32 = i32::from_be_bytes(*b"DWAK");
 const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 
-/// The trigger kinds that a market change can fire.
-const MARKET_KINDS: [TriggerKind; 5] = [
-    TriggerKind::PriceBelow,
-    TriggerKind::PriceAbove,
-    TriggerKind::CompliantSavings,
-    TriggerKind::BidDemand,
-    TriggerKind::PortSavings,
-];
+/// Exclude disabled one-shots from the scan itself. They still have
+/// owner receipts, but cannot crowd live alerts out of a market page.
+fn market_kinds(app: &AppState) -> Vec<TriggerKind> {
+    let mut kinds = vec![
+        TriggerKind::PriceBelow,
+        TriggerKind::PriceAbove,
+        TriggerKind::CompliantSavings,
+        TriggerKind::BidDemand,
+    ];
+    let desk = &app.config.phase2.desk;
+    if desk.proactive_enabled && desk.procurement_configured() {
+        kinds.push(TriggerKind::PortSavings);
+        if desk.watches_enabled && desk.physical_offer_alerts_enabled {
+            kinds.push(TriggerKind::PhysicalOffer);
+        }
+    }
+    kinds
+}
+
 /// The trigger kinds of the scheduled pass.
 const SCHEDULED_KINDS: [TriggerKind; 2] = [TriggerKind::MorningBrief, TriggerKind::MatchApproval];
 
@@ -250,25 +261,53 @@ pub async fn market_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassSt
         return;
     }
     let lane = ScanLane::MarketTriggers;
-    let Ok(due) = due_page(app, &MARKET_KINDS, lane, now).await else {
+    let kinds = market_kinds(app);
+    let Ok(due) = due_page(app, &kinds, lane, now).await else {
         tracing::warn!("desk trigger read failed");
         return;
     };
-    // On this page only, check expiring one-shots before a repeating rule
-    // can take the owner's last wake. A miss reserves nothing. The cursor
-    // still advances in the original scan order, including across a wrap.
-    for (actor, trigger) in &due {
-        if trigger.kind != TriggerKind::PortSavings {
-            continue;
+    // Before a repeating rule takes a buyer's last wake, check the
+    // expiring one-shots on this page, plus one bounded look beyond a
+    // full page for these same buyers. A miss reserves nothing.
+    let mut checks: Vec<_> = due
+        .iter()
+        .filter(|(_, t)| t.kind.one_shot())
+        .cloned()
+        .collect();
+    if due.len() == MAX_TRIGGERS_PER_PASS as usize
+        && due
+            .iter()
+            .any(|(actor, t)| actor.role == DeskRole::Buyer && !t.kind.one_shot())
+        && kinds.iter().any(|kind| kind.one_shot())
+        && !stop.requested(app)
+    {
+        let page: Vec<_> = due.iter().map(|(_, t)| t.id).collect();
+        let one_shots: Vec<_> = kinds
+            .into_iter()
+            .filter(|kind| kind.one_shot())
+            .map(TriggerKind::as_str)
+            .collect();
+        let extra = crate::run_admitted(app, move |conn| {
+            Box::pin(async move {
+                triggers::one_shot::beyond_page(conn, &page, &one_shots, now, MAX_TRIGGERS_PER_PASS)
+                    .await
+            })
+        })
+        .await;
+        match extra {
+            Ok(rows) => checks.extend(rows),
+            Err(_) => tracing::warn!("desk one-shot page check failed"),
         }
+    }
+    checks.sort_by_key(|(_, t)| (t.expires_at, t.created_at, t.id));
+    for (actor, trigger) in checks {
         if stop.requested(app) {
             return;
         }
-        if let Err(err) = triggers::port_savings::evaluate(app, *actor, trigger.clone(), now).await
-        {
+        if let Err(err) = triggers::one_shot::evaluate(app, actor, trigger, now).await {
             tracing::warn!(
                 status = err.status.as_u16(),
-                "desk port comparison check failed"
+                "desk one-shot market check failed"
             );
         }
     }
@@ -278,7 +317,7 @@ pub async fn market_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassSt
             break;
         }
         app.desk_scans.advance(lane, trigger.scan_cursor());
-        if trigger.kind == TriggerKind::PortSavings {
+        if trigger.kind.one_shot() {
             continue;
         }
         if let Some(card) = market_card(app, actor, &trigger, &mut markets, now).await {
@@ -331,15 +370,16 @@ pub async fn scheduled_pass_until(app: &AppState, now: DateTime<Utc>, stop: &Pas
 /// bounded page after the lane's position, wrapping to the first trigger.
 async fn due_page(
     app: &AppState,
-    kinds: &'static [TriggerKind],
+    kinds: &[TriggerKind],
     lane: ScanLane,
     now: DateTime<Utc>,
 ) -> Result<Vec<(DeskActor, StoredTrigger)>, ApiError> {
     let start = app.desk_scans.position(lane);
     wrapped_page(start, MAX_TRIGGERS_PER_PASS, |after, through, limit| {
+        let kinds = kinds.to_vec();
         crate::run_admitted(app, move |conn| {
             Box::pin(async move {
-                triggers::scan_due_triggers(conn, kinds, now, after, through, limit).await
+                triggers::scan_due_triggers(conn, &kinds, now, after, through, limit).await
             })
         })
     })
@@ -1049,6 +1089,7 @@ async fn store_card(
         morning_brief: brief.map(|b| b.snapshot),
         annual_availability,
         port_savings: None,
+        physical_offer_alert: None,
         price_alert: card.price_alert,
         artifact_id: Uuid::new_v4(),
         trigger_kind: trigger_kind.as_str().to_owned(),

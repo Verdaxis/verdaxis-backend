@@ -568,6 +568,7 @@ fn desk_settings(
     optional_switch(values, desk_config::PROCUREMENT_SWITCH, &mut desk)?;
     let watches_enabled = optional_switch(values, desk_config::WATCHES_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::PHYSICAL_VOYAGES_SWITCH, &mut desk)?;
+    optional_switch(values, desk_config::PHYSICAL_OFFER_ALERTS_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::BOOK_WATCHES_SWITCH, &mut desk)?;
     let spreads_enabled = optional_switch(values, desk_config::SPREADS_SWITCH, &mut desk)?;
     let mut text_keys = DESK_TEXT_KEYS.to_vec();
@@ -992,6 +993,7 @@ mod tests {
             desk_config::PROCUREMENT_SWITCH,
             desk_config::WATCHES_SWITCH,
             desk_config::PHYSICAL_VOYAGES_SWITCH,
+            desk_config::PHYSICAL_OFFER_ALERTS_SWITCH,
             desk_config::BOOK_WATCHES_SWITCH,
             desk_config::SPREADS_SWITCH,
             desk_config::SPREAD_CONNECTORS,

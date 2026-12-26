@@ -303,7 +303,8 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `confirm.rs` | Row-locked confirm, ladder confirm-all, discard and mandate order execution |
 | `webauthn.rs` | ES256 passkey registration and step-up: single-use challenges bound to purpose and target |
 | `mandates.rs` | Buyer mandates and supplier quote rules: terms, idempotent create, pause, resume, revoke |
-| `triggers.rs` | The user's proactive triggers and their config shapes |
+| `triggers.rs` and `triggers/one_shot.rs` | Proactive triggers, owner decisions, expiry and one-time claims |
+| `triggers/physical_offer.rs` and `triggers/port_savings.rs` | Whole-stem SPOT alerts and two-port savings, each tied to the buyer’s approved terms |
 | `alert_price.rs` | Check the current best price and total remaining quantity at that price for a saved price alert |
 | `feed.rs` | The proactive feed (`proactive_card` and receipt events), its pages, its SSE stream and the hub per user and organization |
 | `proactive/` | The proactive reactor, its round-robin scan positions (`scan.rs`) and Web Push (VAPID, RFC 8291 `aes128gcm`) |
@@ -956,10 +957,11 @@ Migration `7` adds optional spread monitors and append-only crossing receipts.
 Existing voyages keep their booking reminders and have monitoring off.
 Migration `8` extends the existing trigger table for one-shot port savings
 alerts. Existing rules retain their schedules and no account is enrolled.
-Upgrade from `sqlx_5`, `sqlx_6` or `sqlx_7`, or redeploy on `sqlx_8`.
+Migration `9` adds one-shot full-size SPOT alerts linked to an active fuel requirement.
+Upgrade from `sqlx_5`, `sqlx_6`, `sqlx_7` or `sqlx_8`, or redeploy on `sqlx_9`.
 Refresh grants before starting services. Keep monitoring disabled until all
 replicas use the new release. To suspend monitoring, keep the schema and
-receipts intact. Runtime admission accepts only `sqlx_8` and binds the environment, full source SHA and
+receipts intact. Runtime admission accepts only `sqlx_9` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.
