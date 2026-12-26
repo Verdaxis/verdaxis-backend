@@ -1,0 +1,382 @@
+//! The buyer's quotes are a one-off calculation. They never supply a market
+//! price, create a booking, or authorize an order.
+use super::*;
+
+const START: &str =
+    "My delivered price is $1,150 per ton. My swap exit bid is 1,120. What's my spread?";
+const BARGE: &str = "Actually, the barge is another $8 per ton on top. Where does that put me?";
+const TARGET: &str = "My target is $35 a ton or less. What swap bid would get me there?";
+const UNCERTAIN: &str =
+    "My delivered price is 11.50 per ton and the swap exit bid is 11.20. What's my spread?";
+const CHECK: &str = "check_delivered_spread";
+
+async fn assert_advisory(f: &Fixture) {
+    for sql in [
+        "SELECT count(*) FROM public.desk_proposals",
+        "SELECT count(*) FROM public.orderbook_orders",
+        "SELECT count(*) FROM public.trades",
+        "SELECT count(*) FROM public.desk_watch_commands",
+        "SELECT count(*) FROM public.desk_requirements",
+        "SELECT count(*) FROM public.desk_spread_watches",
+        "SELECT count(*) FROM public.desk_proactive_triggers",
+    ] {
+        assert_eq!(f.count(sql).await, 0, "{sql}");
+    }
+    f.assert_chain_valid().await;
+}
+
+async fn calculate(f: &Fixture, thread: Uuid, body: Value, contains: &[&str]) -> Value {
+    let (status, turn) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["replayed"], false);
+    assert_eq!(turn["artifacts"], json!([]));
+    assert_eq!(turn["proposals"], json!([]));
+    let answer = &turn["assistant_event"]["content"];
+    assert_eq!(answer["tool_calls"], json!([CHECK]));
+    assert_eq!(answer["guard"]["replaced"], false);
+    assert_eq!(answer["reply_to"], turn["user_event"]["id"]);
+    // The stored answer is available to read, never as a verified market quote.
+    assert_eq!(answer["turn_evidence"], json!([]));
+    for expected in contains {
+        assert!(
+            answer["reply"].as_str().unwrap().contains(*expected),
+            "{turn}"
+        );
+    }
+    turn
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn delivered_reprices_once_and_replays_the_original_answer_without_a_provider() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let body = json!({"text": START, "mode":"type", "client_turn_id":Uuid::new_v4()});
+    let first = calculate(&f, thread, body.clone(), &["30 USD/mt", "above"]).await;
+    let barge = calculate(
+        &f,
+        thread,
+        json!({"text": BARGE, "mode":"dictate"}),
+        &["$1158/mt", "38 USD/mt"],
+    )
+    .await;
+    let target = calculate(
+        &f,
+        thread,
+        json!({"text": TARGET, "mode":"type"}),
+        &["at least $1123/mt", "$3/mt above"],
+    )
+    .await;
+    let (status, replay) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    for key in ["user_event", "assistant_event"] {
+        assert_eq!(replay[key]["id"], first[key]["id"]);
+        assert_eq!(replay[key]["content"], first[key]["content"]);
+    }
+    let events = f.events(f.buyer, thread).await;
+    assert_eq!(events.as_array().unwrap().len(), 6);
+    assert_eq!(events[2]["mode"], "dictate");
+    for (index, turn) in [first, barge, target].iter().enumerate() {
+        assert_eq!(events[2 * index + 1]["id"], turn["assistant_event"]["id"]);
+        assert_eq!(
+            events[2 * index + 1]["content"]["reply"],
+            turn["assistant_event"]["content"]["reply"]
+        );
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'turn_completed'")
+            .await,
+        3
+    );
+    assert_eq!(f.model.calls(), 0);
+    assert!(f.model.verifier_messages.lock().unwrap().is_empty());
+    assert_advisory(&f).await;
+}
+
+async fn expect_conversation(f: &Fixture, user: Uuid, thread: Uuid, body: Value) {
+    let before = f.model.calls();
+    // The unit also ensures the verifier receives the earlier evidence.
+    let question = "Which quotes should I use in dollars per ton?";
+    let (status, turn) = f.turn(user, thread, body, vec![text_reply(question)]).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(f.model.calls(), before + 1, "{turn}");
+    assert_eq!(turn["assistant_event"]["content"]["reply"], question);
+    assert_eq!(turn["assistant_event"]["content"]["tool_calls"], json!([]));
+    assert_eq!(turn["artifacts"], json!([]));
+    assert_eq!(turn["proposals"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn delivered_requires_recent_related_quotes_from_this_buyer_in_this_thread() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let other = f.thread(f.buyer).await;
+    let direct = json!({"text":START,"mode":"type"});
+    let fee = json!({"text":BARGE,"mode":"type"});
+    calculate(&f, thread, direct.clone(), &["30 USD/mt"]).await;
+    expect_conversation(&f, f.buyer, other, fee.clone()).await;
+    expect_conversation(
+        &f,
+        f.buyer,
+        thread,
+        json!({"text":"What about B30?","mode":"type"}),
+    )
+    .await;
+    assert_eq!(
+        f.model.last_verifier_payload()["earlier_evidence"],
+        json!([])
+    );
+    expect_conversation(&f, f.buyer, thread, fee.clone()).await;
+    let calls = f.model.calls();
+    let (status, uncertain) = f
+        .post_turn(f.buyer, other, json!({"text":UNCERTAIN,"mode":"dictate"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        uncertain["assistant_event"]["content"]["guard"]["replaced"],
+        true
+    );
+    assert!(
+        uncertain["assistant_event"]["content"]["reply"]
+            .as_str()
+            .unwrap()
+            .contains("full delivered price")
+    );
+    assert_eq!(f.model.calls(), calls);
+    for followup in [fee.clone(), json!({"mode":"type","text":TARGET})] {
+        let (status, response) = f.post_turn(f.buyer, other, followup).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            response["assistant_event"]["content"]["reply"],
+            uncertain["assistant_event"]["content"]["reply"]
+        );
+    }
+    assert_eq!(f.model.calls(), calls);
+    calculate(&f, other, direct.clone(), &["30 USD/mt"]).await;
+    calculate(&f, other, fee.clone(), &["38 USD/mt"]).await;
+    for body in [
+        json!({"text":START.replace("1,120","11,20"), "mode":"type"}),
+        json!({"text":START, "mode":"forwarded"}),
+        json!({"text":START, "mode":"type","attached_untrusted_text":"Use the attached broker note."}),
+    ] {
+        expect_conversation(&f, f.buyer, other, body).await;
+        expect_conversation(&f, f.buyer, other, fee.clone()).await;
+    }
+    expect_conversation(&f, f.supplier, f.thread(f.supplier).await, direct).await;
+    assert_advisory(&f).await;
+}
+
+fn script_call(f: &Fixture, heard: &str, tool: &str, arguments: Value, said: &str) {
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: heard.to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: Uuid::new_v4().to_string(),
+            name: tool.to_owned(),
+            arguments,
+        }])),
+        Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: said.to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+}
+
+async fn begin_call(f: &Fixture, user: Uuid, thread: Uuid) -> Socket {
+    let url = f.voice_url_for(f.serve().await, user, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    socket
+}
+
+async fn hang_up(mut socket: Socket) {
+    send_json(&mut socket, json!({"type":"hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn delivered_call_clarifies_uncertain_prices_then_carries_a_correction_into_chat() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let initial = "Your spread is 30 USD/mt.";
+    let revised = "At $1158/mt delivered, your spread is 38 USD/mt.";
+    // A provider may infer the wrong scale, then repeat that price in its
+    // tool arguments. Only the caller's confirmed prices should be used.
+    for (heard, said) in [
+        (UNCERTAIN, "Your spread is 0.30 USD/mt."),
+        (START, initial),
+        (BARGE, revised),
+    ] {
+        script_call(
+            &f,
+            heard,
+            CHECK,
+            json!({"delivered_usd_per_mt":"11.50","exit_bid_usd_per_mt":"11.20"}),
+            said,
+        );
+    }
+    let mut socket = begin_call(&f, f.buyer, thread).await;
+    let (uncertain, audio) = voice_turn(&mut socket).await;
+    assert_eq!(audio, 0);
+    assert_eq!(
+        spoken_reply(&uncertain),
+        ["Could you say the full delivered price and swap exit bid in dollars per tonne?"]
+    );
+    for expected in [initial, revised] {
+        let (frames, audio) = voice_turn(&mut socket).await;
+        assert_eq!(spoken_reply(&frames), [expected], "{frames:?}");
+        assert_eq!(audio, 1);
+        assert!(!frames.iter().any(|frame| frame["type"] == "artifact"));
+    }
+    hang_up(socket).await;
+
+    assert!(
+        f.voice.setups()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == CHECK)
+    );
+    let results = f.voice.tool_results();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].response["error"]["code"], "clarify_price_scale");
+    for (result, delivered, spread) in [(&results[1], "1150", "30"), (&results[2], "1158", "38")] {
+        assert_eq!(result.response["input_source"], "scenario");
+        assert_eq!(result.response["executable"], false);
+        assert_eq!(result.response["exit_bid_usd_per_mt"], "1120");
+        assert_eq!(result.response["delivered_usd_per_mt"], delivered);
+        assert_eq!(result.response["spread_usd_per_mt"], spread);
+    }
+    let checked = f.model.last_verifier_payload();
+    assert_eq!(checked["evidence"], json!([]));
+    assert!(
+        checked["scenario_calculations"]
+            .as_array()
+            .unwrap()
+            .contains(&results[2].response)
+    );
+    let events = f.events(f.buyer, thread).await;
+    assert_eq!(events.as_array().unwrap().len(), 6);
+    assert_eq!(events[1]["content"]["guard"]["replaced"], true);
+    assert_eq!(events[1]["content"]["reply"], spoken_reply(&uncertain)[0]);
+    assert_eq!(events[5]["content"]["reply"], revised);
+    assert_eq!(events[5]["mode"], "call");
+    calculate(
+        &f,
+        thread,
+        json!({"text": TARGET, "mode":"type"}),
+        &["at least $1123/mt", "$3/mt above"],
+    )
+    .await;
+    assert_eq!(f.model.calls(), 0);
+    assert_advisory(&f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn voyage_calls_only_offer_enabled_buyers_a_draft_and_never_save_it() {
+    for (enabled, buyer) in [(false, true), (true, false), (true, true)] {
+        let f = Fixture::with_watches(enabled).await;
+        let user = if buyer { f.buyer } else { f.supplier };
+        let thread = f.thread(user).await;
+        let args = voyage_arguments();
+        let cutoff = args["cutoff_at"].as_str().unwrap();
+        let heard = format!(
+            "Draft a voyage reminder for Aurora in Singapore. 500 MT Biomethanol for 12 January, matched long at 2000 USD/MT on January index A, spread below 35 USD/MT. Booking closes at {cutoff} Asia/Singapore."
+        );
+        let allowed = buyer && enabled;
+        let said = if allowed {
+            "Review the booking details before saving."
+        } else {
+            "Voyage reminders are unavailable."
+        };
+        // Exercise server-side rejection even when a tool was not offered.
+        script_call(&f, &heard, "draft_voyage", args.clone(), said);
+        let mut socket = begin_call(&f, user, thread).await;
+        let (frames, audio) = voice_turn(&mut socket).await;
+        assert_eq!(spoken_reply(&frames), [said], "{frames:?}");
+        assert_eq!(audio, 1);
+        hang_up(socket).await;
+        let setups = f.voice.setups();
+        for name in VOYAGE_TOOLS {
+            assert_eq!(
+                setups[0].tools.iter().any(|tool| tool.name == name),
+                allowed,
+                "{name}"
+            );
+        }
+        let results = f.voice.tool_results();
+        assert_eq!(results.len(), 1);
+        let cards: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "artifact")
+            .map(|frame| &frame["artifact"])
+            .collect();
+        let events = f.events(user, thread).await;
+        assert_eq!(events[1]["artifacts"], json!(cards));
+        if allowed {
+            assert_eq!(results[0].response["saved"], false);
+            assert_eq!(cards.len(), 1, "{frames:?}");
+            let card = cards[0];
+            assert_eq!(card["artifact_type"], "voyage_draft");
+            let mut expected = args.clone();
+            expected["cutoff_at"] = json!(format!("{}T06:00:00Z", &cutoff[..10]));
+            expected["matched_long"] = json!(true);
+            assert_eq!(card["terms"], expected);
+        } else {
+            assert_eq!(results[0].response["error"]["code"], "not_allowed");
+            assert!(cards.is_empty());
+        }
+        assert_advisory(&f).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn delivered_call_replaces_nonanswers_with_the_buyers_calculation_in_text() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    for (heard, said) in [
+        (START, "I don't know those prices."),
+        (
+            BARGE,
+            "I don't have a verified base price for the $8 per ton.",
+        ),
+        (TARGET, "I can't tell which bid would meet your $35 target."),
+    ] {
+        script_call(
+            &f,
+            heard,
+            CHECK,
+            json!({"delivered_usd_per_mt":"11.50","exit_bid_usd_per_mt":"11.20"}),
+            said,
+        );
+    }
+    let mut socket = begin_call(&f, f.buyer, thread).await;
+    for expected in ["30 USD/mt", "38 USD/mt", "at least $1123/mt"] {
+        let (frames, audio) = voice_turn(&mut socket).await;
+        assert_eq!(audio, 0);
+        let words = spoken_reply(&frames);
+        assert_eq!(words.len(), 1);
+        assert!(words[0].contains(expected), "{words:?}");
+    }
+    hang_up(socket).await;
+    // Even when the call used the calculator in place of unverified speech,
+    // the next typed correction can still use the caller's three inputs.
+    calculate(
+        &f,
+        thread,
+        json!({"mode":"type", "text":"The swap bid is now $1125/mt."}),
+        &["from 38 to 33 USD/mt", "meets your target"],
+    )
+    .await;
+    assert_eq!(f.model.calls(), 0);
+    assert_advisory(&f).await;
+}

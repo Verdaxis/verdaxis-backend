@@ -271,7 +271,7 @@ async fn desk_migration_moves_sqlx_4_to_sqlx_5_and_keeps_old_rows() {
         assert!(exists, "missing {table}");
     }
     assert_desk_constraints(&mut connection).await;
-    let fresh = migrated_database("desk_fresh").await;
+    let fresh = database_at("desk_fresh", 5).await;
     assert_eq!(
         fingerprint(&mut connection)
             .await
@@ -283,6 +283,162 @@ async fn desk_migration_moves_sqlx_4_to_sqlx_5_and_keeps_old_rows() {
     drop(connection);
     drop_database(&upgraded).await;
     drop_database(&fresh).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn watch_upgrade_preserves_desk_rows_and_can_be_redeployed() {
+    use verdaxis_read::cli::migrate::fingerprint;
+
+    let upgraded = database_at("watch_upgrade", 5).await;
+    let mut connection = as_migrator(&upgraded).await;
+    sqlx::raw_sql(SQLX_4_ROWS)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    assert_desk_constraints(&mut connection).await;
+    let policy = TransitionPolicy::compiled();
+    for (from, expected) in [
+        ("sqlx_5", RunOutcome::Applied(vec![6])),
+        ("sqlx_6", RunOutcome::AtTarget),
+    ] {
+        let actual =
+            run_transition(&mut connection, &MIGRATOR, &policy, from, "sqlx_6", true).await;
+        assert_eq!(actual, Ok(expected));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM public.desk_threads WHERE id = '00000000-0000-0000-0000-000000000024'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap(),
+        1
+    );
+    for table in [
+        "desk_requirements",
+        "desk_spread_watches",
+        "desk_watch_commands",
+        "desk_watch_notices",
+    ] {
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.' || $1) IS NOT NULL")
+                .bind(table)
+                .fetch_one(&mut connection)
+                .await
+                .unwrap(),
+            "missing {table}"
+        );
+    }
+    let fresh = database_at("watch_fresh", 6).await;
+    assert_eq!(
+        fingerprint(&mut connection).await.unwrap(),
+        fingerprint(&mut as_migrator(&fresh).await).await.unwrap()
+    );
+    drop(connection);
+    drop_database(&upgraded).await;
+    drop_database(&fresh).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable PostgreSQL of run_postgres.sh"]
+async fn spread_monitor_upgrade_preserves_manual_watches_and_starts_disabled() {
+    use verdaxis_read::cli::migrate::fingerprint;
+
+    let fresh = migrated_database("spread_fresh").await;
+    let catalog = fingerprint(&mut as_migrator(&fresh).await).await.unwrap();
+    drop_database(&fresh).await;
+
+    let policy = TransitionPolicy::compiled();
+    for (version, due) in [(5, vec![6, 7]), (6, vec![7])] {
+        let database = database_at("spread", version).await;
+        let mut conn = as_migrator(&database).await;
+        sqlx::raw_sql(SQLX_4_ROWS).execute(&mut conn).await.unwrap();
+        if version == 6 {
+            sqlx::raw_sql(
+                "WITH saved AS (
+                     INSERT INTO public.desk_requirements (id, user_id, organization_id, terms)
+                     SELECT gen_random_uuid(), id, organization_id, '{\"vessel\":\"Aurora\"}'
+                       FROM public.users WHERE email = 'desk@example.invalid'
+                     RETURNING *
+                 )
+                 INSERT INTO public.desk_spread_watches
+                     (id, user_id, organization_id, requirement_id, cutoff_at, reminder_at)
+                 SELECT gen_random_uuid(), user_id, organization_id, id,
+                        now() + interval '1 hour', now() + interval '30 minutes' FROM saved",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let source = format!("sqlx_{version}");
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, &source, "sqlx_7", true).await,
+            Ok(RunOutcome::Applied(due))
+        );
+        assert_eq!(
+            run_transition(&mut conn, &MIGRATOR, &policy, "sqlx_7", "sqlx_7", true).await,
+            Ok(RunOutcome::AtTarget)
+        );
+        assert_eq!(fingerprint(&mut conn).await.unwrap(), catalog);
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT FROM public.desk_spread_monitors)
+                AND NOT EXISTS (SELECT FROM public.desk_spread_crossings)",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert!(empty, "an upgrade cannot subscribe buyers");
+        if version == 6 {
+            let disabled: bool = sqlx::query_scalar(
+                "INSERT INTO public.desk_spread_monitors
+                     (watch_id, user_id, organization_id, watch_revision, subscription_id)
+                 SELECT w.id, w.user_id, w.organization_id, w.revision, gen_random_uuid()
+                   FROM public.desk_spread_watches w
+                   JOIN public.desk_requirements r ON r.id = w.requirement_id
+                  WHERE r.terms->>'vessel' = 'Aurora' AND w.status = 'active'
+                    AND NOT w.reminder_sent AND w.revision = 1
+                 RETURNING NOT enabled AND NOT latched AND version = 1 AND episode = 0
+                       AND swap_seq = 0 AND supply_seq = 0 AND swap_quote IS NULL AND supply_quote IS NULL",
+            )
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+            assert!(disabled);
+            assert_crossing_receipts(&mut conn).await;
+        }
+        drop(conn);
+        drop_database(&database).await;
+    }
+}
+
+async fn assert_crossing_receipts(conn: &mut PgConnection) {
+    const RECEIPT: &str = "INSERT INTO public.desk_spread_crossings
+         (watch_id, user_id, organization_id, watch_revision, subscription_id, episode,
+          swap_seq, supply_seq, event_id, suppression_reason)
+         SELECT watch_id, user_id, organization_id, watch_revision, subscription_id, 1,
+                1, 1, $1, $2 FROM public.desk_spread_monitors";
+    for (event, reason, code) in [
+        (None, None, Some("23514")),
+        (Some(uuid::Uuid::new_v4()), Some("daily_cap"), Some("23514")),
+        (None, Some("daily_cap"), None),
+        (None, Some("daily_cap"), Some("23505")),
+    ] {
+        let row = sqlx::query(RECEIPT)
+            .bind(event)
+            .bind(reason)
+            .execute(&mut *conn)
+            .await;
+        if let Some(code) = code {
+            let error = row.expect_err("invalid or duplicate receipt");
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some(code)
+            );
+        } else {
+            assert_eq!(row.unwrap().rows_affected(), 1);
+        }
+    }
 }
 
 /// The desk checks refuse a second global control, a proposal above the
@@ -514,7 +670,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
     let report = status_with(&mut connect(&database).await, &MIGRATOR)
         .await
         .expect("status");
-    assert_eq!(report.revision(), Some("sqlx_5".into()));
+    assert_eq!(report.revision(), Some("sqlx_7".into()));
     assert!(report.pending.is_empty());
     assert!(report.foreign.is_empty());
     drop_database(&database).await;
@@ -526,7 +682,7 @@ async fn migrate_status_is_read_only_and_reports_pending() {
         .await
         .expect("status");
     assert_eq!(report.revision(), None);
-    assert_eq!(report.pending, vec![1, 2, 3, 4, 5]);
+    assert_eq!(report.pending, vec![1, 2, 3, 4, 5, 6, 7]);
     assert!(report.foreign.is_empty());
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
@@ -846,8 +1002,7 @@ async fn alembic_literals_are_refused_everywhere() {
 #[test]
 fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     let compiled = TransitionPolicy::compiled();
-    // Historical transition rows remain available; this release adds the
-    // moves from sqlx_3 (one hop) and sqlx_4 and the sqlx_5 self-transition.
+    // Retain historical transitions. New hosts must first reach Desk v2.
     assert!(compiled.allows("sqlx_1", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_2"));
     assert!(compiled.allows("sqlx_2", "sqlx_3"));
@@ -859,6 +1014,13 @@ fn compiled_policy_parses_and_keeps_only_the_sqlx_rows() {
     assert!(compiled.allows("sqlx_5", "sqlx_5"));
     assert!(compiled.allows("sqlx_3", "sqlx_5"));
     assert!(!compiled.allows("sqlx_2", "sqlx_5"));
+    assert!(compiled.allows("sqlx_5", "sqlx_6"));
+    assert!(compiled.allows("sqlx_6", "sqlx_6"));
+    assert!(!compiled.allows("sqlx_4", "sqlx_6"));
+    assert!(compiled.allows("sqlx_5", "sqlx_7"));
+    assert!(compiled.allows("sqlx_6", "sqlx_7"));
+    assert!(compiled.allows("sqlx_7", "sqlx_7"));
+    assert!(!compiled.allows("sqlx_4", "sqlx_7"));
     assert!(!compiled.allows("sqlx_1", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_1"));
     assert!(!compiled.allows("ob_20261031_offboarding", "sqlx_2"));

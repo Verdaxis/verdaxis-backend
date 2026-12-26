@@ -1,0 +1,602 @@
+//! Two user quotes are enough for a delivered premium. The economics of
+//! the hedge (entry, covered size, fixings) belong to check_hedge instead.
+use super::{ToolError, ToolOutput, hedge::MatchedQuotes};
+use crate::desk::amounts::plain_text;
+use regex::Regex;
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::LazyLock;
+
+pub const CHECK: (&str, &str) = (
+    "Calculate a buyer's one-off spread in USD/mt from a delivered physical price and the bid to sell a swap.  Only the two quotes are needed. A delivered price already includes barging and delivery. If the quote is for fuel alone,  supply the excluded delivery cost separately. Include further charges only if specified.  A swap entry, index, mid or physical bid is not an exit bid. No market lookup, watch or order.",
+    r#"{"type":"object","properties":{
+        "delivered_usd_per_mt":{"type":"string","description":"Delivered fuel cost supplied by the buyer. Omit if supplying a fuel-only price."},
+        "fuel_usd_per_mt":{"type":"string","description":"Fuel-only price. Requires separate delivery."},
+        "delivery_usd_per_mt":{"type":"string","description":"Delivery excluded from the fuel-only quote."},
+        "other_costs_usd_per_mt":{"type":"string","description":"Additional fees per tonne if specified."},
+        "exit_bid_usd_per_mt":{"type":"string","description":"External swap sale bid for comparison."},
+        "target_usd_per_mt":{"type":"string","description":"Maximum signed spread requested by the buyer."},
+        "target_comparator":{"type":"string","enum":["lt","lte"],"description":"lt for below, lte for at most. Defaults to lte."}
+    },"required":["exit_bid_usd_per_mt"],"additionalProperties":false}"#,
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Quotes {
+    delivered_usd_per_mt: Option<String>,
+    fuel_usd_per_mt: Option<String>,
+    delivery_usd_per_mt: Option<String>,
+    other_costs_usd_per_mt: Option<String>,
+    exit_bid_usd_per_mt: String,
+    target_usd_per_mt: Option<String>,
+    target_comparator: Option<String>,
+}
+
+impl Quotes {
+    fn prices(&self) -> Result<MatchedQuotes, ToolError> {
+        let (ask, delivery) = match (
+            self.delivered_usd_per_mt.as_deref(),
+            self.fuel_usd_per_mt.as_deref(),
+            self.delivery_usd_per_mt.as_deref(),
+        ) {
+            (Some(price), None, None) => (price, "0"),
+            (None, Some(fuel), Some(delivery)) => (fuel, delivery),
+            _ => {
+                return Err(ToolError::invalid(
+                    "Use the delivered price alone, or the fuel price and the separate delivery cost.",
+                ));
+            }
+        };
+        MatchedQuotes::parse(
+            ask,
+            delivery,
+            self.other_costs_usd_per_mt.as_deref().unwrap_or("0"),
+            &self.exit_bid_usd_per_mt,
+        )
+    }
+}
+
+pub(super) fn check(quotes: Quotes) -> Result<ToolOutput, ToolError> {
+    let prices = quotes.prices()?;
+    let mut facts = json!({
+        "input_source": "scenario",
+        "provenance": "CALCULATED",
+        "executable": false,
+        "delivered_usd_per_mt": plain_text(prices.delivered()),
+        "exit_bid_usd_per_mt": quotes.exit_bid_usd_per_mt,
+        "other_costs_usd_per_mt": quotes.other_costs_usd_per_mt,
+        "spread_usd_per_mt": plain_text(prices.spread()),
+        "basis": "Only the quoted amounts. Positive means physical costs more. No hedge P&L or live market check."
+    });
+    if let Some(raw) = quotes.target_usd_per_mt.as_deref() {
+        let strict = match quotes.target_comparator.as_deref() {
+            Some("lt") => true,
+            Some("lte") | None => false,
+            _ => return Err(ToolError::invalid("Use lt or lte.")),
+        };
+        add_target(&mut facts, &prices, parse_target(raw)?, strict);
+    } else if quotes.target_comparator.is_some() {
+        return Err(ToolError::invalid("Specify a target spread in USD/mt."));
+    }
+    Ok(ToolOutput::content(facts))
+}
+
+// The short path handles only a self-contained USD/mt quote question or
+// an explicit follow-up to that question. An extra instruction, named
+// vessel, unit change or mixed request stays in the ordinary tool loop.
+const RATE: &str = r"(?:[0-9]{1,3},[0-9]{3}|[0-9]{1,6})(?:\.[0-9]{1,6})?";
+const UNIT: &str = r"\s*(?:usd\s*)?(?:/\s*|(?:per|a)\s+)(?:mt|tonne|ton)";
+static DIRECT: LazyLock<Regex> = LazyLock::new(|| {
+    let en = format!(
+        r"(?x:
+          (?:if\s+)?(?:(?:my|the)\s+)?delivered(?:\s+(?:fuel|physical|cost|price|ask)(?:\s+price)?)?
+          \s+(?:(?:costs|is|at)\s+)?\$?\s*(?P<ask>{RATE}){UNIT}
+          \s*(?:[.,]\s*(?:and\s+)?|and\s+)(?:(?:my|the)\s+)?swap\s+(?:exit\s+)?bid
+          \s+(?:(?:is|at)\s+)?\$?\s*(?P<bid>{RATE})(?:{UNIT})?
+          (?:[,.]?\s*what(?:['’]s|\s+is)\s+(?:(?:my|the|our)\s+)?spread)?)"
+    );
+    let zh = format!(
+        r"(?:到船价\s*(?:为|是)?\s*(?P<ask_zh>{RATE})\s*美元/吨[，,]\s*掉期(?:平仓)?买价\s*(?:为|是)?\s*(?P<bid_zh>{RATE})\s*美元/吨(?:[，,]\s*价差(?:是|为)?多少)?)"
+    );
+    Regex::new(&format!(r"(?i)^(?:{en}|{zh})[?？。.]?$")).unwrap()
+});
+
+static EXTRA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?ix)^
+        (?:
+          (?:actually[,\s]+)?(?:the\s+)?(?:barge|barge\s+fee|barging|delivery)
+          \s+(?:adds|is\s+(?:another|an?\s+extra))\s+\$?\s*(?P<fee>{RATE}){UNIT}(?:\s+on\s+top)?
+          (?:[.,]?\s*(?:where\s+does\s+that\s+put\s+me|what(?:['’]s|\s+is)\s+(?:my\s+|the\s+)?spread(?:\s+now)?))?
+          |(?:驳船费|驳运费|配送费)(?:另加|另收|还要加)\s*(?P<fee_zh>{RATE})\s*美元/吨(?:[，,]\s*现在价差是多少)?
+        )[?？。.]?$")).unwrap()
+});
+
+// A changed bid leaves the buyer's last physical terms in place. A new
+// all-in delivered offer replaces *all* physical components, including a
+// previously excluded barge charge.
+static CHANGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?ix)^
+        (?:
+          (?:(?:my|the)\s+)?(?:(?P<swap>swap\s+(?:exit\s+)?bid)|delivered(?:\s+(?:price|ask))?)
+          \s+(?:is\s+now|just\s+moved\s+to|moved\s+to|is\s+up\s+to|is\s+down\s+to)\s+\$?\s*(?P<changed>{RATE}){UNIT}
+          (?:[.,]?\s*(?:where\s+does\s+that\s+put\s+me|what(?:['’]s|\s+is)\s+(?:my\s+|the\s+)?spread(?:\s+now)?))?
+          |(?:(?P<swap_zh>掉期(?:平仓)?买价)|到船价)(?:现在是|改为|涨到|降到)\s*(?P<changed_zh>{RATE})\s*美元/吨(?:[，,]\s*现在价差是多少)?
+        )[?？。.]?$")).unwrap()
+});
+
+static TARGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"(?ix)^
+        (?:
+          (?:my\s+)?target\s+(?:is\s+)?(?P<strict>below\s+|under\s+)?\$?\s*(?P<target>-?{RATE}){UNIT}
+          (?P<inclusive>\s+or\s+less)?[.,]?\s*
+          (?:what\s+(?:swap\s+)?(?:exit\s+)?bid\s+(?:would\s+get\s+me\s+there|do\s+i\s+need))?
+          |(?:目标价差|价差目标)(?P<strict_zh>低于|小于)?\s*(?P<target_zh>-?{RATE})\s*美元/吨(?:[，,]\s*掉期买价要多少)?
+        )[?？。.]?$")).unwrap()
+});
+
+#[derive(Debug)]
+pub(in crate::desk) struct Answer {
+    pub reply: String,
+    pub facts: serde_json::Value,
+}
+
+impl Answer {
+    /// A numeric answer must include the actual result, not just repeat a
+    /// supplied price. Spoken number words still require the normal verifier.
+    pub(in crate::desk) fn could_answer(&self, text: &str) -> bool {
+        static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?").unwrap()
+        });
+        let required = self
+            .facts
+            .get("exit_bid_boundary_usd_per_mt")
+            .filter(|_| {
+                self.facts.get("previous_spread_usd_per_mt").is_none()
+                    && self.facts["exit_bid_condition"] != "any_positive"
+            })
+            .unwrap_or(&self.facts["spread_usd_per_mt"]);
+        let Some(expected) = required
+            .as_str()
+            .and_then(super::super::amounts::parse_exact)
+        else {
+            return false;
+        };
+        NUMBER.find_iter(text).any(|m| {
+            super::super::amounts::parse_exact(&m.as_str().replace(',', "")) == Some(expected.abs())
+        }) || super::super::orchestrator::mentions_spoken_amount(&text.to_lowercase())
+    }
+}
+
+/// A calculation is scoped to one exchange. Keep the original quote
+/// separate from the excluded charge so a correction is added just once.
+struct Scenario {
+    ask: String,
+    bid: String,
+    barge: Option<String>,
+    target: Option<(Decimal, bool)>,
+    chinese: bool,
+    previous_spread: Option<Decimal>,
+}
+
+fn number(c: &regex::Captures<'_>, name: &str) -> Option<String> {
+    c.name(name).map(|m| m.as_str().replace(',', ""))
+}
+
+impl Scenario {
+    fn initial(text: &str) -> Option<Self> {
+        let c = DIRECT.captures(text.trim())?;
+        let chinese = c.name("ask_zh").is_some();
+        let ask = number(&c, if chinese { "ask_zh" } else { "ask" })?;
+        let bid = number(&c, if chinese { "bid_zh" } else { "bid" })?;
+        MatchedQuotes::parse(&ask, "0", "0", &bid).ok()?;
+        Some(Self {
+            ask,
+            bid,
+            barge: None,
+            target: None,
+            chinese,
+            previous_spread: None,
+        })
+    }
+
+    fn update(&mut self, text: &str) -> Option<()> {
+        self.previous_spread = None;
+        if let Some(c) = CHANGE.captures(text) {
+            let prior = MatchedQuotes::parse(
+                &self.ask,
+                self.barge.as_deref().unwrap_or("0"),
+                "0",
+                &self.bid,
+            )
+            .ok()?;
+            self.chinese = c.name("changed_zh").is_some();
+            let price = number(
+                &c,
+                if self.chinese {
+                    "changed_zh"
+                } else {
+                    "changed"
+                },
+            )?;
+            if c.name("swap").is_some() || c.name("swap_zh").is_some() {
+                self.bid = price;
+            } else {
+                self.ask = price;
+                self.barge = None;
+            }
+            MatchedQuotes::parse(
+                &self.ask,
+                self.barge.as_deref().unwrap_or("0"),
+                "0",
+                &self.bid,
+            )
+            .ok()?;
+            self.previous_spread = Some(prior.spread());
+        } else if let Some(c) = EXTRA.captures(text) {
+            // A second charge could be a new fee, or a correction of the first.
+            if self.barge.is_some() {
+                return None;
+            }
+            self.chinese = c.name("fee_zh").is_some();
+            let fee = number(&c, if self.chinese { "fee_zh" } else { "fee" })?;
+            MatchedQuotes::parse(&self.ask, &fee, "0", &self.bid).ok()?;
+            self.barge = Some(fee);
+        } else {
+            let c = TARGET.captures(text)?;
+            let strict = c.name("strict").is_some() || c.name("strict_zh").is_some();
+            if strict && c.name("inclusive").is_some() {
+                return None;
+            }
+            self.chinese = c.name("target_zh").is_some();
+            let raw = number(&c, if self.chinese { "target_zh" } else { "target" })?;
+            let value = parse_target(&raw).ok()?;
+            self.target = Some((value, strict));
+        }
+        Some(())
+    }
+
+    fn answer(&self) -> Option<Answer> {
+        let quotes = MatchedQuotes::parse(
+            &self.ask,
+            self.barge.as_deref().unwrap_or("0"),
+            "0",
+            &self.bid,
+        )
+        .ok()?;
+        let delivered = plain_text(quotes.delivered());
+        let spread = quotes.spread();
+        let value = plain_text(spread);
+        let mut facts = json!({
+            "input_source":"scenario","provenance":"CALCULATED","executable":false,
+            "quoted_usd_per_mt":self.ask,"additional_delivery_usd_per_mt":self.barge,
+            "delivered_usd_per_mt":delivered,"exit_bid_usd_per_mt":self.bid,"spread_usd_per_mt":value,
+        });
+        if let Some((target, strict)) = self.target {
+            add_target(&mut facts, &quotes, target, strict);
+        }
+        let reply = if let Some(old) = self.previous_spread {
+            let prior = plain_text(old);
+            facts["previous_spread_usd_per_mt"] = json!(prior);
+            facts["spread_change_usd_per_mt"] = json!(plain_text(spread - old));
+            let mut result = if self.chinese {
+                format!("按新报价，价差从 {prior} 变为 {value} 美元/吨。")
+            } else if spread == old {
+                format!("Your spread is unchanged at {value} USD/mt.")
+            } else {
+                let direction = if spread < old { "fell" } else { "rose" };
+                format!("Your spread {direction} from {prior} to {value} USD/mt.")
+            };
+            if let Some((target, strict)) = self.target {
+                let met = spread < target || (!strict && spread == target);
+                let boundary = plain_text(quotes.bid_boundary(target));
+                result.push_str(&match (self.chinese, met, strict) {
+                    (true, true, _) => "已达到你的目标。".to_owned(),
+                    (true, false, true) => format!("掉期买价要高于 {boundary} 美元/吨才能达标。"),
+                    (true, false, false) => format!("掉期买价要达到 {boundary} 美元/吨才能达标。"),
+                    (false, true, _) => " That meets your target.".to_owned(),
+                    (false, false, true) => format!(" You need a swap bid above ${boundary}/mt."),
+                    (false, false, false) => {
+                        format!(" You need a swap bid of at least ${boundary}/mt.")
+                    }
+                });
+            }
+            result
+        } else if let Some((target, strict)) = self.target {
+            let boundary = quotes.bid_boundary(target);
+            if boundary <= Decimal::ZERO {
+                let reply = if self.chinese {
+                    format!(
+                        "按到船价 {delivered} 美元/吨，任何正的掉期买价都达标。当前价差为 {value} 美元/吨。"
+                    )
+                } else {
+                    format!(
+                        "Any positive swap bid meets that target at ${delivered}/mt delivered. Your spread is {value} USD/mt."
+                    )
+                };
+                return Some(Answer { reply, facts });
+            }
+            let boundary = plain_text(boundary);
+            let meets = spread < target || (!strict && spread == target);
+            let gap = plain_text((spread - target).abs());
+            if self.chinese {
+                let condition = if strict { "高于" } else { "不低于" };
+                format!(
+                    "按到船价 {delivered} 美元/吨，掉期平仓买价要{condition} {boundary} 美元/吨。当前价差为 {value} 美元/吨。"
+                )
+            } else {
+                let condition = if strict { "above" } else { "of at least" };
+                let status = if meets {
+                    "Your quoted bid already meets that target.".to_owned()
+                } else if spread == target {
+                    "Your quoted bid is right on the boundary.".to_owned()
+                } else {
+                    let qualifier = if strict { "more than " } else { "" };
+                    format!("That's {qualifier}${gap}/mt above your quoted bid.")
+                };
+                format!(
+                    "At ${delivered}/mt delivered, you need a swap bid {condition} ${boundary}/mt. {status}"
+                )
+            }
+        } else if self.chinese {
+            format!(
+                "按到船价 {delivered} 减去掉期平仓买价 {}，价差是 {value} 美元/吨。",
+                self.bid
+            )
+        } else if self.barge.is_some() {
+            format!("That brings you to ${delivered}/mt delivered and a spread of {value} USD/mt.")
+        } else if spread.is_zero() {
+            "The quotes are equal. Your spread is $0/mt.".to_owned()
+        } else {
+            let relation = if spread > Decimal::ZERO {
+                "above"
+            } else {
+                "below"
+            };
+            format!(
+                "Your spread is {value} USD/mt. Delivered fuel is {relation} your swap exit bid."
+            )
+        };
+        Some(Answer { reply, facts })
+    }
+}
+
+pub(in crate::desk) fn followup(text: &str) -> bool {
+    let text = text.trim();
+    EXTRA.is_match(text) || TARGET.is_match(text) || CHANGE.is_match(text)
+}
+
+pub(in crate::desk) fn answer(earlier: &[String], text: &str) -> Option<Answer> {
+    let text = text.trim();
+    if let Some(scenario) = Scenario::initial(text) {
+        return scenario.answer();
+    }
+    if !followup(text) {
+        return None;
+    }
+    let (index, mut scenario) = earlier
+        .iter()
+        .enumerate()
+        .rev()
+        .take(4)
+        .find_map(|(i, t)| Scenario::initial(t).map(|s| (i, s)))?;
+    for follow in &earlier[index + 1..] {
+        scenario.update(follow.trim())?;
+    }
+    scenario.update(text)?;
+    scenario.answer()
+}
+
+fn parse_target(raw: &str) -> Result<Decimal, ToolError> {
+    super::super::amounts::parse_exact(raw)
+        .map(|v| v.normalize())
+        .filter(|v| v.abs() <= super::super::amounts::MAX_PRICE_USD && v.scale() <= 6)
+        .ok_or_else(|| {
+            ToolError::invalid("Use a signed target in USD/mt with up to six decimal places.")
+        })
+}
+
+fn add_target(
+    facts: &mut serde_json::Value,
+    prices: &MatchedQuotes,
+    target: Decimal,
+    strict: bool,
+) {
+    facts["target_usd_per_mt"] = json!(plain_text(target));
+    facts["target_comparator"] = json!(if strict { "lt" } else { "lte" });
+    facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(prices.bid_boundary(target)));
+    facts["exit_bid_condition"] = json!(if prices.bid_boundary(target) <= Decimal::ZERO {
+        "any_positive"
+    } else if strict {
+        "above"
+    } else {
+        "at_least"
+    });
+    facts["target_met"] = json!(prices.spread() < target || (!strict && prices.spread() == target));
+    facts["spread_minus_target_usd_per_mt"] = json!(plain_text(prices.spread() - target));
+}
+
+#[cfg(test)]
+fn direct_reply(text: &str) -> Option<String> {
+    answer(&[], text).map(|a| a.reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn quote(value: Value) -> Result<Value, ToolError> {
+        check(serde_json::from_value(value).unwrap()).map(|output| output.content)
+    }
+
+    #[test]
+    fn two_quotes_are_enough_and_do_not_claim_a_hedge_or_a_trade() {
+        let result =
+            quote(json!({"delivered_usd_per_mt":"1150","exit_bid_usd_per_mt":"1120"})).unwrap();
+        assert_eq!(result["spread_usd_per_mt"], "30");
+        assert_eq!(result["input_source"], "scenario");
+        assert_eq!(result["executable"], false);
+        assert!(result.get("effective_usd_per_mt").is_none());
+        let result = quote(json!({"fuel_usd_per_mt":"1125.25","delivery_usd_per_mt":"24.75","exit_bid_usd_per_mt":"1120"})).unwrap();
+        assert_eq!(result["spread_usd_per_mt"], "30");
+    }
+
+    #[test]
+    fn delivery_is_never_omitted_or_counted_twice() {
+        for input in [
+            json!({"delivered_usd_per_mt":"1150","delivery_usd_per_mt":"5"}),
+            json!({"fuel_usd_per_mt":"1150"}),
+            json!({"delivered_usd_per_mt":"1150","fuel_usd_per_mt":"1100"}),
+            json!({"delivered_usd_per_mt":"-2"}),
+            json!({"delivered_usd_per_mt":"100.0000001"}),
+            json!({"delivered_usd_per_mt":"1150","other_costs_usd_per_mt":"-30"}),
+        ] {
+            let mut args = input;
+            args["exit_bid_usd_per_mt"] = json!("1000");
+            assert!(quote(args).is_err());
+        }
+        let result = quote(json!({"delivered_usd_per_mt":"1120.01","exit_bid_usd_per_mt":"1150","other_costs_usd_per_mt":"0.02"})).unwrap();
+        assert_eq!(result["spread_usd_per_mt"], "-29.97");
+    }
+
+    #[test]
+    fn call_prices_reprice_once_then_solve_for_the_requested_bid() {
+        let start =
+            "My delivered price is $1,150 per ton. My swap exit bid is 1,120. What's my spread?";
+        let fee = "Actually, the barge is another $8 per ton on top. Where does that put me?";
+        let target = "My target is $35 a ton or less. What swap bid would get me there?";
+        assert_eq!(answer(&[], start).unwrap().facts["spread_usd_per_mt"], "30");
+        let with_fee = answer(&[start.into()], fee).unwrap();
+        assert_eq!(with_fee.facts["spread_usd_per_mt"], "38");
+        assert_eq!(with_fee.facts["delivered_usd_per_mt"], "1158");
+        let prior = [start.to_owned(), fee.to_owned()];
+        let required = answer(&prior, target).unwrap();
+        assert_eq!(required.facts["exit_bid_boundary_usd_per_mt"], "1123");
+        assert_eq!(required.facts["target_met"], false);
+        assert!(required.reply.contains("at least $1123/mt"));
+        assert!(required.reply.contains("$3/mt above"));
+        let strict = answer(&prior, "Target below $38/mt. What bid do I need?").unwrap();
+        assert_eq!(strict.facts["target_met"], false);
+        assert!(strict.reply.contains("above $1120/mt"));
+        assert_eq!(
+            answer(&prior, "My target is $38/mt.").unwrap().facts["target_met"],
+            true
+        );
+        assert!(answer(&prior, fee).is_none());
+        assert!(answer(&[start.into(), "What about B30?".into()], fee).is_none());
+        assert!(answer(&[start.into()], "The barge is already included.").is_none());
+        assert!(answer(&[start.into()], "The barge is another $8 for the stem.").is_none());
+        assert!(
+            answer(
+                &[start.into()],
+                "My target is $35 a ton or less. Create a bid."
+            )
+            .is_none()
+        );
+        assert!(answer(&[], target).is_none());
+        let easy = answer(&prior, "Target below $1200/mt.").unwrap();
+        assert_eq!(easy.facts["exit_bid_condition"], "any_positive");
+        assert_eq!(easy.facts["target_met"], true);
+        assert!(easy.reply.contains("Any positive swap bid"));
+        assert!(!easy.reply.contains("-42"));
+    }
+
+    #[test]
+    fn actual_call_refusals_are_not_answers_even_if_they_repeat_the_fee_or_target() {
+        let prior = ["Delivered is $1,150 per tonne and the swap exit bid is $1,120.".to_owned()];
+        let answer1 = answer(&prior, "The barge is another $8 a ton on top.").unwrap();
+        assert!(!answer1.could_answer("I don't have a verified base to add the $8 per tonne."));
+        assert!(!answer1.could_answer("That's $0.38 per tonne."));
+        assert!(answer1.could_answer("Your spread is $38."));
+        assert!(answer1.could_answer("Thirty-eight per tonne."));
+        let target = answer(&prior, "My target is $35/mt.").unwrap();
+        assert!(!target.could_answer("I can't verify a $35 limit."));
+        assert!(target.could_answer("The bid needs to be $1,115 per tonne."));
+    }
+
+    #[test]
+    fn a_fresh_bid_preserves_charges_and_a_new_delivered_ask_replaces_them() {
+        let mut prior = vec![
+            "Delivered is $1,150 per tonne and the swap exit bid is $1,120.".to_owned(),
+            "Barging adds $8/mt.".to_owned(),
+            "Target below $35/mt.".to_owned(),
+        ];
+        let bid = "The swap exit bid is now $1,123/mt.";
+        let updated = answer(&prior, bid).unwrap();
+        assert_eq!(updated.facts["delivered_usd_per_mt"], "1158");
+        assert_eq!(updated.facts["previous_spread_usd_per_mt"], "38");
+        assert_eq!(updated.facts["spread_change_usd_per_mt"], "-3");
+        assert_eq!(updated.facts["target_met"], false);
+        assert!(updated.reply.contains("above $1123"));
+        prior.push(bid.to_owned());
+        let offer = answer(&prior, "Delivered is now $1,155/mt.").unwrap();
+        assert_eq!(offer.facts["delivered_usd_per_mt"], "1155");
+        assert_eq!(offer.facts["spread_usd_per_mt"], "32");
+        assert_eq!(offer.facts["target_met"], true);
+        assert!(offer.facts["additional_delivery_usd_per_mt"].is_null());
+        let chinese = answer(&prior, "掉期平仓买价涨到1160美元/吨。").unwrap();
+        assert_eq!(chinese.facts["spread_usd_per_mt"], "-2");
+        assert!(chinese.reply.contains("已达到"));
+        for wrong in [
+            "The bid is now $1200/mt.",
+            "My swap entry is now $1200/mt.",
+            "Delivered is now $1155 per barrel.",
+            "The swap bid is now $1125/mt. Buy it.",
+        ] {
+            assert!(answer(&prior, wrong).is_none(), "{wrong}");
+        }
+        assert!(answer(&[], bid).is_none());
+    }
+
+    #[test]
+    fn signed_targets_and_extra_charges_are_exact_and_bilingual() {
+        let prior = [
+            "到船价1150美元/吨，掉期平仓买价1160美元/吨，价差是多少？".to_owned(),
+            "驳船费另加8美元/吨。".to_owned(),
+        ];
+        let strict = answer(&prior, "目标价差低于-2美元/吨，掉期买价要多少？").unwrap();
+        assert!(strict.reply.contains("高于 1160"));
+        assert_eq!(strict.facts["spread_usd_per_mt"], "-2");
+        assert_eq!(strict.facts["target_met"], false);
+        let direct = quote(json!({"fuel_usd_per_mt":"1150","delivery_usd_per_mt":"8","exit_bid_usd_per_mt":"1160","target_usd_per_mt":"-2"})).unwrap();
+        assert_eq!(direct["target_met"], true);
+        for (target, comparator) in [("-35", "le"), ("35 USD", "lte"), ("1.0000001", "lt")] {
+            assert!(quote(json!({"delivered_usd_per_mt":"1150","exit_bid_usd_per_mt":"1120","target_usd_per_mt":target,"target_comparator":comparator})).is_err());
+        }
+    }
+
+    #[test]
+    fn answers_only_a_complete_pair_and_question() {
+        let original = "If my delivered fuel costs $1,150/mt and my swap exit bid is $1,120/mt, what is my spread?";
+        assert_eq!(
+            direct_reply(original).unwrap(),
+            "Your spread is 30 USD/mt. Delivered fuel is above your swap exit bid."
+        );
+        assert!(
+            direct_reply(
+                "Delivered physical 900 USD/mt, swap bid 912.50 USD/mt. What’s the spread?"
+            )
+            .unwrap()
+            .contains("-12.5 USD/mt")
+        );
+        assert!(
+            direct_reply("到船价1150美元/吨，掉期平仓买价1150美元/吨，价差是多少？")
+                .unwrap()
+                .contains(" 0 美元/吨")
+        );
+        for changed in [
+            original.replace("exit bid", "entry"),
+            original.replace("exit bid", "mid"),
+            original.replace("delivered", "ex-wharf"),
+            original.replace("1,120", "11,20"),
+            original.replace("1,120", "100000.1"),
+            original.replace("/mt", "/bbl"),
+            original.replace('$', "EUR"),
+            format!("{original} Watch this."),
+            format!("For Aurora {original}"),
+        ] {
+            assert_eq!(direct_reply(&changed), None, "{changed}");
+        }
+    }
+}

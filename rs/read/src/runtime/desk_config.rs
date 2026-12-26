@@ -1,18 +1,29 @@
 //! Desk v2 settings. Missing settings leave every desk route unmounted.
 //!
 //! The deployed environment names are `DESK_V2_ENABLED`, `DESK_V2_VOICE_ENABLED`,
-//! `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`, `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`,
+//! `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
+//! `DESK_MODEL`, `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`,
+//! `DESK_V2_BOOK_WATCHES_ENABLED`, `DESK_V2_SPREADS_ENABLED`, `DESK_SPREAD_CONNECTORS`,
 //! `DESK_VAPID_PUBLIC_KEY`, `DESK_VAPID_PRIVATE_KEY`, `DESK_WEBAUTHN_RP_ID` and
 //! `DESK_WEBAUTHN_ORIGIN`. The voice switch and model mount the voice socket
 //! with `GEMINI_API_KEY`. The proactive switch starts the proactive reactor
 //! and the feed stream; with both VAPID keys it also starts Web Push. The
 //! passkey relying party is `DESK_WEBAUTHN_RP_ID` and `DESK_WEBAUTHN_ORIGIN`,
 //! or the host and origin of `FRONTEND_URL` when they are absent.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use uuid::Uuid;
+
+use crate::auth::lock::is_sha256_hex;
 
 pub const SWITCH: &str = "DESK_V2_ENABLED";
 pub const VOICE_SWITCH: &str = "DESK_V2_VOICE_ENABLED";
 pub const PROACTIVE_SWITCH: &str = "DESK_V2_PROACTIVE_ENABLED";
+pub const PROCUREMENT_SWITCH: &str = "DESK_V2_PROCUREMENT_ENABLED";
+pub const WATCHES_SWITCH: &str = "DESK_V2_WATCHES_ENABLED";
+pub const BOOK_WATCHES_SWITCH: &str = "DESK_V2_BOOK_WATCHES_ENABLED";
+pub const SPREADS_SWITCH: &str = "DESK_V2_SPREADS_ENABLED";
+pub const SPREAD_CONNECTORS: &str = "DESK_SPREAD_CONNECTORS";
 pub const MODEL: &str = "DESK_MODEL";
 pub const VOICE_MODEL: &str = "DESK_VOICE_MODEL";
 pub const VOICE_NAME: &str = "DESK_VOICE_NAME";
@@ -32,13 +43,33 @@ pub const DEFAULT_VOICE_NAME: &str = "Kore";
 /// The longest accepted value of a model name, key or passkey setting.
 const MAX_SETTING_CHARS: usize = 512;
 
-/// Desk admission settings. The private push key has no `Debug` output.
+const MAX_SPREAD_CONNECTORS: usize = 64;
+const MAX_CONNECTOR_BYTES: usize = 32 * 1024;
+
+/// Each owner has separate, high-entropy bearer tokens for the two sources.
+/// The server receives only their lowercase hex digests.
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpreadConnector {
+    pub organization_id: Uuid,
+    pub user_id: Uuid,
+    pub swap_token_sha256: String,
+    pub supply_token_sha256: String,
+}
+
+/// Desk admission settings. No `Debug` output for private keys or connectors.
 #[derive(Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct DeskOptions {
     pub enabled: bool,
     pub voice_enabled: bool,
     pub proactive_enabled: bool,
+    /// Buy-side recommendations and preferences. This grants no trading authority.
+    pub procurement_enabled: bool,
+    pub watches_enabled: bool,
+    pub book_watches_enabled: bool,
+    pub spreads_enabled: bool,
+    pub spread_connectors: Vec<SpreadConnector>,
     pub model: String,
     pub voice_model: String,
     pub voice_name: String,
@@ -54,6 +85,11 @@ impl Default for DeskOptions {
             enabled: false,
             voice_enabled: false,
             proactive_enabled: false,
+            procurement_enabled: false,
+            watches_enabled: false,
+            book_watches_enabled: false,
+            spreads_enabled: false,
+            spread_connectors: Vec::new(),
             model: DEFAULT_MODEL.to_owned(),
             voice_model: DEFAULT_VOICE_MODEL.to_owned(),
             voice_name: DEFAULT_VOICE_NAME.to_owned(),
@@ -66,6 +102,49 @@ impl Default for DeskOptions {
 }
 
 impl DeskOptions {
+    /// Buyers can compare offers without opting into alerts or automatic trading.
+    pub fn procurement_configured(&self) -> bool {
+        self.enabled && self.procurement_enabled
+    }
+
+    fn spreads_requested(&self) -> bool {
+        self.enabled && self.watches_enabled && self.spreads_enabled
+    }
+
+    /// For use after startup validation. The mandate reactor is independent.
+    pub fn spreads_configured(&self) -> bool {
+        self.spreads_requested() && !self.spread_connectors.is_empty()
+    }
+
+    fn validate_connectors(&self) -> Result<(), String> {
+        if self.spreads_requested() && self.spread_connectors.is_empty() {
+            return Err(format!("{SPREAD_CONNECTORS} is required for spreads"));
+        }
+        if self.spread_connectors.len() > MAX_SPREAD_CONNECTORS {
+            return Err(format!("{SPREAD_CONNECTORS} exceeds the owner limit"));
+        }
+        let mut owners = HashSet::new();
+        let mut digests = HashSet::new();
+        for connector in &self.spread_connectors {
+            if connector.organization_id.is_nil()
+                || connector.user_id.is_nil()
+                || !owners.insert((connector.organization_id, connector.user_id))
+            {
+                return Err(format!(
+                    "{SPREAD_CONNECTORS} requires distinct valid owners"
+                ));
+            }
+            for digest in [&connector.swap_token_sha256, &connector.supply_token_sha256] {
+                if !is_sha256_hex(digest) || !digests.insert(digest) {
+                    return Err(format!(
+                        "{SPREAD_CONNECTORS} requires distinct SHA-256 digests"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse an unsupported model or an unsafe optional setting, also while
     /// the desk is off, so a later switch cannot start with a bad value.
     pub fn validate(&self) -> Result<(), String> {
@@ -96,7 +175,7 @@ impl DeskOptions {
         if !origin_is_https {
             return Err(format!("{WEBAUTHN_ORIGIN} must be an https origin"));
         }
-        Ok(())
+        self.validate_connectors()
     }
 
     /// Read the deployed settings. An absent switch is off.
@@ -108,10 +187,15 @@ impl DeskOptions {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
-        let options = Self {
+        let mut options = Self {
             enabled: switch(environment, SWITCH)?,
             voice_enabled: switch(environment, VOICE_SWITCH)?,
             proactive_enabled: switch(environment, PROACTIVE_SWITCH)?,
+            procurement_enabled: switch(environment, PROCUREMENT_SWITCH)?,
+            watches_enabled: switch(environment, WATCHES_SWITCH)?,
+            book_watches_enabled: switch(environment, BOOK_WATCHES_SWITCH)?,
+            spreads_enabled: switch(environment, SPREADS_SWITCH)?,
+            spread_connectors: Vec::new(),
             model: text(MODEL).unwrap_or(defaults.model),
             voice_model: text(VOICE_MODEL).unwrap_or(defaults.voice_model),
             voice_name: text(VOICE_NAME).unwrap_or(defaults.voice_name),
@@ -120,6 +204,16 @@ impl DeskOptions {
             webauthn_rp_id: text(WEBAUTHN_RP_ID),
             webauthn_origin: text(WEBAUTHN_ORIGIN),
         };
+        if options.spreads_requested()
+            && let Some(raw) = environment.get(SPREAD_CONNECTORS)
+        {
+            let invalid = || format!("{SPREAD_CONNECTORS} is not valid");
+            if raw.len() > MAX_CONNECTOR_BYTES || raw.chars().any(char::is_control) {
+                return Err(invalid());
+            }
+            // Deserialization errors can contain unknown field names or values.
+            options.spread_connectors = serde_json::from_str(raw).map_err(|_| invalid())?;
+        }
         options.validate()?;
         Ok(options)
     }
@@ -166,6 +260,12 @@ mod tests {
         assert!(!options.enabled);
         assert!(!options.voice_enabled);
         assert!(!options.proactive_enabled);
+        assert!(!options.procurement_enabled);
+        assert!(!options.watches_enabled);
+        assert!(!options.book_watches_enabled);
+        assert!(!options.spreads_enabled);
+        assert!(options.spread_connectors.is_empty());
+        assert!(!options.spreads_configured());
         assert_eq!(options.model, DEFAULT_MODEL);
         assert_eq!(options.voice_model, DEFAULT_VOICE_MODEL);
         assert_eq!(options.voice_name, DEFAULT_VOICE_NAME);
@@ -174,6 +274,29 @@ mod tests {
         assert!(!phase2.desk.enabled);
         let deployed = DeskOptions::from_environment(&HashMap::new()).unwrap();
         assert!(!deployed.enabled);
+        assert!(!deployed.procurement_enabled);
+    }
+
+    #[test]
+    fn procurement_needs_its_own_switch_and_the_desk() {
+        for (desk, procurement, expected) in [
+            ("yes", "on", true),
+            ("1", "0", false),
+            ("no", "true", false),
+            ("true", "", false),
+        ] {
+            let options = DeskOptions::from_environment(&environment(&[
+                (SWITCH, desk),
+                (PROCUREMENT_SWITCH, procurement),
+            ]))
+            .unwrap();
+            assert_eq!(options.procurement_configured(), expected);
+            assert!(!options.proactive_enabled);
+            assert!(!options.watches_enabled);
+        }
+        assert!(
+            DeskOptions::from_environment(&environment(&[(PROCUREMENT_SWITCH, "maybe")])).is_err()
+        );
     }
 
     #[test]
@@ -191,7 +314,91 @@ mod tests {
             DeskOptions::from_environment(&environment(&[(VOICE_NAME, " Aoede ")])).unwrap();
         assert_eq!(named.voice_name, "Aoede");
         assert!(DeskOptions::from_environment(&environment(&[(VOICE_NAME, "two words")])).is_err());
+        assert!(!options.watches_enabled);
+        assert!(!options.book_watches_enabled);
+        let watches = DeskOptions::from_environment(&environment(&[
+            (SWITCH, "on"),
+            (WATCHES_SWITCH, "on"),
+            (BOOK_WATCHES_SWITCH, "yes"),
+        ]))
+        .unwrap();
+        assert!(watches.book_watches_enabled);
+        assert!(!watches.spreads_configured());
+        assert!(watches.spread_connectors.is_empty());
+        assert!(
+            DeskOptions::from_environment(&environment(&[(BOOK_WATCHES_SWITCH, "maybe")])).is_err()
+        );
+        assert!(watches.watches_enabled);
+        assert!(!watches.proactive_enabled);
+        assert!(DeskOptions::from_environment(&environment(&[(WATCHES_SWITCH, "maybe")])).is_err());
         assert!(DeskOptions::from_environment(&environment(&[(SWITCH, "maybe")])).is_err());
+    }
+
+    fn connector(n: u128) -> serde_json::Value {
+        serde_json::json!({
+            "organization_id": Uuid::from_u128(100),
+            "user_id": Uuid::from_u128(n),
+            "swap_token_sha256": format!("{:064x}", 2 * n),
+            "supply_token_sha256": format!("{:064x}", 2 * n + 1),
+        })
+    }
+
+    fn spread_options(raw: &str) -> Result<DeskOptions, String> {
+        DeskOptions::from_environment(&environment(&[
+            (SWITCH, "on"),
+            (WATCHES_SWITCH, "yes"),
+            (SPREADS_SWITCH, "true"),
+            (SPREAD_CONNECTORS, raw),
+        ]))
+    }
+
+    #[test]
+    fn spread_owners_and_sources_are_bounded_and_unique() {
+        let mut rows: Vec<_> = (1..=64).map(connector).collect();
+        let parse =
+            |rows: &[serde_json::Value]| spread_options(&serde_json::to_string(rows).unwrap());
+        let options = parse(&rows).unwrap();
+        assert!(options.spreads_configured());
+        assert_eq!(options.spread_connectors.len(), 64);
+        assert!(!options.proactive_enabled);
+        rows.push(connector(65));
+        assert!(parse(&rows).is_err());
+
+        for field in ["user_id", "organization_id"] {
+            let mut row = connector(1);
+            row[field] = serde_json::json!(Uuid::nil());
+            assert!(parse(&[row]).is_err());
+        }
+        let mut same_owner = connector(2);
+        same_owner["user_id"] = connector(1)["user_id"].clone();
+        assert!(parse(&[connector(1), same_owner]).is_err());
+        for first in [1, 2] {
+            let mut reused = connector(2);
+            reused["supply_token_sha256"] = connector(first)["swap_token_sha256"].clone();
+            assert!(parse(&[connector(1), reused]).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_or_missing_connectors_never_echo_input() {
+        for raw in ["", "[]", "[", "private-value", "[{\"private-value\":1}]"] {
+            let error = spread_options(raw).err().unwrap();
+            assert!(error.contains(SPREAD_CONNECTORS));
+            assert!(!error.contains("private-value"));
+        }
+        for bad in [
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let mut row = connector(1);
+            row["swap_token_sha256"] = serde_json::json!(bad);
+            let error = spread_options(&serde_json::json!([row]).to_string())
+                .err()
+                .unwrap();
+            assert!(!error.contains(&bad));
+        }
     }
 
     #[test]

@@ -18,9 +18,9 @@
 //! non-public address, so a subscription cannot make the server call an
 //! internal service. It follows no redirect and uses no proxy.
 //!
-//! A sign-out, a password reset and an account cutoff revoke the user's
-//! subscriptions (`auth::offboarding::revoke_push_subscriptions`), so the next
-//! person on a device gets none of the earlier user's notices.
+//! A sign-out, a password reset and an account cutoff revoke subscriptions.
+//! Messages already in transit carry a binding the worker can compare with
+//! the current registration, including after a shared browser changes users.
 use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -37,14 +37,15 @@ use aws_lc_rs::{
 use axum::{
     Router,
     extract::{Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -54,13 +55,15 @@ use crate::{
     ApiError, AppState,
     auth::AuthenticatedTransaction,
     desk::{
+        DeskActor, DeskRole,
         audit::AuditKind,
         not_found,
         orchestrator::DeskRuntime,
-        refusal,
+        profile, refusal,
         routes::{
             Gate, append_audit, authenticated, body, created, desk_actor, respond, user_event,
         },
+        watches,
     },
     runtime::desk_config::DeskOptions,
 };
@@ -603,8 +606,7 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
 
 // ---- delivery ----------------------------------------------------------------------
 
-/// The text of one notification. Callers keep it short and generic; the
-/// encrypted payload is the JSON of this value.
+/// The shared text of one notification. Callers keep it short and generic.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PushNotice {
     pub title: String,
@@ -613,6 +615,39 @@ pub struct PushNotice {
     pub url: String,
     /// A notification with the same tag replaces the earlier one.
     pub tag: String,
+}
+
+/// Bind delayed notifications to the browser endpoint inside the encrypted
+/// payload. Hash the exact string supplied by PushSubscription.endpoint,
+/// before URL parsing. A matching endpoint alone cannot prove account ownership.
+#[derive(Serialize)]
+struct BrowserNotice<'a> {
+    #[serde(flatten)]
+    notice: &'a PushNotice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body_zh: Option<&'static str>,
+    subscription_sha256: String,
+    subscription_binding: String,
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Correlate a successful registration with a notice for its original owner.
+/// Both browser keys use canonical unpadded base64url. The auth text keys
+/// this domain-separated HMAC independently of Web Push's binary HKDF inputs.
+/// This opaque marker grants no access and is never accepted from clients.
+fn subscription_binding(actor: DeskActor, endpoint: &str, p256dh: &str, auth: &str) -> String {
+    let scope = format!(
+        "verdaxis.desk.push.owner.v1\0{}\0{}\0{}\0{p256dh}\0{endpoint}",
+        actor.user_id,
+        actor.organization_id,
+        actor.role.as_str()
+    );
+    let key = hmac::Key::new(hmac::HMAC_SHA256, auth.as_bytes());
+    let tag = hmac::sign(&key, scope.as_bytes());
+    format!("v1:{}", lower_hex(tag.as_ref()))
 }
 
 /// What one delivery did.
@@ -632,16 +667,180 @@ struct StoredSubscription {
     auth: String,
 }
 
+/// Only the opaque event link leaves the app. Prices, targets, vessel, port
+/// and deadlines stay in the authenticated feed. A later revision, pause or
+/// expired quote can make even this nudge unnecessary before dispatch.
+#[derive(Clone, Copy)]
+struct WatchDelivery {
+    event_id: Uuid,
+    watch_id: Uuid,
+    revision: i32,
+    kind: WatchNotice,
+    until: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy)]
+enum WatchNotice {
+    Early(DateTime<Utc>),
+    Closing,
+    Crossing,
+}
+
+impl WatchNotice {
+    // Keep commercial data out of the lock screen. The worker selects one
+    // line in the buyer's language, with English for older app versions.
+    fn copy(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Early(_) => ("Time to recheck your quotes.", "该核对最新报价了。"),
+            Self::Closing => ("Your booking deadline is approaching.", "预订即将截止。"),
+            Self::Crossing => ("Check the latest spread.", "查看最新价差。"),
+        }
+    }
+}
+
+impl WatchDelivery {
+    fn from_event(event: &Value, until: DateTime<Utc>) -> Option<Self> {
+        let card = event["artifacts"].as_array()?.first()?;
+        let kind = match card["artifact_type"].as_str()? {
+            "booking_reminder" if card["heads_up_hours"].is_number() => {
+                WatchNotice::Early(event["created_at"].as_str()?.parse().ok()?)
+            }
+            "booking_reminder" => WatchNotice::Closing,
+            "spread_monitor"
+                if matches!(card["kind"].as_str(), Some("crossing" | "book_crossing")) =>
+            {
+                WatchNotice::Crossing
+            }
+            _ => return None,
+        };
+        Some(Self {
+            event_id: event["id"].as_str()?.parse().ok()?,
+            watch_id: card["watch_id"].as_str()?.parse().ok()?,
+            revision: card["revision"].as_i64()?.try_into().ok()?,
+            kind,
+            until,
+        })
+    }
+
+    fn notice(self) -> PushNotice {
+        PushNotice {
+            title: "Vela".to_owned(),
+            body: self.kind.copy().0.to_owned(),
+            url: format!("/m/desk?event={}", self.event_id),
+            tag: format!("desk-event-{}", self.event_id),
+        }
+    }
+
+    /// Read after the posting transaction released all locks. Updated
+    /// evidence may shorten the notification window but never extend it.
+    async fn delivery_until(
+        self,
+        app: &AppState,
+        actor: DeskActor,
+        device: &StoredSubscription,
+    ) -> Result<Option<DateTime<Utc>>, ApiError> {
+        let device = device.clone();
+        let state = app.clone();
+        crate::run_admitted(app, move |conn| Box::pin(async move {
+            if profile::pause_reason(&mut *conn, actor.user_id, actor.organization_id).await?.is_some() {
+                return Ok(None);
+            }
+            let quiet: Option<Value> = sqlx::query_scalar(
+                "SELECT coalesce(p.quiet_hours, '{}'::jsonb)
+                 FROM public.desk_spread_watches w
+                 JOIN public.users u ON u.id=w.user_id AND u.organization_id=w.organization_id
+                 LEFT JOIN public.trader_desk_profiles p ON p.user_id=u.id AND p.organization_id=u.organization_id
+                 WHERE w.id=$1 AND w.user_id=$2 AND w.organization_id=$3 AND w.revision=$4
+                   AND w.status='active' AND w.cutoff_at > clock_timestamp()
+                   AND u.status::text='APPROVED' AND u.role::text='BUYER'
+                   AND u.offboarded_at IS NULL AND NOT u.must_change_password
+                   AND (NOT $5 OR EXISTS (
+                       SELECT 1 FROM public.desk_spread_monitors m
+                       JOIN public.desk_spread_crossings c ON c.subscription_id=m.subscription_id AND c.episode=m.episode
+                       WHERE m.watch_id=w.id AND m.watch_revision=w.revision AND m.enabled AND m.latched
+                         AND c.event_id=$6))
+                   AND EXISTS (
+                       SELECT 1 FROM public.desk_push_subscriptions d
+                       WHERE d.id=$7 AND d.user_id=w.user_id AND d.revoked_at IS NULL
+                         AND d.endpoint=$8 AND d.p256dh=$9 AND d.auth=$10)",
+            )
+            .bind(self.watch_id)
+            .bind(actor.user_id)
+            .bind(actor.organization_id)
+            .bind(self.revision)
+            .bind(matches!(self.kind, WatchNotice::Crossing))
+            .bind(self.event_id)
+            .bind(device.id)
+            .bind(device.endpoint)
+            .bind(device.p256dh)
+            .bind(device.auth)
+            .fetch_optional(&mut *conn).await.map_err(|_| ApiError::database())?;
+            let Some(quiet) = quiet else {
+                return Ok(None);
+            };
+            let until = match self.kind {
+                WatchNotice::Closing => self.until,
+                WatchNotice::Early(posted_at) => {
+                    if !watches::needs_check_in(conn, actor, self.watch_id, self.revision, posted_at).await? {
+                        return Ok(None);
+                    }
+                    self.until
+                }
+                WatchNotice::Crossing => {
+                    let Some(valid_until) = watches::spread::crossing_until(
+                        conn, &state, actor, self.watch_id, self.revision,
+                    ).await? else {
+                        return Ok(None);
+                    };
+                    self.until.min(valid_until)
+                }
+            };
+            Ok((!super::reactor::in_quiet_hours(&quiet, Utc::now())).then_some(until))
+        })).await
+    }
+}
+
+/// The caller has committed a unique feed event. This optional delivery
+/// neither delays its poll loop nor records a receipt on the buyer's behalf.
+pub(in crate::desk) fn dispatch_watch(
+    app: &AppState,
+    actor: DeskActor,
+    event: &Value,
+    until: DateTime<Utc>,
+) {
+    let desk = &app.config.phase2.desk;
+    if app.desk_push.is_none()
+        || actor.role != DeskRole::Buyer
+        || !desk.enabled
+        || !desk.proactive_enabled
+        || !desk.watches_enabled
+    {
+        return;
+    }
+    if let Some(window) = WatchDelivery::from_event(event, until) {
+        dispatch_notice(app, actor, window.notice(), Some(window));
+    }
+}
+
 /// Send `notice` to every active subscription of the user in a task of its
 /// own. Nothing happens while push is off. A failure is logged by status
 /// only; no endpoint, key or text is logged.
-pub fn dispatch(app: &AppState, user_id: Uuid, notice: PushNotice) {
+pub fn dispatch(app: &AppState, actor: DeskActor, notice: PushNotice) {
+    dispatch_notice(app, actor, notice, None);
+}
+
+fn dispatch_notice(
+    app: &AppState,
+    actor: DeskActor,
+    notice: PushNotice,
+    watch: Option<WatchDelivery>,
+) {
     if app.desk_push.is_none() {
         return;
     }
     let app = app.clone();
     tokio::spawn(async move {
-        if let Err(error) = deliver(&app, user_id, &notice).await {
+        if let Err(error) = deliver_notice(&app, actor, &notice, watch).await {
             tracing::warn!(status = error.status.as_u16(), "desk push delivery failed");
         }
     });
@@ -652,20 +851,57 @@ pub fn dispatch(app: &AppState, user_id: Uuid, notice: PushNotice) {
 /// connection is held while a request is on its way.
 pub async fn deliver(
     app: &AppState,
-    user_id: Uuid,
+    actor: DeskActor,
     notice: &PushNotice,
+) -> Result<DeliveryReport, ApiError> {
+    deliver_notice(app, actor, notice, None).await
+}
+
+async fn deliver_notice(
+    app: &AppState,
+    actor: DeskActor,
+    notice: &PushNotice,
+    watch: Option<WatchDelivery>,
 ) -> Result<DeliveryReport, ApiError> {
     let Some(service) = app.desk_push.clone() else {
         return Ok(DeliveryReport::default());
     };
-    let payload = serde_json::to_vec(notice).map_err(|_| ApiError::internal())?;
-    if payload.len() > MAX_PLAINTEXT_BYTES {
-        return Err(ApiError::internal());
-    }
-    let subscriptions = active_subscriptions(app, user_id).await?;
+    let subscriptions = active_subscriptions(app, actor.user_id).await?;
     let mut report = DeliveryReport::default();
     for subscription in subscriptions {
-        let outcome = match push_request(&service, &subscription, &payload, Utc::now()) {
+        // A slow endpoint can give the owner time to revoke another
+        // subscription, mute the watch or change quiet hours between sends.
+        let ttl = if let Some(window) = watch {
+            if window.until <= Utc::now() {
+                break;
+            }
+            let Some(until) = window.delivery_until(app, actor, &subscription).await? else {
+                continue;
+            };
+            let remaining = (until - Utc::now()).num_seconds();
+            if remaining <= 0 {
+                break;
+            }
+            remaining.min(i64::from(PUSH_TTL_SECONDS)) as u32
+        } else {
+            PUSH_TTL_SECONDS
+        };
+        let payload = serde_json::to_vec(&BrowserNotice {
+            notice,
+            body_zh: watch.map(|window| window.kind.copy().1),
+            subscription_sha256: lower_hex(&Sha256::digest(subscription.endpoint.as_bytes())),
+            subscription_binding: subscription_binding(
+                actor,
+                &subscription.endpoint,
+                &subscription.p256dh,
+                &subscription.auth,
+            ),
+        })
+        .map_err(|_| ApiError::internal())?;
+        if payload.len() > MAX_PLAINTEXT_BYTES {
+            return Err(ApiError::internal());
+        }
+        let outcome = match push_request(&service, &subscription, &payload, Utc::now(), ttl) {
             Ok(request) => service.sender.send(request).await,
             Err(_) => PushOutcome::Failed,
         };
@@ -673,7 +909,7 @@ pub async fn deliver(
             PushOutcome::Delivered => report.delivered += 1,
             PushOutcome::Failed => report.failed += 1,
             PushOutcome::Gone => {
-                if revoke_gone(app, user_id, &subscription).await? {
+                if revoke_gone(app, actor.user_id, &subscription).await? {
                     report.revoked += 1;
                 }
             }
@@ -688,6 +924,7 @@ fn push_request(
     subscription: &StoredSubscription,
     payload: &[u8],
     now: DateTime<Utc>,
+    ttl: u32,
 ) -> Result<PushRequest, &'static str> {
     let endpoint = validate_endpoint(&subscription.endpoint)?;
     let ua_public = decode_base64url(&subscription.p256dh).ok_or(KEY_INVALID)?;
@@ -697,7 +934,7 @@ fn push_request(
     Ok(PushRequest {
         endpoint,
         headers: vec![
-            ("ttl", PUSH_TTL_SECONDS.to_string()),
+            ("ttl", ttl.to_string()),
             ("content-encoding", "aes128gcm".to_owned()),
             ("content-type", "application/octet-stream".to_owned()),
             ("urgency", "normal".to_owned()),
@@ -791,7 +1028,7 @@ pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
         .route(VAPID_KEY, get(vapid_key))
         .route(SUBSCRIPTIONS, post(subscribe).delete(revoke_all))
-        .route(SUBSCRIPTION, delete(revoke_one))
+        .route(SUBSCRIPTION, get(device_status).delete(revoke_one))
 }
 
 fn push_not_configured() -> ApiError {
@@ -970,7 +1207,7 @@ async fn subscribe_in(
     .fetch_optional(tx.connection())
     .await
     .map_err(|_| ApiError::database())?;
-    let stored = stored.ok_or_else(|| {
+    let mut stored = stored.ok_or_else(|| {
         crate::desk::conflict(
             "PUSH_SUBSCRIPTION_CONFLICT",
             "Another account uses this push endpoint with other keys.",
@@ -983,7 +1220,52 @@ async fn subscribe_in(
         user_event(&actor, AuditKind::PushSubscribed, payload),
     )
     .await?;
+    stored["subscription_binding"] = Value::String(subscription_binding(
+        actor,
+        &subscription.endpoint,
+        &subscription.p256dh,
+        &subscription.auth,
+    ));
     Ok(json!({"subscription": stored}))
+}
+
+/// Device status is independent of the account-wide `has_push`. An old
+/// browser can ask about its opaque registration ID during a pause. A
+/// transferred, missing or revoked ID gives the same negative response.
+async fn device_status(
+    State(runtime): State<DeskRuntime>,
+    Path(subscription_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let result = authenticated(
+        &runtime,
+        &headers,
+        "GET",
+        SUBSCRIPTION,
+        Gate::Trader,
+        move |tx| {
+            Box::pin(async move {
+                let actor = desk_actor(tx)?;
+                let active: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM public.desk_push_subscriptions
+                    WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL)",
+                )
+                .bind(subscription_id)
+                .bind(actor.user_id)
+                .fetch_one(tx.connection())
+                .await
+                .map_err(|_| ApiError::database())?;
+                Ok(json!({"active": active}))
+            })
+        },
+    )
+    .await;
+    let mut response = respond(result);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 /// `DELETE /api/desk/push/subscriptions/{id}`: also while the desk is paused,
@@ -1300,6 +1582,44 @@ mod tests {
         assert_eq!(checked.p256dh, UA_PUBLIC);
         assert_eq!(checked.auth, AUTH_SECRET);
         assert_eq!(checked.user_agent.as_deref(), Some("Browser 1.0"));
+        // Registration and delivery use the canonical keys. The same browser
+        // in a different workspace or role must receive a different marker.
+        let actor = DeskActor {
+            user_id: Uuid::from_u128(1),
+            organization_id: Uuid::from_u128(2),
+            role: crate::desk::DeskRole::Buyer,
+        };
+        let endpoint = "https://push.example/first";
+        let bind = |actor| subscription_binding(actor, endpoint, &checked.p256dh, &checked.auth);
+        let expected = "v1:a6111b139ca4870c97beafd2189a61bde59a07748fcb5474f41e228ec3cf4a9a";
+        assert_eq!(bind(actor), expected);
+        assert_ne!(
+            bind(DeskActor {
+                organization_id: Uuid::from_u128(3),
+                ..actor
+            }),
+            expected
+        );
+        assert_ne!(
+            bind(DeskActor {
+                role: crate::desk::DeskRole::Supplier,
+                ..actor
+            }),
+            expected
+        );
+        assert_ne!(
+            subscription_binding(actor, endpoint, AS_PUBLIC, AUTH_SECRET),
+            expected
+        );
+        assert_ne!(
+            subscription_binding(
+                actor,
+                endpoint,
+                UA_PUBLIC,
+                &URL_SAFE_NO_PAD.encode([1u8; 16])
+            ),
+            expected
+        );
         assert_eq!(
             input(UA_PUBLIC, AUTH_SECRET, Some(" ".to_owned()))
                 .check()

@@ -74,6 +74,11 @@ pub fn proactive_mounts(app: &AppState) -> bool {
     mounts(app) && app.config.phase2.desk.proactive_enabled
 }
 
+/// Manual voyage requirements and booking reminders do not need the mandate reactor.
+pub fn watches_mounts(app: &AppState) -> bool {
+    mounts(app) && app.config.phase2.desk.watches_enabled
+}
+
 /// The desk routes are mounted only when the switch is on, the model client
 /// started and the Phase 2 token settings exist.
 pub fn mounts(app: &AppState) -> bool {

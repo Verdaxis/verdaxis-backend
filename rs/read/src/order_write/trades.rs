@@ -1030,6 +1030,72 @@ pub(crate) async fn owner_read(
         ));
     }
     let entries: Value = row.get("entries");
+    let items = hydrate_participant_entries(conn, &entries, admin).await?;
+    Ok(json!({"items":items,"total":row.get::<i64,_>("total"),"skip":page.skip,"limit":page.limit}))
+}
+
+/// Personal confirmations in [start, end). An authenticated Desk actor must
+/// still belong to the captured organization and own the same side of a trade.
+/// Completed trades have no pending actions, so the execution and assistance
+/// flags used by the general trade queue are unnecessary here.
+pub(crate) async fn owner_digest(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    organization_id: Uuid,
+    start: Option<DateTime<Utc>>,
+    end: DateTime<Utc>,
+    limit: i64,
+) -> Result<Value, MarketWriteError> {
+    // Compute totals and select the page from the same snapshot. Round only
+    // for display, after summing exact decimal products across the full period.
+    let row = sqlx::query(
+        r#"WITH in_period AS (
+             SELECT t.id, $2::uuid AS viewer, t.confirmed_at, t.quantity_mt, t.price_per_mt_usd,
+                    t.buyer_provenance, t.seller_provenance
+             FROM trades t
+             WHERE EXISTS (SELECT 1 FROM users WHERE id=$1 AND organization_id=$2)
+               AND ((t.buyer_user_id=$1 AND t.buyer_id=$2) OR (t.seller_user_id=$1 AND t.seller_id=$2))
+               AND t.status IN ('CONFIRMED','DELIVERED','PAID')
+               AND ($3::timestamptz IS NULL OR t.confirmed_at >= $3)
+               AND t.confirmed_at < $4
+           )
+           SELECT count(*) AS total,
+                  coalesce(sum(quantity_mt),0)::text AS total_quantity,
+                  coalesce(sum(quantity_mt * price_per_mt_usd),0)::text AS total_value,
+                  coalesce(bool_or(buyer_provenance='DEMO' AND seller_provenance='DEMO'),false) AS any_demo,
+                  coalesce((
+                    SELECT jsonb_agg(jsonb_build_object('id',p.id,'viewer',p.viewer)
+                                     ORDER BY p.confirmed_at DESC,p.id DESC)
+                    FROM (SELECT id,viewer,confirmed_at FROM in_period
+                          ORDER BY confirmed_at DESC,id DESC LIMIT $5) p
+                  ),'[]'::jsonb) AS entries
+           FROM in_period"#,
+    )
+    .bind(user_id)
+    .bind(organization_id)
+    .bind(start)
+    .bind(end)
+    .bind(limit)
+    .fetch_one(&mut *conn)
+    .await?;
+    let entries: Value = row.get("entries");
+    let items = hydrate_participant_entries(conn, &entries, false).await?;
+    Ok(json!({
+        "items": items,
+        "total": row.get::<i64, _>("total"),
+        "skip": 0,
+        "limit": limit,
+        "total_quantity_mt": row.try_get::<String, _>("total_quantity")?,
+        "total_value_usd": row.try_get::<String, _>("total_value")?,
+        "includes_demo_trades": row.try_get::<bool, _>("any_demo")?,
+    }))
+}
+
+async fn hydrate_participant_entries(
+    conn: &mut PgConnection,
+    entries: &Value,
+    admin: bool,
+) -> Result<Vec<Value>, MarketWriteError> {
     let entries = entries.as_array().ok_or_else(fault)?;
     let ids: Vec<Uuid> = entries
         .iter()
@@ -1058,5 +1124,5 @@ pub(crate) async fn owner_read(
         let value = trades.remove(&id).ok_or_else(fault)?;
         items.push(project_trade(value, viewer, admin)?);
     }
-    Ok(json!({"items":items,"total":row.get::<i64,_>("total"),"skip":page.skip,"limit":page.limit}))
+    Ok(items)
 }

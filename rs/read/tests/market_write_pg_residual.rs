@@ -174,12 +174,12 @@ impl Fixture {
             .unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, String>(
-                "SELECT 'sqlx_5'::text FROM _sqlx_migrations WHERE version=5 AND success"
+                "SELECT 'sqlx_7'::text FROM _sqlx_migrations WHERE version=7 AND success"
             )
             .fetch_one(&mut admin)
             .await
             .unwrap(),
-            "sqlx_5"
+            "sqlx_7"
         );
         for source in [
             include_str!("fixtures/market_write_matching.sql"),

@@ -16,14 +16,16 @@ use super::{
     ToolContext, ToolError, ToolOutput,
     screen::{ScreenView, has_market},
 };
-use crate::desk::amounts;
 use crate::desk::artifacts::{
-    DemoStatus, DeskArtifact, OfferRow, Provenance, SliceLevelSummary, TradeRow,
+    AnnualAvailability, AnnualScreen, DemoStatus, DeskArtifact, OfferRow, Provenance,
+    SliceLevelSummary, TradeRow,
 };
+use crate::desk::{amounts, proactive::reactor::annual};
 use crate::market::visibility::{
     PublicOrderFilters, TradeEvidenceFilters, VisibilityClock, bind_order_query, bind_trade_query,
     order_query_sql, trade_query_sql,
 };
+use crate::order_write::Price;
 use crate::{ApiError, AppState, MarketPolicy};
 
 /// Region names that the catalog does not know, and the delivery points that
@@ -45,17 +47,26 @@ pub const LIST_MARKETS: (&str, &str) = (
 pub const GET_MARKET_SLICE: (&str, &str) = (
     "Read one market slice: best bid, best ask, best real (executable) bid and ask with top-of-\
      book quantities and total book volume, benchmark, and spread for one product, delivery point \
-     and window.",
+     and window. For the live bid–ask spread (实时买卖价差), quote only \
+     real_bid_ask_spread_usd_per_mt from a fresh read. Null means a live side is missing. \
+     A previously observed price is not a limit. To compare a user's own limit to the book \
+     (离实盘买价或卖价差多少), pass limit_price_usd. \
+     Quote market_distance only. Positive means above the live bid or below the live ask. \
+     Null means no live price on that side. No proposal or quantity needed.",
     r#"{"type":"object","properties":{
         "market_product":{"type":"string","description":"Product code from list_markets."},
         "delivery_point":{"type":"string","description":"Delivery point name from list_markets."},
-        "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."}
+        "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
+        "limit_price_usd":{"type":"string","description":"Optional user limit in USD/mt, exact decimal above 0 through 100000, up to two decimal places."}
     },"required":["market_product","delivery_point","availability_window"],"additionalProperties":false}"#,
 );
 
 pub const FIND_OFFERS: (&str, &str) = (
     "Find open offers (asks) for one product and window, cheapest first. Give delivery_points or \
-     region (a catalog region or the alias ARA), not both; give neither to search every point.",
+     region (a catalog region or the alias ARA), not both; give neither to search every point. \
+     For annual supply use YYYY-CAL. With annual_screen, report matching fresh asks as of the \
+     check, each separately. offer_count counts returned rows only. An empty page means no \
+     qualifying offers for that search. Neither continued availability nor lifting dates are assured.",
     r#"{"type":"object","properties":{
         "market_product":{"type":"string"},
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
@@ -94,7 +105,8 @@ pub const COMPARE_SLICES: (&str, &str) = (
 pub const GET_MARKET_TRADES: (&str, &str) = (
     "Read matched market trades of one period without party names. market_product and \
      delivery_point are optional; omit both unless the user asked to filter by them. is_yours \
-     marks your organization's trades.",
+     marks your organization's trades. Period totals include every matched trade, even those \
+     beyond the newest 50 shown. Check includes_demo_trades before describing totals as real.",
     r#"{"type":"object","properties":{
         "period":{"type":"string","enum":["this_week","last_7_days"]},
         "market_product":{"type":"string"},
@@ -128,6 +140,27 @@ pub struct SliceArguments {
     pub market_product: String,
     pub delivery_point: String,
     pub availability_window: String,
+    pub limit_price_usd: Option<String>,
+}
+
+/// A limit price in the desk bound and in the scale of order creation
+/// (`Price`: two decimal places).
+pub(super) fn checked_price(value: Decimal) -> Result<Decimal, ToolError> {
+    if value <= Decimal::ZERO || value > amounts::MAX_PRICE_USD {
+        return Err(ToolError::invalid(
+            "Each limit price must be above 0 and at most 100000 USD.",
+        ));
+    }
+    Price::checked(value.normalize())
+        .map_err(|_| ToolError::invalid("Use at most two decimal places for each limit price."))?;
+    Ok(value)
+}
+
+/// Read-only price checks use the same precision and bounds as proposals.
+pub(super) fn parse_limit_price(text: &str) -> Result<Decimal, ToolError> {
+    amounts::parse_exact(text)
+        .ok_or_else(|| ToolError::invalid("Use exact decimal text for limit_price_usd."))
+        .and_then(checked_price)
 }
 
 /// One slice as the desk shows it, with its canonical window.
@@ -140,6 +173,27 @@ pub struct SliceRead {
 }
 
 impl SliceRead {
+    /// The distance of a limit price from the best real prices of its slice, as
+    /// exact money text. The model quotes these values and does not subtract in
+    /// prose. A side with no real order has no distance.
+    pub(super) fn limit_distances(&self, limit_price: Decimal) -> Value {
+        let best_real_bid = self.summary.best_real_bid_usd_per_mt.as_deref();
+        let best_real_ask = self.summary.best_real_ask_usd_per_mt.as_deref();
+        let limit = amounts::money_text(limit_price);
+        let limit_minus_bid = difference(best_real_bid, Some(limit.as_str()))
+            .ok()
+            .flatten();
+        let ask_minus_limit = difference(Some(limit.as_str()), best_real_ask)
+            .ok()
+            .flatten();
+        json!({
+            "best_real_bid_usd_per_mt": best_real_bid,
+            "best_real_ask_usd_per_mt": best_real_ask,
+            "limit_minus_best_real_bid_usd_per_mt": limit_minus_bid,
+            "best_real_ask_minus_limit_usd_per_mt": ask_minus_limit,
+        })
+    }
+
     pub fn provenance(&self) -> Provenance {
         match self.summary.demo_status {
             DemoStatus::RealOnly => Provenance::Live,
@@ -154,8 +208,8 @@ fn slice_source(status: DemoStatus, has_benchmark: bool) -> (&'static str, &'sta
         DemoStatus::RealOnly => ("LIVE", "Live executable orders only."),
         DemoStatus::Mixed => (
             "MIXED",
-            "best_real prices are LIVE and executable; headline best_bid/best_ask may include \
-             non-executable DEMO orders.",
+            "Use best_real prices and real_bid_ask_spread_usd_per_mt for LIVE orders. \
+             Headline bids, asks and spreads may include non-executable DEMO orders.",
         ),
         DemoStatus::DemoOnly => ("DEMO", "Demo orders and benchmark only; not executable."),
         DemoStatus::Empty if has_benchmark => {
@@ -172,6 +226,11 @@ pub async fn get_market_slice(
     context: &ToolContext,
     args: SliceArguments,
 ) -> Result<ToolOutput, ToolError> {
+    let limit = args
+        .limit_price_usd
+        .as_deref()
+        .map(parse_limit_price)
+        .transpose()?;
     let read = read_slice(
         &context.app,
         &args.market_product,
@@ -180,20 +239,7 @@ pub async fn get_market_slice(
         context.now,
     )
     .await?;
-    let (provenance, note) = slice_source(
-        read.summary.demo_status,
-        read.summary.benchmark_usd_per_mt.is_some(),
-    );
-    let content = json!({
-        "market_product": args.market_product,
-        "delivery_point": args.delivery_point,
-        "availability_window": read.window,
-        "slice": read.summary,
-        "total_bid_quantity_mt": read.total_bid_quantity_mt,
-        "total_ask_quantity_mt": read.total_ask_quantity_mt,
-        "provenance": provenance,
-        "note": note,
-    });
+    let output = slice_output(&args, &read, limit);
     let view = has_market(
         &context.app.policy,
         &args.market_product,
@@ -204,7 +250,33 @@ pub async fn get_market_slice(
         delivery_point: args.delivery_point,
         availability_window: read.window,
     });
-    Ok(ToolOutput::content(content).showing(view))
+    Ok(output.showing(view))
+}
+
+fn slice_output(args: &SliceArguments, read: &SliceRead, limit: Option<Decimal>) -> ToolOutput {
+    let (provenance, note) = slice_source(
+        read.summary.demo_status,
+        read.summary.benchmark_usd_per_mt.is_some(),
+    );
+    let mut content = json!({
+        "market_product": args.market_product,
+        "delivery_point": args.delivery_point,
+        "availability_window": read.window,
+        "slice": read.summary,
+        "total_bid_quantity_mt": read.total_bid_quantity_mt,
+        "total_ask_quantity_mt": read.total_ask_quantity_mt,
+        "provenance": provenance,
+        "note": note,
+    });
+    // Saved snapshots can omit unavailable optional fields. For a new tool
+    // read, make an unavailable live spread as explicit as a missing bid.
+    if read.summary.real_bid_ask_spread_usd_per_mt.is_none() {
+        content["slice"]["real_bid_ask_spread_usd_per_mt"] = Value::Null;
+    }
+    if let Some(limit) = limit {
+        content["market_distance"] = read.limit_distances(limit);
+    }
+    ToolOutput::content(content)
 }
 
 /// The market that a search result shows: the point of the best order, or the
@@ -505,12 +577,74 @@ pub async fn find_offers(
     context: &ToolContext,
     args: FindOffersArguments,
 ) -> Result<ToolOutput, ToolError> {
+    offer_page(context, args, None).await
+}
+
+/// Only a typed reply with a verified brief can influence the page by volume.
+/// The ordinary find_offers tool remains a price search.
+pub(in crate::desk) async fn annual_volume_offers(
+    context: &ToolContext,
+    scope: &AnnualAvailability,
+    need: Decimal,
+) -> Result<ToolOutput, ToolError> {
+    let args = FindOffersArguments {
+        market_product: scope.market_product.clone(),
+        availability_window: scope.availability_window.clone(),
+        delivery_points: Some(vec![scope.delivery_point.clone()]),
+        region: None,
+        certified_only: Some(false),
+        limit: Some(MAX_OFFER_LIMIT),
+    };
+    offer_page(context, args, Some(need)).await
+}
+
+async fn offer_page(
+    context: &ToolContext,
+    args: FindOffersArguments,
+    need: Option<Decimal>,
+) -> Result<ToolOutput, ToolError> {
     let search = args.search(&context.app.policy, context.now)?;
     let app = context.app.clone();
     let now = context.now;
+    let actor = context.actor;
+    // A buyer asking again about a calendar offer should get a fresh read
+    // of the same kind of supply, even if the original ask disappeared.
     let query_search = search.clone();
-    let rows = crate::run_admitted(&context.app, move |conn| {
-        Box::pin(async move { select_offers(conn, &app, &query_search, now).await })
+    let (rows, annual_screen) = crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move {
+            // Include updates committed while the brief reference was verified.
+            let now = if need.is_some() { Utc::now() } else { now };
+            if let Some((offers, max_age_minutes)) =
+                annual::screened_offers(conn, &app, actor, now, &query_search, need).await?
+            {
+                let mut rows = Vec::with_capacity(offers.len());
+                let mut expires_at = None;
+                let as_of = Utc::now().max(now);
+                for row in offers {
+                    let until: DateTime<Utc> = row
+                        .try_get("valid_until")
+                        .map_err(|_| ApiError::internal())?;
+                    if until <= as_of {
+                        continue;
+                    }
+                    expires_at = Some(until.min(expires_at.unwrap_or(until)));
+                    rows.push(offer_from_row(&row)?);
+                }
+                Ok((
+                    rows,
+                    Some(AnnualScreen {
+                        as_of,
+                        max_age_minutes,
+                        expires_at,
+                    }),
+                ))
+            } else if need.is_some() {
+                // Never broaden a brief reply to an unscreened book.
+                Err(ApiError::internal())
+            } else {
+                Ok((select_offers(conn, &app, &query_search, now).await?, None))
+            }
+        })
     })
     .await?;
     let artifact_rows: Vec<OfferRow> = rows
@@ -522,7 +656,7 @@ pub async fn find_offers(
         })
         .collect();
     let searched_points: Vec<String> = search.points.iter().map(|(_, name)| name.clone()).collect();
-    let content = json!({
+    let mut content = json!({
         "market_product": args.market_product,
         "availability_window": search.window,
         "searched_points": searched_points,
@@ -531,6 +665,9 @@ pub async fn find_offers(
         "offer_count": artifact_rows.len(),
         "offers": artifact_rows,
     });
+    if let Some(screen) = &annual_screen {
+        content["annual_screen"] = json!(screen);
+    }
     let screen = search_view(
         &args.market_product,
         &search.window,
@@ -545,6 +682,7 @@ pub async fn find_offers(
         region_alias_used: search.region_alias,
         certified_only: search.certified_only,
         rows: artifact_rows,
+        annual_screen,
     };
     Ok(ToolOutput::with_artifact(content, artifact).showing(screen))
 }
@@ -852,22 +990,20 @@ fn missing_sides(a: &SliceLevelSummary, b: &SliceLevelSummary) -> Option<String>
 
 /// The newest trades of the period. After the shared binds: $7 the caller's
 /// organization, $8 the product filter, $9 the row limit. The party
-/// identifiers stay in SQL; only `yours` leaves it.
+/// identifiers stay in SQL; only `yours` leaves it. Window aggregates see
+/// the same filtered snapshot as the page, before its limit. The evidence
+/// relation admits only REAL/REAL or DEMO/DEMO pairs.
 const MARKET_TRADES_TAIL: &str = "SELECT t.market_product::text AS market_product, \
      t.delivery_point_name::text AS delivery_point, t.availability_window::text AS availability_window, \
      t.quantity_mt::text AS quantity, t.price_per_mt_usd::text AS price, t.confirmed_at, \
      t.buyer_provenance::text AS provenance, \
-     EXISTS (SELECT 1 FROM trades AS party WHERE party.id = t.id \
-     AND $7::uuid IN (party.buyer_id, party.seller_id)) AS yours \
+     $7::uuid IN (t.buyer_id, t.seller_id) AS yours, \
+     count(*) OVER () AS trade_count, \
+     (sum(t.quantity_mt) OVER ())::text AS total_quantity, \
+     (sum(t.quantity_mt * t.price_per_mt_usd) OVER ())::text AS total_value, \
+     bool_or(t.buyer_provenance='DEMO') OVER () AS any_demo \
      FROM eligible_trades AS t WHERE ($8::text IS NULL OR t.market_product = $8) \
      ORDER BY t.confirmed_at DESC, t.id DESC LIMIT $9";
-
-/// The count, quantity and dollar value of every trade of the period.
-/// $7 is the product filter.
-const MARKET_TRADE_TOTALS_TAIL: &str = "SELECT count(*) AS trade_count, \
-     coalesce(sum(t.quantity_mt), 0)::text AS total_quantity, \
-     coalesce(sum(t.quantity_mt * t.price_per_mt_usd), 0)::text AS total_value \
-     FROM eligible_trades AS t WHERE ($7::text IS NULL OR t.market_product = $7)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -983,6 +1119,7 @@ pub async fn get_market_trades(
         trade_count,
         total_quantity_mt: read.total_quantity,
         total_value_usd: Some(read.total_value),
+        includes_demo_trades: Some(read.any_demo),
         trades: read.rows,
     };
     Ok(ToolOutput::with_artifact(content, artifact))
@@ -999,27 +1136,20 @@ async fn read_trades(
     let rows = bind_trade_query(&trades_sql, policy, filters)
         .map_err(|_| ApiError::internal())?
         .bind(organization_id)
-        .bind(product.clone())
+        .bind(product)
         .bind(MAX_TRADES)
         .fetch_all(&mut *conn)
         .await
         .map_err(|_| ApiError::database())?;
-    let totals_sql = trade_query_sql(MARKET_TRADE_TOTALS_TAIL);
-    let totals = bind_trade_query(&totals_sql, policy, filters)
-        .map_err(|_| ApiError::internal())?
-        .bind(product)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|_| ApiError::database())?;
-    let mut any_demo = false;
-    let mut trades = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let provenance: String = row
-            .try_get("provenance")
-            .map_err(|_| ApiError::internal())?;
-        any_demo = any_demo || provenance == "DEMO";
-        trades.push(trade_from_row(row)?);
-    }
+    let Some(totals) = rows.first() else {
+        return Ok(TradeRead {
+            rows: Vec::new(),
+            trade_count: 0,
+            total_quantity: amounts::plain_text(Decimal::ZERO),
+            total_value: amounts::money_text(Decimal::ZERO),
+            any_demo: false,
+        });
+    };
     let total_quantity: String = totals
         .try_get("total_quantity")
         .map_err(|_| ApiError::internal())?;
@@ -1029,13 +1159,15 @@ async fn read_trades(
         .map_err(|_| ApiError::internal())?;
     let total_value = amounts::parse_exact(&total_value).ok_or_else(ApiError::internal)?;
     Ok(TradeRead {
-        rows: trades,
+        rows: rows.iter().map(trade_from_row).collect::<Result<_, _>>()?,
         trade_count: totals
             .try_get("trade_count")
             .map_err(|_| ApiError::internal())?,
         total_quantity: amounts::plain_text(total_quantity),
         total_value: amounts::money_text(total_value),
-        any_demo,
+        any_demo: totals
+            .try_get("any_demo")
+            .map_err(|_| ApiError::internal())?,
     })
 }
 
@@ -1047,6 +1179,11 @@ fn trade_from_row(row: &sqlx::postgres::PgRow) -> Result<TradeRow, ApiError> {
     let price_value = amounts::parse_exact(&price).ok_or_else(ApiError::internal)?;
     let value = amounts::product(quantity_value, price_value).ok_or_else(ApiError::internal)?;
     let traded_at: DateTime<Utc> = row.try_get("confirmed_at").map_err(read_error)?;
+    let provenance = match row.try_get::<&str, _>("provenance").map_err(read_error)? {
+        "REAL" => Provenance::Live,
+        "DEMO" => Provenance::Demo,
+        _ => return Err(ApiError::internal()),
+    };
     Ok(TradeRow {
         market_product: row.try_get("market_product").map_err(read_error)?,
         delivery_point: row.try_get("delivery_point").map_err(read_error)?,
@@ -1056,6 +1193,7 @@ fn trade_from_row(row: &sqlx::postgres::PgRow) -> Result<TradeRow, ApiError> {
         value_usd: amounts::money_text(value),
         traded_at: traded_at.to_rfc3339_opts(SecondsFormat::Secs, true),
         is_yours: row.try_get("yours").map_err(read_error)?,
+        provenance: Some(provenance),
     })
 }
 
@@ -1205,6 +1343,71 @@ mod tests {
             Some("720.9")
         );
         assert_eq!(best_real_price(&orders[1..2], "ASK").unwrap(), None);
+    }
+
+    #[test]
+    fn price_checks_use_only_real_levels_and_never_create_a_card() {
+        let args: SliceArguments = serde_json::from_value(json!({
+            "market_product": crate::desk::test_support::product_code("Methanol", "Bio"), "delivery_point": "Singapore",
+            "availability_window": "SPOT"
+        }))
+        .unwrap();
+        assert!(args.limit_price_usd.is_none());
+        let mut read = SliceRead {
+            window: "SPOT".to_owned(),
+            total_bid_quantity_mt: "100".to_owned(),
+            total_ask_quantity_mt: "100".to_owned(),
+            summary: serde_json::from_value(json!({
+                "demo_status": "MIXED",
+                "best_bid_usd_per_mt": "915.00", "best_ask_usd_per_mt": "925.00",
+                "best_real_bid_usd_per_mt": "905.00", "best_real_ask_usd_per_mt": "944.00",
+                "benchmark_usd_per_mt": "920.00",
+                "bid_ask_spread_usd_per_mt": "10.00", "real_bid_ask_spread_usd_per_mt": "39.00"
+            }))
+            .unwrap(),
+        };
+        let plain = slice_output(&args, &read, None);
+        assert!(plain.content.get("market_distance").is_none());
+        assert_eq!(
+            plain.content["slice"]["real_bid_ask_spread_usd_per_mt"],
+            "39.00"
+        );
+        for (price, above_bid, below_ask) in [
+            ("931.500", "26.50", "12.50"),
+            ("950", "45.00", "-6.00"),
+            ("900", "-5.00", "44.00"),
+            ("905", "0.00", "39.00"),
+        ] {
+            let mut output = slice_output(&args, &read, Some(parse_limit_price(price).unwrap()));
+            assert!(output.artifacts.is_empty() && output.proposal_ids.is_empty());
+            let distance = output
+                .content
+                .as_object_mut()
+                .unwrap()
+                .remove("market_distance")
+                .unwrap();
+            assert_eq!(output.content, plain.content);
+            assert_eq!(distance["limit_minus_best_real_bid_usd_per_mt"], above_bid);
+            assert_eq!(distance["best_real_ask_minus_limit_usd_per_mt"], below_ask);
+        }
+        read.summary.best_real_bid_usd_per_mt = None;
+        read.summary.real_bid_ask_spread_usd_per_mt = None;
+        let mixed = slice_output(&args, &read, None);
+        let levels = &mixed.content["slice"];
+        assert_eq!(levels["bid_ask_spread_usd_per_mt"], "10.00");
+        assert_eq!(
+            levels.get("real_bid_ask_spread_usd_per_mt"),
+            Some(&Value::Null)
+        );
+        read.summary.best_real_ask_usd_per_mt = None;
+        read.summary.demo_status = DemoStatus::DemoOnly;
+        let missing = read.limit_distances(parse_limit_price("950").unwrap());
+        assert_eq!(missing["best_real_bid_usd_per_mt"], Value::Null);
+        assert_eq!(missing["limit_minus_best_real_bid_usd_per_mt"], Value::Null);
+        assert_eq!(missing["best_real_ask_minus_limit_usd_per_mt"], Value::Null);
+        for invalid in ["0", "-1", "100000.01", "1e3", "950.005", ""] {
+            assert!(parse_limit_price(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

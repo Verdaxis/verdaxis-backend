@@ -1,0 +1,162 @@
+# Vela voyages and spread monitoring
+
+A buyer can save a delivery requirement and a matched long swap, schedule booking reminders, check quotes and opt into a separate spread watch. Typed and dictated chat can prepare a review. A live voice session can explain how to continue in chat.
+
+## How the conversation works
+
+A buyer can start with “Remind me to book 500 MT of biomethanol for Aurora in Rotterdam on 11–12 January. My matching January Index A long is $2,000/MT. I want the spread below $35.” Vela asks when booking closes. The buyer can reply “Friday at three, Rotterdam time” and clarify the date if needed.
+
+- **Draft.** The assistant calls `draft_voyage` when it has the full terms. Rust checks for the local hour and minute in the buyer’s current message or recent conversation about the same vessel. It validates the offset against the IANA time zone for the proposed date. If it cannot recognize the time, the tool requests clarification. The buyer reviews the calendar date, time and time zone together. The chat turn is recorded. No requirement or timer exists yet.
+- **Confirm.** The buyer checks the full-volume hedge, index and pricing period and taps **Confirm match and save**. The client uses the draft artifact ID as the retry key for the normal authenticated create route. A typed yes cannot save anything. History reads batch the matching command IDs and attach current status only for the matching buyer, organization and terms.
+- **Return.** A reminder can prefill a question in the empty composer. The message stays editable and waits for Send. An existing draft stays untouched. In a later chat the buyer can simply name the vessel. Vela uses `find_voyages` to retrieve the buyer’s open records, then asks which one if needed.
+- **Check.** “Physical 2060 plus 20 delivery, bid to close 2052, nothing else” supplies all four current inputs. The model calls `check_voyage`. The server checks ownership, revision, status and expiry before calculating with exact decimals. The UI checks the result against the inputs independently and keeps the detailed workings collapsed.
+
+These tools are available to buyers only when the pilot is enabled. None can write a watch or place an order. Chat questions, their quote inputs and the calculated replies are part of normal chat history. They do not refresh the saved terms or become live market data. Manual entry remains available from the saved voyage list.
+
+## Enabling the pilot
+
+1. Deploy to `sqlx_7` using the release migration runner and refresh the application grants. From `sqlx_5`, apply migrations 6 and 7. From `sqlx_6`, apply 7. A redeploy at 7 leaves the schema intact. No existing voyage is enrolled in monitoring on upgrade. Start with the optional switches unset.
+2. Use an environment where Phase 2 and Desk are already mounted (`DESK_V2_ENABLED=true` and the existing server-side `MISTRAL_API_KEY`). No new credentials are required.
+3. Set `DESK_V2_WATCHES_ENABLED=true` in the runtime environment and restart the serving processes. This enables all eligible buyers on those processes. Keep the value consistent across replicas. The switch works independently of `DESK_V2_PROACTIVE_ENABLED`. Web Push and voice configuration are optional and unrelated to delivery.
+4. Verify the buyer's `GET /api/desk/capabilities` returns `watch_mode` of `manual`. Suppliers should receive `off`. Earlier servers may omit the field. An omitted field hides the entry points.
+5. In an isolated test workspace, send a booking reminder request in chat and supply a cutoff 20 minutes from now. Confirm the displayed terms. Expect a single in-app reminder after the next eligible worker pass. Refresh, open it, check the example below and stop the voyage. Confirm the active list is empty.
+
+To turn off the pilot, unset the watches switch and restart all serving processes. Watch routes and the timer turn off. Leave the migrated tables intact. Before switching off, account for pending reminders. Re-enabling can still deliver a due reminder before the cutoff. Existing activity remains part of feed history.
+
+## What gets saved
+
+The authenticated account and current organization determine ownership. An immutable requirement holds vessel, port, delivery window, grade, full quantity, swap entry, index and period, an explicit full-match confirmation, spread target, comparison, cutoff instant and time zone. There can be up to 50 open voyages per owner including paused ones. To change terms, stop the voyage and save a new one.
+
+| Method and path under `/api/desk/watches` | Purpose |
+|---|---|
+| GET on the collection | List active and paused voyages before cutoff, earliest first |
+| POST on the collection | Save reviewed terms with a fresh UUID `command_id` |
+| GET `/{watch_id}` | Read the latest status, including closed or stopped voyages |
+| POST `/{watch_id}/pause`, `/resume` or `/stop` | Send `expected_revision` and a new `command_id` for each decision |
+| POST `/{watch_id}/review` | Send `expected_revision` and four current decimal strings for one calculation |
+
+On an interrupted command, retry the same body and command ID. A retry can return the original receipt. Fetch the watch again to learn its present status. A conflicting revision requires a fresh read. A standalone review writes no quotes, orders or new watch revisions. A conversational check persists its inputs and answer in the chat as described above.
+
+## Worked example
+
+For 500 MT fully matched to a long swap at $2,000/MT, submit the following quote review against revision 1.
+
+```json
+{
+  "expected_revision": 1,
+  "physical_ask_usd_per_mt": "2060",
+  "delivery_usd_per_mt": "20",
+  "other_costs_usd_per_mt": "0",
+  "exit_bid_usd_per_mt": "2052"
+}
+```
+
+The delivered ask is $2,080/MT. Subtracting the closing bid gives a $28/MT spread. Adding the swap entry gives $2,028/MT, or $1,014,000 after the hedge. A target **below $35** requires a bid above $2,045. A bid of exactly $2,045 works only for **at or below $35**. Enter charges once. A zero means the charge is known to be zero or included. The pilot assumes a matched long for the full physical volume and pricing period. It does not value partial hedges, basis mismatches or remaining exposure.
+
+## Delivery and failure cases
+
+The local booking time is converted to a UTC instant. Time-zone validation rejects a nonexistent local time and checks the offset at a repeated hour. The worker scans every 15 seconds for reminders due from 30 minutes before booking until the cutoff. A late save enters the next eligible pass. This is an in-app service, so buyers away from Vela see the reminder when they return. Booking reminders use no price feed and send no device notification.
+
+A pause defers an eligible delivery. An exhausted shared daily alert budget records a suppressed notice, visible in the voyage details. The worker rechecks membership, account status, deadline and controls under lock. Feed entry, audit, notice and processed status commit together before stream publication. The unique watch and cutoff pair prevents duplicate reminders, including after resume. If publication is interrupted, the saved feed is available on reload.
+
+## Watching the spread
+
+A spread answers “when do the two prices work together?” Vela uses the supplier's ask plus excluded delivery, barging, other incremental charges and unwind fees, then subtracts the dealer’s bid to close the long swap. The swap entry matters for the effective hedged cost. It stays out of the comparison to the target. All figures are USD per metric tonne. Count any included charge once.
+
+A buyer with a saved voyage for a vessel named Aurora can ask “Watch Aurora's spread.” Vela finds the active voyage and opens a review. The assistant can prepare a review and explain the result. Only the signed-in buyer can approve a change. Vela never sends a quote request, books a delivery, places an order or unwinds a hedge. Partial matches, prior fixings, benchmark substitutions and mismatched contracts need a separate analysis.
+
+### Without connected providers
+
+Enable `DESK_V2_BOOK_WATCHES_ENABLED=true` on a Desk with voyage watches enabled. No additional vendor or model key is required. The capability is `book_monitoring: true` for eligible buyers without firm feeds. A buyer can start with “Watch Aurora’s spread for 15 minutes using my $900/MT swap bid, $18 delivery and $2 other costs.” Supply all three labelled figures in that message, including zero or included charges. Review the rates and confirm in the chat.
+
+The buyer can also ask “Keep an eye on Aurora’s spread” and answer Vela’s question with “Swap bid $900, barge $4,509 for the whole stem, other fees $2/MT.” A complete, clearly labelled answer directly after the unanswered review can skip the next model call for up to 15 minutes. Vela takes the voyage and version from the review, checks ownership and the current revision, looks up the saved quantity and reads prices from this reply alone. The reply remains in chat history and can be included in subsequent model context. Sending prices never starts a watch by itself.
+
+For a saved quantity of 250.5 MT, “barge $4,509 for the whole stem” gives $18/MT. Vela converts an explicit flat charge only when the exact rate fits six decimal places and reproduces the total. An unlabelled set of figures, an unsupported unit or a repeating rate leaves the fields unfilled. Supply the agreed USD/MT amounts in that case.
+
+“Aurora’s swap bid is now $890, same costs” prepares a bid-only change. The review shows the old and new bid and the two charges the buyer is keeping. A changed bid starts a new comparison of up to 15 minutes once approved.
+
+After a supplier price check on one approved watch, “My swap bid is now $905/MT, same costs” and “Aurora 的掉期买价改成每吨 905 美元，费用不变” can go directly to review. The server takes the new bid from the buyer’s message and the charges from the current approval. It verifies the latest watch, version and vessel. A similar vessel name such as Aurora II cannot use Aurora’s charges. A competing update in another tab requires a fresh check. Outside an immediate reply, give the vessel name.
+
+**A bid may be good for less time.** Say “Swap bid $900 good for five minutes, delivery $18, other costs $2” or “掉期买价900有效五分钟，配送费18，其他费用2。” Use the remaining time in whole minutes or seconds. If the bid arrives at 12:00 and the buyer approves at 12:04, the comparison ends at 12:05. Vela shows the exact end before approval. The clock starts when the server receives the original message. It includes time spent processing and reviewing it. No comparison outlives the booking cutoff.
+
+“Watch Aurora’s spread for five minutes” can come before the price reply. The earlier limit applies when the reply arrives inside that window. An expired invitation needs a fresh set of prices. On a running comparison, the same request lets the buyer shorten the watch without repeating the bid or charges. “Watch it for a minute” also works as an immediate follow-up to one active approval. A longer deadline on the same bid cannot refresh the earlier one. If a proposed change expires while the buyer is reading, the current comparison keeps its original terms. Use one clear relative duration. For ambiguous times such as “until noon”, give the remaining minutes or seconds.
+
+The buyer can give the time in a separate reply, for example “My bid is good for five minutes” or “我的掉期买价有效五分钟。” With no approval on that voyage, Vela keeps the deadline and asks for the bid, delivery and other costs together. This includes unanswered or dismissed price reviews. Only the deadline carries over. With one matching active approval, “My swap bid is only valid for 90 seconds” offers to shorten the watch using the approved rates. The buyer can decline to leave the existing terms in place. A question about a bid or a physical order instruction does not qualify as a statement of swap validity.
+
+“The barge is now $6,262.50 for the stem” prepares a delivery change directly after a single current watch in chat. For 250.5 MT that is $25/MT. Switching from $18/MT adds $1,753.50 to the total. The review shows the difference, the existing bid deadline and the other fee. The buyer can use a rate instead, for example “Update delivery to $25/MT.” To identify a voyage explicitly, say “Aurora’s barge is now $25/MT.” An absolute charge needs a USD amount with a per-tonne or whole-stem basis. A question like “What if barging goes up by $7/MT?” only shows a hypothetical calculation.
+
+Each shortcut uses the buyer’s active approval for this voyage. If two current voyages share the vessel name or the approval has expired, supply the complete terms. Changing another charge also takes a complete set. Vela never copies numbers from earlier chat messages. The buyer must approve the change against the current revision, version and enabled state. Keeping the same bid preserves the existing deadline unless the buyer explicitly shortens it. Declining leaves the comparison running. Retrying an accepted update does not extend it.
+
+An immediate follow-up to a proposed change checks whether the approved terms match what the buyer just reviewed. If another tab approved a different set, Vela asks for context. Repeating the current rate requires no approval. A change that leaves a current watch inside its target keeps the previous alert quiet until a valid observation outside the target re-arms it. If no seller is available, the reply shows the active charges so the buyer can see which terms are in effect.
+
+The worker tries to reserve up to 100 of the oldest due subscriptions every five seconds. Each replica skips locked subscriptions. The worker checks one watch at a time when fewer than eight read permits are available at the start of the page. With eight or more permits, it can check two watches concurrently. Each check still takes a read permit and its own transaction. Failed checks rotate to the back of the queue and abandoned reservations become eligible again after four seconds. Busy periods can lengthen the interval between checks. A separate status read checks the current book when the buyer opens the chat. Each price response is valid for at most 15 seconds. The assumed bid and charges last 15 minutes at most and end at the voyage cutoff if earlier. The buyer can stop the comparison and keep the booking reminder.
+
+Only a single eligible external seller’s REAL offer, with an expiry and enough remaining quantity for the full stem, qualifies. The approved product, lane, unit, order status, ownership, compliance and active calendar window must match. Supported scalar grades use the deployed catalog and market size rules. A named berth date cannot select a spot contract. Use an exact `SPOT`, `YYYY-MM`, `YYYY-Qn` or `YYYY-CAL` window for an order-book comparison. Other voyages still support a private quote check. A book offer does not confirm delivery capacity or a firm swap bid.
+
+For an ask of $908 with $18 delivery and $2 of other charges, the assumed $900 exit bid gives a $28 spread. With an entry of $850 and 250.5 MT the estimate is $878/MT or $219,939 in total. To get **below** $35 the broker needs to bid **above** $893. Exactly $893 works for an inclusive limit. If the ask changes or a charge changes, recompute the required bid before acting.
+
+Open **Quotes and costs** to see how much delivery alone can cost at those prices. Keeping the $900 bid, $908 ask and $2 of other charges fixed, delivery has to stay below $25/MT or $6,262.50 for 250.5 MT. This is the total charge outside the ask. With $18/MT already quoted, a further $7/MT reaches the boundary and misses a strict target.
+
+### Following up in chat
+
+After confirming a watch, the buyer can ask a short question in English or Simplified Chinese. A direct follow-up within 15 minutes of the last trusted review or calculation can skip the model when there is exactly one current approval in that mode. The server checks the voyage, owner, revision and approval version. Other topics and ambiguous requests go through normal chat.
+
+| Ask Vela | What the answer measures |
+| --- | --- |
+| What changed? | Changes in the fuel offer, delivery, other charges, broker fees and exit bid, plus the change in hedged cost across the stem. Each fee counts once. |
+| What if barging goes up? | How much delivery can increase or must fall to meet the target, including the difference between a strict and an inclusive limit. |
+| What if delivery rises by $7/MT? | The additional cost for the full quantity and the resulting spread. A hypothetical change leaves the current watch untouched. |
+| What if barging goes up by $3,500 for the whole stem? | The new total cost after hedging and how far it would be above or below the target for all the tonnes. |
+| What’s the most I can pay delivered? | The ceiling for a delivered quote and, when delivery is separate, the ceiling for the underlying fuel. |
+| Would $932/MT delivered work? | The spread and hedged total for this price including delivery. Only other fees are added. |
+| Would $914/MT before delivery work? | The same check with delivery added at the current rate. |
+| What swap bid do I need? | The minimum or strict lower bound on a new closing bid with other amounts fixed. |
+| How far below my target is that? | The difference from the buyer’s own limit. This gives no evidence of savings against an executed trade. |
+
+The delivered ceiling is useful even before a seller appears. For a book watch, Vela can use the current approved assumptions. For a connected watch, it needs both current sources. With a $900 bid and a target below $35, reserving $2 of other costs leaves a delivered quote below $933/MT. If delivery costs $18 extra, the fuel quote must be below $915/MT. Count each charge once. An inclusive target allows equality.
+
+The buyer can test a particular supplier price in the same conversation. Give a USD/MT price and say whether delivery is included. With the assumptions above, $932 delivered and $914 before delivery both give a $34 spread. For 250.5 MT hedged at $850, the cost after hedging is $221,442. Only the second quote is sensitive to changes in the separate barge charge. If the supplier also changes other fees, check the full new terms together. Like the ceiling, this answer uses the current bid and charges when displayed. It never updates the approved prices, signs up a supplier or creates an alert.
+
+For example, a $4/MT drop in the fuel offer can make a buyer worse off if delivery goes up by $12/MT. With the same bid, the spread rises by $8/MT and the cost of a 500 MT stem rises by $4,000. When two charges change by equal and opposite amounts, Vela shows both moves and a flat net cost. Manual comparison receipts without those individual amounts can only explain the combined change.
+
+A what-if question can give an increase in dollars per tonne or a total dollar increase for the whole stem. For an explicit total, Vela adds it to the hedged total and compares it with the remaining room across the full quantity. It never rounds an implied per-tonne rate first. At a spread of $28/MT and a strict target below $35/MT, $3,500 more across 500 MT hits the limit and misses the target. A $3,499.99 increase would leave one cent of room. Vela needs the currency and the basis, such as “$7/MT” or “$3,500 for the whole stem”. A bare dollar amount does not trigger this calculation.
+
+The conversation stores the request and any hypothetical amount and delivery basis the buyer typed. The browser calculates answers from a new private price read. While a watch stays visible, it can compare consecutive readings for the same approval. Repeated prices keep the last change. A new approval, expired or withdrawn price, hidden view or reload clears that comparison. A returning buyer can still see the dated alert. Manual quote checks use their separate, dated comparison history.
+
+A supplier can amend an offer before the dealer updates a bid, yet deliver that amendment to Vela afterward. If either timestamp overlaps the previous pair, Vela compares the two sets of prices without dating the move. The individual source times remain under **Quotes and costs**.
+
+### With connected providers
+
+Set `DESK_V2_SPREADS_ENABLED=true` and a single-line `DESK_SPREAD_CONNECTORS` JSON array of verified owner bindings. Each binding has `user_id`, `organization_id`, `swap_token_sha256` and `supply_token_sha256`. The last two are lowercase SHA-256 hex digests of different 64-character random bearer tokens. The server accepts up to 64 owner bindings and at most 32 KiB of configuration. Keep raw tokens outside the repository in separate, owner-only credential files. This switch should remain off until a dealer and supplier have authorized and tested the two sources.
+
+The `spread_monitoring` capability takes precedence for a configured buyer. Activating a firm monitor issues a new subscription. Use `GET /api/desk/spread-feeds/swap` to list the relevant hedge terms and `GET /api/desk/spread-feeds/supply` to list the delivery terms. The two legs have separate bearer credentials, entitlements and sequences. Feed clients never receive a target or the opposite quote. Each source posts its subscription ID, positive increasing sequence and a single quote to its own path. An authorized adapter must independently match account, grade, instrument and contract. A key by itself cannot provide a bid.
+
+The dealer must supply a firm full-size bid to unwind the unfixed matching long with explicit fees. The supplier must confirm the same vessel, fuel, slot, window and size with charges or explicit inclusion flags. Both quotes must be younger than 60 seconds, within 15 seconds of each other and before both expiries and cutoff. Newer routable bad data or a withdrawal invalidates that leg. A rejected sequence does not replace a newer observation. On a source interruption, withdraw the affected leg and reconcile the last accepted sequence before restarting. No live pair is shown while evidence is missing.
+
+The adapter scripts are `scripts/vela_fix_bid.py` and `scripts/vela_supply_quote.py`. Use `scripts/vela_feed.py init` for local key creation, `list` to bind one reviewed source, `supervise` for a continuous parsed source, `publish` for a bounded batch or `withdraw` on interruption. The supervisor attempts withdrawal on silence, EOF, invalid input or shutdown. Monitor the service separately for host failure, hard kills and network outages. Server deadlines remain authoritative if withdrawal fails. The paired review kit includes the record formats and a complete connection guide.
+
+### Delivery, stop and retention
+
+- Read or update `/api/desk/watches/{watch_id}/monitor` under the buyer's own session. Send `enabled`, `expected_revision` and `expected_version`. A book start also includes a `reference` object with decimal strings `exit_bid_usd_per_mt`, `delivery_usd_per_mt` and `other_costs_usd_per_mt`. Replacing a running book watch additionally uses `expected_enabled: true`. A conflict requires a fresh read and review.
+- When a review includes `review_until`, show that absolute end time. Send its `artifact_id` as `review_id` on approval. The server looks up that buyer’s original review, checks the watch, revision, version, enabled state and normalized prices, then applies the earliest deadline. It rejects an expired review. Omit the ID when stopping. Use `server_time` and `reference_until` from the private route for the active comparison.
+- One transition into the chosen range creates at most one in-app alert. Missing, stale or withdrawn quotes cannot re-arm it. A valid outside pair can. The daily allowance reserves capacity for outstanding final reminders. A suppressed crossing is recorded without sending a notification. The live view can differ from a historical alert when the market changes.
+- Vela persists the crossing and audit record before publication. A connected client receives an event with the watch reference. The current prices come from a private, uncached read. A visible monitor-capable client also checks for missed feed events on focus and approximately every 30 seconds. No device push is required. Returning buyers see the dated event even when the price has expired.
+- The buyer’s open stream can receive two temporary signals after commit. Both carry only `{"watch_id":"…"}`. They add no items to the conversation and use no alert allowance. A provider update that takes a priced pair into a waiting state sends `spread_unavailable`. The client clears the old prices, cancels any earlier read and checks again immediately. The buyer can still stop while waiting.
+- A first usable pair, a recovery, a change in either price or any charge, or a shorter validity window sends `spread_changed`. A new crossing card already supplies that signal. A suppressed crossing still refreshes a visible comparison. Changing the cost breakdown matters even when the total stays flat. Renewing unchanged prices for longer can wait for the regular check.
+- A visible firm watch removes outdated figures on receipt and groups any revisions arriving in the next 100 milliseconds into one private read. A withdrawal or a stop cancels the queued read. A prior observation can explain a change only while unexpired and under the same approval. No offer answer survives a withdrawal.
+- Each stream hub is local to its serving process. When at least half a stream’s queue is occupied, the hub skips optional repricing hints to leave room for withdrawals, receipts and alerts. A visible active watch also checks about five seconds after each response and clears prices at expiry. With an overloaded stream or a different replica handling price updates, that fallback can miss a brief window. The server still evaluates every accepted observation.
+- Pausing or stopping the voyage revokes the monitor and clears its active terms. Resuming the voyage needs a fresh opt-in. Turning a deployment switch off is not a buyer cancellation. Withdraw both firm legs and stop active subscriptions before retiring a source. Revoking access requires consistent configuration on all replicas.
+- An administrator pause blocks updates, including withdrawals. On pause and resume the server invalidates both affected firm prices. A delayed observation from before resume cannot restore either leg. Sequence numbers and the last crossing state survive. Reconnect both sources and send genuinely new observations before relying on the comparison again.
+- The server independently sweeps up to 100 due rows every 30 seconds, including while Desk or the model is unavailable. It removes expired quote payloads, retaining only sequence and time information needed for replay protection, and clears expired active references. Read checks enforce expiry immediately. The worker schedule is a cleanup cadence. It does not guarantee physical erasure at the instant of expiry. Messages and explicitly supplied assumptions remain in the buyer’s normal chat history.
+
+## Regression checks
+
+From the backend repository with Rust, Docker and the test prerequisites available, run the following commands.
+
+```sh
+bash rs/read/tests/run_desk_unit.sh
+bash rs/read/tests/run_desk_postgres.sh
+python3 -B -m unittest discover -s tests/tooling -p 'test_vela_*.py'
+```
+
+The second script creates a disposable PostGIS database, applies the release migrations and role grants, and removes the container on exit. The browser harness in the paired review package also checks the named feed stream, durable reload, quote boundary and order count with a synthetic buyer.

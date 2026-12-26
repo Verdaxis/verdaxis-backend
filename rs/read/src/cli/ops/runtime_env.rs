@@ -92,7 +92,7 @@ const DEFAULT_READ_ADMISSION_SLOTS: &str = "16";
 /// while a voice route is on.
 const GEMINI_API_KEY: &str = "GEMINI_API_KEY";
 /// The desk text settings that serve gets whenever the `.env` sets them.
-/// `DESK_VAPID_PRIVATE_KEY` is not here: it has its own rule.
+/// Private push keys and spread connector digests have their own rules.
 const DESK_TEXT_KEYS: [&str; 6] = [
     desk_config::MODEL,
     desk_config::VOICE_MODEL,
@@ -552,6 +552,8 @@ fn agent_settings(
 ///   `DESK_V2_VOICE_ENABLED` are both true (the desk voice socket).
 /// - `DESK_VAPID_PRIVATE_KEY` reaches serve only while `DESK_V2_ENABLED` and
 ///   `DESK_V2_PROACTIVE_ENABLED` are both true.
+/// - `DESK_SPREAD_CONNECTORS` reaches serve only while Desk, watches and
+///   spreads are enabled together.
 ///
 /// The projected desk settings are checked as serve checks them at startup,
 /// so a bad value stops the deploy before any file is written.
@@ -563,7 +565,14 @@ fn desk_settings(
     let desk_enabled = optional_switch(values, desk_config::SWITCH, &mut desk)?;
     let voice_enabled = optional_switch(values, desk_config::VOICE_SWITCH, &mut desk)?;
     let proactive_enabled = optional_switch(values, desk_config::PROACTIVE_SWITCH, &mut desk)?;
+    optional_switch(values, desk_config::PROCUREMENT_SWITCH, &mut desk)?;
+    let watches_enabled = optional_switch(values, desk_config::WATCHES_SWITCH, &mut desk)?;
+    optional_switch(values, desk_config::BOOK_WATCHES_SWITCH, &mut desk)?;
+    let spreads_enabled = optional_switch(values, desk_config::SPREADS_SWITCH, &mut desk)?;
     let mut text_keys = DESK_TEXT_KEYS.to_vec();
+    if desk_enabled && watches_enabled && spreads_enabled {
+        text_keys.push(desk_config::SPREAD_CONNECTORS);
+    }
     if desk_enabled && proactive_enabled {
         text_keys.push(desk_config::VAPID_PRIVATE_KEY);
     }
@@ -582,6 +591,13 @@ fn desk_settings(
         agent_credential(values, GEMINI_API_KEY, projected)?;
     }
     Ok(())
+}
+
+/// Rehearse the same Desk projection before migration, without writing it.
+pub(super) fn validate_desk_settings(values: &Bindings) -> Result<(), Refusal> {
+    let mut projected = BTreeMap::new();
+    desk_settings(values, &mut projected)?;
+    refuse_control_characters(&projected)
 }
 
 /// A seller fee in USD/MT: a plain decimal with at most two places, at most
@@ -972,6 +988,11 @@ mod tests {
             desk_config::SWITCH,
             desk_config::VOICE_SWITCH,
             desk_config::PROACTIVE_SWITCH,
+            desk_config::PROCUREMENT_SWITCH,
+            desk_config::WATCHES_SWITCH,
+            desk_config::BOOK_WATCHES_SWITCH,
+            desk_config::SPREADS_SWITCH,
+            desk_config::SPREAD_CONNECTORS,
             desk_config::VAPID_PRIVATE_KEY,
         ]
         .into_iter()

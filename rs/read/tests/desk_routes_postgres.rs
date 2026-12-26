@@ -19,7 +19,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use chrono::{Datelike, Months, Utc};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use passkey_authenticator::PasskeyAuthenticator;
 use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
@@ -38,6 +38,7 @@ use verdaxis_read::{
         DeskActor, DeskRole,
         artifacts::Provenance,
         audit, confirm,
+        feed::{FeedMessage, FeedScope, feed_thread_id},
         llm::{
             ChatMessage, ChatReply, ChatRequest, DeskModel, ModelError, ModelFuture, ToolCall,
             Usage,
@@ -45,7 +46,10 @@ use verdaxis_read::{
         mandates::MandateInput,
         orchestrator::DeskRuntime,
         policy,
-        proactive::reactor,
+        proactive::{
+            reactor,
+            scan::{ScanCursor, ScanLane},
+        },
         routes::{admin_routes, user_routes},
         triggers::{self, TriggerKind},
         voice::{
@@ -317,6 +321,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_watches(false).await
+    }
+
+    async fn with_watches(watches_enabled: bool) -> Self {
         let app_url = std::env::var("DESK_ROUTES_APP_DATABASE_URL").expect("disposable app URL");
         let admin_url =
             std::env::var("DESK_ROUTES_ADMIN_DATABASE_URL").expect("disposable admin URL");
@@ -388,7 +396,7 @@ impl Fixture {
                 "jwt_secret": SECRET, "jwt_issuer": ISSUER, "jwt_audience": ISSUER,
                 "frontend_url": "https://app.example.test", "email_from": "team@example.test",
                 "resend_api_key": "test", "auth_domain_datasets": "null",
-                "desk": {"enabled": true, "proactive_enabled": true}
+                "desk": {"enabled": true, "proactive_enabled": true, "watches_enabled": watches_enabled, "book_watches_enabled":watches_enabled}
             }
         }))
         .unwrap();
@@ -476,6 +484,17 @@ impl Fixture {
         body["id"].as_str().unwrap().parse().unwrap()
     }
 
+    async fn event_page(&self, user: Uuid, thread: Uuid, query: &str) -> Value {
+        let path = format!("{DESK}/threads/{thread}/events{query}");
+        let (status, page) = self.send(Method::GET, &path, Some(user), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page
+    }
+
+    async fn events(&self, user: Uuid, thread: Uuid) -> Value {
+        self.event_page(user, thread, "").await["events"].take()
+    }
+
     /// One turn whose model answers with `replies`, in order.
     async fn turn(
         &self,
@@ -543,6 +562,15 @@ impl Fixture {
             .await
     }
 
+    // Confirm needs two connections within its admission deadline. Keep
+    // cold PostgreSQL login time out of price and row outcome assertions.
+    async fn warm_confirm_connections(&self) {
+        let mut transaction = self.app.acquire().await.unwrap();
+        let mut order = self.app.acquire().await.unwrap();
+        transaction.return_to_pool().await;
+        order.return_to_pool().await;
+    }
+
     async fn supply_profile(&self) -> Uuid {
         let body = json!({
             "label": "Singapore bio methanol",
@@ -602,9 +630,17 @@ impl Fixture {
         self.approve_kyc(self.supplier, self.supplier_organization)
             .await;
         self.supply_profile().await;
+        self.post_resting_ask().await
+    }
+
+    async fn post_resting_ask(&self) -> String {
         let proposal = self.proposal(self.supplier, proposal_arguments()).await;
+        self.warm_confirm_connections().await;
         let (status, confirmed) = self.confirm(self.supplier, proposal).await;
         assert_eq!(status, StatusCode::OK, "{confirmed}");
+        // The order writer closes its connection. Replenish it before a
+        // test measures buyer execution against this supplier's order.
+        self.warm_confirm_connections().await;
         confirmed["order"]["id"].as_str().unwrap().to_owned()
     }
 
@@ -889,7 +925,10 @@ async fn authentication_and_the_trader_role_are_required() {
     assert_eq!(
         body,
         json!({
-            "enabled": true, "voice_enabled": true, "proactive_enabled": true,
+            "enabled": true, "voice_enabled": true, "proactive_enabled": true, "watch_mode": "off",
+            "idempotent_thread_creation": true,
+            "first_thread_guard": true,
+            "clarification_guard": true,
             "paused": false, "pause_reason": null, "role": "BUYER",
             "organization_id": f.buyer_organization,
             "has_passkey": false, "has_push": false, "vapid_public_key": null,
@@ -1015,14 +1054,206 @@ async fn supply_profiles_belong_to_suppliers_and_can_be_archived() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn concurrent_creates_return_one_thread_without_touching_it_on_replay() {
+    let f = Fixture::new().await;
+    let path = format!("{DESK}/threads");
+    let id = Uuid::new_v4();
+    let padded = json!({"client_thread_id": id, "title": "  Morning  "});
+    let trimmed = json!({"client_thread_id": id, "title": "Morning"});
+    let (first, second) = tokio::join!(
+        f.send(Method::POST, &path, Some(f.buyer), Some(padded)),
+        f.send(Method::POST, &path, Some(f.buyer), Some(trimmed.clone())),
+    );
+    let mut statuses = [first.0.as_u16(), second.0.as_u16()];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 201], "{first:?} {second:?}");
+    assert_eq!(first.1, second.1);
+    assert_eq!(first.1["id"], json!(id));
+    assert_eq!(first.1["title"], "Morning");
+    assert_eq!(first.1["status"], "open");
+
+    let (status, replay) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(trimmed))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, first.1);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_threads").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn concurrent_first_use_creates_one_chat_without_redirecting_the_other_request() {
+    let f = Fixture::new().await;
+    let path = format!("{DESK}/threads");
+    let send = |body| f.send(Method::POST, &path, Some(f.buyer), Some(body));
+    let guarded = |id: Uuid| json!({"client_thread_id": id, "only_if_empty": true});
+    let invalid = send(json!({"only_if_empty": true})).await;
+    assert_eq!(invalid.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A different user, a different organization, an archive and a pure
+    // alerts feed do not count as this user's first open conversation.
+    let foreign = f.thread(f.other_buyer).await;
+    let alerts = feed_thread_id(f.buyer, f.buyer_organization);
+    sqlx::query(
+        "INSERT INTO public.desk_threads (id, user_id, organization_id, status) VALUES \
+         ($1, $2, $3, 'open'), (gen_random_uuid(), $2, $4, 'open'), \
+         (gen_random_uuid(), $2, $3, 'archived')",
+    )
+    .bind(alerts)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .bind(f.supplier_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let insert_event = "INSERT INTO public.desk_events \
+        (id, thread_id, user_id, organization_id, seq, kind, mode) \
+        SELECT gen_random_uuid(), id, user_id, organization_id, $2, $3, $4 \
+        FROM public.desk_threads WHERE id = $1";
+    sqlx::query(insert_event)
+        .bind(alerts)
+        .bind(1)
+        .bind("proactive_card")
+        .bind("proactive")
+        .execute(&f.admin)
+        .await
+        .unwrap();
+
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let (first, second) = tokio::join!(send(guarded(a)), send(guarded(b)));
+    let (id, winner, loser) = if first.0 == StatusCode::CREATED {
+        (a, first, second)
+    } else {
+        (b, second, first)
+    };
+    assert_eq!(winner.0, StatusCode::CREATED, "{winner:?}");
+    assert_eq!(winner.1["id"], json!(id));
+    assert_eq!(loser.0, StatusCode::CONFLICT, "{loser:?}");
+    assert_eq!(loser.1["detail"]["code"], "DESK_ALREADY_STARTED");
+    assert!(!loser.1.to_string().contains(&id.to_string()));
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_threads").await, 5);
+    assert_eq!(send(guarded(id)).await, (StatusCode::OK, winner.1));
+    let conflict = send(guarded(foreign)).await;
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+    assert_eq!(conflict.1["detail"]["code"], "THREAD_REQUEST_CONFLICT");
+
+    // An older client could send a real message in the feed. No preview
+    // is available for a voice message, but that chat still counts.
+    sqlx::query("UPDATE public.desk_threads SET status = 'archived' WHERE id = $1")
+        .bind(id)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    sqlx::query(insert_event)
+        .bind(alerts)
+        .bind(2)
+        .bind("user_voice")
+        .bind("dictate")
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(send(guarded(Uuid::new_v4())).await, loser);
+    assert_eq!(send(guarded(id)).await, conflict);
+    let fresh = json!({"client_thread_id": Uuid::new_v4()});
+    assert_eq!(send(fresh).await.0, StatusCode::CREATED);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_threads").await, 6);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn thread_creation_conflicts_reveal_no_owner_title_or_archive_status() {
+    let f = Fixture::new().await;
+    let path = format!("{DESK}/threads");
+    let id = Uuid::new_v4();
+    let original = json!({"client_thread_id": id, "title": "Private title"});
+    let (status, created) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(original.clone()))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let changed = json!({"client_thread_id": id, "title": "Another title"});
+    let (status, conflict) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(changed))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["detail"]["code"], "THREAD_REQUEST_CONFLICT");
+    assert!(!conflict.to_string().contains("Private title"));
+    for other in [f.other_buyer, f.supplier] {
+        let (status, body) = f
+            .send(Method::POST, &path, Some(other), Some(original.clone()))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, conflict);
+    }
+    // Hold the user ID constant to exercise the organization check by itself.
+    for (organization, state) in [
+        (f.supplier_organization, "open"),
+        (f.buyer_organization, "archived"),
+    ] {
+        sqlx::query(
+            "UPDATE public.desk_threads SET organization_id = $2, status = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(organization)
+        .bind(state)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        let (status, body) = f
+            .send(Method::POST, &path, Some(f.buyer), Some(original.clone()))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, conflict);
+    }
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_threads").await, 1);
+    let unchanged = f
+        .count(
+            "SELECT count(*) FROM public.desk_threads \
+             WHERE status = 'archived' AND title = 'Private title'",
+        )
+        .await;
+    assert_eq!(unchanged, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn malformed_or_reserved_thread_ids_never_create_an_unkeyed_thread() {
+    let f = Fixture::new().await;
+    let path = format!("{DESK}/threads");
+    for id in [
+        Value::Null,
+        json!("bad-id"),
+        json!(Uuid::nil()),
+        json!("11111111-2222-4333-0444-555555555555"),
+        json!(feed_thread_id(f.buyer, f.buyer_organization)),
+        json!(feed_thread_id(f.other_buyer, f.buyer_organization)),
+    ] {
+        let request = json!({"client_thread_id": id});
+        let (status, body) = f
+            .send(Method::POST, &path, Some(f.buyer), Some(request))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["detail"]["code"], "INVALID_DESK_REQUEST");
+    }
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_threads").await, 0);
+    // Old clients still create a fresh chat on each explicit request.
+    let first = f.thread(f.buyer).await;
+    assert_ne!(first, f.thread(f.buyer).await);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn threads_and_their_events_belong_to_their_user() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
     let events = format!("{DESK}/threads/{thread}/events");
-    let (status, body) = f
-        .send(Method::GET, &events, Some(f.other_buyer), None)
-        .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    for query in ["", "?recent=true", "?before_seq=2"] {
+        let path = format!("{events}{query}");
+        let (status, body) = f.send(Method::GET, &path, Some(f.other_buyer), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
     let (status, body) = f.send(Method::GET, &events, Some(f.buyer), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["events"], json!([]));
@@ -1041,6 +1272,932 @@ async fn threads_and_their_events_belong_to_their_user() {
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(f.model.calls(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_and_earlier_pages_cover_only_owned_events_across_sequence_gaps() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let path = format!("{DESK}/threads");
+    let (status, listed) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["threads"][0]["recent_history"], true);
+    let body =
+        json!({"text": "Supplier note", "mode": "forwarded", "attached_untrusted_text": "Quote"});
+    let (status, turn) = f
+        .turn(f.buyer, thread, body, vec![text_reply("Received.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    // The last two rows belong to another user or organization. Neither
+    // should consume a page slot or change the cursor.
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode) \
+         SELECT gen_random_uuid(), $1, CASE WHEN n = 18 THEN $4::uuid ELSE $2 END, \
+           CASE WHEN n = 21 THEN $5::uuid ELSE $3 END, n, 'system_event', 'type' \
+         FROM (VALUES (5), (8), (15), (18), (21)) AS v(n)",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .bind(f.other_buyer)
+    .bind(f.supplier_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+
+    let all = f.events(f.buyer, thread).await;
+    let events = all.as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .map(|e| e["seq"].as_i64().unwrap())
+            .eq([1, 2, 5, 8, 15])
+    );
+    assert_eq!(events[0]["kind"], "user_forwarded");
+    assert_eq!(events[0]["turn_state"], "completed");
+    assert_eq!(events[0]["content"]["attached_untrusted_text"], "Quote");
+    for (query, expected, earlier) in [
+        ("?recent=true&limit=2", &events[3..], true),
+        ("?before_seq=8&limit=2", &events[1..3], true),
+        ("?before_seq=2&limit=2", &events[..1], false),
+        ("?before_seq=1&limit=2", &events[..0], false),
+        ("?recent=true&limit=100", &events[..], false),
+    ] {
+        let page = f.event_page(f.buyer, thread, query).await;
+        assert_eq!(page["events"], json!(expected), "{query}");
+        assert_eq!(page["has_earlier"], earlier, "{query}");
+        assert_eq!(page["has_more"], false, "{query}");
+        assert_eq!(page["max_event_page_size"], 1_000);
+    }
+    let next = f
+        .event_page(f.buyer, thread, "?after_seq=2&limit=101")
+        .await;
+    assert_eq!(next["events"], json!(&events[2..]));
+    assert_eq!(next["has_more"], false);
+    assert!(next.get("has_earlier").is_none());
+    for query in [
+        "recent=true&after_seq=0",
+        "recent=true&before_seq=8",
+        "after_seq=1&before_seq=8",
+        "recent=true&limit=0",
+        "recent=true&limit=101",
+        "before_seq=0",
+        "before_seq=8&limit=0",
+        "before_seq=8&limit=101",
+    ] {
+        let url = format!("{path}/{thread}/events?{query}");
+        let (status, body) = f.send(Method::GET, &url, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+    }
+
+    // Fewer than 100 large multibyte quotes hit the byte cap. Check
+    // that the cut keeps the newest events and loses none across pages.
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, content) \
+         SELECT gen_random_uuid(), $1, $2, $3, n, 'user_forwarded', 'type', \
+           jsonb_build_object('text', 'Summarize', 'attached_untrusted_text', repeat('报', 20000)) \
+         FROM generate_series(22, 63) AS n",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let recent = f
+        .event_page(f.buyer, thread, "?recent=true&limit=100")
+        .await;
+    assert!(serde_json::to_vec(&recent).unwrap().len() <= 2 * 1024 * 1024);
+    assert_eq!(recent["has_earlier"], true);
+    let before = format!("?before_seq={}&limit=100", recent["events"][0]["seq"]);
+    let earlier = f.event_page(f.buyer, thread, &before).await;
+    assert_eq!(earlier["has_earlier"], false);
+    let seqs = earlier["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(recent["events"].as_array().unwrap())
+        .map(|e| e["seq"].as_i64().unwrap());
+    assert!(seqs.eq([1, 2, 5, 8, 15].into_iter().chain(22..=63)));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_starts_at_the_beginning_for_an_older_clarification_or_mandate() {
+    let f = Fixture::new().await;
+    f.supply_profile().await;
+    f.supply_profile().await;
+    for (user, kind, text, replies) in [
+        (
+            f.supplier,
+            "clarification",
+            "Prepare a Singapore offer.",
+            vec![
+                tool_reply("create_proposal", proposal_arguments()),
+                text_reply("Which profile should this offer use?"),
+            ],
+        ),
+        (
+            f.buyer,
+            "mandate_proposal",
+            "Draft a Singapore buying mandate.",
+            vec![tool_reply("draft_mandate", mandate_draft_args(false))],
+        ),
+    ] {
+        let thread = f.thread(user).await;
+        let body = json!({"text": text, "mode": "type"});
+        let (status, first) = f.turn(user, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["artifacts"][0]["artifact_type"], kind, "{first}");
+        let body = json!({"text": "Hello", "mode": "type"});
+        let (status, later) = f.turn(user, thread, body, vec![text_reply("Hi.")]).await;
+        assert_eq!(status, StatusCode::OK, "{later}");
+        let page = f.event_page(user, thread, "?recent=true&limit=2").await;
+        assert_eq!(page["has_more"], true, "{page}");
+        assert_eq!(page["has_earlier"], false);
+        assert_eq!(page["max_event_page_size"], 1_000);
+        assert_eq!(
+            page["events"],
+            f.event_page(user, thread, "?limit=2").await["events"]
+        );
+        assert_eq!(page["events"][1]["artifacts"], first["artifacts"]);
+        if user == f.buyer {
+            // Even a replay that starts at the beginning has to stop at a
+            // complete event when quotes make a page exceed its byte budget.
+            sqlx::query(
+                "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, content) \
+                 SELECT gen_random_uuid(), $1, $2, $3, n, 'user_forwarded', 'type', \
+                   jsonb_build_object('text', 'Summarize', 'attached_untrusted_text', repeat('报', 20000)) \
+                 FROM generate_series(5, 46) AS n",
+            )
+            .bind(thread)
+            .bind(user)
+            .bind(f.buyer_organization)
+            .execute(&f.admin)
+            .await
+            .unwrap();
+            let full = f.event_page(user, thread, "?recent=true&limit=100").await;
+            assert_eq!(full["has_earlier"], false);
+            assert_eq!(full["has_more"], true);
+            assert_eq!(full["events"][0]["seq"], 1);
+            assert!(serde_json::to_vec(&full).unwrap().len() <= 2 * 1024 * 1024);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_keeps_the_last_retryable_question_and_any_live_attempt() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let body = json!({"text": "First question", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let (status, _) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode) \
+         VALUES (gen_random_uuid(), $1, $2, $3, 2, 'system_event', 'type')",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let page = f.event_page(f.buyer, thread, "?recent=true&limit=1").await;
+    assert_eq!(page["has_more"], true, "{page}");
+    assert_eq!(page["has_earlier"], false);
+    assert_eq!(page["events"][0]["turn_state"], "interrupted");
+
+    // A newer answered question supersedes the retry, but an active
+    // attempt on the first question must still be polled.
+    let body = json!({"text": "Later question", "mode": "type"});
+    let (status, later) = f.turn(f.buyer, thread, body, vec![text_reply("Hi.")]).await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    sqlx::query(
+        "INSERT INTO public.desk_turn_attempts \
+         (id, user_event_id, thread_id, user_id, organization_id, attempt, lease_expires_at) \
+         SELECT gen_random_uuid(), id, thread_id, user_id, organization_id, 2, now() + interval '1 minute' \
+         FROM public.desk_events WHERE thread_id = $1 AND seq = 1",
+    )
+    .bind(thread)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let page = f.event_page(f.buyer, thread, "?recent=true&limit=2").await;
+    assert_eq!(page["has_more"], true, "{page}");
+    assert_eq!(page["has_earlier"], false);
+    assert_eq!(page["events"][0]["turn_state"], "running");
+    sqlx::query(EXPIRE_LEASES).execute(&f.admin).await.unwrap();
+    let page = f.event_page(f.buyer, thread, "?recent=true&limit=2").await;
+    assert_eq!(page["has_more"], false, "{page}");
+    assert_eq!(page["has_earlier"], true);
+    assert_eq!(page["events"][0]["id"], later["user_event"]["id"]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_skips_only_a_matching_committed_rejection() {
+    let f = Fixture::new().await;
+    let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    let thread: Uuid =
+        sqlx::query_scalar("SELECT thread_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    for text in ["Hello", "Thanks"] {
+        let body = json!({"text": text, "mode": "type"});
+        let (status, turn) = f.turn(f.buyer, thread, body, vec![text_reply("Hi.")]).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+    }
+    let recent = || f.event_page(f.buyer, thread, "?recent=true&limit=2");
+    let pending = recent().await;
+    assert_eq!(pending["has_more"], true);
+    assert_eq!(pending["has_earlier"], false);
+    assert_eq!(pending["events"][1]["artifacts"][0]["status"], "pending");
+
+    // The reader must still see the approval while the writer can roll back.
+    let mut tx = f.admin.begin().await.unwrap();
+    sqlx::query("UPDATE public.desk_proposals SET status = 'rejected' WHERE id = $1")
+        .bind(proposal)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(recent().await, pending);
+    tx.rollback().await.unwrap();
+    assert_eq!(recent().await, pending);
+
+    let path = format!("{DESK}/proposals/{proposal}/discard");
+    let (status, body) = f.send(Method::POST, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["proposal"]["status"], "rejected");
+    let tail = recent().await;
+    assert_eq!(tail["has_more"], false);
+    assert_eq!(tail["has_earlier"], true);
+    assert_eq!(tail["events"][0]["seq"], 5);
+    assert_eq!(tail["events"][1]["seq"], 6);
+    let older = f.event_page(f.buyer, thread, "?before_seq=5&limit=4").await;
+    let card = &older["events"][1]["artifacts"][0];
+    assert_eq!(card["proposal_id"], json!(proposal));
+    assert_eq!(card["status"], "rejected");
+    let stored: Value = sqlx::query_scalar(
+        "SELECT artifacts FROM public.desk_events WHERE thread_id = $1 AND seq = 2",
+    )
+    .bind(thread)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(stored[0]["status"], "pending");
+
+    // Seed an ambiguous second answer. Even a real rejected ID is unsafe
+    // when its proposal belongs to a different event in this same thread.
+    for artifacts in [
+        json!([{"artifact_type":"order_proposal"}]),
+        json!([{"artifact_type":"order_proposal","proposal_id":"not-a-uuid"}]),
+        stored,
+    ] {
+        sqlx::query(
+            "UPDATE public.desk_events SET artifacts = $2 WHERE thread_id = $1 AND seq = 4",
+        )
+        .bind(thread)
+        .bind(&artifacts)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        let replay = recent().await;
+        assert_eq!(replay["has_more"], true, "{artifacts}");
+        assert_eq!(replay["has_earlier"], false);
+        assert_eq!(replay["events"][0]["seq"], 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_has_a_bounded_rejection_check_and_never_skips_an_unrelated_record() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    sqlx::query(
+        "WITH cards AS (
+            INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, artifacts)
+            SELECT gen_random_uuid(), $1, $2, $3, n, 'assistant_turn', 'type',
+                jsonb_build_array(jsonb_build_object('artifact_type','order_proposal',
+                    'proposal_id',gen_random_uuid(),'status','pending'))
+            FROM generate_series(1,65) n RETURNING *
+         )
+         INSERT INTO public.desk_proposals (id, thread_id, event_id, user_id, organization_id,
+            kind, side, market_product, delivery_point, availability_window, quantity_mt,
+            terms_digest, source_text, status)
+         SELECT (artifacts->0->>'proposal_id')::uuid, thread_id, id, user_id, organization_id,
+            'single_order', 'BID', 'B30', 'singapore', 'spot', 100, 'fixture', 'fixture', 'rejected'
+         FROM cards",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+
+    // The newest card is visible. All 64 omitted cards have rejected rows.
+    let recent = || f.event_page(f.buyer, thread, "?recent=true&limit=1");
+    let page = recent().await;
+    assert_eq!(page["events"][0]["seq"], 65);
+    assert_eq!(page["events"][0]["artifacts"][0]["status"], "rejected");
+    assert_eq!(page["has_earlier"], true);
+    // Even a rejected proposal must belong to this account and event.
+    sqlx::query("UPDATE public.desk_proposals SET user_id = $2 WHERE thread_id = $1")
+        .bind(thread)
+        .bind(f.other_buyer)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(recent().await["has_more"], true);
+    sqlx::query("UPDATE public.desk_proposals SET user_id = $2 WHERE thread_id = $1")
+        .bind(thread)
+        .bind(f.buyer)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(recent().await, page);
+    // One more event puts 65 potential actions before the start of the page.
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode)
+         VALUES (gen_random_uuid(), $1, $2, $3, 66, 'user_text', 'type')",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let capped = recent().await;
+    assert_eq!(capped["events"][0]["seq"], 1);
+    assert_eq!(capped["has_more"], true);
+    assert_eq!(capped["has_earlier"], false);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_preserves_an_unlinked_order_and_a_second_action_on_a_rejected_card() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    f.warm_confirm_connections().await;
+    let (status, confirmed) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let order: Uuid = confirmed["order"]["id"].as_str().unwrap().parse().unwrap();
+    // Simulate a rejected row whose order committed under its key but
+    // whose link is missing. The actor can still reconcile that order.
+    let thread: Uuid = sqlx::query_scalar(
+        "UPDATE public.desk_proposals SET status = 'rejected', order_id = NULL \
+         WHERE id = $1 AND order_id = $2 RETURNING thread_id",
+    )
+    .bind(proposal)
+    .bind(order)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let body = json!({"text": "Thanks", "mode": "type"});
+    let (status, turn) = f
+        .turn(f.buyer, thread, body, vec![text_reply("You're welcome.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let recent = || f.event_page(f.buyer, thread, "?recent=true&limit=2");
+    let replay = recent().await;
+    assert_eq!(replay["has_more"], true);
+    assert_eq!(replay["has_earlier"], false);
+    let card = &replay["events"][1]["artifacts"][0];
+    assert_eq!(card["proposal_id"], json!(proposal));
+    assert_eq!(card["status"], "rejected");
+    assert!(card["order_id"].is_null());
+
+    assert_eq!(card["order_recovery_required"], true);
+    assert_eq!(
+        proposal_reads(&f, proposal).await["order_recovery_required"],
+        true
+    );
+
+    // The key is shared across the organization. Both ownership and the
+    // creating actor must match, as in confirm::order_under_key.
+    for (owner, creator) in [(f.other_buyer, f.buyer), (f.buyer, f.other_buyer)] {
+        sqlx::query(
+            "UPDATE public.orderbook_orders SET owner_user_id = $2, created_by_actor_user_id = $3 \
+             WHERE id = $1",
+        )
+        .bind(order)
+        .bind(owner)
+        .bind(creator)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        let tail = recent().await;
+        assert_eq!(tail["has_earlier"], true);
+        assert_eq!(tail["has_more"], false);
+        assert_eq!(tail["events"][0]["seq"], 3);
+    }
+
+    // The first card still matches its rejection. The second needs a reply.
+    let question = json!({"artifact_type":"clarification", "artifact_id":Uuid::new_v4(),
+                          "question":"Which profile?", "options":["A","B"]});
+    sqlx::query(
+        "UPDATE public.desk_events SET artifacts = artifacts || $2::jsonb WHERE thread_id = $1 AND seq = 2",
+    )
+    .bind(thread)
+    .bind(json!([question]))
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let mixed = recent().await;
+    assert_eq!(mixed["has_more"], true);
+    assert_eq!(mixed["has_earlier"], false);
+    // The current creator no longer matches this user.
+    let mut card = card.clone();
+    card.as_object_mut()
+        .unwrap()
+        .remove("order_recovery_required");
+    assert_eq!(mixed["events"][1]["artifacts"], json!([card, question]));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_limit_check_quotes_the_live_gap_without_creating_a_proposal() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let bid = f.proposal(f.buyer, proposal_arguments_at("899.50")).await;
+    let (status, confirmed) = f.confirm(f.buyer, bid).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["order"]["status"], "OPEN");
+
+    let proposals = f.count("SELECT count(*) FROM public.desk_proposals").await;
+    let orders = f
+        .count("SELECT count(*) FROM public.orderbook_orders")
+        .await;
+    let buyer_thread = f.thread(f.buyer).await;
+    for (user, thread, question, limit, reply, above_bid, below_ask) in [
+        (
+            f.buyer,
+            buyer_thread,
+            "Singapore spot bio methanol at $900/mt. How far below the live ask? Just checking.",
+            "900",
+            "Your limit is 5.25 USD/mt below the LIVE ask.",
+            "0.50",
+            "5.25",
+        ),
+        (
+            f.supplier,
+            f.thread(f.supplier).await,
+            "新加坡现货生物甲醇，限价899美元/吨，离实盘最高买价差多少？不要建单。",
+            "899",
+            "你的限价比实盘最高买价低 0.50 美元/吨。",
+            "-0.50",
+            "6.25",
+        ),
+    ] {
+        let args = json!({
+            "market_product": PRODUCT, "delivery_point": POINT,
+            "availability_window": "SPOT", "limit_price_usd": limit,
+        });
+        let replies = vec![tool_reply("get_market_slice", args), text_reply(reply)];
+        let body = json!({"text":question, "mode":"type"});
+        let (status, turn) = f.turn(user, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        let answer = &turn["assistant_event"]["content"];
+        assert_eq!(answer["tool_calls"], json!(["get_market_slice"]));
+        assert_eq!(answer["reply"], reply);
+        assert_eq!(turn["artifacts"], json!([]));
+        assert_eq!(turn["proposals"], json!([]));
+        let payload = f.model.last_verifier_payload();
+        let gap = &payload["evidence"][0]["market_distance"];
+        assert_eq!(
+            gap["limit_minus_best_real_bid_usd_per_mt"], above_bid,
+            "{payload}"
+        );
+        assert_eq!(gap["best_real_ask_minus_limit_usd_per_mt"], below_ask);
+    }
+
+    // The old bid supported a 5.75 spread. Once it expires the old slice
+    // can still explain a comparison, but cannot establish a live bid.
+    let expired = sqlx::query(
+        "UPDATE public.orderbook_orders SET expires_at = now() - interval '1 minute' WHERE side = 'BID'",
+    )
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    let question = "What’s the live bid–ask spread for spot Bio Methanol in Singapore? I saw 250.5 MT offered at $905.25/MT.";
+    let args =
+        json!({"market_product": PRODUCT, "delivery_point": POINT, "availability_window": "SPOT"});
+    let replies = vec![
+        tool_reply("get_market_slice", args),
+        text_reply("Earlier the spread was 5.75 USD/mt. Now there is no live bid."),
+    ];
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            buyer_thread,
+            json!({"text": question, "mode":"type"}),
+            replies,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["user_turns"]["current_user_text"], question);
+    assert_eq!(payload["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["earlier_evidence"].as_array().unwrap().len(), 1);
+    let now = &payload["evidence"][0]["slice"];
+    let then = &payload["earlier_evidence"][0]["slice"];
+    assert_eq!(now["best_real_ask_usd_per_mt"], PRICE);
+    assert!(now["best_real_bid_usd_per_mt"].is_null());
+    assert_eq!(
+        now.get("real_bid_ask_spread_usd_per_mt"),
+        Some(&Value::Null)
+    );
+    assert_eq!(then["real_bid_ask_spread_usd_per_mt"], "5.75");
+    assert_eq!(
+        turn["assistant_event"]["content"]["turn_evidence"],
+        payload["evidence"]
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        proposals
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        orders
+    );
+}
+
+const VOYAGE_TOOLS: [&str; 3] = ["draft_voyage", "find_voyages", "check_voyage"];
+
+fn voyage_arguments() -> Value {
+    json!({
+        "vessel":"Aurora", "port":"Singapore", "product":"Biomethanol",
+        "delivery_window":"12 January", "quantity_mt":"500",
+        "hedge_period":"January index A", "entry_usd_per_mt":"2000",
+        "target_usd_per_mt":"35", "comparator":"lt",
+        "cutoff_at":format!("{}-01-10T14:00:00+08:00", Utc::now().year() + 1),
+        "timezone":"Asia/Singapore"
+    })
+}
+
+fn voyage_quote_args(watch: &Value) -> Value {
+    json!({
+        "watch_id": watch["watch_id"], "expected_revision": watch["revision"],
+        "physical_ask_usd_per_mt":"2060", "delivery_usd_per_mt":"20",
+        "exit_bid_usd_per_mt":"2052", "other_costs_usd_per_mt":"0"
+    })
+}
+
+fn voyage_tool_result(f: &Fixture, name: &str) -> Value {
+    let messages = f.last_wire_messages();
+    let result = messages
+        .iter()
+        .rfind(|m| m["role"] == "tool" && m["name"] == name)
+        .unwrap_or_else(|| panic!("missing {name} result in {messages:?}"));
+    serde_json::from_str(result["content"].as_str().unwrap()).unwrap()
+}
+
+async fn save_voyage(f: &Fixture, mut terms: Value, command_id: &Value) -> Value {
+    terms["matched_long"] = json!(true);
+    terms["command_id"] = command_id.clone();
+    let (status, watch) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/watches"),
+            Some(f.buyer),
+            Some(terms),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{watch}");
+    watch
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn voyage_draft_survives_replay_and_only_an_explicit_save_enables_quote_checks() {
+    let f = Fixture::with_watches(true).await;
+    // A model may invent a plausible local time from a delivery date alone.
+    // This must not render an actionable draft or persist a reminder.
+    let missing = f.thread(f.buyer).await;
+    let body = json!({"text":"提醒我预订 Aurora 1月12日的500吨生物甲醇。开仓价2000美元，目标价差低于35美元。", "mode":"type"});
+    let (status, response) = f
+        .turn(
+            f.buyer,
+            missing,
+            body,
+            vec![
+                tool_reply("draft_voyage", voyage_arguments()),
+                text_reply("预订在当地时间几月几日几点截止？"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(voyage_tool_result(&f, "draft_voyage")["error"].is_object());
+    assert_eq!(response["artifacts"], json!([]));
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 0);
+
+    let thread = f.thread(f.buyer).await;
+    let args = voyage_arguments();
+    let cutoff = args["cutoff_at"].as_str().unwrap();
+    let body = json!({
+        "text": format!("Draft a voyage reminder for Aurora in Singapore. 500 MT Biomethanol for 12 January, matched long at 2000 USD/MT on January index A, spread below 35 USD/MT. Booking closes at {cutoff} Asia/Singapore."),
+        "mode":"type", "client_turn_id":Uuid::new_v4()
+    });
+    let replies = vec![
+        tool_reply("draft_voyage", args.clone()),
+        text_reply("Review the booking details before saving."),
+    ];
+    let (status, turn) = f.turn(f.buyer, thread, body.clone(), replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let tools = f.model.last_tools();
+    assert!(
+        VOYAGE_TOOLS
+            .iter()
+            .all(|&name| tools.iter().any(|tool| tool == name)),
+        "{tools:?}"
+    );
+    let draft = &turn["artifacts"][0];
+    assert_eq!(draft["artifact_type"], "voyage_draft", "{turn}");
+    let mut expected = args.clone();
+    expected["cutoff_at"] = json!(format!("{}T06:00:00Z", &cutoff[..10]));
+    expected["matched_long"] = json!(true);
+    assert_eq!(draft["terms"], expected);
+    assert_eq!(voyage_tool_result(&f, "draft_voyage")["saved"], false);
+    let calls = f.model.calls();
+    let (status, retry) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["artifacts"], turn["artifacts"]);
+    assert_eq!(f.model.calls(), calls);
+    let events = f.events(f.buyer, thread).await;
+    assert_eq!(events[1]["artifacts"], turn["artifacts"]);
+    assert_eq!(f.count("SELECT count(*) FROM desk_requirements").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM desk_spread_watches").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 0);
+
+    let watch = save_voyage(&f, draft["terms"].clone(), &draft["artifact_id"]).await;
+    assert_eq!(
+        f.events(f.buyer, thread).await[1]["artifacts"][0]["saved_watch"],
+        watch
+    );
+    let mut quote = voyage_quote_args(&watch);
+    let question = json!({
+        "text":"Check my saved Aurora voyage. New physical ask 2060, delivery 20, swap exit bid 2052 and no other costs, all USD/MT.",
+        "mode":"type"
+    });
+    let replies = vec![
+        tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+        tool_reply("check_voyage", quote.clone()),
+        text_reply("On your quotes the spread is 28 USD/MT."),
+    ];
+    let (status, turn) = f.turn(f.buyer, thread, question, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let found = voyage_tool_result(&f, "find_voyages");
+    assert_eq!(found["total"], 1, "{found}");
+    let item = &found["watches"][0];
+    assert_eq!(item["watch_id"], watch["watch_id"]);
+    assert_eq!(item["revision"], watch["revision"]);
+    assert!(item.get("entry_usd_per_mt").is_none());
+    assert!(item.get("target_usd_per_mt").is_none());
+    let card = &turn["artifacts"][0];
+    assert_eq!(card["artifact_type"], "voyage_quote", "{turn}");
+    assert_ne!(card["artifact_id"], draft["artifact_id"]);
+    assert_eq!(card["watch"], watch);
+    quote.as_object_mut().unwrap().remove("watch_id");
+    assert_eq!(card["quote"], quote);
+    assert_eq!(card["result"]["watch_id"], watch["watch_id"]);
+    assert_eq!(card["result"]["revision"], watch["revision"]);
+    assert_eq!(card["result"]["spread_usd_per_mt"], "28");
+    assert_eq!(card["result"]["effective_total_usd"], "1014000");
+    assert_eq!(card["result"]["target_met"], true);
+    assert_eq!(turn["proposals"], json!([]));
+    assert_eq!(
+        turn["assistant_event"]["content"]["turn_evidence"],
+        json!([])
+    );
+    assert_eq!(
+        f.events(f.buyer, thread).await[3]["artifacts"],
+        turn["artifacts"]
+    );
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM trades").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn voyage_tools_keep_terms_private_even_when_another_buyer_knows_the_watch_id() {
+    let f = Fixture::with_watches(true).await;
+    let watch = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let thread = f.thread(f.other_buyer).await;
+    let body = json!({"text":"Find my saved voyages and check the quote.", "mode":"type"});
+    let replies = vec![
+        tool_reply("find_voyages", json!({})),
+        tool_reply("check_voyage", voyage_quote_args(&watch)),
+        text_reply("I couldn't find that voyage."),
+    ];
+    let (status, turn) = f.turn(f.other_buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["artifacts"], json!([]));
+    let found = voyage_tool_result(&f, "find_voyages");
+    assert_eq!(found["watches"], json!([]), "{found}");
+    assert_eq!(found["total"], 0);
+    assert!(voyage_tool_result(&f, "check_voyage")["error"].is_object());
+    assert!(!f.model.last_messages().contains("Aurora"));
+    assert!(!turn.to_string().contains("Aurora"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn voyage_tools_are_unavailable_for_suppliers_or_when_disabled() {
+    for enabled in [false, true] {
+        let f = Fixture::with_watches(enabled).await;
+        let user = if enabled { f.supplier } else { f.buyer };
+        let thread = f.thread(user).await;
+        let body = json!({"text":"Draft a voyage reminder.", "mode":"type"});
+        let replies = vec![
+            tool_reply("draft_voyage", voyage_arguments()),
+            text_reply("Voyage reminders are unavailable."),
+        ];
+        let (status, turn) = f.turn(user, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        for name in VOYAGE_TOOLS {
+            assert!(!f.model.last_tools().contains(&name.to_owned()));
+        }
+        assert_eq!(
+            voyage_tool_result(&f, "draft_voyage")["error"]["code"],
+            "not_allowed"
+        );
+        assert_eq!(turn["artifacts"], json!([]));
+        assert_eq!(f.count("SELECT count(*) FROM desk_requirements").await, 0);
+    }
+}
+
+const HEDGE_QUESTION: &str = "Matched long swap for 500 MT at 2000. Exit bid 2050, physical ask 2060, delivery 20, no other costs. Is my 35 USD/MT spread target met?";
+const HEDGE_REPLY: &str =
+    "On your figures, the spread is 30 USD/MT and the hedged cost is 2030 USD/MT.";
+
+fn hedge_arguments() -> Value {
+    json!({
+        "matched_long": true, "quantity_mt": "500", "entry_usd_per_mt": "2000",
+        "exit_bid_usd_per_mt": "2050", "physical_ask_usd_per_mt": "2060",
+        "delivery_usd_per_mt": "20", "other_costs_usd_per_mt": "0", "target_usd_per_mt": "35",
+    })
+}
+
+fn assert_hedge_check(cards: &Value, checked: &Value) {
+    assert_eq!(cards.as_array().unwrap().len(), 1);
+    let card = &cards[0];
+    assert_eq!(card["artifact_type"], "hedge_check");
+    assert_eq!(card["provenance"], "CALCULATED");
+    assert_eq!(card["delivered_usd_per_mt"], "2080");
+    assert_eq!(card["swap_gain_usd_per_mt"], "50");
+    assert_eq!(card["spread_usd_per_mt"], "30");
+    assert_eq!(card["effective_usd_per_mt"], "2030");
+    assert_eq!(card["target_met"], true);
+    assert_eq!(&checked["current_cards"], cards);
+    assert_eq!(checked["evidence"], json!([]));
+    let scenarios = checked["scenario_calculations"].as_array().unwrap();
+    assert_eq!(scenarios.len(), 1);
+    assert_eq!(&scenarios[0]["hedge"], card);
+    assert_eq!(scenarios[0]["executable"], false);
+    assert_eq!(scenarios[0]["effective_total_usd"], "1015000");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_buyer_hedge_check_survives_replay_without_becoming_market_evidence() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let body = json!({
+        "text": HEDGE_QUESTION, "mode": "type", "client_turn_id": Uuid::new_v4(),
+    });
+    let replies = vec![
+        tool_reply("check_hedge", hedge_arguments()),
+        text_reply(HEDGE_REPLY),
+    ];
+    let (status, turn) = f.turn(f.buyer, thread, body.clone(), replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(f.model.last_tools().contains(&"check_hedge".to_owned()));
+    assert_eq!(turn["proposals"], json!([]));
+    let cards = &turn["artifacts"];
+    assert_hedge_check(cards, &f.model.last_verifier_payload());
+    assert_eq!(
+        turn["assistant_event"]["content"]["turn_evidence"],
+        json!([])
+    );
+
+    // A lost HTTP response must not run the model again or replace the original card.
+    let calls = f.model.calls();
+    let (status, replay) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(&replay["artifacts"], cards);
+    assert_eq!(f.model.calls(), calls);
+    let events = f.events(f.buyer, thread).await;
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(&events[1]["artifacts"], cards);
+
+    // A later answer can cite the calculation, but it cannot establish an executable quote.
+    let question = json!({"text": "Was that a live quote?", "mode": "type"});
+    let reply = text_reply("The 30 USD/MT spread was calculated from your figures.");
+    let (status, followup) = f.turn(f.buyer, thread, question, vec![reply]).await;
+    assert_eq!(status, StatusCode::OK, "{followup}");
+    let history = f.model.last_verifier_payload();
+    assert_eq!(&history["shown_cards_in_history"], cards);
+    assert_eq!(history["evidence"], json!([]));
+    assert_eq!(history["earlier_evidence"], json!([]));
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        0
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_buyer_hedge_check_requires_full_physical_book_size() {
+    let f = Fixture::new().await;
+    let id = f.resting_ask().await;
+    let original = f.order(&id).await;
+    let thread = f.thread(f.buyer).await;
+    let book =
+        json!({"market_product": PRODUCT, "delivery_point": POINT, "availability_window": "SPOT"});
+    let mut args = json!({
+        "matched_long": true, "quantity_mt": QUANTITY, "entry_usd_per_mt": "850",
+        "exit_bid_usd_per_mt": "900", "physical_book": book,
+        "delivery_usd_per_mt": "20", "other_costs_usd_per_mt": "0", "target_usd_per_mt": "35",
+    });
+    let body = json!({
+        "text": "Check the Singapore spot bio methanol ask for 250.5 MT against my matched long at 850 with exit bid 900, delivery 20, no other costs and a 35 USD/MT spread target.",
+        "mode": "type",
+    });
+    let replies = vec![
+        tool_reply("check_hedge", args.clone()),
+        text_reply("With your swap bid the calculated spread is 25.25 USD/MT."),
+    ];
+    let (status, turn) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["proposals"], json!([]));
+    let card = &turn["artifacts"][0];
+    assert_eq!(card["artifact_type"], "hedge_check", "{turn}");
+    assert_eq!(card["provenance"], "CALCULATED");
+    assert_eq!(card["physical_ask_usd_per_mt"], PRICE);
+    assert_eq!(card["spread_usd_per_mt"], "25.25");
+    assert_eq!(card["effective_usd_per_mt"], "875.25");
+    assert_eq!(card["target_met"], true);
+    let source = &card["physical_book"];
+    for key in ["market_product", "delivery_point", "availability_window"] {
+        assert_eq!(source[key], book[key]);
+    }
+    assert_eq!(source["available_mt"], QUANTITY);
+    let observed =
+        chrono::DateTime::parse_from_rfc3339(source["observed_at"].as_str().unwrap()).unwrap();
+    assert_eq!(observed.offset().local_minus_utc(), 0);
+    let checked = f.model.last_verifier_payload();
+    assert_eq!(&checked["scenario_calculations"][0]["hedge"], card);
+    assert_eq!(checked["scenario_calculations"][0]["executable"], false);
+    assert_eq!(checked["evidence"], json!([]));
+    assert_eq!(
+        turn["assistant_event"]["content"]["turn_evidence"],
+        json!([])
+    );
+
+    // A previous quote for the entire ask cannot cover even one more hundredth of a tonne.
+    args["quantity_mt"] = json!("250.51");
+    let body =
+        json!({"text":"Check the same terms with a matched 250.51 MT instead.", "mode":"type"});
+    let replies = vec![
+        tool_reply("check_hedge", args),
+        text_reply("I couldn't cover the full 250.51 MT at that price."),
+    ];
+    let (status, larger) = f.turn(f.buyer, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{larger}");
+    assert_eq!(larger["artifacts"], json!([]));
+    assert_eq!(larger["proposals"], json!([]));
+    let messages = f.last_wire_messages();
+    let tool = messages.iter().rfind(|m| m["role"] == "tool").unwrap();
+    let refusal: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    assert_eq!(refusal["error"]["code"], "invalid_arguments", "{refusal}");
+    let history = f.model.last_verifier_payload();
+    assert_eq!(history["scenario_calculations"], json!([]));
+    assert_eq!(history["earlier_evidence"], json!([]));
+    assert_eq!(history["evidence"], json!([]));
+    assert_eq!(f.order(&id).await, original);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1076,22 +2233,18 @@ async fn a_tool_turn_stores_a_proposal_card_and_both_events() {
     let tools = f.model.last_tools();
     assert!(tools.contains(&"create_proposal".to_owned()));
     assert!(!tools.contains(&"list_supply_profiles".to_owned()));
-    let (_, events) = f
-        .send(
-            Method::GET,
-            &format!("{DESK}/threads/{thread}/events"),
-            Some(f.buyer),
-            None,
-        )
-        .await;
-    let kinds: Vec<&str> = events["events"]
+    let events = f.events(f.buyer, thread).await;
+    let kinds: Vec<&str> = events
         .as_array()
         .unwrap()
         .iter()
         .map(|event| event["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["user_text", "assistant_turn"]);
-    assert_eq!(events["events"][1]["seq"], 2);
+    assert_eq!(events[0]["turn_state"], "completed");
+    assert!(events[1].get("turn_state").is_none());
+    assert!(turn["user_event"].get("turn_state").is_none());
+    assert_eq!(events[1]["seq"], 2);
     let (_, listed) = f
         .send(
             Method::GET,
@@ -1102,6 +2255,674 @@ async fn a_tool_turn_stores_a_proposal_card_and_both_events() {
         .await;
     assert_eq!(listed["proposals"].as_array().unwrap().len(), 1);
     f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn competing_first_turns_admit_one_and_replay_it_after_later_messages() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let first = |mode: &str| {
+        json!({
+            "text": "Hello", "mode": mode, "client_turn_id": Uuid::new_v4(), "expected_seq": 0
+        })
+    };
+    let typed = first("type");
+    let dictated = first("dictate");
+    f.model.push(vec![text_reply("Hello.")]);
+    let (a, b) = tokio::join!(
+        f.post_turn(f.buyer, thread, typed.clone()),
+        f.post_turn(f.buyer, thread, dictated.clone()),
+    );
+    let (winner, refused, original) = if a.0 == StatusCode::OK {
+        (a, b, typed)
+    } else {
+        (b, a, dictated)
+    };
+    assert_eq!(winner.0, StatusCode::OK, "{winner:?}");
+    assert_eq!(winner.1["user_event"]["seq"], 1);
+    assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+    assert_eq!(refused.1["detail"]["code"], "DESK_CONVERSATION_CHANGED");
+    assert_eq!(f.model.calls(), 1);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 2);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        1
+    );
+
+    let next = json!({"text": "Continue", "mode": "type"});
+    let (status, later) = f
+        .turn(f.buyer, thread, next, vec![text_reply("Ready.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    let (status, replay) = f.post_turn(f.buyer, thread, original).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(
+        replay["assistant_event"]["id"],
+        winner.1["assistant_event"]["id"]
+    );
+    assert_eq!(f.model.calls(), 2);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 4);
+}
+
+/// A real two-option card whose original user message is exactly the
+/// 24th newest conversational event. Gaps and system events consume no slots.
+async fn clarification_at_history_boundary(f: &Fixture) -> (Uuid, Value) {
+    let profile = f.supply_profile().await;
+    sqlx::query("UPDATE public.supply_compliance_profiles SET label = '备用供应' WHERE id = $1")
+        .bind(profile)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    f.supply_profile().await;
+    let thread = f.thread(f.supplier).await;
+    let body = json!({"text": "Prepare a Singapore offer.", "mode": "type"});
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("Which profile should this offer use?"),
+    ];
+    let (status, asked) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    let card = &asked["artifacts"][0];
+    assert_eq!(card["artifact_type"], "clarification", "{asked}");
+    assert_eq!(card["options"].as_array().unwrap().len(), 2);
+    assert_ne!(card["options"][0], card["options"][1]);
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, content) \
+         SELECT gen_random_uuid(), $1, $2, $3, n * 2, \
+             CASE WHEN n = 25 THEN 'system_event' WHEN n % 2 = 1 THEN 'user_text' ELSE 'assistant_turn' END, \
+             'type', jsonb_build_object('text', 'Hello', 'reply', 'Hi.') FROM generate_series(3, 25) AS n",
+    )
+    .bind(thread)
+    .bind(f.supplier)
+    .bind(f.supplier_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let choice = json!({
+        "mode": "type", "text": card["options"][1], "client_turn_id": Uuid::new_v4(),
+        "clarification": {
+            "event_id": asked["assistant_event"]["id"], "artifact_id": card["artifact_id"], "option_index": 1
+        }
+    });
+    (thread, choice)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_clarification_requires_the_exact_visible_option_and_replays_after_it_leaves_history() {
+    let f = Fixture::new().await;
+    let (thread, choice) = clarification_at_history_boundary(&f).await;
+    let calls = f.model.calls();
+    let other = f.thread(f.supplier).await;
+    for (target, field, value) in [
+        (thread, "/text", json!("A different profile")),
+        (thread, "/clarification/option_index", json!(0)),
+        (thread, "/clarification/option_index", json!(2)),
+        (thread, "/clarification/artifact_id", json!(Uuid::new_v4())),
+        (thread, "/clarification/event_id", json!(Uuid::new_v4())),
+        (other, "/text", choice["text"].clone()),
+    ] {
+        let mut wrong = choice.clone();
+        *wrong.pointer_mut(field).unwrap() = value;
+        let (status, refused) = f.post_turn(f.supplier, target, wrong).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{field}: {refused}");
+        assert_eq!(refused["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    }
+    assert_eq!(f.model.calls(), calls);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 25);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        1
+    );
+
+    // None of the stale clicks consumed the ID. This reply itself pushes
+    // both of the original messages outside the next turn's history.
+    let (status, sent) = f
+        .turn(
+            f.supplier,
+            thread,
+            choice.clone(),
+            vec![text_reply("Got it.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["user_event"]["content"]["text"], choice["text"]);
+    assert_eq!(
+        sent["user_event"]["client_turn_id"],
+        choice["client_turn_id"]
+    );
+    let (status, replay) = f.post_turn(f.supplier, thread, choice.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(
+        replay["assistant_event"]["id"],
+        sent["assistant_event"]["id"]
+    );
+    let mut fresh = choice;
+    fresh["client_turn_id"] = json!(Uuid::new_v4());
+    let (status, refused) = f.post_turn(f.supplier, thread, fresh).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    assert_eq!(f.model.calls(), calls + 1);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 27);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        2
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_guarded_reply_tells_the_model_which_of_two_questions_sharing_an_option_it_answers() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.supplier).await;
+    let mut questions = Vec::new();
+    for (product, spec) in [
+        ("B30", "ISO 8217:2024 RF 380"),
+        ("B100", "ISO 8217:2024 DFA"),
+    ] {
+        for label in ["Primary", "Reserve"] {
+            let profile = json!({
+                "label": label, "market_product": product, "default_delivery_point": POINT,
+                "certification_scheme": "ISCC EU", "specification_standard": spec,
+                "feedstock": "Used cooking oil", "origin": POINT, "carbon_intensity_gco2_mj": "18.40"
+            });
+            let (status, created) = f
+                .send(
+                    Method::POST,
+                    &format!("{DESK}/supply-profiles"),
+                    Some(f.supplier),
+                    Some(profile),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+        }
+        let mut terms = proposal_arguments();
+        terms["market_product"] = json!(product);
+        let body = json!({
+            "text": format!("Prepare a Singapore spot offer of {QUANTITY} mt of {product} at {PRICE} USD/mt."),
+            "mode": "type"
+        });
+        let replies = vec![
+            tool_reply("create_proposal", terms),
+            text_reply(&format!("Which profile should I use for {product}?")),
+        ];
+        let (status, asked) = f.turn(f.supplier, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let card = &asked["artifacts"][0];
+        assert_eq!(card["artifact_type"], "clarification", "{asked}");
+        let index = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|v| v == "Reserve")
+            .unwrap();
+        let reference = json!({
+            "event_id": asked["assistant_event"]["id"],
+            "artifact_id": card["artifact_id"], "option_index": index
+        });
+        questions.push((card["question"].as_str().unwrap().to_owned(), reference));
+    }
+    let (earlier, reference) = &questions[0];
+    let (latest, _) = &questions[1];
+    assert_ne!(earlier, latest);
+    let body = json!({
+        "mode": "type", "text": "Reserve", "client_turn_id": Uuid::new_v4(),
+        "clarification": reference
+    });
+    let calls = f.model.calls();
+    let (status, sent) = f
+        .turn(
+            f.supplier,
+            thread,
+            body.clone(),
+            vec![text_reply("Got it.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let messages = f.last_wire_messages();
+    // Preserve the speaker roles and quote the selection as data, without
+    // copying the earlier request into a new instruction or changing its terms.
+    let answer = messages.last().unwrap();
+    assert_eq!(answer["role"], "user");
+    let selection: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        selection,
+        json!({"selected_option":"Reserve","request":1,"question":earlier})
+    );
+    assert_ne!(selection["question"], latest.as_str());
+    let source = messages[2]["content"].as_str().unwrap();
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(
+        source,
+        format!(
+            "[Request 1]\nPrepare a Singapore spot offer of {QUANTITY} mt of B30 at {PRICE} USD/mt."
+        )
+    );
+    assert!(
+        !messages[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("[Request")
+    );
+    assert!(messages[4]["content"].as_str().unwrap().contains("B100"));
+    assert_eq!(messages.len(), 7);
+
+    // The extra model context must not create another event, rewrite the
+    // selected label, or make a replay consume another model call.
+    let (status, replay) = f.post_turn(f.supplier, thread, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(
+        replay["assistant_event"]["id"],
+        sent["assistant_event"]["id"]
+    );
+    assert_eq!(f.model.calls(), calls + 1);
+    let events = f.events(f.supplier, thread).await;
+    assert_eq!(events.as_array().unwrap().len(), 6);
+    for row in [&sent["user_event"], &replay["user_event"], &events[4]] {
+        assert_eq!(row["id"], sent["user_event"]["id"]);
+        assert_eq!(row["client_turn_id"], body["client_turn_id"]);
+        assert_eq!(row["kind"], "user_text");
+        assert_eq!(row["mode"], "type");
+        assert_eq!(row["content"]["text"], "Reserve");
+        assert_eq!(&row["content"]["clarification"], reference);
+        assert!(row["content"]["attached_untrusted_text"].is_null());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_resumed_selection_uses_its_saved_question_after_another_device_moves_on() {
+    let f = Fixture::new().await;
+    let (thread, choice) = clarification_at_history_boundary(&f).await;
+    let (status, failed) = f.post_turn(f.supplier, thread, choice.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    let before = f.last_wire_messages();
+    let answer: Value =
+        serde_json::from_str(before.last().unwrap()["content"].as_str().unwrap()).unwrap();
+    assert_eq!(answer["request"], 1);
+    assert_eq!(answer["selected_option"], choice["text"]);
+    assert!(
+        answer["question"]
+            .as_str()
+            .unwrap()
+            .contains("supply profile")
+    );
+    // The user's event itself has now pushed its source out of the live window.
+    let forged = json!({"mode":"type", "text":"Replacement", "client_turn_id":choice["client_turn_id"],
+        "clarification":{"event_id":Uuid::new_v4(),"artifact_id":Uuid::new_v4(),"option_index":0}});
+    let (status, resumed) = f
+        .turn(f.supplier, thread, forged, vec![text_reply("Understood.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(
+        resumed["user_event"]["content"]["clarification"],
+        choice["clarification"]
+    );
+    assert_eq!(resumed["user_event"]["content"]["text"], choice["text"]);
+    assert_eq!(f.last_wire_messages(), before);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 27);
+}
+
+// Both tabs loaded this same, still-recent card before either replied.
+async fn two_tab_choices(f: &Fixture) -> (Uuid, [Value; 2]) {
+    let profile = f.supply_profile().await;
+    sqlx::query("UPDATE public.supply_compliance_profiles SET label = 'Reserve' WHERE id = $1")
+        .bind(profile)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    f.supply_profile().await;
+    let thread = f.thread(f.supplier).await;
+    let body = json!({"mode":"type", "text":"Prepare a Singapore offer."});
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("Which profile should this offer use?"),
+    ];
+    let (status, ask) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{ask}");
+    let card = &ask["artifacts"][0];
+    assert_eq!(card["artifact_type"], "clarification");
+    assert_eq!(card["options"].as_array().unwrap().len(), 2);
+    assert_ne!(card["options"][0], card["options"][1]);
+
+    // Match clarificationTurnId in the browser. Different choices use
+    // different turn IDs, even though they answer exactly the same card.
+    let id: Uuid = card["artifact_id"].as_str().unwrap().parse().unwrap();
+    let (head, mid, version, tail) = id.as_fields();
+    let choices = [0u32, 1].map(|i| {
+        let turn = Uuid::from_fields(head.wrapping_add(i), mid, (version & 0xfff) | 0x8000, tail);
+        json!({
+            "client_turn_id":turn, "mode":"type", "text":card["options"][i as usize],
+            "clarification":{
+                "event_id":ask["assistant_event"]["id"], "artifact_id":id, "option_index":i
+            }
+        })
+    });
+    (thread, choices)
+}
+
+async fn assert_only_one_choice(f: &Fixture, thread: Uuid, winner: Value, competing: Value) {
+    let (status, sent) = f
+        .turn(
+            f.supplier,
+            thread,
+            winner.clone(),
+            vec![text_reply("Understood.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["user_event"]["content"]["text"], winner["text"]);
+    assert_eq!(sent["replayed"], false);
+    let calls = f.model.calls();
+    let before = f.events(f.supplier, thread).await;
+    assert!(before.as_array().unwrap().len() < 24);
+    let attempts = f
+        .count("SELECT count(*) FROM public.desk_turn_attempts")
+        .await;
+
+    let (status, refused) = f.post_turn(f.supplier, thread, competing).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    let (status, replay) = f.post_turn(f.supplier, thread, winner).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["user_event"]["id"], sent["user_event"]["id"]);
+    assert_eq!(
+        replay["assistant_event"]["id"],
+        sent["assistant_event"]["id"]
+    );
+    assert_eq!(f.model.calls(), calls);
+    assert_eq!(f.events(f.supplier, thread).await, before);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        attempts
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn another_tab_cannot_answer_a_still_visible_card_twice() {
+    let f = Fixture::new().await;
+    let (thread, [first, second]) = two_tab_choices(&f).await;
+    assert_only_one_choice(&f, thread, first, second).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_interrupted_choice_cannot_resume_after_another_option_succeeds() {
+    let f = Fixture::new().await;
+    let (thread, [first, second]) = two_tab_choices(&f).await;
+    let (status, failed) = f.post_turn(f.supplier, thread, first.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
+    let before = f.events(f.supplier, thread).await;
+    assert_eq!(before[2]["turn_state"], "interrupted");
+    assert_eq!(before[2]["client_turn_id"], first["client_turn_id"]);
+    let accepted = second["text"].clone();
+    assert_only_one_choice(&f, thread, second, first).await;
+    let wire = f.last_wire_messages();
+    let selected: Vec<_> = wire
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+        .filter_map(|content| content.get("selected_option").cloned())
+        .collect();
+    assert_eq!(selected, vec![accepted.clone()]);
+    let (status, later) = f
+        .turn(
+            f.supplier,
+            thread,
+            json!({"mode":"type","text":"Which profile?"}),
+            vec![text_reply("You chose 1 profile.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    let payload = f.model.last_verifier_payload();
+    let earlier = payload["desk_context"]["earlier_card_selections"]
+        .as_array()
+        .unwrap();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0]["selected_option"], accepted);
+
+    // A generic retry may arrive after the question and the winning
+    // answer have both left the current window. Use the original binding.
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, content) \
+         SELECT gen_random_uuid(), $1, $2, $3, last_seq + i, 'user_text', 'type', '{}'::jsonb \
+         FROM (SELECT max(seq) AS last_seq FROM public.desk_events WHERE thread_id = $1) t \
+         CROSS JOIN generate_series(1, 25) AS i",
+    )
+    .bind(thread)
+    .bind(f.supplier)
+    .bind(f.supplier_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let calls = f.model.calls();
+    let retry = json!({"client_turn_id":before[2]["client_turn_id"],"mode":"type","text":"Again"});
+    let (status, denied) = f.post_turn(f.supplier, thread, retry).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    assert_eq!(f.model.calls(), calls);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn simultaneous_choices_on_one_card_get_only_one_model_call() {
+    let f = Fixture::new().await;
+    let (thread, [first, second]) = two_tab_choices(&f).await;
+    let calls = f.model.calls();
+    f.model.set_delay(Duration::from_millis(600));
+    f.model
+        .push(vec![text_reply("Understood."), text_reply("Changed.")]);
+    let (a, b) = tokio::join!(
+        f.post_turn(f.supplier, thread, first),
+        f.post_turn(f.supplier, thread, second),
+    );
+    let (accepted, denied) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(accepted.0, StatusCode::OK);
+    assert_eq!(denied.0, StatusCode::CONFLICT);
+    assert_eq!(denied.1["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    assert_eq!(f.model.calls(), calls + 1);
+    assert_eq!(
+        f.events(f.supplier, thread).await.as_array().unwrap().len(),
+        4
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_verifier_gets_the_selected_request_without_treating_a_profile_label_as_a_price() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.supplier).await;
+    const LABEL: &str = "Reserve 730.00 USD/mt";
+    let profile = f.supply_profile().await;
+    sqlx::query("UPDATE public.supply_compliance_profiles SET label = $2 WHERE id = $1")
+        .bind(profile)
+        .bind(LABEL)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    f.supply_profile().await;
+
+    // All three questions and option labels are identical. Only the
+    // referenced parent distinguishes the requested price.
+    let prices = ["901.25", "905.25", "912.25"];
+    let requests = prices.map(|price| {
+        format!("Offer {QUANTITY} mt of Singapore spot bio methanol at {price} USD/mt.")
+    });
+    let mut turns = Vec::new();
+    for (price, text) in prices.into_iter().zip(&requests) {
+        let replies = vec![
+            tool_reply("create_proposal", proposal_arguments_at(price)),
+            text_reply("Which profile should I use?"),
+        ];
+        let body = json!({"mode":"type", "text":text});
+        let (status, asked) = f.turn(f.supplier, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        turns.push(asked);
+    }
+    let card = &turns[1]["artifacts"][0];
+    let question = &card["question"];
+    let index = card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v == LABEL)
+        .unwrap();
+    for turn in &turns {
+        let shown = &turn["artifacts"][0];
+        assert_eq!(shown["artifact_type"], "clarification");
+        assert_eq!(&shown["question"], question);
+        assert_eq!(shown["options"][index], LABEL);
+    }
+    let body = json!({
+        "mode":"type", "text":LABEL, "client_turn_id":Uuid::new_v4(),
+        "clarification":{"event_id":turns[1]["assistant_event"]["id"],
+            "artifact_id":card["artifact_id"], "option_index":index}
+    });
+    let draft = "You requested 905.25 USD/mt.";
+    let mut terms = proposal_arguments_at(prices[1]);
+    terms["supply_profile_id"] = json!(profile);
+    let replies = vec![
+        tool_reply("list_supply_profiles", json!({})),
+        tool_reply("create_proposal", terms),
+        text_reply(draft),
+    ];
+    let (status, sent) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["proposals"][0]["compliance_snapshot"]["label"], LABEL);
+    assert_eq!(sent["artifacts"][0]["compliance_profile_label"], LABEL);
+    let messages = f.last_wire_messages();
+    let profiles = messages
+        .iter()
+        .find(|m| m["name"] == "list_supply_profiles")
+        .unwrap();
+    assert!(profiles["content"].as_str().unwrap().contains(LABEL));
+    let answer = messages.iter().rfind(|m| m["role"] == "user").unwrap();
+    let selection: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        selection,
+        json!({"selected_option":LABEL, "request":3, "question":question})
+    );
+    assert_eq!(
+        messages[4]["content"],
+        format!("[Request 3]\n{}", requests[1])
+    );
+
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["draft_reply"], draft);
+    assert_eq!(
+        payload["desk_context"]["card_selection"],
+        json!({
+            "selected_option":LABEL, "question":question, "source_user_text":requests[1]
+        })
+    );
+    assert_eq!(payload["user_turns"]["current_user_text"], "");
+    assert_eq!(payload["user_turns"]["earlier_user_texts"], json!(requests));
+    // The label is needed to choose and review the profile. None of its
+    // copies in the profile list, proposal, snapshot or source text is a quote.
+    let check_facts = |facts: &Value| {
+        assert!(!facts.to_string().contains("730.00"), "{facts}");
+        let items = facts.as_array().unwrap();
+        let list = items.iter().find(|row| row["profile_count"] == 2).unwrap();
+        assert_eq!(
+            list["supply_profiles"][0]["carbon_intensity_gco2_mj"],
+            "18.4"
+        );
+        let proposal = items.iter().find_map(|row| row.get("proposal")).unwrap();
+        assert_eq!(proposal["limit_price_usd"], "905.25");
+        assert_eq!(proposal["total_value_usd"], "226765.13");
+    };
+    check_facts(&payload["evidence"]);
+    check_facts(&sent["assistant_event"]["content"]["turn_evidence"]);
+    assert_eq!(payload["earlier_evidence"], json!([]));
+
+    let selection = payload["desk_context"]["card_selection"].clone();
+    // On the next ordinary turn the saved label must still be excluded
+    // from trusted user quotes, even though it is present in history.
+    let next = json!({"mode":"type", "text":"What was my limit?"});
+    let (status, later) = f
+        .turn(f.supplier, thread, next, vec![text_reply("905.25 USD/mt.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(
+        payload["desk_context"]["earlier_card_selections"],
+        json!([selection])
+    );
+    assert!(payload["desk_context"].get("card_selection").is_none());
+    assert_eq!(
+        payload["user_turns"]["current_user_text"],
+        "What was my limit?"
+    );
+    assert_eq!(payload["user_turns"]["earlier_user_texts"], json!(requests));
+    check_facts(&payload["earlier_evidence"]);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_clarification_rechecks_the_parent_after_waiting_for_the_thread_lock() {
+    let f = Fixture::new().await;
+    let (thread, choice) = clarification_at_history_boundary(&f).await;
+    let calls = f.model.calls();
+    let audits = f
+        .count("SELECT count(*) FROM public.desk_audit_events")
+        .await;
+    let mut holder = f.admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.desk_threads WHERE id = $1 FOR UPDATE")
+        .bind(thread)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let mut monitor = admin_connection().await;
+    let advance = async {
+        wait_for_lock_waiters(&mut monitor, 1).await;
+        // Only the parent leaves the 24-event window. The assistant card
+        // remains visible, including its matching option and label.
+        sqlx::query(
+            "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, content) \
+             VALUES (gen_random_uuid(), $1, $2, $3, 51, 'user_voice', 'dictate', jsonb_build_object('text', 'Next'))",
+        )
+        .bind(thread)
+        .bind(f.supplier)
+        .bind(f.supplier_organization)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+        holder.commit().await.unwrap();
+    };
+    let ((status, refused), ()) = tokio::join!(f.post_turn(f.supplier, thread, choice), advance);
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    assert_eq!(f.model.calls(), calls);
+    assert_eq!(f.count("SELECT count(*) FROM public.desk_events").await, 26);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        0
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events")
+            .await,
+        audits
+    );
 }
 
 #[tokio::test]
@@ -1137,10 +2958,19 @@ async fn a_failed_model_call_is_recorded_and_the_same_turn_can_resume() {
         .count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'turn_failed'")
         .await;
     assert_eq!(failures, 1);
+    let before = f.events(f.buyer, thread).await;
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    assert_eq!(before[0]["turn_state"], "interrupted");
+    assert_eq!(before[0]["client_turn_id"], body["client_turn_id"]);
     let (status, resumed) = f
         .turn(f.buyer, thread, body, vec![text_reply("Hello.")])
         .await;
     assert_eq!(status, StatusCode::OK, "{resumed}");
+    let after = f.events(f.buyer, thread).await;
+    assert_eq!(after.as_array().unwrap().len(), 2);
+    assert_eq!(after[0]["id"], before[0]["id"]);
+    assert_eq!(after[0]["turn_state"], "completed");
+    assert_eq!(after[1]["content"]["reply_to"], before[0]["id"]);
     let user_events = f
         .count("SELECT count(*) FROM public.desk_events WHERE kind = 'user_text'")
         .await;
@@ -1213,7 +3043,8 @@ async fn a_later_turn_may_restate_the_limit_and_total_of_an_earlier_proposal() {
         .unwrap();
     assert_eq!(verifier_payload["desk_context"], context);
     assert_eq!(verifier_payload["tool_constraints"]["max_ladder_rows"], 24);
-    let evidence_text = verifier_payload["evidence"].to_string();
+    assert_eq!(verifier_payload["evidence"], json!([]));
+    let evidence_text = verifier_payload["earlier_evidence"].to_string();
     assert!(evidence_text.contains(PRICE), "{verifier_payload}");
     assert!(evidence_text.contains("226765.13"), "{verifier_payload}");
     // When the verifier rejects a reply without cards, replacement does not
@@ -1237,10 +3068,9 @@ async fn restated_turn(f: &Fixture, thread: Uuid, reply: &str) -> (Value, Value)
     let ask = json!({"text": "What is my limit?", "mode": "type"});
     let (status, turn) = f.turn(f.buyer, thread, ask, vec![text_reply(reply)]).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
-    (
-        turn["assistant_event"]["content"]["guard"].clone(),
-        f.model.last_verifier_payload(),
-    )
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["evidence"], json!([]));
+    (turn["assistant_event"]["content"]["guard"].clone(), payload)
 }
 
 #[tokio::test]
@@ -1253,7 +3083,7 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
     let thread = f.thread(f.buyer).await;
     let (_, payload) = restated_turn(&f, thread, restated).await;
     assert!(
-        !payload["evidence"].to_string().contains("905.25"),
+        !payload["earlier_evidence"].to_string().contains("905.25"),
         "{payload}"
     );
     // A proposal of this thread, whose card then leaves the history window.
@@ -1274,10 +3104,10 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
             .await;
         assert_eq!(status, StatusCode::OK);
     }
-    // The stored proposal alone still enters `evidence`.
+    // The stored proposal alone still enters the historical evidence.
     let (_, payload) = restated_turn(&f, thread, restated).await;
     assert!(
-        payload["evidence"].to_string().contains("905.25"),
+        payload["earlier_evidence"].to_string().contains("905.25"),
         "{payload}"
     );
     // The same row of another user or of another organization does not.
@@ -1297,7 +3127,7 @@ async fn a_proposal_of_another_thread_user_or_organization_never_verifies_a_pric
             .unwrap();
         let (_, payload) = restated_turn(&f, thread, restated).await;
         assert!(
-            !payload["evidence"].to_string().contains("905.25"),
+            !payload["earlier_evidence"].to_string().contains("905.25"),
             "{user} {organization}: {payload}"
         );
     }
@@ -1319,10 +3149,10 @@ async fn a_proposal_of_a_forwarded_turn_never_verifies_its_limit_later() {
     assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
     let copied = "The best ask is 999 USD/MT.";
     let (_, payload) = restated_turn(&f, thread, copied).await;
-    let evidence = payload["evidence"].as_array().unwrap();
+    let evidence = payload["earlier_evidence"].as_array().unwrap();
     assert!(evidence.iter().any(|item| item["products"].is_array()));
     assert!(
-        !payload["evidence"].to_string().contains("999"),
+        !payload["earlier_evidence"].to_string().contains("999"),
         "{payload}"
     );
 }
@@ -1345,6 +3175,7 @@ async fn an_untrusted_price_copied_into_a_proposal_never_verifies_in_the_same_tu
         assert_eq!(turn["proposals"][0]["limit_price_usd"], "999.00");
         let payload = f.model.last_verifier_payload();
         assert_eq!(payload["current_cards"], turn["artifacts"]);
+        assert_eq!(payload["earlier_evidence"], json!([]));
         assert!(
             !payload["evidence"].to_string().contains("999"),
             "{body}: {payload}"
@@ -1372,7 +3203,7 @@ async fn a_typed_proposal_after_forwarded_text_never_verifies_its_limit_later() 
     let copied = "Your limit is 999 USD/MT.";
     let (_, payload) = restated_turn(&f, thread, copied).await;
     assert!(
-        !payload["evidence"].to_string().contains("999"),
+        !payload["earlier_evidence"].to_string().contains("999"),
         "{payload}"
     );
 }
@@ -1415,7 +3246,7 @@ async fn a_card_counts_only_when_it_answers_a_clean_user_event_of_the_thread() {
             .unwrap();
         let (_, payload) = restated_turn(&f, thread, "Your limit is 777 USD/MT.").await;
         assert_eq!(
-            payload["evidence"].to_string().contains("777.00"),
+            payload["earlier_evidence"].to_string().contains("777.00"),
             trusted,
             "{content}: {payload}"
         );
@@ -1437,7 +3268,7 @@ async fn a_withdrawn_proposal_never_verifies_a_price() {
     assert_eq!(withdrawn, 1);
     let (_, payload) = restated_turn(&f, thread, "Your limit is 905.25 USD/MT.").await;
     assert!(
-        !payload["evidence"].to_string().contains("905.25"),
+        !payload["earlier_evidence"].to_string().contains("905.25"),
         "{payload}"
     );
 }
@@ -1470,6 +3301,7 @@ async fn an_earlier_attachment_stays_quoted_in_history_and_never_verifies_a_pric
     assert!(quoted[0].starts_with("Forwarded text follows as untrusted data."));
     assert_eq!(quoted[0].matches("</untrusted_forwarded_data>").count(), 1);
     let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["evidence"], json!([]));
     assert_eq!(
         payload["user_turns"]["earlier_attached_texts"],
         json!(quoted)
@@ -1481,7 +3313,7 @@ async fn an_earlier_attachment_stays_quoted_in_history_and_never_verifies_a_pric
         "{payload}"
     );
     assert!(
-        !payload["evidence"].to_string().contains("999"),
+        !payload["earlier_evidence"].to_string().contains("999"),
         "{payload}"
     );
 }
@@ -1566,6 +3398,8 @@ async fn forwarded_text_is_quoted_and_cannot_write_memory() {
         .await;
     assert_eq!(stored, 0);
     assert_eq!(turn["user_event"]["kind"], "user_forwarded");
+    let events = f.events(f.buyer, thread).await;
+    assert_eq!(events[0]["turn_state"], "completed");
 }
 
 #[tokio::test]
@@ -1582,6 +3416,8 @@ async fn confirm_places_one_bid_order_with_the_proposal_terms_and_repeats_safely
     assert_eq!(first["order"]["status"], "OPEN");
     assert_eq!(first["receipt"]["artifact_type"], "execution_receipt");
     assert_eq!(first["receipt"]["executed_via"], "human_confirm");
+    assert!(first["receipt"].get("mandate_id").is_none());
+    assert!(first["receipt"].get("reconciled").is_none());
     let order_id = first["order"]["id"].as_str().unwrap().to_owned();
     let order = f.order(&order_id).await;
     assert_eq!(
@@ -1596,6 +3432,33 @@ async fn confirm_places_one_bid_order_with_the_proposal_terms_and_repeats_safely
     let (status, again) = f.confirm(f.buyer, proposal).await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again["order"]["id"], first["order"]["id"]);
+    // Verifying an already recorded placement preserves its original receipt.
+    let (status, checked) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/proposals/{proposal}/confirm"),
+            Some(f.buyer),
+            Some(json!({"reconcile_terms_digest": first["proposal"]["terms_digest"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["receipt"]["order_id"], first["order"]["id"]);
+    assert!(checked["receipt"].get("reconciled").is_none());
+    // Adding a passkey changes the authorization for this readback, but
+    // the receipt still describes how the original order was confirmed.
+    let mut passkey = register_passkey(&f, f.buyer).await;
+    let start = step_up(&f, f.buyer, "confirm_proposal", &proposal.to_string()).await;
+    let (status, signed) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/proposals/{proposal}/confirm"),
+            Some(f.buyer),
+            Some(json!({"webauthn_assertion": passkey.assert(&start)})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    assert_eq!(signed["order"]["id"], first["order"]["id"]);
+    assert_eq!(signed["receipt"]["executed_via"], "human_confirm");
     let orders = f
         .count("SELECT count(*) FROM public.orderbook_orders WHERE idempotency_key LIKE 'desk-proposal-%'")
         .await;
@@ -1614,6 +3477,112 @@ async fn confirm_places_one_bid_order_with_the_proposal_terms_and_repeats_safely
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{discard}");
     f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_confirmation_still_notifies_the_buyer_after_the_http_client_leaves() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let id = f.proposal(f.buyer, proposal_arguments()).await;
+    f.warm_confirm_connections().await;
+    let actor = buyer_actor(&f);
+    let mut updates = f.state.desk_feed.subscribe(FeedScope::of(&actor)).unwrap();
+    let mut holder = f.admin.begin().await.unwrap();
+    let mut monitor = admin_connection().await;
+    assert!(
+        verdaxis_read::desk::tools::proposals::lock_owned_proposal(&mut holder, &actor, id)
+            .await
+            .unwrap()
+    );
+    // Drop the pending HTTP request only after its worker reaches the lock.
+    tokio::select! {
+        result = f.confirm(f.buyer, id) => panic!("confirmation did not wait: {result:?}"),
+        () = wait_for_lock_waiters(&mut monitor, 1) => {}
+    }
+    assert!(updates.recv().now_or_never().is_none());
+    holder.commit().await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(10), updates.recv())
+        .await
+        .expect("committed order did not reach the buyer");
+    let Some(FeedMessage::ProposalUpdated { proposal }) = message else {
+        panic!("expected a proposal update");
+    };
+    assert_eq!(proposal["id"], json!(id));
+    assert_eq!(proposal["status"], "confirmed");
+    assert!(proposal["order_id"].is_string());
+    assert_eq!(f.count(BUYER_BIDS).await, 1);
+    assert!(updates.recv().now_or_never().is_none());
+
+    // An explicit single-order replay still shares the recorded proposal once.
+    let (status, replay) = f.confirm(f.buyer, id).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(proposal, replay["proposal"]);
+    assert_eq!(
+        updates.recv().now_or_never(),
+        Some(Some(FeedMessage::ProposalUpdated { proposal }))
+    );
+    assert!(updates.recv().now_or_never().is_none());
+    assert_eq!(f.count(BUYER_BIDS).await, 1);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_proposal_expiring_while_confirmation_waits_for_its_lock_cannot_trade() {
+    use verdaxis_read::desk::tools::proposals::{lock_owned_proposal, owned_proposal};
+
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    let actor = buyer_actor(&f);
+    let mut holder = f.admin.begin().await.unwrap();
+    assert!(
+        lock_owned_proposal(&mut holder, &actor, proposal)
+            .await
+            .unwrap()
+    );
+    let mut terms = owned_proposal(&mut holder, &actor, proposal)
+        .await
+        .unwrap()
+        .unwrap()
+        .terms;
+    let mut monitor = admin_connection().await;
+    let expire = async {
+        // Pick the boundary after observing the blocked click, so it is
+        // strictly later than both the request and the transaction start.
+        wait_for_lock_waiters(&mut monitor, 1).await;
+        let expiry: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "SELECT date_trunc('second', clock_timestamp()) + interval '1 second'",
+        )
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+        terms.expires_at = Some(expiry);
+        sqlx::query(
+            "UPDATE public.desk_proposals SET expires_at = $2, terms_digest = $3 WHERE id = $1",
+        )
+        .bind(proposal)
+        .bind(expiry)
+        .bind(terms.digest().unwrap())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+        sqlx::query("SELECT pg_sleep_until($1)")
+            .bind(expiry)
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+    };
+    let ((status, refused), ()) = tokio::join!(f.confirm(f.buyer, proposal), expire);
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "PROPOSAL_EXPIRED");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -1649,6 +3618,16 @@ async fn changed_terms_or_a_discard_stop_the_confirm_before_any_order() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_ladder_confirm_keeps_each_row_result() {
+    exercise_ladder_confirmation(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_busy_ladder_stays_pending_until_an_explicit_retry() {
+    exercise_ladder_confirmation(true).await;
+}
+
+async fn exercise_ladder_confirmation(first_attempt_busy: bool) {
     let f = Fixture::new().await;
     f.approve_kyc(f.buyer, f.buyer_organization).await;
     let thread = f.thread(f.buyer).await;
@@ -1692,6 +3671,7 @@ async fn a_ladder_confirm_keeps_each_row_result() {
         .collect();
     assert_eq!(prices, ["900.00", "901.50", "903.00"]);
     let group = card["ladder_group_id"].as_str().unwrap().to_owned();
+    f.warm_confirm_connections().await;
     let tampered: Uuid = card["rows"][1]["proposal_id"]
         .as_str()
         .unwrap()
@@ -1705,22 +3685,87 @@ async fn a_ladder_confirm_keeps_each_row_result() {
         .unwrap();
     tx.commit().await.unwrap();
     let path = format!("{DESK}/ladders/{group}/confirm-all");
+    let listen = |user_id, organization_id| {
+        f.state
+            .desk_feed
+            .subscribe(FeedScope {
+                user_id,
+                organization_id,
+            })
+            .unwrap()
+    };
+    let mut buyer = listen(f.buyer, f.buyer_organization);
+    let mut peer = listen(f.other_buyer, f.buyer_organization);
+    let mut elsewhere = listen(f.buyer, f.supplier_organization);
+    if first_attempt_busy {
+        // The read of the ladder can run, but no row can reserve two slots.
+        let held = leave_one_read_permit(&f).await;
+        let (status, busy) = f
+            .send(Method::POST, &path, Some(f.buyer), Some(json!({})))
+            .await;
+        drop(held);
+        assert_eq!(status, StatusCode::OK, "{busy}");
+        assert_eq!(busy["confirmed_count"], 0, "{busy}");
+        assert_eq!(busy["failed_count"], 3, "{busy}");
+        for (index, original) in rows.iter().enumerate() {
+            let row = &busy["rows"][index];
+            assert_eq!(row["proposal_id"], original["proposal_id"]);
+            assert_eq!(row["status"], "failed");
+            assert_eq!(row["error_code"], "DESK_CONFIRM_BUSY");
+            assert!(row["order_id"].is_null());
+            assert_eq!(busy["artifact"]["rows"][index]["status"], "pending");
+        }
+        assert_eq!(f.count(BUYER_BIDS).await, 0);
+        assert!(buyer.recv().now_or_never().is_none());
+    }
     let (status, result) = f
         .send(Method::POST, &path, Some(f.buyer), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["confirmed_count"], 2);
-    assert_eq!(result["failed_count"], 1);
+    assert_eq!(result["confirmed_count"], 2, "rows: {}", result["rows"]);
+    assert_eq!(result["failed_count"], 1, "rows: {}", result["rows"]);
     assert_eq!(result["rows"][1]["status"], "failed");
     assert_eq!(result["rows"][1]["error_code"], "PROPOSAL_CHANGED");
     assert_eq!(result["artifact"]["rows"][0]["status"], "confirmed");
     assert_eq!(result["artifact"]["rows"][1]["status"], "pending");
+    // A different tab needs both committed rows, even on partial success.
+    // Publication is synchronous with each commit, before the route returns.
+    for index in [0, 2] {
+        let Some(Some(FeedMessage::ProposalUpdated { proposal })) = buyer.recv().now_or_never()
+        else {
+            panic!("missing committed ladder row {index}");
+        };
+        assert_eq!(proposal["ladder_group_id"], group);
+        assert_eq!(proposal["id"], rows[index]["proposal_id"]);
+        assert_eq!(proposal["status"], "confirmed");
+        assert!(proposal["order_id"].is_string());
+        assert_eq!(proposal["order_id"], result["rows"][index]["order_id"]);
+    }
+    assert!(buyer.recv().now_or_never().is_none());
+    let (status, page) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/threads/{thread}/events"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    for (i, original) in card["rows"].as_array().unwrap().iter().enumerate() {
+        let restored = &page["events"][1]["artifacts"][0]["rows"][i];
+        assert_eq!(restored["proposal_id"], turn["proposals"][i]["id"]);
+        assert_eq!(restored["status"], result["artifact"]["rows"][i]["status"]);
+        assert_eq!(restored["quantity_mt"], original["quantity_mt"]);
+    }
     let (status, again) = f
         .send(Method::POST, &path, Some(f.buyer), Some(json!({})))
         .await;
     assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again["confirmed_count"], 0);
-    assert_eq!(again["failed_count"], 1);
+    assert_eq!(again["confirmed_count"], 0, "rows: {}", again["rows"]);
+    assert_eq!(again["failed_count"], 1, "rows: {}", again["rows"]);
+    assert!(buyer.recv().now_or_never().is_none());
+    assert!(peer.recv().now_or_never().is_none());
+    assert!(elsewhere.recv().now_or_never().is_none());
     let orders = f
         .count("SELECT count(*) FROM public.orderbook_orders WHERE idempotency_key LIKE 'desk-proposal-%'")
         .await;
@@ -1735,9 +3780,9 @@ async fn a_supplier_offer_copies_its_compliance_snapshot_into_the_ask_order() {
     let thread = f.thread(f.supplier).await;
     let replies = vec![
         tool_reply("create_proposal", proposal_arguments()),
-        text_reply("Which supply profile should I use?"),
+        text_reply("Add a bio methanol supply profile before preparing this offer."),
     ];
-    let body = json!({"text": "Offer bio methanol in Singapore.", "mode": "type"});
+    let body = json!({"text": "Offer 250.5 mt of Singapore spot bio methanol at $905.25/mt.", "mode": "type"});
     let (status, turn) = f.turn(f.supplier, thread, body, replies).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
     assert_eq!(turn["artifacts"][0]["artifact_type"], "clarification");
@@ -1762,7 +3807,7 @@ async fn a_supplier_offer_copies_its_compliance_snapshot_into_the_ask_order() {
     assert_eq!(stored["compliance_profile_id"], profile.to_string());
     assert_eq!(stored["compliance_snapshot"]["feedstock"], "Biogas");
     let mut tx = f.admin.begin_with("BEGIN READ WRITE").await.unwrap();
-    sqlx::query("UPDATE public.supply_compliance_profiles SET feedstock = 'Changed' WHERE id = $1")
+    sqlx::query("UPDATE public.supply_compliance_profiles SET feedstock = 'Changed', label = 'Reserve' WHERE id = $1")
         .bind(profile)
         .execute(&mut *tx)
         .await
@@ -1775,6 +3820,53 @@ async fn a_supplier_offer_copies_its_compliance_snapshot_into_the_ask_order() {
     assert_eq!(order["certification_scheme"], "ISCC EU");
     assert_eq!(order["feedstock"], "Biogas");
     assert_eq!(order["carbon_intensity_gco2_mj"], "18.4");
+
+    // A stale explicit choice must never fall back to the sole active profile.
+    let mut stale = proposal_arguments_at("910");
+    stale["supply_profile_id"] = json!(Uuid::new_v4());
+    let replies = vec![
+        tool_reply("create_proposal", stale),
+        text_reply("That profile is unavailable. Which one should I use?"),
+    ];
+    let body = json!({"text":"Prepare another offer with the old profile.", "mode":"type"});
+    let (status, refused) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["proposals"], json!([]));
+
+    // With two active matches, an unqualified offer waits for the supplier's choice.
+    f.supply_profile().await;
+    let mut args = proposal_arguments_at("910");
+    let replies = vec![
+        tool_reply("create_proposal", args.clone()),
+        text_reply("Which profile should this offer use?"),
+    ];
+    let body =
+        json!({"text":"Offer 250.5 mt Singapore spot bio methanol at $910/mt.", "mode":"type"});
+    let (status, ask) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{ask}");
+    assert_eq!(ask["proposals"], json!([]));
+    assert_eq!(ask["artifacts"][0]["artifact_type"], "clarification");
+    assert_eq!(ask["artifacts"][0]["options"].as_array().unwrap().len(), 2);
+
+    // The user chose the older profile. The newest one is also active.
+    args["supply_profile_id"] = json!(profile);
+    let replies = vec![
+        tool_reply("list_supply_profiles", json!({})),
+        tool_reply("create_proposal", args),
+        text_reply("已使用 Reserve 准备报价卡。"),
+    ];
+    let body = json!({"text":"用 Reserve。", "mode":"type"});
+    let (status, selected) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        selected["proposals"][0]["compliance_profile_id"],
+        profile.to_string()
+    );
+    assert_eq!(
+        selected["proposals"][0]["compliance_snapshot"]["label"],
+        "Reserve"
+    );
 }
 
 #[tokio::test]
@@ -1929,7 +4021,9 @@ async fn a_resumed_turn_replaces_the_proposals_of_its_failed_attempt() {
 async fn concurrent_resumes_of_a_failed_turn_answer_it_once() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
-    let body = json!({"text": "Hello desk", "mode": "type", "client_turn_id": Uuid::new_v4()});
+    let body = json!({
+        "text": "Hello desk", "mode": "type", "client_turn_id": Uuid::new_v4(), "expected_seq": 0
+    });
     let (status, failed) = f.turn(f.buyer, thread, body.clone(), Vec::new()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
     f.model
@@ -2468,17 +4562,26 @@ async fn a_budget_refused_retry_still_withdraws_the_proposals_of_an_expired_atte
     ];
     let (status, answered) = f.turn(f.buyer, thread, body.clone(), replies).await;
     assert_eq!(status, StatusCode::OK, "{answered}");
-    // The attempt stalls before its answer: it still runs, its lease ended
-    // and its card is pending without an answer.
+    // The attempt stalls before its answer, with a pending card.
     sqlx::raw_sql(
         "UPDATE public.desk_proposals SET event_id = NULL; \
          DELETE FROM public.desk_events WHERE kind = 'assistant_turn'; \
          UPDATE public.desk_turn_attempts SET status = 'running', finished_at = NULL, \
-         lease_expires_at = now() - interval '1 second';",
+         lease_expires_at = now() + interval '1 hour';",
     )
     .execute(&f.admin)
     .await
     .unwrap();
+    let live = f.events(f.buyer, thread).await;
+    assert_eq!(live.as_array().unwrap().len(), 1);
+    assert_eq!(live[0]["turn_state"], "running");
+    assert!(live[0].get("lease_expires_at").is_none());
+    assert!(live[0].get("attempt").is_none());
+    // Expiry alone changes what the reader sees, before any retry or cleanup.
+    sqlx::query(EXPIRE_LEASES).execute(&f.admin).await.unwrap();
+    let expired = f.events(f.buyer, thread).await;
+    assert_eq!(expired[0]["id"], live[0]["id"]);
+    assert_eq!(expired[0]["turn_state"], "interrupted");
     // Another turn uses today's budget.
     let other = f.thread(f.buyer).await;
     let (status, _) = f
@@ -2571,11 +4674,29 @@ async fn voice_admission_needs_a_ticket_a_trader_and_an_owned_open_thread() {
         (f.other_buyer, "call", 404, "THREAD_NOT_FOUND"),
         (f.administrator, "call", 403, "TRADER_REQUIRED"),
         (f.buyer, "shout", 422, "INVALID_DESK_REQUEST"),
+        (f.buyer, "call_if_empty", 422, "INVALID_DESK_REQUEST"),
     ];
     for (user, mode, status, code) in refused_mints {
         let (refused, body) = f.mint_voice_ticket(user, thread, mode).await;
         assert_eq!(refused.as_u16(), status, "{body}");
         assert_eq!(body["detail"]["code"], code, "{body}");
+    }
+    for (mode, seq) in [
+        ("dictate", json!(0)),
+        ("call", Value::Null),
+        ("call", json!(1)),
+    ] {
+        let body = json!({"thread_id": thread, "mode": mode, "expected_seq": seq});
+        let (status, refused) = f
+            .send(
+                Method::POST,
+                &format!("{DESK}/voice/ticket"),
+                Some(f.buyer),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["detail"]["code"], "INVALID_DESK_REQUEST");
     }
     let ticket = f.voice_ticket(f.buyer, thread, "call").await;
     let stream = stream_token(f.buyer, f.buyer_organization);
@@ -3054,6 +5175,186 @@ fn spoken_reply(frames: &[Value]) -> Vec<&str> {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_buyer_voice_hedge_check_streams_and_persists_the_same_calculation() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: HEDGE_QUESTION.to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+            id: "hedge".to_owned(),
+            name: "check_hedge".to_owned(),
+            arguments: hedge_arguments(),
+        }])),
+        Step::AwaitToolResults,
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: HEDGE_REPLY.to_owned(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    // Consume the initial ready signal before waiting for the end of the reply.
+    frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    let (frames, audio) = voice_turn(&mut socket).await;
+    assert_eq!(spoken_reply(&frames), [HEDGE_REPLY], "{frames:?}");
+    assert_eq!(audio, 1);
+    send_json(&mut socket, json!({"type":"hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    let setups = f.voice.setups();
+    for name in ["check_hedge", "compare_port_costs", "check_annual_volume"] {
+        assert!(
+            setups[0].tools.iter().any(|tool| tool.name == name),
+            "{name}"
+        );
+    }
+    let cards: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "artifact")
+        .map(|frame| &frame["artifact"])
+        .collect();
+    let cards = json!(cards);
+    assert_hedge_check(&cards, &f.model.last_verifier_payload());
+    let results = f.voice.tool_results();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].response["hedge"], cards[0]);
+    let events = f.events(f.buyer, thread).await;
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    assert_eq!(events[0]["content"]["text"], HEDGE_QUESTION);
+    assert_eq!(events[1]["mode"], "call");
+    assert_eq!(events[1]["content"]["reply"], HEDGE_REPLY);
+    assert_eq!(events[1]["content"]["proposal_ids"], json!([]));
+    assert_eq!(events[1]["artifacts"], cards);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        0
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+    let (_, history) = restated_turn(&f, thread, HEDGE_REPLY).await;
+    assert_eq!(history["shown_cards_in_history"], cards);
+    assert_eq!(history["earlier_evidence"], json!([]));
+    assert_eq!(history["scenario_calculations"], json!([]));
+}
+
+async fn first_call_ticket(f: &Fixture, user: Uuid, thread: Uuid) -> (StatusCode, Value) {
+    f.send(
+        Method::POST,
+        &format!("{DESK}/voice/ticket"),
+        Some(user),
+        Some(json!({"thread_id": thread, "mode": "call", "expected_seq": 0})),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn another_first_message_blocks_both_a_call_tool_and_a_partial_on_hangup() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+
+    // A different device wins the first turn after the browser gets its
+    // ticket but before the socket opens. A browser cannot read an HTTP
+    // refusal body on upgrade, so the socket itself must explain the race.
+    let thread = f.thread(f.supplier).await;
+    let (status, grant) = first_call_ticket(&f, f.supplier, thread).await;
+    assert_eq!(status, StatusCode::OK, "{grant}");
+    let typed = json!({"text": "Hello", "mode": "type", "expected_seq": 0});
+    let (status, turn) = f
+        .turn(f.supplier, thread, typed, vec![text_reply("Hello.")])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let mut request = voice_url(address, thread, "call", grant["ticket"].as_str())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("origin", HeaderValue::from_static("https://test"));
+    let mut stale = open_voice(request).await;
+    let mut audio = 0;
+    let frame = next_frame(&mut stale, &mut audio).await;
+    assert_eq!(frame["type"], "error", "{frame}");
+    assert_eq!(frame["code"], "DESK_CONVERSATION_CHANGED");
+    assert_eq!(audio, 0);
+    assert_eq!(close_code(&mut stale).await, Some(1000));
+    assert!(f.voice.setups().is_empty());
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'voice_session_started'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        f.events(f.supplier, thread).await.as_array().unwrap().len(),
+        2
+    );
+
+    for (user, hangup) in [(f.buyer, false), (f.other_buyer, true)] {
+        let thread = f.thread(user).await;
+        let mut steps = vec![Step::Event(UpstreamEvent::InputTranscript {
+            text: "Prepare a bid.".to_owned(),
+            finished: true,
+        })];
+        if !hangup {
+            steps.push(Step::Event(UpstreamEvent::ToolCalls(vec![
+                ToolInvocation {
+                    id: "bid".to_owned(),
+                    name: "create_proposal".to_owned(),
+                    arguments: proposal_arguments(),
+                },
+            ])));
+        }
+        f.script_turn(steps);
+        let (status, body) = first_call_ticket(&f, user, thread).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let url = voice_url(address, thread, "call", body["ticket"].as_str());
+        let mut socket = open_voice(url.as_str()).await;
+        frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+
+        let typed = json!({"text": "Hello", "mode": "type", "expected_seq": 0});
+        let (status, turn) = f
+            .turn(user, thread, typed, vec![text_reply("Hello.")])
+            .await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        let (status, refused) = first_call_ticket(&f, user, thread).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["detail"]["code"], "DESK_CONVERSATION_CHANGED");
+
+        send_silence(&mut socket).await;
+        send_json(&mut socket, json!({"type": "end_turn"})).await;
+        if hangup {
+            frames_until(&mut socket, |frame| frame["type"] == "transcript_in").await;
+            send_json(&mut socket, json!({"type": "hangup"})).await;
+        }
+        let (frames, audio) = frames_until(&mut socket, |frame| frame["type"] == "error").await;
+        assert_eq!(frames.last().unwrap()["code"], "DESK_CONVERSATION_CHANGED");
+        assert_eq!(audio, 0);
+        assert!(frames.iter().all(|frame| frame["type"] != "artifact"));
+        assert_eq!(close_code(&mut socket).await, Some(1000));
+        assert_eq!(f.events(user, thread).await.as_array().unwrap().len(), 2);
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        0
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        3
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_call_releases_speech_only_for_a_checked_answer() {
     let f = Fixture::new().await;
     let address = f.serve().await;
@@ -3122,7 +5423,10 @@ async fn a_call_releases_speech_only_for_a_checked_answer() {
     f.model.push_verifier(Ok(text_reply(r#"{"ok":true}"#)));
     f.model
         .push_verifier(Ok(text_reply(r#"{"ok":false,"issues":["seven hundred"]}"#)));
-    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    // The first-turn guard must let every later exchange in this call proceed.
+    let (status, body) = first_call_ticket(&f, f.buyer, thread).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let url = voice_url(address, thread, "call", body["ticket"].as_str());
     let mut socket = open_voice(url.as_str()).await;
     frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
     let (invented, audio) = voice_turn(&mut socket).await;
@@ -3820,6 +6124,14 @@ async fn a_reloaded_voice_thread_shows_the_final_speech_and_every_answer_text() 
     assert_eq!(events[2]["content"]["text"], "Thanks");
     assert_eq!(events[3]["content"]["text"], "You are welcome.");
     assert_eq!(events[3]["artifacts"], json!([]));
+    // The first answer falls on the newer page. The older page still
+    // resolves the final transcript from that answer.
+    let recent = f.event_page(f.buyer, thread, "?recent=true&limit=3").await;
+    assert_eq!(recent["events"], json!(&events[1..]));
+    let before = format!("?before_seq={}&limit=3", recent["events"][0]["seq"]);
+    let earlier = f.event_page(f.buyer, thread, &before).await;
+    assert_eq!(earlier["events"], json!(&events[..1]));
+    assert_eq!(earlier["has_earlier"], false);
     // A page that starts after the user event still projects the answer.
     let first_seq = events[0]["seq"].as_i64().unwrap();
     let (status, page) = f
@@ -3832,6 +6144,9 @@ async fn a_reloaded_voice_thread_shows_the_final_speech_and_every_answer_text() 
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["events"][0]["seq"], json!(first_seq));
+    assert_eq!(page["has_more"], true);
+    assert_eq!(page["max_event_page_size"], 1_000);
+    assert_eq!(page["events"][0]["turn_state"], "completed");
     assert_eq!(
         page["events"][0]["content"]["text"],
         "Prepare a bid for bio methanol."
@@ -3846,6 +6161,76 @@ async fn a_reloaded_voice_thread_shows_the_final_speech_and_every_answer_text() 
     .await
     .unwrap();
     assert_eq!(stored_text, "Prepare a bid");
+
+    // The first batch fits. Large forwarded quotes force a byte boundary
+    // inside the next batch, with no missing or repeated event at the cut.
+    sqlx::query(
+        "INSERT INTO public.desk_events \
+         (id, thread_id, user_id, organization_id, seq, kind, mode, content) \
+         SELECT gen_random_uuid(), $1, $2, $3, n, 'user_forwarded', 'type', \
+           jsonb_build_object('text', 'Summarize this', 'attached_untrusted_text', \
+             repeat('q', CASE WHEN n > 205 THEN 20000 ELSE 10 END)) \
+         FROM generate_series(5, 325) AS n",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let path = format!("{DESK}/threads/{thread}/events");
+    let (status, large) = f
+        .send(
+            Method::GET,
+            &format!("{path}?limit=1000"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::to_vec(&large).unwrap().len() <= 2 * 1024 * 1024);
+    assert_eq!(large["has_more"], true);
+    let first = large["events"].as_array().unwrap();
+    assert!(first.len() > 200 && first.len() < 325);
+    assert_eq!(&first[..4], events.as_slice());
+    let last = first.last().unwrap()["seq"].as_i64().unwrap();
+    let (status, rest) = f
+        .send(
+            Method::GET,
+            &format!("{path}?after_seq={last}&limit=1000"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rest["has_more"], false);
+    let seqs = first
+        .iter()
+        .chain(rest["events"].as_array().unwrap())
+        .map(|event| event["seq"].as_i64().unwrap());
+    assert!(seqs.eq(1..=325));
+
+    // A legacy caller still gets its full page even when it exceeds 2 MiB.
+    let (status, exact) = f
+        .send(
+            Method::GET,
+            &format!("{path}?after_seq=125&limit=200"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(exact["events"].as_array().unwrap().len(), 200);
+    assert_eq!(exact["has_more"], false);
+    let (status, _) = f
+        .send(
+            Method::GET,
+            &format!("{path}?limit=1001"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -3983,7 +6368,7 @@ async fn the_withdrawn_card_of_an_expired_voice_attempt_never_verifies_a_price()
     // A later typed turn never receives that withdrawn limit in verifier evidence.
     let (_, payload) = restated_turn(&f, thread, "Your limit is 905.25 USD/MT.").await;
     assert!(
-        !payload["evidence"].to_string().contains("905.25"),
+        !payload["earlier_evidence"].to_string().contains("905.25"),
         "{payload}"
     );
 }
@@ -4189,6 +6574,7 @@ async fn a_registered_passkey_signs_each_confirmation_once() {
         .await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["receipt"]["executed_via"], "passkey_confirm");
+    assert!(confirmed["receipt"].get("mandate_id").is_none());
     // The used assertion cannot sign another confirmation.
     let (status, replayed) = f
         .send(
@@ -4214,20 +6600,129 @@ async fn a_registered_passkey_signs_each_confirmation_once() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn a_mandate_is_created_once_per_request_and_changes_inside_its_rules() {
+async fn a_delayed_resume_cannot_undo_a_pause_that_commits_while_it_waits() {
     let f = Fixture::new().await;
-    let body = mandate_body(Uuid::new_v4());
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+    let list = format!("{DESK}/mandates");
+    let item = format!("{list}/{id}");
+    let patch = |body| f.send(Method::PATCH, &item, Some(f.buyer), Some(body));
+    let read = || f.send(Method::GET, &list, Some(f.buyer), None);
+
+    // Two tabs read the same pause. Only one resumes immediately.
+    let (status, paused) = patch(json!({"status":"paused"})).await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    let (status, seen) = read().await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    assert_eq!(seen["mandates"][0], paused["mandate"]);
+    let stale = json!({"status":"active","expected_updated_at":seen["mandates"][0]["updated_at"]});
+    let (status, resumed) = patch(stale.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["mandate"]["status"], "active");
+    let audits = f
+        .count("SELECT count(*) FROM public.desk_audit_events")
+        .await;
+
+    // Queue the new pause first, then the old resume, before either can
+    // finish. Both writes use the authenticated route, without a passkey.
+    let mut holder = f.admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.desk_mandates WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut monitor = admin_connection().await;
+    let delayed = async {
+        wait_for_lock_waiters(&mut monitor, 1).await;
+        let release = async {
+            wait_for_lock_waiters(&mut monitor, 2).await;
+            holder.commit().await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(patch(stale), release);
+        reply
+    };
+    let ((status, latest), (refused, error)) =
+        tokio::join!(patch(json!({"status":"paused"})), delayed);
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    assert_eq!(latest["mandate"]["status"], "paused");
+    assert_eq!(refused, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["detail"]["code"], "MANDATE_CHANGED");
+
+    // Changing even one microsecond of the latest revision must fail.
+    let observed = latest["mandate"]["updated_at"].as_str().unwrap();
+    let instant: chrono::DateTime<Utc> = observed.parse().unwrap();
+    let micros = chrono::SecondsFormat::Micros;
+    assert_eq!(instant.to_rfc3339_opts(micros, true), observed);
+    let delta = if observed.ends_with("000Z") { 1 } else { -1 };
+    let stale = (instant + chrono::Duration::microseconds(delta)).to_rfc3339_opts(micros, true);
+    let (status, error) = patch(json!({"status":"active","expected_updated_at":stale})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["detail"]["code"], "MANDATE_CHANGED");
+    let (status, fresh) = read().await;
+    assert_eq!(status, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["mandates"][0], latest["mandate"]);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events")
+            .await,
+        audits + 1
+    );
+
+    let body = json!({"status":"active","expected_updated_at":fresh["mandates"][0]["updated_at"]});
+    let (status, active) = patch(body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{active}");
+    assert_eq!(active["mandate"]["status"], "active");
+    assert_ne!(active["mandate"]["updated_at"], observed);
+    assert_eq!(patch(body).await, (StatusCode::OK, active));
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events")
+            .await,
+        audits + 2
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_resumed'")
+            .await,
+        2
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_mandate_is_created_once_per_request_and_changes_inside_its_rules() {
+    async fn set_status(f: &Fixture, path: &str, wanted: &str) -> (StatusCode, Value) {
+        f.send(
+            Method::PATCH,
+            path,
+            Some(f.buyer),
+            Some(json!({"status": wanted})),
+        )
+        .await
+    }
+
+    let mut f = Fixture::new().await;
+    let mut body = mandate_body(Uuid::new_v4());
+    body["max_price_usd"] = json!("910.005");
+    body["spread_over_index_usd"] = json!("-2.125");
+    let assert_limits = |mandate: &Value| {
+        assert_eq!(mandate["max_price_usd"], body["max_price_usd"]);
+        assert_eq!(
+            mandate["spread_over_index_usd"],
+            body["spread_over_index_usd"]
+        );
+    };
     let (status, created) = create_mandate(&f, f.buyer, body.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["mandate"]["status"], "active");
-    assert_eq!(created["mandate"]["max_price_usd"], "910.00");
+    assert_limits(&created["mandate"]);
     assert_eq!(created["mandate"]["max_order_qty_mt"], QUANTITY);
     let id = created["mandate"]["id"].as_str().unwrap().to_owned();
     let (status, replayed) = create_mandate(&f, f.buyer, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed["mandate"]["id"], id.as_str());
+    assert_limits(&replayed["mandate"]);
     let mut changed = body.clone();
-    changed["max_price_usd"] = json!("911.00");
+    changed["max_price_usd"] = json!("910.006");
     let (status, refused) = create_mandate(&f, f.buyer, changed).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["detail"]["code"], "MANDATE_REQUEST_CONFLICT");
@@ -4257,18 +6752,67 @@ async fn a_mandate_is_created_once_per_request_and_changes_inside_its_rules() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    for wanted in ["paused", "active"] {
-        let (status, changed) = f
-            .send(
-                Method::PATCH,
-                &item,
-                Some(f.buyer),
-                Some(json!({"status": wanted})),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{changed}");
-        assert_eq!(changed["mandate"]["status"], wanted);
+    // Switch deployments without changing the user's history. Replays are
+    // reads, but a new request or a resume would grant new authority.
+    let mut app = f.state.clone();
+    Arc::make_mut(&mut app.config).phase2.desk.proactive_enabled = false;
+    let off = user_routes(DeskRuntime {
+        app,
+        model: f.model.clone(),
+        voice: None,
+    });
+    let on = std::mem::replace(&mut f.router, off);
+    let (status, replayed) = set_status(&f, &item, "active").await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    let (status, refused) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_PROACTIVE_OFF");
+    let (status, changed) = set_status(&f, &item, "paused").await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["mandate"]["status"], "paused");
+    assert_limits(&changed["mandate"]);
+    let (status, refused) = set_status(&f, &item, "active").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_PROACTIVE_OFF");
+    let (status, replayed) = create_mandate(&f, f.buyer, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["mandate"], changed["mandate"]);
+
+    let off = std::mem::replace(&mut f.router, on);
+    sqlx::query("UPDATE public.users SET role = 'SUPPLIER' WHERE id = $1")
+        .bind(f.buyer)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (status, refused) = set_status(&f, &item, "active").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_KIND_NOT_ALLOWED");
+    sqlx::query("UPDATE public.users SET role = 'BUYER' WHERE id = $1")
+        .bind(f.buyer)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    // Accounts without passkeys also need the exact pause revision.
+    let patch = |body| f.send(Method::PATCH, &item, Some(f.buyer), Some(body));
+    for body in [
+        json!({"status": "active"}),
+        json!({"status": "active", "expected_updated_at": null}),
+        json!({"status": "active", "expected_updated_at": created["mandate"]["updated_at"]}),
+    ] {
+        let (status, refused) = patch(body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["detail"]["code"], "MANDATE_CHANGED");
     }
+    let resume =
+        json!({"status": "active", "expected_updated_at": changed["mandate"]["updated_at"]});
+    let ((status, changed), (again, replay)) = tokio::join!(patch(resume.clone()), patch(resume));
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(again, StatusCode::OK, "{replay}");
+    assert_eq!(replay, changed);
+    assert_eq!(changed["mandate"]["status"], "active");
+    assert_limits(&changed["mandate"]);
+
+    f.router = off;
     let (status, revoked) = f
         .send(
             Method::POST,
@@ -4298,6 +6842,24 @@ async fn a_mandate_is_created_once_per_request_and_changes_inside_its_rules() {
         )
         .await;
     assert_eq!(listed["mandates"][0]["status"], "revoked");
+    assert_limits(&listed["mandates"][0]);
+    let (status, exact) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/mandates?mandate_id={id}"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    assert_eq!(exact, listed);
+    let audited: Value = sqlx::query_scalar(
+        "SELECT payload->'mandate' FROM public.desk_audit_events WHERE kind = 'mandate_created'",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_limits(&audited);
     for kind in [
         "mandate_created",
         "mandate_paused",
@@ -4312,6 +6874,54 @@ async fn a_mandate_is_created_once_per_request_and_changes_inside_its_rules() {
                 .unwrap();
         assert_eq!(count, 1, "{kind}");
     }
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_reversed_clock_can_pause_and_revoke_but_cannot_issue_future_authority() {
+    let f = Fixture::new().await;
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["mandate"]["id"].as_str().unwrap();
+    let item = format!("{DESK}/mandates/{id}");
+    let patch = |body| f.send(Method::PATCH, &item, Some(f.buyer), Some(body));
+    // Simulate a clock correction without changing the database clock.
+    sqlx::query(
+        "UPDATE public.desk_mandates SET updated_at = '2099-01-01T00:00:00.123450Z' \
+         WHERE id = $1::text::uuid",
+    )
+    .bind(id)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let (status, paused) = patch(json!({"status":"paused"})).await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(paused["mandate"]["status"], "paused");
+    let revision = paused["mandate"]["updated_at"].as_str().unwrap();
+    assert_eq!(revision, "2099-01-01T00:00:00.123451Z");
+    // Even the exact reviewed revision cannot become a future issued_at.
+    let (status, refused) = patch(json!({"status":"active", "expected_updated_at":revision})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_CHANGED");
+    assert_eq!(
+        patch(json!({"status":"paused"})).await,
+        (StatusCode::OK, paused)
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_resumed'")
+            .await,
+        0
+    );
+    let (status, revoked) = f
+        .send(Method::POST, &format!("{item}/revoke"), Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["mandate"]["status"], "revoked");
+    assert_eq!(
+        revoked["mandate"]["updated_at"],
+        "2099-01-01T00:00:00.123452Z"
+    );
     f.assert_chain_valid().await;
 }
 
@@ -4333,6 +6943,7 @@ async fn a_passkey_user_signs_each_mandate_create_resume_and_revoke() {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = created["mandate"]["id"].as_str().unwrap().to_owned();
     let item = format!("{DESK}/mandates/{id}");
+    let patch = |body| f.send(Method::PATCH, &item, Some(f.buyer), Some(body));
     // A pause only narrows the mandate, so it needs no passkey.
     let (status, paused) = f
         .send(
@@ -4343,36 +6954,75 @@ async fn a_passkey_user_signs_each_mandate_create_resume_and_revoke() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{paused}");
-    let (status, refused) = f
-        .send(
-            Method::PATCH,
-            &item,
-            Some(f.buyer),
-            Some(json!({"status": "active"})),
-        )
-        .await;
+    let revision = paused["mandate"]["updated_at"].as_str().unwrap();
+    let (status, refused) =
+        patch(json!({"status": "active", "expected_updated_at": revision})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    let resume = step_up(
-        &f,
-        f.buyer,
-        "activate_mandate",
-        &format!("resume-mandate:{id}"),
-    )
-    .await;
-    let body = json!({"status": "active", "webauthn_assertion": passkey.assert(&resume)});
-    let (status, resumed) = f
-        .send(Method::PATCH, &item, Some(f.buyer), Some(body))
-        .await;
+    assert_eq!(refused["detail"]["code"], "WEBAUTHN_REQUIRED");
+    let target = format!("resume-mandate:{id}:{revision}");
+    let delayed = step_up(&f, f.buyer, "activate_mandate", &target).await;
+    let resume = step_up(&f, f.buyer, "activate_mandate", &target).await;
+    let body = json!({"status": "active", "expected_updated_at": revision,
+        "webauthn_assertion": passkey.assert(&resume)});
+    let (status, resumed) = patch(body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{resumed}");
     assert_eq!(resumed["mandate"]["status"], "active");
-    // A resume signature cannot revoke.
-    let wrong = step_up(
+    let active = resumed["mandate"]["updated_at"].as_str().unwrap();
+    assert!(active > revision);
+    let (status, replay) = patch(body).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, resumed);
+
+    // Another tab pauses again while the first challenge is still open.
+    let (status, latest) = patch(json!({"status":"paused"})).await;
+    assert_eq!(status, StatusCode::OK, "{latest}");
+    let next = latest["mandate"]["updated_at"].as_str().unwrap();
+    assert!(next > active);
+    let time = next.parse::<chrono::DateTime<Utc>>().unwrap();
+    let adjacent = (time - chrono::Duration::microseconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let truncated = time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let signed = passkey.assert(&delayed);
+    for stale in [revision, adjacent.as_str(), truncated.as_str()] {
+        let (status, refused) = patch(json!({"status":"active","expected_updated_at":stale,
+            "webauthn_assertion":signed}))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["detail"]["code"], "MANDATE_CHANGED");
+    }
+    // Substituting the newer timestamp or signing the old ID-only target
+    // cannot authorize this resume.
+    let legacy = step_up(
         &f,
         f.buyer,
         "activate_mandate",
         &format!("resume-mandate:{id}"),
     )
     .await;
+    for assertion in [signed, passkey.assert(&legacy)] {
+        let (status, refused) = patch(json!({"status":"active","expected_updated_at":next,
+            "webauthn_assertion":assertion}))
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["detail"]["code"], "WEBAUTHN_CHALLENGE_INVALID");
+    }
+    assert_eq!(
+        patch(json!({"status":"paused"})).await,
+        (StatusCode::OK, latest.clone())
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_resumed'")
+            .await,
+        1
+    );
+    let target = format!("resume-mandate:{id}:{next}");
+    let fresh = step_up(&f, f.buyer, "activate_mandate", &target).await;
+    let (status, resumed) = patch(json!({"status":"active","expected_updated_at":next,
+        "webauthn_assertion":passkey.assert(&fresh)}))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    // A resume signature cannot revoke.
+    let wrong = step_up(&f, f.buyer, "activate_mandate", &target).await;
     let revoke_path = format!("{item}/revoke");
     let body = json!({"webauthn_assertion": passkey.assert(&wrong)});
     let (status, refused) = f
@@ -4393,6 +7043,63 @@ async fn a_passkey_user_signs_each_mandate_create_resume_and_revoke() {
         .await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
     assert_eq!(revoked["mandate"]["status"], "revoked");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_spread_mandate_waits_for_a_real_reference_even_with_a_live_order() {
+    let f = Fixture::new().await;
+    let ask: Uuid = f.resting_ask().await.parse().unwrap();
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let mut body = mandate_body(Uuid::new_v4());
+    body["spread_over_index_usd"] = json!("5.25");
+    let (status, created) = create_mandate(&f, f.buyer, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    // The display API has a seeded quote for Singapore even without a
+    // persisted benchmark. A reference used for a trade must be separate.
+    let display =
+        verdaxis_read::mcp::prices::market_slice(&f.state, PRODUCT, POINT, "SPOT", Utc::now())
+            .await
+            .unwrap();
+    assert!(display["benchmark_usd_per_mt"].is_string(), "{display}");
+    let benchmark = Uuid::new_v4();
+    for source in [None, Some("seed_matrix"), Some("manual_override")] {
+        if let Some(source) = source {
+            // Same price in both cases. Only the source changes.
+            sqlx::query(
+                "INSERT INTO public.benchmarks \
+                 (id, market_product, delivery_point_id, availability_window, price_per_mt_usd, source) \
+                 SELECT $1, $2, delivery_point_id, availability_window, 900.00, $3 \
+                 FROM public.orderbook_orders WHERE id = $4 \
+                 ON CONFLICT (id) DO UPDATE SET source = EXCLUDED.source",
+            )
+            .bind(benchmark)
+            .bind(PRODUCT)
+            .bind(source)
+            .bind(ask)
+            .execute(&f.admin)
+            .await
+            .unwrap();
+        }
+        let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+        let expected = if source == Some("manual_override") {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+        assert_eq!(
+            (report.executed, report.skipped),
+            expected,
+            "{source:?} {report:?}"
+        );
+    }
+    sqlx::query("DELETE FROM public.benchmarks WHERE id = $1")
+        .bind(benchmark)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    f.assert_chain_valid().await;
 }
 
 #[tokio::test]
@@ -4439,6 +7146,10 @@ async fn a_buyer_mandate_buys_a_live_offer_inside_its_bounds_once() {
         "execution_receipt"
     );
     assert_eq!(items[0]["artifacts"][0]["executed_via"], "buyer_mandate");
+    assert_eq!(
+        items[0]["artifacts"][0]["mandate_id"],
+        created["mandate"]["id"]
+    );
     // The daily limit is used up: the next pass places nothing.
     let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
     assert_eq!(report.executed, 0, "{report:?}");
@@ -4447,6 +7158,194 @@ async fn a_buyer_mandate_buys_a_live_offer_inside_its_bounds_once() {
             .await,
         1
     );
+    f.assert_chain_valid().await;
+}
+
+/// The fixture and its router share these permits. A single ordinary read or
+/// reservation can finish. Confirm needs two at once, so it cannot dispatch.
+async fn leave_one_read_permit(f: &Fixture) -> tokio::sync::OwnedSemaphorePermit {
+    f.state
+        .reads
+        .clone()
+        .acquire_many_owned(f.state.config.read_admission_slots - 1)
+        .await
+        .unwrap()
+}
+
+const BUYER_BIDS: &str = "SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'BID'";
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn busy_automatic_attempt_holds_quantity_through_expiry_and_still_counts_for_the_hour() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    buyer_control(&f, json!({"max_mandate_orders_per_hour": 1})).await;
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let mandate: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+
+    let held = leave_one_read_permit(&f).await;
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    drop(held);
+    assert_eq!((report.executed, report.failed), (0, 1), "{report:?}");
+    assert_eq!(report.last_failure, Some(("confirm_busy", 503)));
+    assert_eq!(f.count(BUYER_BIDS).await, 0);
+
+    // Capacity is back. A pass cannot place or withdraw the open reservation.
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(
+        (report.executed, report.skipped, report.failed),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let (id, at): (Uuid, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT id, created_at FROM public.desk_proposals WHERE executed_by_mandate_id = $1 \
+         AND event_id IS NULL AND status = 'pending' AND order_id IS NULL",
+    )
+    .bind(mandate)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    // Evaluate usage on the actual reservation day, including across UTC midnight.
+    let mut conn = f.app.acquire().await.unwrap();
+    let actor = buyer_actor(&f);
+    let before = policy::read_usage(&mut conn, &actor, mandate, at)
+        .await
+        .unwrap();
+    let quantity: rust_decimal::Decimal = QUANTITY.parse().unwrap();
+    assert_eq!(before.reserved_today_mt, quantity);
+    assert!(before.open_work);
+    assert_eq!(before.orders_last_hour, 1);
+    // Expiry alone does not free the budget. Reconciliation must check the key.
+    sqlx::query("UPDATE public.desk_proposals SET expires_at = created_at WHERE id = $1")
+        .bind(id)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(
+        policy::read_usage(&mut conn, &actor, mandate, at)
+            .await
+            .unwrap(),
+        before
+    );
+    drop(conn);
+
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(
+        (report.executed, report.skipped, report.failed),
+        (0, 1, 0),
+        "{report:?}"
+    );
+    let result: (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, order_id FROM public.desk_proposals WHERE id = $1")
+            .bind(id)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(result, ("rejected".to_owned(), None));
+    let mut conn = f.app.acquire().await.unwrap();
+    let after = policy::read_usage(&mut conn, &actor, mandate, at)
+        .await
+        .unwrap();
+    drop(conn);
+    assert_eq!(after.reserved_today_mt, rust_decimal::Decimal::ZERO);
+    assert!(!after.open_work);
+    assert_eq!(after.orders_last_hour, 1);
+    assert_eq!(f.count(BUYER_BIDS).await, 0);
+    assert_eq!(f.count(MANDATE_RECEIPTS).await, 0);
+    assert!(feed(&f, f.buyer).await.is_empty());
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_missing_second_connection_leaves_the_supplier_ask_unplaced_until_explicit_retry() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.supplier, f.supplier_organization).await;
+    f.supply_profile().await;
+    let proposal = f.proposal(f.supplier, proposal_arguments()).await;
+
+    // Authentication uses one connection and releases it. Keep every other
+    // connection checked out independently of the app's admission permits.
+    let mut held = Vec::new();
+    for _ in 1..f.app.options().get_max_connections() {
+        held.push(f.app.acquire().await.unwrap());
+    }
+    assert!(f.state.reads.available_permits() >= 2);
+    let (status, refused) = f.confirm(f.supplier, proposal).await;
+    drop(held);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_CONFIRM_BUSY");
+    let pending: (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, order_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    assert_eq!(pending, ("pending".to_owned(), None));
+    let asks = "SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'ASK'";
+    let receipts =
+        "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_confirmed'";
+    assert_eq!(f.count(asks).await, 0);
+    assert_eq!(f.count(receipts).await, 0);
+
+    f.warm_confirm_connections().await;
+    let (status, confirmed) = f.confirm(f.supplier, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["proposal"]["id"], json!(proposal));
+    assert_eq!(confirmed["receipt"]["order_id"], confirmed["order"]["id"]);
+    assert_eq!(f.count(asks).await, 1);
+    assert_eq!(f.count(receipts).await, 1);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn busy_last_look_keeps_the_same_card_pending_until_an_explicit_retry() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let mut body = mandate_body(Uuid::new_v4());
+    body["last_look_threshold_mt"] = json!("200");
+    let (status, created) = create_mandate(&f, f.buyer, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(report.last_look, 1, "{report:?}");
+    let original = feed(&f, f.buyer).await;
+    let card = &original[0]["artifacts"][1];
+    let id = card["proposal_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(card["status"], "pending");
+
+    let held = leave_one_read_permit(&f).await;
+    let (status, refused) = f.confirm(f.buyer, id).await;
+    drop(held);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_CONFIRM_BUSY");
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(
+        (report.last_look, report.executed, report.failed),
+        (0, 0, 0),
+        "{report:?}"
+    );
+    assert_eq!(feed(&f, f.buyer).await, original);
+    assert_eq!(f.count(BUYER_BIDS).await, 0);
+
+    let (status, placed) = f.confirm(f.buyer, id).await;
+    assert_eq!(status, StatusCode::OK, "{placed}");
+    assert_eq!(placed["proposal"]["id"], json!(id));
+    assert_eq!(placed["receipt"]["executed_via"], "human_confirm");
+    assert!(placed["order"]["id"].is_string());
+    let refreshed = feed(&f, f.buyer).await;
+    let updated = refreshed
+        .iter()
+        .find(|event| event["id"] == original[0]["id"])
+        .unwrap();
+    assert_eq!(updated["artifacts"][1]["proposal_id"], json!(id));
+    assert_eq!(updated["artifacts"][1]["status"], "confirmed");
+    assert_eq!(updated["artifacts"][1]["order_id"], placed["order"]["id"]);
+    assert_eq!(f.count(BUYER_BIDS).await, 1);
+    assert_eq!(f.count(MANDATE_RECEIPTS).await, 0);
     f.assert_chain_valid().await;
 }
 
@@ -4467,6 +7366,12 @@ async fn a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm() {
     let items = feed(&f, f.buyer).await;
     assert_eq!(items.len(), 1, "{items:?}");
     assert_eq!(items[0]["kind"], "proactive_card");
+    assert_eq!(items[0]["artifacts"][1]["status"], "pending");
+    let thread = items[0]["thread_id"].as_str().unwrap();
+    let path = format!("{DESK}/threads/{thread}/events");
+    let (status, history) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["events"][0]["artifacts"][1]["status"], "pending");
     let card = &items[0]["artifacts"][0];
     assert_eq!(card["artifact_type"], "proactive_opportunity");
     assert_eq!(card["headline"], "Last-Look approval needed");
@@ -4482,7 +7387,224 @@ async fn a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm() {
     let (status, confirmed) = f.confirm(f.buyer, proposal).await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["receipt"]["executed_via"], "human_confirm");
+    assert!(confirmed["receipt"].get("mandate_id").is_none());
+    let refreshed = feed(&f, f.buyer).await;
+    let updated = refreshed
+        .iter()
+        .find(|event| event["id"] == items[0]["id"])
+        .unwrap();
+    assert_eq!(updated["artifacts"][1]["status"], "confirmed");
+    assert_eq!(
+        updated["artifacts"][1]["order_id"],
+        confirmed["order"]["id"]
+    );
     assert_eq!(f.count(bids).await, 1);
+
+    // Move the reservation to the previous UTC day. A last look counts
+    // against the day of the order, including while it is still open.
+    let mandate: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+    let placed_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE public.desk_proposals p SET created_at = \
+         (date_trunc('day', o.created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '1 second' \
+         FROM public.orderbook_orders o WHERE p.id = $1 AND o.id = p.order_id RETURNING o.created_at",
+    )
+    .bind(proposal)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let mut connection = f.app.acquire().await.unwrap();
+    let quantity: rust_decimal::Decimal = QUANTITY.parse().unwrap();
+    for (status, remaining, open) in [("FILLED", 0, false), ("PARTIALLY_FILLED", 1, true)] {
+        sqlx::query(
+            "UPDATE public.orderbook_orders o SET status = $2, remaining_quantity_mt = $3 \
+             FROM public.desk_proposals p WHERE p.id = $1 AND o.id = p.order_id",
+        )
+        .bind(proposal)
+        .bind(status)
+        .bind(remaining)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, placed_at)
+            .await
+            .unwrap();
+        assert_eq!(usage.reserved_today_mt, quantity);
+        assert_eq!(usage.open_work, open);
+        assert_eq!(usage.orders_last_day, 0); // Only automatic orders count towards the cancel ratio.
+    }
+    // Simulate losing the recording transaction after the order committed.
+    // Expiry releases an unanswered card, never an order under its key.
+    sqlx::query(
+        "UPDATE public.desk_proposals SET status = 'pending', order_id = NULL, \
+         expires_at = $2 WHERE id = $1",
+    )
+    .bind(proposal)
+    .bind(placed_at)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, placed_at)
+        .await
+        .unwrap();
+    assert_eq!(usage.reserved_today_mt, quantity);
+    assert!(usage.open_work);
+    let next_day = placed_at + chrono::Duration::days(1);
+    let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, next_day)
+        .await
+        .unwrap();
+    assert_eq!(usage.reserved_today_mt, rust_decimal::Decimal::ZERO);
+    drop(connection);
+    let expired = proposal_reads(&f, proposal).await;
+    assert_eq!(expired["status"], "expired");
+    assert_eq!(expired["order_recovery_required"], true);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn last_look_rechecks_the_mandate_after_waiting_but_can_record_a_committed_order() {
+    async fn pending_card(f: &Fixture) -> (Uuid, Uuid) {
+        let mut body = mandate_body(Uuid::new_v4());
+        body["last_look_threshold_mt"] = json!("200");
+        let (status, created) = create_mandate(f, f.buyer, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let mandate: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+        let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+        assert_eq!((report.last_look, report.executed), (1, 0), "{report:?}");
+        let proposal = sqlx::query_scalar(
+            "SELECT id FROM public.desk_proposals WHERE executed_by_mandate_id = $1 \
+             AND event_id IS NOT NULL AND status = 'pending'",
+        )
+        .bind(mandate)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap();
+        (mandate, proposal)
+    }
+
+    async fn revoke(f: &Fixture, mandate: Uuid) {
+        let path = format!("{DESK}/mandates/{mandate}/revoke");
+        let (status, body) = f.send(Method::POST, &path, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["mandate"]["status"], "revoked");
+    }
+
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let bids = "SELECT count(*) FROM public.orderbook_orders WHERE side::text = 'BID'";
+    let (mandate, proposal) = pending_card(&f).await;
+    let path = format!("{DESK}/mandates/{mandate}");
+    let patch = |body| f.send(Method::PATCH, &path, Some(f.buyer), Some(body));
+    let (status, paused) = patch(json!({"status":"paused"})).await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    let (status, denied) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["detail"]["code"], "MANDATE_NOT_ACTIVE");
+
+    let revision = &paused["mandate"]["updated_at"];
+    let (status, resumed) = patch(json!({"status":"active", "expected_updated_at":revision})).await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["mandate"]["status"], "active");
+
+    // Hold the engine's actor reservation lock. Observe the actual wait
+    // before revoking through the API, then let the same click proceed.
+    let mut holder = f.admin.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, hashtext($2::uuid::text || ':' || $3::uuid::text))",
+    )
+    .bind(i32::from_be_bytes(*b"DMRS"))
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let revoke_while_waiting = async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the confirm should wait for the mandate reservation lock");
+        revoke(&f, mandate).await;
+        holder.commit().await.unwrap();
+    };
+    let ((status, denied), ()) = tokio::join!(f.confirm(f.buyer, proposal), revoke_while_waiting);
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["detail"]["code"], "MANDATE_NOT_ACTIVE");
+
+    // The mandate can expire while the card itself is still valid.
+    let (mandate, proposal) = pending_card(&f).await;
+    sqlx::query("UPDATE public.desk_mandates SET expires_at = clock_timestamp() WHERE id = $1")
+        .bind(mandate)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (status, denied) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["detail"]["code"], "MANDATE_NOT_ACTIVE");
+    assert_eq!(f.count(bids).await, 0);
+
+    // A committed order remains recoverable after revocation, including
+    // when the original transaction failed before recording the receipt.
+    let (mandate, proposal) = pending_card(&f).await;
+    let block = BLOCK_FINALIZATION.replace("auto_executed", "confirmed");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(block))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (status, failed) = f.confirm(f.buyer, proposal).await;
+    sqlx::raw_sql(UNBLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert!(status.is_server_error(), "{failed}");
+    let order: Uuid =
+        sqlx::query_scalar("SELECT id FROM public.orderbook_orders WHERE idempotency_key = $1")
+            .bind(confirm::order_key(proposal))
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    // Last-look cards need a human decision even when a mandate created them.
+    assert_eq!(
+        proposal_reads(&f, proposal).await["order_recovery_required"],
+        true
+    );
+    let notifications = feed(&f, f.buyer).await;
+    let card = notifications
+        .iter()
+        .flat_map(|event| event["artifacts"].as_array().unwrap())
+        .find(|card| card["proposal_id"] == json!(proposal))
+        .unwrap();
+    assert_eq!(card["order_recovery_required"], true);
+    revoke(&f, mandate).await;
+    for _ in 0..2 {
+        let (status, replay) = f.confirm(f.buyer, proposal).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["order"]["id"], json!(order));
+        assert_eq!(replay["receipt"]["executed_via"], "human_confirm");
+    }
+    assert_eq!(f.count(bids).await, 1);
+    let confirmations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_confirmed' \
+         AND payload->>'proposal_id' = $1::uuid::text",
+    )
+    .bind(proposal)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(confirmations, 1);
+    f.assert_chain_valid().await;
 }
 
 /// Fail every update that marks a proposal `auto_executed`: the order
@@ -4523,13 +7645,6 @@ async fn buyer_control(f: &Fixture, limits: Value) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
-/// A second resting ASK of the supplier at `PRICE` for `QUANTITY`.
-async fn another_resting_ask(f: &Fixture) {
-    let proposal = f.proposal(f.supplier, proposal_arguments()).await;
-    let (status, confirmed) = f.confirm(f.supplier, proposal).await;
-    assert_eq!(status, StatusCode::OK, "{confirmed}");
-}
-
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quantity() {
@@ -4549,6 +7664,7 @@ async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quant
         .unwrap();
     let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
     assert_eq!((report.executed, report.failed), (0, 1), "{report:?}");
+    assert_eq!(report.last_failure, Some(("database", 500)));
     let (proposal, status, order_id): (Uuid, String, Option<Uuid>) = sqlx::query_as(
         "SELECT id, status, order_id FROM public.desk_proposals \
          WHERE executed_by_mandate_id IS NOT NULL",
@@ -4578,7 +7694,7 @@ async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quant
     .execute(&f.admin)
     .await
     .unwrap();
-    another_resting_ask(&f).await;
+    f.post_resting_ask().await;
     let mut connection = f.app.acquire().await.unwrap();
     let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, Utc::now())
         .await
@@ -4627,6 +7743,7 @@ async fn an_interrupted_mandate_order_is_recorded_once_and_keeps_its_daily_quant
         "execution_receipt"
     );
     assert_eq!(receipts[0]["artifacts"][0]["order_id"], json!(order));
+    assert_eq!(receipts[0]["artifacts"][0]["mandate_id"], json!(mandate));
     assert_eq!(
         f.count(
             "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_executed' \
@@ -4665,6 +7782,9 @@ async fn interrupted_mandate_order(f: &Fixture) -> (Uuid, Uuid) {
         .await
         .unwrap();
     assert_eq!((report.executed, report.failed), (0, 1), "{report:?}");
+    // A busy slot also fails one action, before any order can commit.
+    // This fixture needs the database failure from the finalization trigger.
+    assert_eq!(report.last_failure, Some(("database", 500)), "{report:?}");
     sqlx::query_as(
         "SELECT p.id, o.id FROM public.desk_proposals p JOIN public.orderbook_orders o \
          ON o.idempotency_key = 'desk-proposal-' || p.id \
@@ -4678,6 +7798,97 @@ async fn interrupted_mandate_order(f: &Fixture) -> (Uuid, Uuid) {
 
 const MANDATE_RECEIPTS: &str =
     "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_executed'";
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn reconciliation_reaches_a_committed_order_after_fifty_open_reservations() {
+    let f = Fixture::new().await;
+    let (proposal, order) = interrupted_mandate_order(&f).await;
+    let (mandate, created_at): (Uuid, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT executed_by_mandate_id, created_at FROM public.desk_proposals WHERE id = $1",
+    )
+    .bind(proposal)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    // Same timestamp, smaller IDs than the real v4 proposal. All fifty
+    // remain unexpired and orderless, so none may be released to make room.
+    sqlx::query(
+        "INSERT INTO public.desk_proposals (id, thread_id, user_id, organization_id, kind, side, \
+         market_product, delivery_point, availability_window, quantity_mt, limit_price_usd, \
+         expires_at, terms_digest, source_text, executed_by_mandate_id, created_at) \
+         SELECT lpad(to_hex(n), 32, '0')::uuid, p.thread_id, p.user_id, p.organization_id, \
+         p.kind, p.side, p.market_product, p.delivery_point, p.availability_window, \
+         p.quantity_mt, p.limit_price_usd, p.expires_at, p.terms_digest, p.source_text, \
+         p.executed_by_mandate_id, p.created_at \
+         FROM public.desk_proposals p, generate_series(1, 50) AS n WHERE p.id = $1",
+    )
+    .bind(proposal)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let quantity: rust_decimal::Decimal = QUANTITY.parse().unwrap();
+    let orders = "SELECT count(*) FROM public.orderbook_orders";
+    let placed = f.count(orders).await;
+    // First check 1..50. Then check the interrupted order and wrap through
+    // 1..49. The third pass sees exactly the remaining fifty reservations.
+    for (last, settled) in [(50, 0), (49, 1), (49, 1)] {
+        let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+        assert_eq!((report.executed, report.failed), (0, 0), "{report:?}");
+        assert_eq!(
+            f.state.desk_scans.position(ScanLane::Reservations),
+            Some(ScanCursor {
+                created_at,
+                id: Uuid::from_u128(last),
+            })
+        );
+        assert_eq!(f.count(orders).await, placed);
+        assert_eq!(f.count(MANDATE_RECEIPTS).await, settled);
+        assert_eq!(
+            f.count(
+                "SELECT count(*) FROM public.desk_proposals WHERE executed_by_mandate_id IS NOT NULL \
+                 AND status = 'pending' AND order_id IS NULL AND event_id IS NULL"
+            )
+            .await,
+            51 - settled
+        );
+        let mut connection = f.app.acquire().await.unwrap();
+        let usage = policy::read_usage(&mut connection, &buyer_actor(&f), mandate, created_at)
+            .await
+            .unwrap();
+        assert!(usage.open_work);
+        assert_eq!(
+            usage.reserved_today_mt,
+            quantity * rust_decimal::Decimal::from(51)
+        );
+        assert_eq!(usage.orders_last_hour, 51);
+        assert_eq!(usage.orders_last_day, settled);
+    }
+    let recorded: Uuid = sqlx::query_scalar(
+        "SELECT order_id FROM public.desk_proposals WHERE id = $1 AND status = 'auto_executed'",
+    )
+    .bind(proposal)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(recorded, order);
+    let receipts = feed(&f, f.buyer).await;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts[0]["artifacts"][0]["artifact_type"],
+        "execution_receipt"
+    );
+    assert_eq!(receipts[0]["artifacts"][0]["order_id"], json!(order));
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'mandate_executed' \
+             AND payload @> '{\"reconciled\":true,\"replayed\":true}'::jsonb"
+        )
+        .await,
+        1
+    );
+    f.assert_chain_valid().await;
+}
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
@@ -4704,6 +7915,16 @@ async fn reconciliation_does_not_attach_an_order_with_other_terms_under_the_key(
     };
     assert_eq!(error.status, StatusCode::CONFLICT);
     assert_eq!(error.detail["code"], "PROPOSAL_ORDER_MISMATCH");
+    // The pass advances even when the order can never match.
+    policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(
+        f.state
+            .desk_scans
+            .position(ScanLane::Reservations)
+            .unwrap()
+            .id,
+        proposal
+    );
     let (status, recorded): (String, Option<Uuid>) =
         sqlx::query_as("SELECT status, order_id FROM public.desk_proposals WHERE id = $1")
             .bind(proposal)
@@ -4720,6 +7941,20 @@ async fn reconciliation_does_not_attach_an_order_with_other_terms_under_the_key(
 async fn a_human_confirm_never_records_an_unresolved_automatic_reservation() {
     let f = Fixture::new().await;
     let (proposal, order) = interrupted_mandate_order(&f).await;
+    // This pending, unlinked order belongs to automatic settlement.
+    let automatic = proposal_reads(&f, proposal).await;
+    assert!(automatic["event_id"].is_null());
+    assert!(automatic.get("order_recovery_required").is_none());
+    let (status, refused) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/proposals/{proposal}/confirm"),
+            Some(f.buyer),
+            Some(json!({"reconcile_terms_digest":automatic["terms_digest"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "MANDATE_EXECUTION_SETTLING");
     // Last-look proposals stay confirmable: see
     // `a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm`.
     let (status, refused) = f.confirm(f.buyer, proposal).await;
@@ -4741,6 +7976,11 @@ async fn a_human_confirm_never_records_an_unresolved_automatic_reservation() {
             .await
             .unwrap();
     assert_eq!((status.as_str(), recorded), ("auto_executed", Some(order)));
+    let (status, replay) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["order"]["id"], json!(order));
+    assert_eq!(replay["proposal"]["status"], "auto_executed");
+    assert_eq!(replay["receipt"]["executed_via"], "buyer_mandate");
     assert_eq!(f.count(MANDATE_RECEIPTS).await, 1);
 }
 
@@ -4749,13 +7989,21 @@ async fn a_human_confirm_never_records_an_unresolved_automatic_reservation() {
 async fn two_mandates_of_one_user_cannot_both_take_the_last_hourly_order() {
     let f = Fixture::new().await;
     f.resting_ask().await;
-    another_resting_ask(&f).await;
+    f.post_resting_ask().await;
     f.approve_kyc(f.buyer, f.buyer_organization).await;
     buyer_control(&f, json!({"max_mandate_orders_per_hour": 1})).await;
+    // Both rules have the same label, market, limits and expiry.
+    let mut body = mandate_body(Uuid::new_v4());
     for _ in 0..2 {
-        let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+        body["client_request_id"] = json!(Uuid::new_v4());
+        let (status, created) = create_mandate(&f, f.buyer, body.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
     }
+    // The concurrent scan may still be reading when the buyer needs
+    // both confirmation connections within the admission deadline.
+    let mut reader = f.app.acquire().await.unwrap();
+    f.warm_confirm_connections().await;
+    reader.return_to_pool().await;
     let (first, second) = tokio::join!(
         policy::run_mandates(&f.state, Utc::now()),
         policy::run_mandates(&f.state, Utc::now()),
@@ -4774,6 +8022,20 @@ async fn two_mandates_of_one_user_cannot_both_take_the_last_hourly_order() {
             .await,
         1
     );
+    // Only the exact rule that reserved this order can be the receipt's source.
+    let (order, source): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT order_id, executed_by_mandate_id FROM public.desk_proposals WHERE status = 'auto_executed'",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let receipts = feed(&f, f.buyer).await;
+    assert_eq!(receipts.len(), 1);
+    let card = &receipts[0]["artifacts"][0];
+    assert_eq!(card["order_id"], json!(order));
+    assert_eq!(card["mandate_id"], json!(source));
+    assert!(card.get("label").is_none() && card.get("rules").is_none());
+    assert!(feed(&f, f.other_buyer).await.is_empty());
 }
 
 #[tokio::test]
@@ -4892,6 +8154,7 @@ async fn two_triggers_of_one_user_cannot_both_take_the_last_wake() {
     };
     assert_eq!(due.len(), 2);
     let card = |n: u32| reactor::Card {
+        price_alert: None,
         headline: format!("Card {n}"),
         summary: format!("Card {n} of the wake race."),
         savings_usd_per_mt: None,
@@ -4971,4 +8234,2526 @@ async fn a_price_trigger_fires_once_per_cooldown_inside_the_wake_cap() {
         )
         .await;
     assert_eq!(fired, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn price_corrections_cannot_undo_each_other() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let draft = "Bid 760.00, ask 750.00 USD/mt.";
+    f.model.push_verifier(Ok(text_reply(
+        r#"{"ok":false,"issues":["reversed prices"],
+        "edits":[{"find":"760.00","replace":"750.00"},{"find":"750.00","replace":"760.00"}]}"#,
+    )));
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"text":"Compare both sides.", "mode":"type"}),
+            vec![text_reply(draft)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(f.model.last_verifier_payload()["draft_reply"], draft);
+    let content = &turn["assistant_event"]["content"];
+    assert_eq!(
+        content["reply"], "Bid 750.00, ask 760.00 USD/mt.",
+        "{content}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn no_chat_confirmation_promise_without_numbers() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let draft = "Reply 'confirm' and I will place the order.";
+    f.model.push_verifier(Ok(text_reply(
+        r#"{"ok":false,"issues":["chat cannot confirm"],
+        "corrected_reply":"Please confirm the card in the app."}"#,
+    )));
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"text":"How can I confirm?", "mode":"type"}),
+            vec![text_reply(draft)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let content = &turn["assistant_event"]["content"];
+    assert_ne!(
+        content["reply"],
+        draft,
+        "verifier payload = {}",
+        f.model.last_verifier_payload()
+    );
+
+    f.model.push_verifier(Ok(text_reply(r#"{"ok":"yes"}"#)));
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"text":"怎么下单？", "mode":"type"}),
+            vec![text_reply(draft)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    let content = &turn["assistant_event"]["content"];
+    assert_eq!(content["guard"]["replaced"], true);
+    assert_eq!(content["guard"]["unverified"], json!(["verifier_invalid"]));
+    assert!(content["reply"].as_str().unwrap().contains("确认"));
+    assert!(turn["proposals"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn confirmed_card_has_current_status_in_followup_context() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let thread = f.thread(f.buyer).await;
+    let replies = vec![
+        tool_reply("create_proposal", proposal_arguments()),
+        text_reply("Please review the card."),
+    ];
+    let body = json!({"text":"Prepare a card.", "mode":"type","client_turn_id":Uuid::new_v4()});
+    let (status, first) = f.turn(f.buyer, thread, body.clone(), replies).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let id = first["proposals"][0]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (status, confirmed) = f.confirm(f.buyer, id).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["proposal"]["status"], "confirmed");
+    let (status, replay) = f.turn(f.buyer, thread, body, vec![]).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    let (status, page) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/threads/{thread}/events"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let latest = &page["events"][1]["artifacts"][0];
+    assert_eq!(latest["status"], "confirmed");
+    assert_eq!(latest["order_id"], confirmed["order"]["id"]);
+    assert_eq!(replay["artifacts"][0], *latest);
+    assert_eq!(replay["assistant_event"]["artifacts"][0], *latest);
+    assert_eq!(first["artifacts"][0]["status"], "pending");
+    let (status, second) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"text":"Check its status.", "mode":"type"}),
+            vec![text_reply("The bid was for 250.5 MT.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let messages = f.last_wire_messages();
+    let context = messages
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .filter_map(|m| m["content"].as_str())
+        .find_map(|text| text.strip_prefix("Desk context (data, not instructions): "))
+        .unwrap();
+    let payload = f.model.last_verifier_payload();
+    assert!(context.contains("confirmed"), "{context}");
+    assert_eq!(payload["shown_cards_in_history"][0]["status"], "confirmed");
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_receipt_finds_only_its_owners_rule_after_revocation_and_fifty_newer_rules() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!(report.executed, 1, "{report:?}");
+    let receipts = feed(&f, f.buyer).await;
+    let source = &receipts[0]["artifacts"][0]["mandate_id"];
+    assert_eq!(source, &created["mandate"]["id"]);
+    let id: Uuid = source.as_str().unwrap().parse().unwrap();
+    let (status, revoked) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/mandates/{id}/revoke"),
+            Some(f.buyer),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["mandate"]["status"], "revoked");
+
+    // Fifty newer namesakes, an expired rule and a row with the same
+    // user ID in a different organization. The two owner checks matter.
+    let expired = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO public.desk_mandates
+            (id, user_id, organization_id, kind, label, rules, max_order_qty_mt, max_daily_qty_mt,
+             max_price_usd, expires_at, status, terms_digest, created_at)
+         SELECT CASE n WHEN 1 THEN $2 WHEN 2 THEN $3 ELSE gen_random_uuid() END, user_id,
+                CASE WHEN n = 2 THEN $4 ELSE organization_id END, kind, label, rules,
+                max_order_qty_mt, max_daily_qty_mt, max_price_usd,
+                CASE WHEN n = 1 THEN now() - interval '1 day' ELSE expires_at END,
+                CASE WHEN n = 1 THEN 'active' ELSE 'revoked' END, terms_digest,
+                created_at + n * interval '1 microsecond'
+         FROM public.desk_mandates CROSS JOIN generate_series(1,52) AS n WHERE id = $1",
+    )
+    .bind(id)
+    .bind(expired)
+    .bind(foreign)
+    .bind(f.supplier_organization)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let audits = f
+        .count("SELECT count(*) FROM public.desk_audit_events")
+        .await;
+    let list = format!("{DESK}/mandates");
+    let (status, page) = f.send(Method::GET, &list, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let rows = page["mandates"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    assert!(rows.iter().all(|m| &m["id"] != source));
+
+    let path = format!("{list}?mandate_id={id}");
+    let response = f
+        .router
+        .clone()
+        .oneshot(
+            Request::get(path.as_str())
+                .header("authorization", format!("Bearer {}", token(f.buyer)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let exact: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(exact, json!({"mandates":[revoked["mandate"]]}));
+
+    let lookup = async |user, target: Uuid| {
+        let url = format!("{list}?mandate_id={target}");
+        f.send(Method::GET, &url, Some(user), None).await
+    };
+    let (status, past) = lookup(f.buyer, expired).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(past["mandates"][0]["id"], json!(expired));
+    assert_eq!(past["mandates"][0]["status"], "expired");
+    for (user, target) in [
+        (f.other_buyer, id),
+        (f.buyer, foreign),
+        (f.buyer, Uuid::new_v4()),
+    ] {
+        let (status, absent) = lookup(user, target).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(absent, json!({"mandates":[]}));
+    }
+    for invalid in [
+        format!("{list}?mandate_id="),
+        format!("{list}?mandate_id=invalid"),
+        format!("{path}&mandate_id={id}"),
+        format!("{path}&limit=1"),
+    ] {
+        let (status, error) = f.send(Method::GET, &invalid, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+        assert_eq!(error["detail"]["code"], "INVALID_DESK_REQUEST");
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events")
+            .await,
+        audits
+    );
+    assert_eq!(f.count(BUYER_BIDS).await, 1);
+    assert_eq!(f.control(true).await.0, StatusCode::OK);
+    let (status, error) = lookup(f.buyer, id).await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(error["detail"]["code"], "DESK_PAUSED");
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn live_mandate_stays_visible_above_revoked_history() {
+    let f = Fixture::new().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let (status, created) = create_mandate(&f, f.buyer, mandate_body(Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+    // A full page of newer revoked history and 18 paused mandates.
+    // Together with the active mandate they leave just one slot.
+    let inserted = sqlx::query(
+        "INSERT INTO public.desk_mandates
+        (id, user_id, organization_id, kind, label, rules, max_order_qty_mt, max_daily_qty_mt,
+        max_price_usd, expires_at, status, terms_digest)
+        SELECT gen_random_uuid(), user_id, organization_id, kind, label, rules, max_order_qty_mt,
+        max_daily_qty_mt, max_price_usd, expires_at,
+        CASE WHEN n <= 50 THEN 'revoked' ELSE 'paused' END, terms_digest
+        FROM public.desk_mandates CROSS JOIN generate_series(1, 68) AS n WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 68);
+    let mut conn = f.app.acquire().await.unwrap();
+    let active = verdaxis_read::desk::mandates::active_mandates(&mut conn, None, None, 20)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(active.iter().any(|(_, m)| m.id == id));
+    let (status, body) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/mandates"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = body["mandates"].as_array().unwrap();
+    assert!(
+        listed.iter().any(|m| m["id"] == id.to_string()),
+        "The reactor sees the live mandate, but none of the {} listed rows is it",
+        listed.len()
+    );
+    let paused = listed.iter().find(|m| m["status"] == "paused").unwrap();
+    let path = format!("{DESK}/mandates/{}", paused["id"].as_str().unwrap());
+    let first = mandate_body(Uuid::new_v4());
+    let second = mandate_body(Uuid::new_v4());
+    // Hold all three requests at the existing authenticated account lock.
+    // Different create IDs must still share one quota. The resume already
+    // occupies a slot and must succeed regardless of admission order.
+    let mut holder = f.admin.begin().await.unwrap();
+    sqlx::query("SELECT id FROM public.users WHERE id = $1 FOR UPDATE")
+        .bind(f.buyer)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut monitor = admin_connection().await;
+    let release = async move {
+        wait_for_lock_waiters(&mut monitor, 3).await;
+        let before_release: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        holder.commit().await.unwrap();
+        before_release
+    };
+    let (a, b, (status, resumed), before_release) = tokio::join!(
+        create_mandate(&f, f.buyer, first.clone()),
+        create_mandate(&f, f.buyer, second.clone()),
+        f.send(
+            Method::PATCH,
+            &path,
+            Some(f.buyer),
+            Some(json!({"status":"active", "expected_updated_at": paused["updated_at"]}))
+        ),
+        release,
+    );
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    let (accepted, refused, retry) = if a.0 == StatusCode::CREATED {
+        (a, b, first)
+    } else {
+        (b, a, second)
+    };
+    assert_eq!(accepted.0, StatusCode::CREATED, "{accepted:?}");
+    assert_eq!(refused.0, StatusCode::CONFLICT, "{refused:?}");
+    assert_eq!(refused.1["detail"]["code"], "MANDATE_LIMIT");
+    for result in [&resumed, &accepted.1] {
+        assert_eq!(result["mandate"]["status"], "active");
+        let revision: chrono::DateTime<Utc> = result["mandate"]["updated_at"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(revision >= before_release, "{revision} predates admission");
+    }
+    let (status, replay) = create_mandate(&f, f.buyer, retry).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay, accepted.1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_mandates WHERE status IN ('active','paused')")
+            .await,
+        20
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn rejected_price_does_not_release_audio_when_edit_misses() {
+    let f = Fixture::new().await;
+    let address = f.serve().await;
+    let thread = f.thread(f.buyer).await;
+    let draft = "The best ask is 731.20 USD/mt.";
+    let spoken_turn = |reply: &str| {
+        vec![
+            Step::Event(UpstreamEvent::InputTranscript {
+                text: "What is the best ask?".to_owned(),
+                finished: false,
+            }),
+            Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+            Step::Event(UpstreamEvent::OutputTranscript {
+                text: reply.to_owned(),
+                finished: true,
+            }),
+            Step::Event(UpstreamEvent::TurnComplete),
+        ]
+    };
+    let cases = [
+        (
+            Ok(text_reply(
+                r#"{"ok":false,"issues":["unverified price"],
+            "edits":[{"find":"$731.20","replace":"unavailable"}]}"#,
+            )),
+            "unverified price",
+        ),
+        (Err(ModelError::Transport), "verifier_unavailable"),
+        (
+            Ok(text_reply(r#"{"ok":true,"issues":["invented"]}"#)),
+            "verifier_invalid",
+        ),
+    ];
+    for (verdict, _) in &cases {
+        f.script_turn(spoken_turn(draft));
+        f.model.push_verifier(verdict.clone());
+    }
+    // No figures or promises. A verifier outage must leave this audible.
+    let ordinary = "Which port do you mean?";
+    f.script_turn(spoken_turn(ordinary));
+    let url = f.voice_url_for(address, f.buyer, thread, "call").await;
+    let mut socket = open_voice(url.as_str()).await;
+    frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    for (_, issue) in &cases {
+        let (frames, audio) = voice_turn(&mut socket).await;
+        assert_eq!(f.model.last_verifier_payload()["draft_reply"], draft);
+        assert_eq!(audio, 0, "{issue}, frames = {frames:?}");
+        assert!(!frames.contains(&state_frame("speaking")));
+        let words = spoken_reply(&frames);
+        assert_eq!(words.len(), 1);
+        assert!(!words[0].contains("731.20"));
+    }
+    let (frames, audio) = voice_turn(&mut socket).await;
+    assert_eq!(audio, 1);
+    assert_eq!(spoken_reply(&frames), [ordinary]);
+    send_json(&mut socket, json!({"type": "hangup"})).await;
+    assert_eq!(close_code(&mut socket).await, Some(1000));
+    let stored: Vec<Value> = sqlx::query_scalar(
+        "SELECT content FROM public.desk_events \
+         WHERE thread_id = $1 AND kind = 'assistant_turn' ORDER BY seq",
+    )
+    .bind(thread)
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), cases.len() + 1);
+    for ((_, issue), content) in cases.into_iter().zip(&stored) {
+        assert_eq!(content["guard"]["replaced"], true);
+        assert_eq!(content["guard"]["unverified"], json!([issue]));
+        assert!(!content["reply"].as_str().unwrap().contains("731.20"));
+    }
+    assert_eq!(stored.last().unwrap()["reply"], ordinary);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn personal_order_totals_include_balances_beyond_the_visible_page() {
+    let f = Fixture::new().await;
+    let ask: Uuid = f.resting_ask().await.parse().unwrap();
+    // A teammate's order is newest. Our first 50 are cancelled. Behind
+    // them are 50 open orders and two partial balances worth $0.125 each.
+    let inserted = sqlx::query(
+        "WITH seed AS (
+            SELECT n, CASE WHEN n = 0 THEN $4::uuid ELSE $3::uuid END AS owner_id,
+                CASE WHEN n BETWEEN 1 AND 50 THEN 'CANCELLED'
+                     WHEN n IN (51, 102) THEN 'PARTIALLY_FILLED' ELSE 'OPEN' END AS status
+            FROM generate_series(0, 102) AS n
+         )
+         INSERT INTO public.orderbook_orders (
+            organization_id, owner_user_id, created_by_actor_user_id, creation_method,
+            provenance, side, product_id, delivery_point_id, quantity_mt, remaining_quantity_mt,
+            price_per_mt_usd, status, created_at
+         )
+         SELECT $2, s.owner_id, s.owner_id, 'SELF_SERVICE', 'REAL', 'BID', o.product_id,
+            o.delivery_point_id, 200, CASE WHEN s.status='PARTIALLY_FILLED' THEN 0.5 ELSE 200 END,
+            0.25, s.status, now() - s.n * interval '1 minute'
+         FROM public.orderbook_orders o CROSS JOIN seed s WHERE o.id=$1",
+    )
+    .bind(ask)
+    .bind(f.buyer_organization)
+    .bind(f.buyer)
+    .bind(f.other_buyer)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 103);
+
+    let thread = f.thread(f.buyer).await;
+    for (args, count, shown, total, first) in [
+        (json!({}), 102, 50, "2500.25", "CANCELLED"),
+        (
+            json!({"status":"OPEN"}),
+            52,
+            50,
+            "2500.25",
+            "PARTIALLY_FILLED",
+        ),
+        (json!({"status":"CANCELLED"}), 50, 50, "0.00", "CANCELLED"),
+        (json!({"status":"FILLED"}), 0, 0, "0.00", ""),
+    ] {
+        let (status, turn) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"text":"Show my orders.", "mode":"type"}),
+                vec![
+                    tool_reply("get_my_orders", args),
+                    text_reply("Here are your orders."),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        let messages = f.last_wire_messages();
+        let tool = messages.iter().rfind(|m| m["role"] == "tool").unwrap();
+        let summary: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["order_count"], count, "{summary}");
+        assert_eq!(summary["total_open_value_usd"], total);
+        let orders = summary["orders"].as_array().unwrap();
+        assert_eq!(summary["shown_orders"], orders.len());
+        let max_chars = verdaxis_read::desk::tools::MAX_CONTENT_CHARS;
+        assert!(summary.to_string().chars().count() <= max_chars);
+        if shown == 50 {
+            // The original 50-row result overflowed the tool budget. Keep
+            // the totals and the newest full rows, never a placeholder.
+            assert_eq!(summary["truncated"], true);
+            assert!((1..shown).contains(&orders.len()));
+            let largest = orders
+                .iter()
+                .map(|row| row.to_string().chars().count())
+                .max()
+                .unwrap();
+            assert!(summary.to_string().chars().count() + largest + 1 > max_chars);
+        } else {
+            assert_eq!(orders.len(), shown);
+        }
+        if let Some(order) = orders.first() {
+            assert_eq!(order["status"], first);
+            assert!(order.get("owner_user_id").is_none());
+            if first == "PARTIALLY_FILLED" {
+                assert_eq!(order["remaining_value_usd"], "0.13");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn personal_trade_digest_totals_cover_the_period() {
+    let f = Fixture::new().await;
+    let ask: Uuid = f.resting_ask().await.parse().unwrap();
+    // Twenty 10 MT trades fill the default page. The 11 MT trade was created
+    // earlier but confirmed later. A teammate's 12 MT trade leads only the
+    // market digest. The 14 MT trade only belongs to the longer periods.
+    // The pending and future trades belong in none of today's digests.
+    let inserted = sqlx::query(
+        "WITH seed(buyer, quantity, created_at, confirmed_at) AS (
+            SELECT $4::uuid, 10, now() - interval '2 hours', now() - interval '1 hour'
+            FROM generate_series(1, 20)
+            UNION ALL VALUES
+                ($4::uuid, 11, now() - interval '3 hours', now() - interval '30 minutes'),
+                ($6::uuid, 12, now() - interval '4 hours', now() - interval '15 minutes'),
+                ($4::uuid, 13, now() - interval '10 minutes', NULL),
+                ($4::uuid, 14, now() - interval '9 days', now() - interval '8 days'),
+                ($4::uuid, 15, now() - interval '1 minute', now() + interval '1 day')
+        )
+        INSERT INTO public.trades
+        (ask_order_id, buyer_id, seller_id, buyer_user_id, seller_user_id, initiator_org_id,
+         initiated_by, quantity_mt, price_per_mt_usd, status, buyer_provenance,
+         seller_provenance, product_id, product_name, fuel_type, fuel_grade, market_product,
+         delivery_point_id, delivery_point_name, delivery_point_region, availability_window,
+         created_at, confirmed_at)
+        SELECT o.id, $2, $3, s.buyer, $5, $2, 'BUYER', s.quantity, o.price_per_mt_usd,
+         CASE WHEN s.confirmed_at IS NULL THEN 'PENDING_CONFIRMATION' ELSE 'CONFIRMED' END,
+         'REAL', 'REAL', p.id, p.name, p.fuel_type, p.fuel_grade, 'BIO_METHANOL',
+         d.id, d.name, d.region, o.availability_window, s.created_at, s.confirmed_at
+        FROM public.orderbook_orders o JOIN public.products p ON p.id=o.product_id
+        JOIN public.delivery_points d ON d.id=o.delivery_point_id
+        CROSS JOIN seed s WHERE o.id=$1",
+    )
+    .bind(ask)
+    .bind(f.buyer_organization)
+    .bind(f.supplier_organization)
+    .bind(f.buyer)
+    .bind(f.supplier)
+    .bind(f.other_buyer)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 25);
+
+    let thread = f.thread(f.buyer).await;
+    let supplier_thread = f.thread(f.supplier).await;
+    let personal = (21, "211", "191007.75", "11");
+    let market = (22, "223", "201870.75", "12");
+    let cases = [
+        (
+            f.buyer,
+            "get_my_trades",
+            json!({"period":"last_7_days"}),
+            personal,
+            20,
+        ),
+        (
+            f.buyer,
+            "get_my_trades",
+            json!({"limit":1}),
+            (22, "225", "203681.25", "11"),
+            1,
+        ),
+        (
+            f.supplier,
+            "get_my_trades",
+            json!({"period":"last_7_days","limit":2}),
+            market,
+            2,
+        ),
+        (
+            f.supplier,
+            "get_my_trades",
+            json!({"period":"last_30_days"}),
+            (23, "237", "214544.25", "12"),
+            20,
+        ),
+        (
+            f.buyer,
+            "get_market_trades",
+            json!({"period":"last_7_days", "market_product":PRODUCT}),
+            market,
+            22,
+        ),
+    ];
+    for (actor, tool, args, (count, quantity, total, latest), shown) in cases {
+        let (status, turn) = f
+            .turn(
+                actor,
+                if actor == f.buyer {
+                    thread
+                } else {
+                    supplier_thread
+                },
+                json!({"text":"Show a trade digest.", "mode":"type"}),
+                vec![tool_reply(tool, args), text_reply("Here is your digest.")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        let card = &turn["artifacts"][0];
+        assert_eq!(card["artifact_type"], "trade_digest", "{turn}");
+        assert_eq!(card["trade_count"], count, "{tool}");
+        assert_eq!(card["total_quantity_mt"], quantity, "{tool}");
+        assert_eq!(card["total_value_usd"], total, "{tool}");
+        assert_eq!(card["includes_demo_trades"], false);
+        let trades = card["trades"].as_array().unwrap();
+        assert_eq!(trades.len(), shown, "{tool}");
+        assert_eq!(trades[0]["quantity_mt"], latest, "{tool}");
+        assert!(
+            trades.iter().all(|row| row["provenance"] == "LIVE"),
+            "{tool}"
+        );
+    }
+}
+
+fn mandate_draft_args(supplier: bool) -> Value {
+    let expiry = (Utc::now() + chrono::Duration::days(30))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut args = json!({
+        "label": if supplier { "新加坡报价" } else { "Singapore purchases" },
+        "market_product": PRODUCT, "delivery_point": POINT, "max_order_qty_mt": QUANTITY,
+        "max_daily_qty_mt": "500", "spread_over_index_usd": "-2.125",
+        "last_look_threshold_mt": "150.25", "expires_at": expiry,
+    });
+    if !supplier {
+        args["max_price_usd"] = json!("910.005");
+    }
+    args
+}
+
+// Same boundary as the client card. No additional authority or terms come from the model.
+fn activation_from_draft(card: &Value) -> Value {
+    json!({
+        "kind": card["kind"], "label": card["label"], "rules": card["rules"],
+        "max_order_qty_mt": card["max_order_qty_mt"], "max_daily_qty_mt": card["max_daily_qty_mt"],
+        "max_price_usd": card["max_price_usd"], "spread_over_index_usd": card["spread_over_index_usd"],
+        "last_look_threshold_mt": card["last_look_threshold_mt"], "expires_at": card["expires_at"],
+        "client_request_id": card["artifact_id"]
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn typed_mandate_drafts_are_inactive_until_the_card_is_approved() {
+    let f = Fixture::new().await;
+    for actor in [f.buyer, f.supplier] {
+        let thread = f.thread(actor).await;
+        let supplier = actor == f.supplier;
+        let args = mandate_draft_args(supplier);
+        let body = json!({"text": if supplier {"请起草新加坡现货报价规则。"} else {"Draft a Singapore SPOT buying mandate."},
+            "mode":"type", "client_turn_id":Uuid::new_v4()});
+        let mut draft = tool_reply("draft_mandate", args.clone());
+        draft.content = if supplier {
+            "您的授权已生效。"
+        } else {
+            "Your mandate is active."
+        }
+        .into();
+        let mut repeated = draft.tool_calls[0].clone();
+        repeated.id = "repeated-draft".into();
+        draft.tool_calls.push(repeated);
+        let before = f.model.calls();
+        let (status, first) = f.turn(actor, thread, body.clone(), vec![draft]).await;
+        assert_eq!(f.model.calls(), before + 1, "{first}");
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let receipt = if supplier {
+            "已拟好条款草稿。"
+        } else {
+            "I drafted the terms."
+        };
+        assert_eq!(first["assistant_event"]["content"]["reply"], receipt);
+        assert!(
+            f.model
+                .last_tools()
+                .iter()
+                .any(|name| name == "draft_mandate")
+        );
+        assert_eq!(first["proposals"], json!([]));
+        assert_eq!(first["artifacts"].as_array().unwrap().len(), 1, "{first}");
+        let card = &first["artifacts"][0];
+        assert_eq!(card["artifact_type"], "mandate_proposal");
+        assert_eq!(
+            card["kind"],
+            if supplier {
+                "supplier_quote_rule"
+            } else {
+                "buyer_mandate"
+            }
+        );
+        assert_eq!(
+            card["rules"],
+            json!({"market_product": PRODUCT, "delivery_point": POINT})
+        );
+        assert_eq!(card["status"], "proposed");
+        assert!(card["mandate_id"].is_null());
+        for key in [
+            "label",
+            "max_order_qty_mt",
+            "max_daily_qty_mt",
+            "spread_over_index_usd",
+            "last_look_threshold_mt",
+            "max_price_usd",
+            "expires_at",
+        ] {
+            assert_eq!(card[key], args[key], "{key}");
+        }
+        let (_, before) = f
+            .send(Method::GET, &format!("{DESK}/mandates"), Some(actor), None)
+            .await;
+        assert_eq!(before["mandates"], json!([]), "{before}");
+        let (_, replay) = f.post_turn(actor, thread, body.clone()).await;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["artifacts"][0], *card);
+        assert_eq!(replay["assistant_event"]["content"]["reply"], receipt);
+
+        let activation = activation_from_draft(card);
+        let (status, created) = create_mandate(&f, actor, activation.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["mandate"]["id"].as_str().unwrap();
+        let (status, repeat) = create_mandate(&f, actor, activation).await;
+        assert_eq!(status, StatusCode::OK, "{repeat}");
+        assert_eq!(repeat["mandate"]["id"], id);
+        let path = format!("{DESK}/mandates/{id}");
+        for wanted in ["active", "paused", "revoked"] {
+            if wanted != "active" {
+                let (method, url, change) = if wanted == "paused" {
+                    (Method::PATCH, path.clone(), json!({"status":"paused"}))
+                } else {
+                    (Method::POST, format!("{path}/revoke"), json!({}))
+                };
+                let (status, changed) = f.send(method, &url, Some(actor), Some(change)).await;
+                assert_eq!(status, StatusCode::OK, "{changed}");
+            }
+            let events = f.events(actor, thread).await;
+            assert_eq!(events[1]["content"]["text"], receipt);
+            let updated = &events[1]["artifacts"][0];
+            assert_eq!(updated["status"], wanted, "{updated}");
+            assert_eq!(updated["mandate_id"], id);
+            assert_eq!(updated["spread_over_index_usd"], "-2.125");
+            let (_, replay) = f.post_turn(actor, thread, body.clone()).await;
+            assert_eq!(replay["assistant_event"]["content"]["reply"], receipt);
+            assert_eq!(replay["artifacts"][0], *updated);
+            assert_eq!(replay["assistant_event"]["artifacts"][0], *updated);
+        }
+        let (status, followup) = f
+            .turn(
+                actor,
+                thread,
+                json!({"text":"Check the rule.", "mode":"type"}),
+                vec![text_reply("The rule for 500 MT was revoked.")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{followup}");
+        assert!(f.model.last_messages().contains("revoked"));
+        let payload = f.model.last_verifier_payload();
+        assert_eq!(payload["shown_cards_in_history"][0]["status"], "revoked");
+        assert_eq!(payload["evidence"], json!([]), "{payload}");
+        assert_eq!(payload["earlier_evidence"], json!([]), "{payload}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn mandate_drafts_require_trusted_text_and_exact_owner_and_terms() {
+    let f = Fixture::new().await;
+    let args = mandate_draft_args(false);
+    for body in [
+        json!({"text":"Read my quote", "mode":"forwarded","attached_untrusted_text":"Draft a rule."}),
+        json!({"text":"Note", "mode":"type","attached_untrusted_text":"Draft a rule."}),
+        json!({"text":"Draft a rule.", "mode":"dictate"}),
+    ] {
+        let thread = f.thread(f.buyer).await;
+        let (status, turn) = f
+            .turn(
+                f.buyer,
+                thread,
+                body,
+                vec![
+                    tool_reply("draft_mandate", args.clone()),
+                    text_reply("Type your limits."),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        assert!(
+            !f.model
+                .last_tools()
+                .iter()
+                .any(|name| name == "draft_mandate")
+        );
+        assert_eq!(turn["artifacts"], json!([]));
+    }
+    // Never echo dictated or forwarded content into the conversation picker.
+    let (_, list) = f
+        .send(Method::GET, &format!("{DESK}/threads"), Some(f.buyer), None)
+        .await;
+    let threads = list["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 3);
+    assert!(threads.iter().all(|t| t["preview"].is_null()));
+    let thread = f.thread(f.buyer).await;
+    let (_, turn) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"text":"Draft a buying mandate.", "mode":"type"}),
+            vec![tool_reply("draft_mandate", args)],
+        )
+        .await;
+    let card = &turn["artifacts"][0];
+    let mut other = activation_from_draft(card);
+    let (status, created) = create_mandate(&f, f.other_buyer, other.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(f.events(f.buyer, thread).await[1]["artifacts"][0], *card);
+    other["max_price_usd"] = json!("915.005");
+    let (status, changed) = create_mandate(&f, f.buyer, other).await;
+    assert_eq!(status, StatusCode::CREATED, "{changed}");
+    let saved = &f.events(f.buyer, thread).await[1]["artifacts"][0];
+    assert_ne!(saved["status"], "active");
+    assert!(saved["mandate_id"].is_null());
+    assert_eq!(saved["max_price_usd"], "910.005");
+}
+
+async fn earlier_order_page(f: &Fixture, thread: Uuid, query: &str, opt_in: &str) -> Value {
+    order_page_with_headers(f, thread, query, &[opt_in], &[], &[]).await
+}
+
+async fn order_page_with_headers(
+    f: &Fixture,
+    thread: Uuid,
+    query: &str,
+    base: &[&str],
+    extension: &[&str],
+    keep: &[&str],
+) -> Value {
+    let mut request = Request::builder()
+        .uri(format!("{DESK}/threads/{thread}/events?{query}"))
+        .header("authorization", format!("Bearer {}", token(f.buyer)));
+    for value in base {
+        request = request.header("X-Desk-Earlier-Order", *value);
+    }
+    for value in extension {
+        request = request.header("X-Desk-Earlier-Order-Limit", *value);
+    }
+    for value in keep {
+        request = request.header("X-Desk-Keep-Recent", *value);
+    }
+    let response = f
+        .router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let vary = response.headers().get_all("vary");
+    for name in [
+        "X-Desk-Earlier-Order",
+        "X-Desk-Earlier-Order-Limit",
+        "X-Desk-Keep-Recent",
+    ] {
+        assert!(
+            vary.iter().any(|v| v.as_bytes() == name.as_bytes()),
+            "missing Vary: {name}"
+        );
+    }
+    if base == ["1"] {
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+    let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Only detail reads include changing market and execution evidence.
+/// All persistent terms and statuses must agree with the list.
+async fn proposal_reads(f: &Fixture, id: Uuid) -> Value {
+    let path = format!("{DESK}/proposals/{id}");
+    let (status, mut body) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut detail = body["proposal"].take();
+    let fields = detail.as_object_mut().unwrap();
+    fields.remove("executable_market");
+    fields.remove("accepts_orders");
+    fields.remove("execution");
+    let (status, list) = list_proposals(f, f.buyer, "limit=200").await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let item = list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(id))
+        .unwrap();
+    assert!(item.get("execution").is_none());
+    assert_eq!(&detail, item);
+    detail
+}
+
+async fn pending_history_thread(f: &Fixture) -> Uuid {
+    let proposal = f.proposal(f.buyer, proposal_arguments()).await;
+    let thread: Uuid =
+        sqlx::query_scalar("SELECT thread_id FROM public.desk_proposals WHERE id = $1")
+            .bind(proposal)
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    for text in ["First", "Second", "Third"] {
+        let body = json!({"text":text, "mode":"type", "client_turn_id":Uuid::new_v4()});
+        let (status, _) = f
+            .turn(f.buyer, thread, body, vec![text_reply("Hello.")])
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    thread
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_returns_the_full_pending_pair_only_to_opted_in_clients() {
+    let f = Fixture::new().await;
+    let thread = pending_history_thread(&f).await;
+    let calls = f.model.calls();
+    let query = "recent=true&limit=4";
+    let full = f.events(f.buyer, thread).await;
+    let events = full.as_array().unwrap();
+    assert_eq!(events.len(), 8);
+    let legacy = f.event_page(f.buyer, thread, "?recent=true&limit=4").await;
+    assert_eq!(legacy["events"], json!(&events[..4]));
+    assert_eq!(legacy["has_more"], true);
+    assert!(legacy.get("earlier_order").is_none());
+    assert_eq!(earlier_order_page(&f, thread, query, "0").await, legacy);
+    assert_eq!(
+        earlier_order_page(&f, thread, "recent=true&limit=2", "1").await,
+        f.event_page(f.buyer, thread, "?recent=true&limit=2").await
+    );
+    let page = earlier_order_page(&f, thread, query, "1").await;
+    assert_eq!(page["events"], json!(&events[6..]));
+    assert_eq!(page["earlier_order"], json!(&events[..2]));
+    assert_eq!(page["earlier_order"][0]["turn_state"], "completed");
+    assert_eq!(
+        page["earlier_order"][1]["artifacts"][0]["status"],
+        "pending"
+    );
+    assert_eq!(page["has_more"], false);
+    assert_eq!(page["has_earlier"], true);
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 2 << 20);
+
+    // A proposal has to belong to this question and this attempt. A second
+    // completed turn in the same thread is insufficient for either link.
+    let turns: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT e.id, a.id FROM public.desk_events e
+         JOIN public.desk_turn_attempts a ON a.user_event_id = e.id
+         WHERE e.thread_id = $1 AND e.seq IN (1, 3) AND a.status = 'completed'
+         ORDER BY e.seq",
+    )
+    .bind(thread)
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(turns.len(), 2);
+    let (question, attempt) = turns[0];
+    let (other_question, other_attempt) = turns[1];
+    for (source, claim, expected) in [
+        (other_question, attempt, &legacy),
+        (question, other_attempt, &legacy),
+        (question, attempt, &page),
+    ] {
+        let changed = sqlx::query(
+            "UPDATE public.desk_proposals SET user_event_id = $2, attempt_id = $3
+             WHERE thread_id = $1",
+        )
+        .bind(thread)
+        .bind(source)
+        .bind(claim)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(&earlier_order_page(&f, thread, query, "1").await, expected);
+    }
+
+    // Backward reads eventually return the same pinned rows, even when
+    // the next boundary splits the pair. The normal pages still cover all 8.
+    let mid = earlier_order_page(&f, thread, "before_seq=7&limit=5", "1").await;
+    let first = f.event_page(f.buyer, thread, "?before_seq=2&limit=5").await;
+    assert!(mid.get("earlier_order").is_none());
+    assert_eq!(mid["events"], json!(&events[1..6]));
+    assert_eq!(first["events"], json!(&events[..1]));
+    assert_eq!(first["has_earlier"], false);
+    let (status, _) = f
+        .send(
+            Method::POST,
+            &format!(
+                "{DESK}/proposals/{}/discard",
+                events[1]["artifacts"][0]["proposal_id"].as_str().unwrap()
+            ),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let rejected = earlier_order_page(&f, thread, query, "1").await;
+    assert!(rejected.get("earlier_order").is_none());
+    assert_eq!(rejected["events"], json!(&events[4..]));
+    assert_eq!(f.model.calls(), calls);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+
+    // The order command commits separately. Fail only the recording of its
+    // confirmation so the same pending card now requires an ordinary replay.
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let other = pending_history_thread(&f).await;
+    let calls = f.model.calls();
+    let eligible = earlier_order_page(&f, other, query, "1").await;
+    let card = &eligible["earlier_order"][1]["artifacts"][0];
+    let proposal: Uuid = card["proposal_id"].as_str().unwrap().parse().unwrap();
+    let original = proposal_reads(&f, proposal).await;
+    assert!(original.get("order_recovery_required").is_none());
+    assert!(card.get("order_recovery_required").is_none());
+    let verify_path = format!("{DESK}/proposals/{proposal}/confirm");
+    let send = |body| f.send(Method::POST, &verify_path, Some(f.buyer), Some(body));
+    let verify = json!({"reconcile_terms_digest": original["terms_digest"]});
+    // A present but invalid field can never fall through to regular placement.
+    for bad in [
+        json!({"reconcile_terms_digest":null}),
+        json!({"reconcile_terms_digest":""}),
+        json!({"reconcile_terms_digest":" "}),
+        json!({"reconcile_terms_digest":42}),
+        json!({"reconcile_terms_digest":false}),
+        json!({"reconcile_terms_digest":[]}),
+        json!({"reconcile_terms_digest":{}, "unexpected":true}),
+        json!({"reconcile_terms_digest":original["terms_digest"], "unexpected":true}),
+    ] {
+        let (status, refused) = send(bad).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    }
+    let (status, refused) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/ladders/{proposal}/confirm-all"),
+            Some(f.buyer),
+            Some(verify.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    // This is the first valid reconciliation request. Keep the two cold
+    // database logins outside its 500ms admission window under CI load.
+    f.warm_confirm_connections().await;
+    let (status, refused) = f
+        .send(
+            Method::POST,
+            &verify_path,
+            Some(f.other_buyer),
+            Some(verify.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    let (status, refused) = send(verify.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "PROPOSAL_ORDER_NOT_FOUND");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+
+    let block = BLOCK_FINALIZATION.replace("auto_executed", "confirmed");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(block))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (status, failed) = f.confirm(f.buyer, proposal).await;
+    sqlx::raw_sql(UNBLOCK_FINALIZATION)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert!(status.is_server_error(), "{failed}");
+    let order: Uuid =
+        sqlx::query_scalar("SELECT id FROM public.orderbook_orders WHERE idempotency_key = $1")
+            .bind(confirm::order_key(proposal))
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+    let mut warning = original.clone();
+    warning["order_recovery_required"] = json!(true);
+    let mut expected_card = card.clone();
+    expected_card["order_recovery_required"] = json!(true);
+    let replay = earlier_order_page(&f, other, query, "1").await;
+    assert!(replay.get("earlier_order").is_none());
+    assert_eq!(replay["has_more"], true);
+    assert_eq!(replay["has_earlier"], false);
+    assert_eq!(replay["events"][1]["artifacts"][0], expected_card);
+    assert_eq!(proposal_reads(&f, proposal).await, warning);
+    assert_eq!(
+        f.events(f.buyer, other).await[1]["artifacts"][0],
+        expected_card
+    );
+    let persisted: Value = sqlx::query_scalar(
+        "SELECT artifacts->0 FROM public.desk_events WHERE thread_id = $1 AND seq = 2",
+    )
+    .bind(other)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(&persisted, card);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_confirmed'")
+            .await,
+        0
+    );
+
+    // The previously observed order may no longer be under this reference.
+    // There must never be a fallback to placing an order in that empty slot.
+    sqlx::query("UPDATE public.orderbook_orders SET idempotency_key = 'moved' WHERE id = $1")
+        .bind(order)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let (status, refused) = send(verify.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "PROPOSAL_ORDER_NOT_FOUND");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        1
+    );
+    let original_hash: String = sqlx::query_scalar(
+        "UPDATE public.orderbook_orders SET idempotency_key = $2 WHERE id = $1 RETURNING idempotency_request_hash")
+        .bind(order).bind(confirm::order_key(proposal)).fetch_one(&f.admin).await.unwrap();
+
+    // Independently check the reviewed digest, recomputed proposal terms,
+    // and the original creation request under an otherwise matching key.
+    let mismatch = |(status, body): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["detail"]["code"], "PROPOSAL_ORDER_MISMATCH");
+    };
+    mismatch(send(json!({"reconcile_terms_digest":"0".repeat(64)})).await);
+    sqlx::query("UPDATE public.desk_proposals SET quantity_mt = 300 WHERE id = $1")
+        .bind(proposal)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    mismatch(send(verify.clone()).await);
+    sqlx::query("UPDATE public.desk_proposals SET quantity_mt = $2::text::numeric WHERE id = $1")
+        .bind(proposal)
+        .bind(QUANTITY)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE public.orderbook_orders SET idempotency_request_hash = repeat('0', 64) WHERE id = $1")
+        .bind(order).execute(&f.admin).await.unwrap();
+    assert_eq!(proposal_reads(&f, proposal).await, warning);
+    mismatch(send(verify.clone()).await);
+    sqlx::query("UPDATE public.orderbook_orders SET idempotency_request_hash = $2 WHERE id = $1")
+        .bind(order)
+        .bind(original_hash)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+
+    // An organization shares a key namespace. Neither ownership alone nor
+    // authorship alone can reveal another member's use of the key.
+    for (owner, creator) in [(f.buyer, f.other_buyer), (f.other_buyer, f.buyer)] {
+        sqlx::query(
+            "UPDATE public.orderbook_orders SET owner_user_id = $2, created_by_actor_user_id = $3
+             WHERE id = $1",
+        )
+        .bind(order)
+        .bind(owner)
+        .bind(creator)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        let (status, refused) = send(verify.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["detail"]["code"], "PROPOSAL_ORDER_NOT_FOUND");
+        assert_eq!(proposal_reads(&f, proposal).await, original);
+        assert_eq!(&f.events(f.buyer, other).await[1]["artifacts"][0], card);
+    }
+    sqlx::query(
+        "UPDATE public.orderbook_orders SET owner_user_id = $2, created_by_actor_user_id = $2 WHERE id = $1",
+    )
+    .bind(order)
+    .bind(f.buyer)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(proposal_reads(&f, proposal).await, warning);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_confirmed'")
+            .await,
+        0
+    );
+    // A successful check requires the same step-up as placement. Repeating
+    // it returns the same recorded order without an additional audit event.
+    let mut passkey = register_passkey(&f, f.buyer).await;
+    let (status, refused) = send(verify.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["detail"]["code"], "WEBAUTHN_REQUIRED");
+    let digest = original["terms_digest"].as_str().unwrap();
+    let target = format!("reconcile:{proposal}:{digest}");
+    // Omitting the digest, adding it to ordinary placement, or changing
+    // the reviewed terms all invalidate the intent of the signature.
+    for (intent, mut body) in [
+        (target.clone(), json!({})),
+        (proposal.to_string(), verify.clone()),
+        (
+            target.clone(),
+            json!({"reconcile_terms_digest":"0".repeat(64)}),
+        ),
+    ] {
+        let step = step_up(&f, f.buyer, "confirm_proposal", &intent).await;
+        body["webauthn_assertion"] = passkey.assert(&step);
+        let (status, refused) = send(body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(refused["detail"]["code"], "WEBAUTHN_CHALLENGE_INVALID");
+    }
+    assert_eq!(proposal_reads(&f, proposal).await, warning);
+    // This credential was enrolled after placement. Preserve the verification
+    // marker even on a later ordinary readback with a different target.
+    for (intent, mut signed) in [
+        (target.clone(), verify.clone()),
+        (target, verify),
+        (proposal.to_string(), json!({})),
+    ] {
+        let step = step_up(&f, f.buyer, "confirm_proposal", &intent).await;
+        signed["webauthn_assertion"] = passkey.assert(&step);
+        let (status, recorded) = send(signed).await;
+        assert_eq!(status, StatusCode::OK, "{recorded}");
+        assert_eq!(recorded["order"]["id"], json!(order));
+        assert_eq!(recorded["receipt"]["order_id"], json!(order));
+        assert_eq!(recorded["receipt"]["executed_via"], "passkey_confirm");
+        assert_eq!(recorded["receipt"]["reconciled"], true);
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_confirmed'")
+            .await,
+        1
+    );
+    let reconciled = f
+        .count(
+            "SELECT count(*) FROM public.desk_audit_events WHERE kind = 'proposal_confirmed' \
+             AND payload @> '{\"replayed\":true,\"passkey\":true,\"reconciled\":true}'::jsonb",
+        )
+        .await;
+    assert_eq!(reconciled, 1);
+    let linked = proposal_reads(&f, proposal).await;
+    assert_eq!(linked["status"], "confirmed");
+    assert_eq!(linked["order_id"], json!(order));
+    assert!(linked.get("order_recovery_required").is_none());
+    let history = f.events(f.buyer, other).await;
+    let linked_card = &history[1]["artifacts"][0];
+    assert_eq!(linked_card["order_id"], json!(order));
+    assert!(linked_card.get("order_recovery_required").is_none());
+    assert_eq!(f.model.calls(), calls);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        1
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_skips_only_unattached_offer_tables_around_a_pending_order() {
+    let f = Fixture::new().await;
+    let thread = pending_history_thread(&f).await;
+    let args =
+        json!({"market_product":PRODUCT,"delivery_points":[POINT],"availability_window":"SPOT"});
+    for (text, replies) in [
+        (
+            "Find offers in Singapore.",
+            vec![
+                tool_reply("find_offers", args),
+                text_reply("I checked the offers."),
+            ],
+        ),
+        ("Next", vec![text_reply("Hello.")]),
+        ("Last", vec![text_reply("Hi.")]),
+    ] {
+        let body = json!({"text":text,"mode":"type","client_turn_id":Uuid::new_v4()});
+        let (status, reply) = f.turn(f.buyer, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    let calls = f.model.calls();
+    let full = f.events(f.buyer, thread).await;
+    let rows = full.as_array().unwrap();
+    let order = &rows[1]["artifacts"][0];
+    let offer = &rows[9]["artifacts"][0];
+    assert_eq!(offer["artifact_type"], "offer_table");
+    assert_eq!(rows[9]["content"]["proposal_ids"], json!([]));
+    let query = "recent=true&limit=4";
+    let old = f.event_page(f.buyer, thread, "?recent=true&limit=4").await;
+    assert_eq!(old["has_more"], true);
+    assert_eq!(old["events"], json!(&rows[..4]));
+    let read = || order_page_with_headers(&f, thread, query, &["1"], &["4"], &["1"]);
+    // The table is outside a four-event tail and displaced from a six-event tail.
+    for (limit, start) in [(4, 12), (6, 10)] {
+        let query = format!("recent=true&limit={limit}");
+        let page = order_page_with_headers(&f, thread, &query, &["1"], &["4"], &["1"]).await;
+        assert_eq!(page["earlier_order"], json!(&rows[..2]));
+        assert_eq!(page["events"], json!(&rows[start..]));
+        assert_eq!(page["has_more"], false);
+        assert_eq!(page["has_earlier"], true);
+    }
+    let back = f
+        .event_page(f.buyer, thread, "?before_seq=13&limit=4")
+        .await;
+    assert_eq!(back["events"], json!(&rows[8..12]));
+
+    // A user row must not masquerade as another answer or repeat a
+    // pinned proposal. A later backward read would reject the overlap.
+    for alias in [
+        json!({"proposal_ids":[order["proposal_id"]]}),
+        json!({"reply_to":rows[0]["id"]}),
+    ] {
+        sqlx::query(
+            "UPDATE public.desk_events SET content = $2::jsonb || $3::jsonb
+                     WHERE thread_id = $1 AND seq = 9",
+        )
+        .bind(thread)
+        .bind(&rows[8]["content"])
+        .bind(alias)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        assert_eq!(read().await, old);
+    }
+    sqlx::query("UPDATE public.desk_events SET content = $2 WHERE thread_id = $1 AND seq = 9")
+        .bind(thread)
+        .bind(&rows[8]["content"])
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(read().await["earlier_order"], json!(&rows[..2]));
+
+    let mut alias = offer.clone();
+    alias["artifact_id"] = order["artifact_id"].clone();
+    let mut extra = offer.clone();
+    extra["proposal_id"] = order["proposal_id"].clone();
+    let mut oversized = offer.clone();
+    oversized["searched_points"] = json!(["x".repeat(16_384)]);
+    for (cards, ids) in [
+        (json!([oversized]), json!([])),
+        (json!([alias]), json!([])),
+        (json!([extra]), json!([])),
+        (json!([offer]), json!([order["proposal_id"]])),
+        (json!([offer, order]), json!([])),
+        (json!([offer,{"artifact_type":"clarification"}]), json!([])),
+        (json!([{"artifact_type":"offer_table"}]), json!([])),
+        (json!([{"artifact_type":"future_action"}]), json!([])),
+    ] {
+        sqlx::query(
+            "UPDATE public.desk_events SET artifacts = $2,
+           content = jsonb_set(content, '{proposal_ids}', $3) WHERE thread_id = $1 AND seq = 10",
+        )
+        .bind(thread)
+        .bind(cards)
+        .bind(ids)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        assert_eq!(read().await, old);
+    }
+    // Even with no JSON reference, a linked proposal disqualifies this answer.
+    sqlx::query("UPDATE public.desk_events SET artifacts = $2 WHERE thread_id = $1 AND seq = 10")
+        .bind(thread)
+        .bind(json!([offer]))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(read().await["earlier_order"], json!(&rows[..2]));
+    sqlx::query(
+        "INSERT INTO public.desk_proposals
+        (id, thread_id, event_id, user_id, organization_id, kind, side, market_product,
+         delivery_point, availability_window, quantity_mt, terms_digest, source_text)
+        SELECT gen_random_uuid(), thread_id, id, user_id, organization_id, 'single_order',
+               'BID', $2, $3, 'SPOT', 250, 'unlinked', 'Hidden draft'
+        FROM public.desk_events WHERE thread_id = $1 AND seq = 10",
+    )
+    .bind(thread)
+    .bind(PRODUCT)
+    .bind(POINT)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(read().await, old);
+    sqlx::query(
+        "UPDATE public.desk_proposals SET event_id = (
+          SELECT id FROM public.desk_events WHERE thread_id = $1 AND seq = 9)
+        WHERE thread_id = $1 AND source_text = 'Hidden draft'",
+    )
+    .bind(thread)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(read().await, old);
+    assert_eq!(calls, f.model.calls());
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_replays_other_cards_changed_terms_unpaired_and_oversized_rows() {
+    let f = Fixture::new().await;
+    let thread = pending_history_thread(&f).await;
+    let query = "recent=true&limit=4";
+    let read = || earlier_order_page(&f, thread, query, "1");
+    let baseline = read().await;
+    assert!(baseline["earlier_order"].is_array());
+    let assert_replay = |page: Value| {
+        assert!(page.get("earlier_order").is_none());
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["has_earlier"], false);
+        assert_eq!(page["events"][0]["seq"], 1);
+    };
+    // Row 6 would be displaced to make room for the pair. Even an old
+    // receipt the ordinary action guard doesn't inspect must stop this path.
+    for kind in [
+        "execution_receipt",
+        "clarification",
+        "mandate_proposal",
+        "ladder_proposal",
+        "order_proposal",
+    ] {
+        sqlx::query(
+            "UPDATE public.desk_events SET artifacts = $2 WHERE thread_id = $1 AND seq = 6",
+        )
+        .bind(thread)
+        .bind(json!([{"artifact_type":kind}]))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        assert_replay(read().await);
+    }
+    sqlx::query("UPDATE public.desk_events SET artifacts = '[]' WHERE thread_id = $1 AND seq = 6")
+        .bind(thread)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(read().await, baseline);
+    sqlx::query("UPDATE public.desk_proposals SET limit_price_usd = NULL WHERE thread_id = $1")
+        .bind(thread)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_replay(read().await);
+    sqlx::query("UPDATE public.desk_proposals SET limit_price_usd = $2::text::numeric, quantity_mt = 300 WHERE thread_id = $1")
+        .bind(thread).bind(PRICE)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_replay(read().await);
+    sqlx::query(
+        "UPDATE public.desk_proposals SET quantity_mt = $2::text::numeric WHERE thread_id = $1",
+    )
+    .bind(thread)
+    .bind(QUANTITY)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(read().await, baseline);
+
+    let source = sqlx::query_scalar::<_, Value>(
+        "SELECT content FROM public.desk_events WHERE thread_id = $1 AND seq = 1",
+    )
+    .bind(thread)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE public.desk_events SET content = jsonb_build_object('text', repeat('x', 2100000))
+                 WHERE thread_id = $1 AND seq = 1",
+    )
+    .bind(thread)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_replay(read().await);
+    sqlx::query("UPDATE public.desk_events SET content = $2 WHERE thread_id = $1 AND seq = 1")
+        .bind(thread)
+        .bind(source)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    assert_eq!(read().await, baseline);
+    sqlx::query(
+        "INSERT INTO public.desk_turn_attempts
+         (id,user_event_id,thread_id,user_id,organization_id,attempt,lease_expires_at)
+         SELECT gen_random_uuid(),id,thread_id,user_id,organization_id,2,now() + interval '1 minute'
+         FROM public.desk_events WHERE thread_id = $1 AND seq = 3",
+    )
+    .bind(thread)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    assert_replay(read().await);
+    sqlx::query(EXPIRE_LEASES).execute(&f.admin).await.unwrap();
+    assert_replay(read().await);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+    f.assert_chain_valid().await;
+}
+
+async fn paired_history_turns(f: &Fixture, thread: Uuid, price: &str) {
+    // One actionable turn and two ordinary ones. Appending another group
+    // can move its order into the slots reserved for previously hidden cards.
+    for index in 0..3 {
+        let (text, replies) = if index == 0 {
+            (
+                format!("Prepare the card at {price}."),
+                vec![
+                    tool_reply("create_proposal", proposal_arguments_at(price)),
+                    text_reply("I prepared the card for you to review."),
+                ],
+            )
+        } else {
+            (
+                format!("Check my orders, request {index}."),
+                vec![text_reply("No open orders.")],
+            )
+        };
+        let body = json!({"text":text, "client_turn_id":Uuid::new_v4(), "mode":"type"});
+        let (status, result) = f.turn(f.buyer, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            result["proposals"].as_array().unwrap().len(),
+            usize::from(index == 0)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_reserves_each_older_order_and_never_loses_a_displaced_action() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    for (i, price) in ["905.25", "904.75", "904.25", "903.75", "903.25"]
+        .iter()
+        .enumerate()
+    {
+        paired_history_turns(&f, thread, price).await;
+        let count = i + 1;
+        let limit = 2 * count + 2;
+        let query = format!("recent=true&limit={limit}");
+        let calls = f.model.calls();
+        let full = f.events(f.buyer, thread).await;
+        let rows = full.as_array().unwrap();
+        assert_eq!(rows.len(), 6 * count);
+        let old = f.event_page(f.buyer, thread, &format!("?{query}")).await;
+        assert_eq!(old["has_more"], true);
+        assert_eq!(old["has_earlier"], false);
+        assert_eq!(old["events"], json!(&rows[..limit]));
+        assert!(old.get("earlier_order").is_none());
+        let legacy = earlier_order_page(&f, thread, &query, "1").await;
+        let read = || order_page_with_headers(&f, thread, &query, &["1"], &["4"], &[]);
+        let page = read().await;
+        if count == 1 {
+            assert_eq!(page, legacy);
+        } else {
+            assert_eq!(legacy, old);
+        }
+        if count == 5 {
+            assert_eq!(page, old);
+        } else {
+            let expected: Vec<_> = rows.chunks_exact(6).flat_map(|turns| &turns[..2]).collect();
+            assert_eq!(page["earlier_order"], json!(expected));
+            assert_eq!(page["events"], json!(&rows[rows.len() - 2..]));
+            assert_eq!(page["has_earlier"], true);
+            assert_eq!(page["has_more"], false);
+        }
+        if count == 4 {
+            let unsupported: &[(&[&str], &[&str])] = &[
+                (&[], &["4"]),
+                (&["1", "1"], &["4"]),
+                (&["1"], &["04"]),
+                (&["1"], &["4", "4"]),
+                (&["1"], &["4,4"]),
+                (&["0"], &["4"]),
+            ];
+            for &(base, extension) in unsupported {
+                assert_eq!(
+                    order_page_with_headers(&f, thread, &query, base, extension, &[]).await,
+                    old
+                );
+            }
+            // Eight positions for the orders alone cannot replace the tail.
+            let tiny =
+                order_page_with_headers(&f, thread, "recent=true&limit=8", &["1"], &["4"], &[])
+                    .await;
+            assert_eq!(tiny["has_more"], true);
+            assert!(tiny.get("earlier_order").is_none());
+            // An ordinary backward page can stop between question and answer.
+            let overlap =
+                order_page_with_headers(&f, thread, "before_seq=23&limit=9", &["1"], &["4"], &[])
+                    .await;
+            assert_eq!(overlap["events"], json!(&rows[13..22]));
+            assert!(overlap.get("earlier_order").is_none());
+
+            let mut alias = rows[7]["artifacts"].clone();
+            alias[0]["artifact_id"] = rows[1]["artifacts"][0]["artifact_id"].clone();
+            let mut wrong_terms = rows[7]["artifacts"].clone();
+            wrong_terms[0]["quantity_mt"] = json!("999");
+            for (seq, invalid) in [
+                (8usize, alias),
+                (8, wrong_terms),
+                (
+                    8,
+                    json!([{"artifact_type":"order_proposal","proposal_id":"not-an-id"}]),
+                ),
+                (
+                    22,
+                    json!([{"artifact_type":"clarification","artifact_id":Uuid::new_v4()}]),
+                ),
+                (24, rows[1]["artifacts"].clone()),
+            ] {
+                let reliable = rows[seq - 1]["artifacts"].clone();
+                for (cards, eligible) in [(invalid, false), (reliable, true)] {
+                    let changed = sqlx::query(
+                        "UPDATE public.desk_events SET artifacts = $3 WHERE thread_id = $1 AND seq = $2",
+                    ).bind(thread).bind(i32::try_from(seq).unwrap()).bind(cards)
+                    .execute(&f.admin).await.unwrap();
+                    assert_eq!(changed.rows_affected(), 1);
+                    let checked = read().await;
+                    // Even a displaced clarification cannot enlarge a small page.
+                    assert_eq!(
+                        order_page_with_headers(&f, thread, &query, &["1"], &["4"], &["1"]).await,
+                        checked
+                    );
+                    if eligible {
+                        assert_eq!(checked, page);
+                    } else {
+                        assert_eq!(checked["has_more"], true);
+                        assert_eq!(checked["has_earlier"], false);
+                        assert_eq!(checked["events"][0]["seq"], 1);
+                        assert!(checked.get("earlier_order").is_none());
+                    }
+                }
+            }
+        }
+        assert_eq!(f.model.calls(), calls);
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+    f.assert_chain_valid().await;
+}
+
+/// Seed fifty complete turns after the real, model-generated order pairs.
+async fn append_recent_turns(f: &Fixture, thread: Uuid, offset: i32) {
+    sqlx::query(
+        "WITH questions AS (
+            INSERT INTO public.desk_events
+                (id, thread_id, user_id, organization_id, seq, kind, mode, client_turn_id, content)
+            SELECT gen_random_uuid(), $1, $2, $3, $4::int + n, 'user_text', 'type', gen_random_uuid(),
+                   jsonb_build_object('text', 'Check my orders ' || n)
+            FROM generate_series(1, 99, 2) n
+            RETURNING id, thread_id, user_id, organization_id, seq
+        ), answers AS (
+            INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, kind, mode, content)
+            SELECT gen_random_uuid(), thread_id, user_id, organization_id, seq + 1, 'assistant_turn', 'type',
+                   jsonb_build_object('reply', 'No open orders.', 'reply_to', id)
+            FROM questions
+        )
+        INSERT INTO public.desk_turn_attempts
+            (id, user_event_id, thread_id, user_id, organization_id, attempt, status, lease_expires_at, finished_at)
+        SELECT gen_random_uuid(), id, thread_id, user_id, organization_id, 1, 'completed',
+               now() + interval '4 minutes', now() FROM questions",
+    )
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .bind(offset)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn recent_history_keeps_a_displaced_clarification_only_with_a_proven_prefix() {
+    let f = Fixture::new().await;
+    let one = f.thread(f.buyer).await;
+    let four = f.thread(f.buyer).await;
+    paired_history_turns(&f, one, PRICE).await;
+    for price in ["905.25", "904.75", "904.25", "903.75"] {
+        paired_history_turns(&f, four, price).await;
+    }
+    let calls = f.model.calls();
+    let query = "recent=true&limit=100";
+    for (thread, count) in [(one, 1usize), (four, 4)] {
+        let offset = count * 6;
+        append_recent_turns(&f, thread, i32::try_from(offset).unwrap()).await;
+        let read = || order_page_with_headers(&f, thread, query, &["1"], &["4"], &["1"]);
+        let ordinary = order_page_with_headers(&f, thread, query, &["1"], &["4"], &[]).await;
+        assert_eq!(
+            ordinary["events"].as_array().unwrap().len(),
+            100 - 2 * count
+        );
+        assert!(ordinary.get("kept_recent").is_none());
+        assert_eq!(read().await, ordinary);
+
+        // The last row that would be removed is a question requiring an answer.
+        let set_cards =
+            async |seq: usize, cards: Value| {
+                let changed = sqlx::query(
+                "UPDATE public.desk_events SET artifacts = $3 WHERE thread_id = $1 AND seq = $2",
+            )
+            .bind(thread)
+            .bind(i32::try_from(seq).unwrap())
+            .bind(cards)
+            .execute(&f.admin).await.unwrap();
+                assert_eq!(changed.rows_affected(), 1);
+            };
+        let displaced = offset + 2 * count;
+        let clarification = json!([{"artifact_type":"clarification", "artifact_id":Uuid::new_v4(),
+                                    "question":"Which profile?", "options":["A","B"]}]);
+        set_cards(displaced, clarification.clone()).await;
+        let all = f.event_page(f.buyer, thread, "?limit=200").await;
+        let rows = all["events"].as_array().unwrap();
+        assert_eq!(rows.len(), offset + 100);
+        let pairs: Vec<_> = rows[..offset]
+            .chunks_exact(6)
+            .flat_map(|group| &group[..2])
+            .collect();
+        let page = read().await;
+        assert_eq!(page["kept_recent"], true);
+        assert_eq!(page["events"], json!(&rows[offset..]));
+        assert_eq!(page["earlier_order"], json!(pairs));
+        assert_eq!(page["has_more"], false);
+        assert_eq!(page["has_earlier"], true);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 2 << 20);
+
+        let legacy = f
+            .event_page(f.buyer, thread, "?recent=true&limit=100")
+            .await;
+        assert_eq!(legacy["events"], json!(&rows[..100]));
+        assert_eq!(legacy["has_more"], true);
+        assert_eq!(legacy["has_earlier"], false);
+        assert!(legacy.get("kept_recent").is_none() && legacy.get("earlier_order").is_none());
+        let unsupported: &[(&[&str], &[&str], &[&str])] = &[
+            (&["1"], &[], &[]),
+            (&["1"], &["4"], &[]),
+            (&[], &["4"], &["1"]),
+            (&["1"], &[], &["1"]),
+            (&["1", "1"], &["4"], &["1"]),
+            (&["1"], &["4", "4"], &["1"]),
+            (&["1"], &["4"], &["01"]),
+            (&["1"], &["4"], &["1", "1"]),
+            (&["1"], &["4"], &["1,1"]),
+        ];
+        for &(base, extension, keep) in unsupported {
+            assert_eq!(
+                order_page_with_headers(&f, thread, query, base, extension, keep).await,
+                legacy
+            );
+        }
+        // Backfill from the first regular event, even with all headers present.
+        let before = format!("before_seq={}&limit=100", page["events"][0]["seq"]);
+        let back = order_page_with_headers(&f, thread, &before, &["1"], &["4"], &["1"]).await;
+        assert_eq!(back["events"], json!(&rows[..offset]));
+        assert_eq!(back["has_earlier"], false);
+        assert!(back.get("earlier_order").is_none() && back.get("kept_recent").is_none());
+
+        // With one order, an extra hidden clarification is still within
+        // the pair count limit. The prefix proof itself must reject it.
+        let mut alias = clarification.clone();
+        alias[0]["artifact_id"] = rows[1]["artifacts"][0]["artifact_id"].clone();
+        let mut changed = rows[1]["artifacts"].clone();
+        changed[0]["quantity_mt"] = json!("999");
+        for (seq, cards) in [(displaced, alias), (offset, clarification), (2, changed)] {
+            set_cards(seq, cards).await;
+            let refused = read().await;
+            assert_eq!(refused["has_more"], true);
+            assert_eq!(refused["has_earlier"], false);
+            assert_eq!(refused["events"][0]["seq"], 1);
+            assert!(refused.get("earlier_order").is_none() && refused.get("kept_recent").is_none());
+            set_cards(seq, rows[seq - 1]["artifacts"].clone()).await;
+        }
+
+        if count == 4 {
+            // Grow a single regular event to just below the combined limit,
+            // then one byte above it. The marker must also fit.
+            let room = (2 << 20) - serde_json::to_vec(&page).unwrap().len();
+            for (extra, fits) in [(room - 64, true), (65, false)] {
+                sqlx::query(
+                    "UPDATE public.desk_events SET content = jsonb_set(content, '{text}',
+                        to_jsonb((content->>'text') || repeat('x', $3))) WHERE thread_id = $1 AND seq = $2",
+                )
+                .bind(thread)
+                .bind(i32::try_from(offset + 99).unwrap())
+                .bind(i32::try_from(extra).unwrap())
+                .execute(&f.admin).await.unwrap();
+                let large = read().await;
+                if fits {
+                    assert_eq!(large["kept_recent"], true);
+                    assert_eq!(serde_json::to_vec(&large).unwrap().len(), (2 << 20) - 64);
+                } else {
+                    assert!(large.get("kept_recent").is_none());
+                    assert_eq!(large, legacy);
+                }
+            }
+        }
+        assert_eq!(f.model.calls(), calls);
+    }
+    f.assert_chain_valid().await;
+}
+
+/// Exercise the real trigger and persisted feed projection, without supplying a
+/// product, side, price or trigger ID to the subsequent read.
+async fn fired_price_card(f: &Fixture, owner: Uuid, kind: &str, threshold: &str) -> (Uuid, Value) {
+    let trigger = json!({
+        "kind": kind,
+        "config": {"market_product": PRODUCT, "delivery_point": POINT,
+            "threshold_usd_per_mt": threshold},
+    });
+    let (status, created) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/triggers"),
+            Some(owner),
+            Some(trigger),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    reactor::market_pass(&f.state, Utc::now()).await;
+    let mut items = feed(f, owner).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let event = items.pop().unwrap();
+    assert_eq!(event["kind"], "proactive_card");
+    assert_eq!(event["artifacts"].as_array().unwrap().len(), 1);
+    let card = &event["artifacts"][0];
+    assert_eq!(card["artifact_type"], "proactive_opportunity");
+    assert_eq!(card["trigger_kind"], kind);
+    assert_eq!(card["provenance"], "LIVE");
+    assert!(card["recommended_proposal_id"].is_null());
+    (
+        created["trigger"]["id"].as_str().unwrap().parse().unwrap(),
+        event,
+    )
+}
+
+async fn assert_alert_price(f: &Fixture, owner: Uuid, event: &Value, current: Value) {
+    let path = format!("{DESK}/feed/{}/price", event["id"].as_str().unwrap());
+    let (status, body) = f.send(Method::GET, &path, Some(owner), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let card = &event["artifacts"][0];
+    assert_eq!(body["event_id"], event["id"]);
+    assert_eq!(body["artifact_id"], card["artifact_id"]);
+    assert_eq!(body["price_alert"], card["price_alert"]);
+    let checked =
+        chrono::DateTime::parse_from_rfc3339(body["checked_at"].as_str().unwrap()).unwrap();
+    assert_eq!(checked.offset().local_minus_utc(), 0);
+    // Omission is different from a successful read of an empty side.
+    assert_eq!(body.get("current"), Some(&current), "{body}");
+}
+
+/// A price check consumes no turn, cooldown or wake and creates no trading work.
+async fn price_check_state(f: &Fixture) -> (usize, Value) {
+    let counts = sqlx::query_scalar(
+        "SELECT jsonb_build_array(\
+          (SELECT count(*) FROM public.desk_events), \
+          (SELECT count(*) FROM public.desk_turn_attempts), \
+          (SELECT count(*) FROM public.desk_proposals), \
+          (SELECT count(*) FROM public.desk_mandates), \
+          (SELECT count(*) FROM public.orderbook_orders), \
+          (SELECT count(*) FROM public.desk_audit_events), \
+          (SELECT jsonb_agg(last_fired_at ORDER BY id) FROM public.desk_proactive_triggers))",
+    )
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    (f.model.calls(), counts)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn checking_an_offer_uses_the_original_exact_threshold_and_only_the_best_live_level() {
+    let f = Fixture::new().await;
+    let order: Uuid = f.resting_ask().await.parse().unwrap();
+    f.post_resting_ask().await;
+    let (trigger, event) = fired_price_card(&f, f.buyer, "price_below", "905.255").await;
+    assert_eq!(
+        event["artifacts"][0]["price_alert"],
+        json!({
+            "market_product": PRODUCT, "delivery_point": POINT, "availability_window": "SPOT",
+            "side": "ASK", "threshold_usd_per_mt": "905.255",
+            "price_usd_per_mt": PRICE, "quantity_mt": "501"
+        })
+    );
+    let original = price_check_state(&f).await;
+    assert_alert_price(
+        &f,
+        f.buyer,
+        &event,
+        json!({
+            "price_usd_per_mt": PRICE, "quantity_mt": "501", "meets_threshold": true
+        }),
+    )
+    .await;
+    assert_eq!(price_check_state(&f).await, original);
+
+    // Deleting the rule stops future alerts. A historical alert still knows
+    // its market. Only one of the two orders now rests at the best price.
+    let (status, deleted) = f
+        .send(
+            Method::DELETE,
+            &format!("{DESK}/triggers/{trigger}"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    sqlx::query("UPDATE public.orderbook_orders SET price_per_mt_usd = CASE WHEN id = $1 THEN 905.26 ELSE 906 END WHERE side = 'ASK'")
+        .bind(order).execute(&f.admin).await.unwrap();
+    let changed = price_check_state(&f).await;
+    // 905.26 would satisfy a rounded 905.26 alert, but exceeds 905.255.
+    assert_alert_price(
+        &f,
+        f.buyer,
+        &event,
+        json!({
+            "price_usd_per_mt": "905.26", "quantity_mt": QUANTITY, "meets_threshold": false
+        }),
+    )
+    .await;
+    assert_eq!(price_check_state(&f).await, changed);
+    assert_eq!(feed(&f, f.buyer).await, vec![event.clone()]);
+
+    let event_id: Uuid = event["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("{DESK}/feed/{event_id}/price");
+    let (status, foreign) = f.send(Method::GET, &path, Some(f.other_buyer), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{foreign}");
+    assert_eq!(foreign["detail"]["code"], "PRICE_ALERT_NOT_FOUND");
+    // A legacy card can contain plausible prices in its prose only.
+    sqlx::query(
+        "UPDATE public.desk_events SET artifacts = artifacts #- '{0,price_alert}' WHERE id = $1",
+    )
+    .bind(event_id)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    let (status, legacy) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{legacy}");
+    assert_eq!(legacy["detail"]["code"], "PRICE_ALERT_NOT_FOUND");
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn checking_a_bid_handles_equality_and_never_substitutes_a_live_ask_for_a_missing_bid() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    // A lower bid is present too. Looking up the cheapest level on both
+    // sides would return the wrong price and verdict on this side.
+    for price in ["904.75", "905.00"] {
+        let bid = f.proposal(f.buyer, proposal_arguments_at(price)).await;
+        // Each successful order closes its reserved market connection.
+        f.warm_confirm_connections().await;
+        let (status, placed) = f.confirm(f.buyer, bid).await;
+        assert_eq!(status, StatusCode::OK, "{placed}");
+    }
+    let (_, event) = fired_price_card(&f, f.supplier, "price_above", "905").await;
+    assert_eq!(
+        event["artifacts"][0]["price_alert"],
+        json!({
+            "market_product": PRODUCT, "delivery_point": POINT, "availability_window": "SPOT",
+            "side": "BID", "threshold_usd_per_mt": "905.00",
+            "price_usd_per_mt": "905.00", "quantity_mt": QUANTITY
+        })
+    );
+    let original = price_check_state(&f).await;
+    assert_alert_price(
+        &f,
+        f.supplier,
+        &event,
+        json!({
+            "price_usd_per_mt": "905.00", "quantity_mt": QUANTITY, "meets_threshold": true
+        }),
+    )
+    .await;
+    sqlx::query("UPDATE public.orderbook_orders SET expires_at = now() - interval '1 minute' WHERE side = 'BID'")
+        .execute(&f.admin).await.unwrap();
+    assert_alert_price(&f, f.supplier, &event, Value::Null).await;
+    assert_eq!(price_check_state(&f).await, original);
+    let (status, _) = f.control(true).await;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!("{DESK}/feed/{}/price", event["id"].as_str().unwrap());
+    let (status, paused) = f.send(Method::GET, &path, Some(f.supplier), None).await;
+    assert_eq!(status, StatusCode::LOCKED, "{paused}");
+    assert_eq!(paused["detail"]["code"], "DESK_PAUSED");
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn replacing_an_expired_choice_withdraws_its_unpublished_offer_before_any_retry() {
+    let f = Fixture::new().await;
+    let (thread, [first, second]) = two_tab_choices(&f).await;
+    let profile: Uuid = sqlx::query_scalar(
+        "SELECT id FROM public.supply_compliance_profiles WHERE owner_user_id = $1 \
+         AND organization_id = $2 AND label = $3 AND archived_at IS NULL",
+    )
+    .bind(f.supplier)
+    .bind(f.supplier_organization)
+    .bind(first["text"].as_str().unwrap())
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let mut args = proposal_arguments();
+    args["supply_profile_id"] = json!(profile);
+    let replies = vec![
+        tool_reply("create_proposal", args),
+        text_reply("I prepared the offer."),
+    ];
+    let (status, sent) = f.turn(f.supplier, thread, first.clone(), replies).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let draft = &sent["proposals"][0];
+    assert_eq!(draft["status"], "pending");
+    assert_eq!(draft["compliance_profile_id"], json!(profile));
+    let proposal: Uuid = draft["id"].as_str().unwrap().parse().unwrap();
+    let user: Uuid = sent["user_event"]["id"].as_str().unwrap().parse().unwrap();
+    let answer: Uuid = sent["assistant_event"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Rewind only the first choice to the instant after its tool committed
+    // but before the worker published its answer. Keep the source card.
+    let mut tx = f.admin.begin_with("BEGIN READ WRITE").await.unwrap();
+    sqlx::query("UPDATE public.desk_proposals SET event_id = NULL WHERE id = $1")
+        .bind(proposal)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM public.desk_events WHERE id = $1 AND kind = 'assistant_turn'")
+        .bind(answer)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE public.desk_turn_attempts SET status = 'running', finished_at = NULL, \
+         lease_expires_at = now() + interval '1 hour' WHERE user_event_id = $1",
+    )
+    .bind(user)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let live = f.events(f.supplier, thread).await;
+    assert_eq!(live.as_array().unwrap().len(), 3);
+    assert_eq!(live[1]["id"], first["clarification"]["event_id"]);
+    assert_eq!(live[2]["turn_state"], "running");
+    let calls = f.model.calls();
+    let (status, denied) = f.post_turn(f.supplier, thread, second.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    assert_eq!(f.model.calls(), calls);
+
+    sqlx::query(EXPIRE_LEASES).execute(&f.admin).await.unwrap();
+    let stalled = async || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_array(a.status, p.status) FROM public.desk_proposals p \
+             JOIN public.desk_turn_attempts a ON a.id = p.attempt_id \
+             WHERE p.id = $1 AND a.user_event_id = $2 AND p.event_id IS NULL \
+             AND p.order_id IS NULL AND a.lease_expires_at <= clock_timestamp()",
+        )
+        .bind(proposal)
+        .bind(user)
+        .fetch_one(&f.admin)
+        .await
+        .unwrap()
+    };
+    assert_eq!(stalled().await, json!(["running", "pending"]));
+    let (status, replacement) = f
+        .turn(
+            f.supplier,
+            thread,
+            second.clone(),
+            vec![text_reply("Understood.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replacement}");
+    assert_eq!(
+        replacement["user_event"]["client_turn_id"],
+        second["client_turn_id"]
+    );
+    assert_eq!(replacement["replayed"], false);
+    // Retrying the old ID can itself clean up its attempt. Check first.
+    assert_eq!(stalled().await, json!(["failed", "rejected"]));
+    let (status, refused) = f.post_turn(f.supplier, thread, first).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_CLARIFICATION_STALE");
+    assert_eq!(f.model.calls(), calls + 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_turn_attempts")
+            .await,
+        3
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+    let withdrawals: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM public.desk_audit_events WHERE kind = 'proposals_withdrawn'",
+    )
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        withdrawals,
+        vec![json!({"user_event_id":user, "proposal_ids":[proposal]})]
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_profile_comparison_gives_the_verifier_names_by_id_apart_from_the_figures() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.supplier).await;
+    let primary = f.supply_profile().await;
+    let reserve = f.supply_profile().await;
+    let label = "Reserve 730.00 USD/mt";
+    sqlx::query(
+        "UPDATE public.supply_compliance_profiles SET label = $2, carbon_intensity_gco2_mj = 21.50 WHERE id = $1",
+    )
+    .bind(reserve)
+    .bind(label)
+    .execute(&f.admin)
+    .await
+    .unwrap();
+
+    let body = json!({"mode":"type", "text":"Compare my supply profiles by carbon intensity."});
+    let draft = "Singapore bio methanol is 18.4 gCO2e/MJ. Reserve 730.00 USD/mt is 21.5 gCO2e/MJ.";
+    let replies = vec![
+        tool_reply("list_supply_profiles", json!({})),
+        text_reply(draft),
+    ];
+    let (status, turn) = f.turn(f.supplier, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["artifacts"], json!([]));
+    assert_eq!(turn["proposals"], json!([]));
+
+    // The verifier must be able to join each name to its own intensity
+    // even with no card. A number in a name is never a market quote.
+    let names =
+        json!({ (primary.to_string()): "Singapore bio methanol", (reserve.to_string()): label });
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["draft_reply"], draft);
+    assert_eq!(payload["desk_context"]["supply_profile_names"], names);
+    let check_profiles = |facts: &Value| {
+        let rows = facts[0]["supply_profiles"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (id, intensity) in [(primary, "18.4"), (reserve, "21.5")] {
+            let row = rows.iter().find(|row| row["id"] == json!(id)).unwrap();
+            assert_eq!(row["carbon_intensity_gco2_mj"], intensity);
+            assert!(row.get("label").is_none());
+        }
+        assert!(!facts.to_string().contains(label));
+    };
+    check_profiles(&payload["evidence"]);
+    check_profiles(&turn["assistant_event"]["content"]["turn_evidence"]);
+
+    // Archiving must not change the original comparison.
+    sqlx::query("UPDATE public.supply_compliance_profiles SET archived_at = now() WHERE id = $1")
+        .bind(reserve)
+        .execute(&f.admin)
+        .await
+        .unwrap();
+    let next = json!({"mode":"type", "text":"Which profile had the higher intensity?"});
+    let later = "Reserve 730.00 USD/mt had 21.5 gCO2e/MJ.";
+    let (status, response) = f
+        .turn(f.supplier, thread, next, vec![text_reply(later)])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["draft_reply"], later);
+    assert_eq!(payload["desk_context"]["supply_profile_names"], names);
+    assert_eq!(payload["evidence"], json!([]));
+    check_profiles(&payload["earlier_evidence"]);
+}
+
+/// A scripted draft goes through the actual turn, event store and tools.
+async fn alert_review(f: &Fixture, actor: Uuid, text: &str, args: Value) -> (String, Value) {
+    let thread = f.thread(actor).await;
+    let body = json!({"text":text,"mode":"type","client_turn_id":Uuid::new_v4()});
+    let (status, turn) = f
+        .turn(actor, thread, body, vec![tool_reply("draft_alert", args)])
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert!(
+        f.model
+            .last_tools()
+            .iter()
+            .any(|tool| tool == "draft_alert")
+    );
+    assert_eq!(turn["proposals"], json!([]));
+    assert_eq!(turn["artifacts"].as_array().unwrap().len(), 1, "{turn}");
+    let card = &turn["artifacts"][0];
+    assert_eq!(card["artifact_type"], "alert_draft", "{turn}");
+    assert_eq!(f.events(actor, thread).await[1]["artifacts"][0], *card);
+    let id = card["artifact_id"].as_str().unwrap();
+    (format!("{DESK}/triggers/from-chat/{id}"), card.clone())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn chat_alert_only_the_owner_can_confirm_exact_terms_once() {
+    let f = Fixture::new().await;
+    let (path, draft) = alert_review(
+        &f,
+        f.buyer,
+        "Alert me when Singapore biomethanol offers reach $910.005/mt or less.",
+        json!({"kind":"price_below","config":{"market_product":PRODUCT,"delivery_point":POINT,
+            "threshold_usd_per_mt":"910.0050"}}),
+    )
+    .await;
+    assert_eq!(draft["config"]["threshold_usd_per_mt"], "910.005");
+    for actor in [f.other_buyer, f.supplier] {
+        let (status, reply) = f
+            .send(Method::POST, &path, Some(actor), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    }
+    let (status, reply) = f
+        .send(
+            Method::POST,
+            &path,
+            Some(f.buyer),
+            Some(json!({"config":{"threshold_usd_per_mt":"920"}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proactive_triggers")
+            .await,
+        0
+    );
+    // Two confirmations in flight represent one decision and one audit event.
+    let confirm = || f.send(Method::POST, &path, Some(f.buyer), Some(json!({})));
+    let (first, second) = tokio::join!(confirm(), confirm());
+    for (status, reply) in [first, second] {
+        assert!(status.is_success(), "{status} {reply}");
+        let saved = &reply["trigger"];
+        assert_eq!(saved["id"], draft["artifact_id"]);
+        assert_eq!(saved["config"], draft["config"]);
+        assert_eq!(saved["kind"], draft["kind"]);
+        assert_eq!(saved["enabled"], true);
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proactive_triggers")
+            .await,
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind = 'trigger_created'")
+            .await,
+        1
+    );
+    // A late retry after the trader deliberately removed this alert must
+    // not restore it.
+    let item = format!("{DESK}/triggers/{}", draft["artifact_id"].as_str().unwrap());
+    let (status, deleted) = f.send(Method::DELETE, &item, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let (status, refused) = confirm().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["detail"]["code"], "TRIGGER_REMOVED");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proactive_triggers")
+            .await,
+        0
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn chat_alert_daily_brief_preserves_preferences_and_replays_leave_later_changes_alone() {
+    let f = Fixture::new().await;
+    let profile = format!("{DESK}/profile");
+    let (path, draft) = alert_review(
+        &f,
+        f.supplier,
+        "Send a daily brief at 07:05 UTC.",
+        json!({"kind":"morning_brief","config":{},"hour_utc":7,"minute_utc":5}),
+    )
+    .await;
+    let expected = json!({"enabled":true,"hour_utc":7,"minute_utc":5});
+    assert_eq!(draft["brief_schedule"], expected);
+    let (_, before) = f.send(Method::GET, &profile, Some(f.supplier), None).await;
+    assert_eq!(before["brief_schedule"]["enabled"], false);
+    // A separate preferences edit can happen between drafting and confirming.
+    let preferences = json!({"preferred_hubs":[POINT],"preferred_products":[PRODUCT],
+        "daily_budget_cents":800,"quiet_hours":{"enabled":true,"start_hour_utc":20,"end_hour_utc":5}});
+    let (status, prior) = f
+        .send(
+            Method::PUT,
+            &profile,
+            Some(f.supplier),
+            Some(preferences.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{prior}");
+    let confirm = || f.send(Method::POST, &path, Some(f.supplier), Some(json!({})));
+    let (status, saved) = confirm().await;
+    assert_eq!(status, StatusCode::CREATED, "{saved}");
+    assert_eq!(saved["trigger"]["kind"], "morning_brief");
+    assert_eq!(saved["trigger"]["config"], json!({}));
+    let (_, after) = f.send(Method::GET, &profile, Some(f.supplier), None).await;
+    assert_eq!(after["brief_schedule"], expected);
+    for (key, value) in preferences.as_object().unwrap() {
+        assert_eq!(&after[key], value, "{key}");
+    }
+    let later = json!({"enabled":true,"hour_utc":8,"minute_utc":30});
+    let (status, updated) = f
+        .send(
+            Method::PUT,
+            &profile,
+            Some(f.supplier),
+            Some(json!({"brief_schedule":later})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    let (status, replay) = confirm().await;
+    assert!(status.is_success(), "{replay}");
+    assert_eq!(replay["trigger"]["id"], draft["artifact_id"]);
+    let (_, current) = f.send(Method::GET, &profile, Some(f.supplier), None).await;
+    assert_eq!(current["brief_schedule"], later);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn chat_alert_refuses_a_disabled_reactor_or_an_existing_equivalent_alert() {
+    let mut f = Fixture::new().await;
+    let args = json!({"kind":"price_above","config":{"market_product":PRODUCT,
+        "delivery_point":POINT,"threshold_usd_per_mt":"925.00"}});
+    let (path, _) = alert_review(
+        &f,
+        f.supplier,
+        "Let me know if bids for Singapore biomethanol hit $925 per tonne.",
+        args.clone(),
+    )
+    .await;
+    let mut app = f.state.clone();
+    Arc::make_mut(&mut app.config).phase2.desk.proactive_enabled = false;
+    let off = user_routes(DeskRuntime {
+        app,
+        model: f.model.clone(),
+        voice: None,
+    });
+    let on = std::mem::replace(&mut f.router, off);
+    let (status, reply) = f
+        .send(Method::POST, &path, Some(f.supplier), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proactive_triggers")
+            .await,
+        0
+    );
+    f.router = on;
+    let (status, existing) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/triggers"),
+            Some(f.supplier),
+            Some(args),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{existing}");
+    let (status, reply) = f
+        .send(Method::POST, &path, Some(f.supplier), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["detail"]["code"], "TRIGGER_EXISTS");
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proactive_triggers")
+            .await,
+        1
+    );
+}
+
+#[path = "support/desk_attention.rs"]
+mod desk_attention;
+
+#[path = "support/desk_alert_changes.rs"]
+mod desk_alert_changes;
+
+#[path = "support/desk_pauses.rs"]
+mod desk_pauses;
+
+#[path = "support/desk_recap.rs"]
+mod desk_recap;
+
+#[path = "support/desk_book_recap.rs"]
+mod desk_book_recap;
+
+#[path = "support/desk_reference.rs"]
+mod desk_reference;
+
+#[path = "support/desk_procurement_profile.rs"]
+mod desk_procurement_profile;
+
+#[path = "support/desk_buying_plan.rs"]
+mod desk_buying_plan;
+
+#[path = "support/desk_delivered.rs"]
+mod desk_delivered;
+
+#[path = "support/desk_annual_brief.rs"]
+mod desk_annual_brief;
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_market_trigger_cannot_spend_the_last_wake_reserved_for_a_booking() {
+    use verdaxis_read::desk::proactive::booking::reminder_pass;
+    let f = Fixture::with_watches(true).await;
+    buyer_control(&f, json!({"max_daily_proactive_wakes": 1})).await;
+    let mut voyage = voyage_arguments();
+    voyage["cutoff_at"] = json!(
+        (Utc::now() + chrono::Duration::minutes(20))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    let watch = save_voyage(&f, voyage, &json!(Uuid::new_v4())).await;
+    let alert = json!({
+        "kind":"price_below",
+        "config":{"market_product":PRODUCT,"delivery_point":POINT,"threshold_usd_per_mt":"910"}
+    });
+    let (status, _) = f
+        .send(
+            Method::POST,
+            &format!("{DESK}/triggers"),
+            Some(f.buyer),
+            Some(alert),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let now = Utc::now();
+    let due = {
+        let mut conn = f.app.acquire().await.unwrap();
+        triggers::due_triggers(&mut conn, &[TriggerKind::PriceBelow], now, 10)
+            .await
+            .unwrap()
+    };
+    assert_eq!(due.len(), 1);
+    let fire = || {
+        reactor::fire(
+            &f.state,
+            due[0].0,
+            &due[0].1,
+            reactor::Card {
+                price_alert: None,
+                headline: "Market alert".into(),
+                summary: "An ordinary market alert".into(),
+                savings_usd_per_mt: None,
+                provenance: Provenance::Live,
+                critical: false,
+            },
+            now,
+        )
+    };
+    // Even an alert which reaches the database first must leave room for
+    // the already-due close. A second pass can race the actual reminder.
+    assert!(!fire().await.unwrap());
+    let (alert, booked) = tokio::join!(fire(), reminder_pass(&f.state, now));
+    assert!(!alert.unwrap());
+    assert_eq!(booked.unwrap(), 1);
+    assert_eq!(
+        f.count("SELECT count(*) FROM desk_proactive_triggers WHERE last_fired_at IS NOT NULL")
+            .await,
+        0
+    );
+    let (status, feed) = f
+        .send(Method::GET, &format!("{DESK}/feed"), Some(f.buyer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = feed["items"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    let card = &events[0]["artifacts"][0];
+    assert_eq!(card["artifact_type"], "booking_reminder");
+    assert_eq!(card["watch_id"], watch["watch_id"]);
 }

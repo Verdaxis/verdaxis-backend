@@ -222,6 +222,9 @@ pub async fn market_slice(
 pub struct SliceWithOrders {
     pub slice: Json,
     pub orders: Vec<Json>,
+    /// A persisted reference for spread rules. The display slice also
+    /// supports a demo fallback, which is never an execution input.
+    pub(crate) reference_benchmark: Option<String>,
 }
 
 pub async fn market_slice_with_orders(
@@ -249,7 +252,14 @@ pub async fn market_slice_with_orders(
         let observed_at = observed.as_str().ok_or_else(ApiError::internal)?;
         let slice = project_slice(&product, &point, &window, &rows, quote["price"].as_str(), observed_at)
             .map_err(|_| ApiError::internal())?;
-        Ok(SliceWithOrders { slice, orders: rows })
+        let reference_benchmark = quotes.get(&key)
+            .filter(|stored| stored["source"].as_str().is_some_and(|source| {
+                let source = source.trim();
+                !source.is_empty() && !source.eq_ignore_ascii_case("seed_matrix")
+            }))
+            .and_then(|stored| stored["price"].as_str())
+            .map(str::to_owned);
+        Ok(SliceWithOrders { slice, orders: rows, reference_benchmark })
     })).await
 }
 

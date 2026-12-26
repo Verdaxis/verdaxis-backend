@@ -1,0 +1,115 @@
+//! Conditional swap bid level based on the physical book when the buyer opens
+//! a reminder. No stored bid, delivery charge or benchmark is carried forward.
+use super::{VoyageTerms, Watch};
+use crate::desk::{
+    amounts::{MAX_PRICE_USD, parse_exact, plain_text},
+    tools::market,
+};
+use chrono::{SecondsFormat, Utc};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+pub(super) fn market_key<'a>(
+    policy: &'a crate::MarketPolicy,
+    terms: &VoyageTerms,
+) -> Option<(&'a str, &'a str, String)> {
+    // A berth date cannot be broadened into a spot or monthly quote. Require
+    // one precise market, including a supported lane, or omit the book hint.
+    let window = terms.delivery_window.to_ascii_uppercase();
+    if !crate::market::windows::is_canonical_window(&window) {
+        return None;
+    }
+    let point = policy
+        .points
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(&terms.port))?;
+    let mut products = policy.products.iter().filter(|p| {
+        p.code.eq_ignore_ascii_case(&terms.product)
+            || p.name.eq_ignore_ascii_case(&terms.product)
+            // The voyage conversation uses the common one-word fuel names.
+            // Only map a known spelling to one exact catalog product.
+            || (p.code == "BIO_METHANOL"
+                && ["biomethanol", "bio-methanol", "生物甲醇"].iter().any(|s| s.eq_ignore_ascii_case(&terms.product)))
+            || (p.code == "BIO_ETHANOL"
+                && ["bioethanol", "bio-ethanol", "生物乙醇"].iter().any(|s| s.eq_ignore_ascii_case(&terms.product)))
+    });
+    let p = products.next()?;
+    if products.next().is_some() || p.execution_mode != "ORDERBOOK" || !p.lanes.contains(&point.id)
+    {
+        return None;
+    }
+    Some((&p.code, &point.name, window))
+}
+
+pub(super) async fn snapshot(
+    app: &crate::AppState,
+    watch: &Watch,
+    (product, point, window): (&str, &str, String),
+) -> Option<Value> {
+    let terms = &watch.terms;
+    let now = Utc::now();
+    if watch.status != "active" || terms.cutoff_at <= now {
+        return None;
+    }
+    // Keep an optional market read from holding up the buyer's private recap.
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        market::read_slice(app, product, point, &window, now),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let level = read.summary;
+    let ask = parse_exact(level.best_real_ask_usd_per_mt.as_deref()?)?;
+    let size = parse_exact(level.best_real_ask_quantity_mt.as_deref()?)?;
+    if read.window != window
+        || ask <= Decimal::ZERO
+        || ask > MAX_PRICE_USD
+        || size < parse_exact(&terms.quantity_mt)?
+    {
+        return None;
+    }
+    // ask + excluded costs - bid <(=) target, hence bid >(=) ask - target + costs.
+    let boundary = ask - parse_exact(&terms.target_usd_per_mt)?;
+    Some(json!({
+        "market_product":product, "delivery_point":point, "availability_window":window,
+        "observed_at":now.to_rfc3339_opts(SecondsFormat::Millis,true),
+        "available_mt":plain_text(size),"ask_usd_per_mt":plain_text(ask),
+        "bid_before_charges_usd_per_mt":plain_text(boundary),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_delivery_date_or_region_cannot_select_a_market() {
+        let policy = serde_json::from_str(include_str!(
+            "../../../../../deploy/rust/market-policy.json"
+        ))
+        .unwrap();
+        let mut terms = super::super::tests::watch().terms;
+        terms.port = "Singapore".into();
+        terms.product = "Bio Methanol".into();
+        for value in ["Friday", "11–12 January", "Forward 2027", "SPOT + 7 days"] {
+            terms.delivery_window = value.to_owned();
+            assert_eq!(market_key(&policy, &terms), None);
+        }
+        terms.delivery_window = "Spot".into();
+        assert_eq!(
+            market_key(&policy, &terms),
+            Some(("BIO_METHANOL", "Singapore", "SPOT".to_owned()))
+        );
+        for grade in ["Biomethanol", "bio-methanol", "生物甲醇"] {
+            terms.product = grade.into();
+            assert_eq!(market_key(&policy, &terms).unwrap().0, "BIO_METHANOL");
+        }
+        for grade in ["methanol", "methanol blend", "ethanol", "B100 or B30"] {
+            terms.product = grade.into();
+            assert_eq!(market_key(&policy, &terms), None);
+        }
+        terms.product = "Bio Methanol".into();
+        terms.port = "ARA".into();
+        assert_eq!(market_key(&policy, &terms), None);
+    }
+}

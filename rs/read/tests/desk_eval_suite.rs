@@ -44,7 +44,7 @@ use verdaxis_read::{
                 Assumptions, Candidate, FuelProperties, compliant_saving, eu_share,
                 fuel_properties, price_candidate, rank, voyage_assumptions,
             },
-            dispatch, voice_safe_tools,
+            dispatch, tool_specs_for, voice_safe_tools,
         },
         triggers::{self, TriggerKind},
         webauthn::{
@@ -589,8 +589,21 @@ fn s18_verifier_falls_back_to_card_free_or_cjk_replacement_when_uncorrected() {
 }
 
 #[test]
-fn s19_malformed_verifier_json_returns_none_to_fail_open() {
-    assert!(parse_verifier_response("not valid json", "Offer 700 USD/mt.", true, false).is_none());
+fn s19_an_invalid_or_contradictory_verdict_is_not_an_approval() {
+    for raw in [
+        "not valid json",
+        "{}",
+        r#"{"ok":"true"}"#,
+        r#"{"ok":false,"ok":true}"#,
+        r#"{"ok":true,"issues":["wrong price"]}"#,
+        r#"{"ok":true,"edits":[{"find":"700","replace":"720"}]}"#,
+        r#"{"ok":true,"corrected_reply":"Offer 720 USD/mt."}"#,
+    ] {
+        assert!(
+            parse_verifier_response(raw, "Offer 700 USD/mt.", true, false).is_none(),
+            "{raw}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -650,6 +663,7 @@ async fn s21_verify_reply_fails_open_on_transport_error() {
     .await;
     assert!(!checked.replaced);
     assert_eq!(checked.reply, draft);
+    assert_eq!(checked.unverified, ["verifier_unavailable"]);
 }
 
 // ---- refusals -----------------------------------------------------------------
@@ -966,6 +980,21 @@ fn s34_the_cancel_ratio_breaker_trips_only_above_its_limit() {
     assert!(!cancel_ratio_tripped(&usage(0, 0), limit));
     assert!(!cancel_ratio_tripped(&usage(4, 2), limit));
     assert!(cancel_ratio_tripped(&usage(4, 3), limit));
+    // Ten of twelve falls between these two adjacent decimal limits.
+    assert!(cancel_ratio_tripped(
+        &usage(12, 10),
+        dec("0.8333333333333333333333333333")
+    ));
+    assert!(!cancel_ratio_tripped(
+        &usage(12, 10),
+        dec("0.8333333333333333333333333334")
+    ));
+    let almost_all = dec("0.9999999999999999999999999999");
+    assert!(cancel_ratio_tripped(&usage(i64::MAX, i64::MAX), almost_all));
+    assert!(!cancel_ratio_tripped(
+        &usage(i64::MAX, i64::MAX - 1),
+        almost_all
+    ));
     assert_eq!(
         decide(
             DeskRole::Buyer,
@@ -1368,6 +1397,7 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
         user_event_id: Uuid::from_u128(4),
         attempt_id: Uuid::from_u128(5),
         source_text: "Ladder it, confirm it and set up a mandate.".to_owned(),
+        recent_buyer_texts: Vec::new(),
         voice: true,
         mode: ActorMode::Call,
         untrusted_input: false,
@@ -1394,6 +1424,45 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
         assert_eq!(output.content["error"]["code"], "not_allowed", "{name}");
         assert!(output.artifacts.is_empty(), "{name}");
         assert!(output.proposal_ids.is_empty(), "{name}");
+    }
+    // Offering and execution use the same gate, including dictation sent
+    // through the text endpoint. Even an allowed draft performs no I/O.
+    let draft = json!({
+        "label": "Methanol", "market_product": PRODUCT, "delivery_point": POINT,
+        "max_order_qty_mt": "500", "max_daily_qty_mt": "1000", "max_price_usd": "900.005",
+        "expires_at": "2027-01-10T04:00:00Z",
+    })
+    .to_string();
+    let mut context = context;
+    for (voice, mode, untrusted, proactive, allowed) in [
+        (true, ActorMode::Call, false, true, false),
+        (true, ActorMode::Type, false, true, false),
+        (false, ActorMode::Dictate, false, true, false),
+        (false, ActorMode::Type, true, true, false),
+        (false, ActorMode::Type, false, false, false),
+        (false, ActorMode::Type, false, true, true),
+    ] {
+        context.voice = voice;
+        context.mode = mode;
+        context.untrusted_input = untrusted;
+        let desk = &mut std::sync::Arc::make_mut(&mut context.app.config)
+            .phase2
+            .desk;
+        desk.enabled = true;
+        desk.proactive_enabled = proactive;
+        let offered = tool_specs_for(&context)
+            .iter()
+            .any(|tool| tool.name == "draft_mandate");
+        assert_eq!(offered, allowed);
+        let output = dispatch(&context, "draft_mandate", &draft).await;
+        assert!(output.proposal_ids.is_empty());
+        if allowed {
+            assert_eq!(output.artifacts.len(), 1, "{}", output.content);
+            assert_eq!(output.content["draft"]["status"], "proposed");
+        } else {
+            assert_eq!(output.content["error"]["code"], "not_allowed");
+            assert!(output.artifacts.is_empty());
+        }
     }
     assert_eq!(pool.size(), 0, "no database connection was opened");
 }

@@ -7,9 +7,16 @@
 //! turn into orders. Counterparty identities never enter a tool result.
 pub mod account;
 pub mod advisor;
+mod alert;
+pub(super) mod delivered;
+pub(super) mod hedge;
+mod mandate;
 pub mod market;
+mod pause;
 pub mod proposals;
 pub mod screen;
+pub(in crate::desk) mod voyage;
+use super::watches::{chat, spread};
 
 use std::{future::Future, time::Duration};
 
@@ -43,6 +50,8 @@ pub struct ToolContext {
     pub attempt_id: Uuid,
     /// The user's text of this turn: the source text of a new proposal.
     pub source_text: String,
+    /// Recent buyer text only, for grounding a multi-turn booking deadline.
+    pub recent_buyer_texts: Vec<String>,
     /// True for a voice session, which cannot use text-only tools.
     pub voice: bool,
     /// How the user gave this turn; the audit chain records it.
@@ -349,7 +358,7 @@ impl From<sqlx::Error> for ToolError {
 /// one misheard number would change every row, and a ladder needs the user to
 /// read its rows. No desk tool creates a mandate or places, amends or cancels
 /// an order, so none of those can run in a call either.
-pub const VOICE_SAFE_TOOLS: [ToolName; 13] = [
+pub const VOICE_SAFE_TOOLS: [ToolName; 21] = [
     ToolName::ListMarkets,
     ToolName::GetMarketSlice,
     ToolName::FindOffers,
@@ -359,6 +368,14 @@ pub const VOICE_SAFE_TOOLS: [ToolName; 13] = [
     ToolName::GetMyOrders,
     ToolName::GetMyTrades,
     ToolName::EvaluateCompliantOptions,
+    ToolName::CheckDeliveredSpread,
+    ToolName::CheckHedge,
+    ToolName::DraftVoyage,
+    ToolName::FindVoyages,
+    ToolName::CheckVoyage,
+    ToolName::VoyageAttention,
+    ToolName::ComparePortCosts,
+    ToolName::CheckAnnualVolume,
     ToolName::CreateProposal,
     ToolName::SaveMemory,
     ToolName::ListSupplyProfiles,
@@ -377,15 +394,30 @@ pub enum ToolName {
     GetMyOrders,
     GetMyTrades,
     EvaluateCompliantOptions,
+    CheckDeliveredSpread,
+    CheckHedge,
+    ComparePortCosts,
+    CheckAnnualVolume,
     CreateProposal,
     CreateLadderProposal,
+    DraftMandate,
+    ListAlerts,
+    DraftAlertChange,
+    ListMandates,
+    DraftMandatePause,
+    VoyageAttention,
+    DraftAlert,
+    DraftVoyage,
+    FindVoyages,
+    CheckVoyage,
+    SpreadMonitor,
     ListSupplyProfiles,
     SaveMemory,
     OpenView,
 }
 
 impl ToolName {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 29] = [
         Self::ListMarkets,
         Self::GetMarketSlice,
         Self::FindOffers,
@@ -395,8 +427,23 @@ impl ToolName {
         Self::GetMyOrders,
         Self::GetMyTrades,
         Self::EvaluateCompliantOptions,
+        Self::CheckDeliveredSpread,
+        Self::CheckHedge,
+        Self::ComparePortCosts,
+        Self::CheckAnnualVolume,
         Self::CreateProposal,
         Self::CreateLadderProposal,
+        Self::DraftMandate,
+        Self::ListAlerts,
+        Self::DraftAlertChange,
+        Self::ListMandates,
+        Self::DraftMandatePause,
+        Self::VoyageAttention,
+        Self::DraftAlert,
+        Self::DraftVoyage,
+        Self::FindVoyages,
+        Self::CheckVoyage,
+        Self::SpreadMonitor,
         Self::ListSupplyProfiles,
         Self::SaveMemory,
         Self::OpenView,
@@ -412,9 +459,24 @@ impl ToolName {
             Self::GetMarketTrades => "get_market_trades",
             Self::GetMyOrders => "get_my_orders",
             Self::GetMyTrades => "get_my_trades",
+            Self::CheckDeliveredSpread => "check_delivered_spread",
+            Self::CheckHedge => "check_hedge",
+            Self::ComparePortCosts => "compare_port_costs",
+            Self::CheckAnnualVolume => "check_annual_volume",
             Self::EvaluateCompliantOptions => "evaluate_compliant_options",
             Self::CreateProposal => "create_proposal",
             Self::CreateLadderProposal => "create_ladder_proposal",
+            Self::DraftMandate => "draft_mandate",
+            Self::ListAlerts => "list_alerts",
+            Self::DraftAlertChange => "draft_alert_change",
+            Self::ListMandates => "list_mandates",
+            Self::DraftMandatePause => "draft_mandate_pause",
+            Self::VoyageAttention => "voyage_attention",
+            Self::DraftAlert => "draft_alert",
+            Self::DraftVoyage => "draft_voyage",
+            Self::FindVoyages => "find_voyages",
+            Self::CheckVoyage => "check_voyage",
+            Self::SpreadMonitor => "spread_monitor",
             Self::ListSupplyProfiles => "list_supply_profiles",
             Self::SaveMemory => "save_memory",
             Self::OpenView => "open_view",
@@ -441,7 +503,11 @@ impl ToolName {
     /// account and compliance tools read their figures from the database.
     pub fn verifies_prices(self, untrusted_input: bool) -> bool {
         let proposes = matches!(self, Self::CreateProposal | Self::CreateLadderProposal);
-        !(untrusted_input && proposes)
+        // A mandate sets the user's bounds. It cannot verify a market price.
+        !self.is_scenario()
+            && !self.alert_tool()
+            && !self.mandate_tool()
+            && !(untrusted_input && proposes)
     }
 
     /// True for a tool in [`VOICE_SAFE_TOOLS`].
@@ -455,9 +521,49 @@ impl ToolName {
         self == Self::OpenView
     }
 
-    /// Supply profiles belong to suppliers only.
+    fn alert_tool(self) -> bool {
+        matches!(
+            self,
+            Self::DraftAlert | Self::ListAlerts | Self::DraftAlertChange
+        )
+    }
+    fn mandate_tool(self) -> bool {
+        matches!(
+            self,
+            Self::DraftMandate | Self::ListMandates | Self::DraftMandatePause
+        )
+    }
+
+    fn is_manual_voyage(self) -> bool {
+        matches!(
+            self,
+            Self::DraftVoyage
+                | Self::FindVoyages
+                | Self::CheckVoyage
+                | Self::VoyageAttention
+                | Self::SpreadMonitor
+        )
+    }
+
+    /// Scenario inputs can be suggested by the model. Their arithmetic is
+    /// verifiable but cannot establish a market price or authorize a trade.
+    fn is_scenario(self) -> bool {
+        self.is_manual_voyage()
+            || matches!(
+                self,
+                Self::CheckDeliveredSpread
+                    | Self::CheckHedge
+                    | Self::ComparePortCosts
+                    | Self::CheckAnnualVolume
+            )
+    }
+
+    /// Supply profiles belong to suppliers. Procurement scenarios belong to buyers.
     pub fn allowed_for(self, role: DeskRole) -> bool {
-        self != Self::ListSupplyProfiles || role == DeskRole::Supplier
+        match role {
+            DeskRole::Supplier => !self.is_scenario(),
+            DeskRole::Buyer => self != Self::ListSupplyProfiles,
+        }
     }
 
     pub fn spec(self) -> ToolSpec {
@@ -470,9 +576,24 @@ impl ToolName {
             Self::GetMarketTrades => market::GET_MARKET_TRADES,
             Self::GetMyOrders => account::GET_MY_ORDERS,
             Self::GetMyTrades => account::GET_MY_TRADES,
+            Self::CheckDeliveredSpread => delivered::CHECK,
+            Self::CheckHedge => hedge::CHECK_HEDGE,
+            Self::ListAlerts => alert::LIST_ALERTS,
+            Self::DraftAlertChange => alert::DRAFT_ALERT_CHANGE,
+            Self::ListMandates => pause::LIST_MANDATES,
+            Self::DraftMandatePause => pause::DRAFT_MANDATE_PAUSE,
+            Self::VoyageAttention => chat::VOYAGE_ATTENTION,
+            Self::DraftAlert => alert::DRAFT_ALERT,
+            Self::DraftVoyage => chat::DRAFT_VOYAGE,
+            Self::FindVoyages => chat::FIND_VOYAGES,
+            Self::CheckVoyage => chat::CHECK_VOYAGE,
+            Self::SpreadMonitor => spread::chat::REVIEW,
+            Self::ComparePortCosts => voyage::COMPARE_PORT_COSTS,
+            Self::CheckAnnualVolume => voyage::CHECK_ANNUAL_VOLUME,
             Self::EvaluateCompliantOptions => advisor::EVALUATE_COMPLIANT_OPTIONS,
             Self::CreateProposal => proposals::CREATE_PROPOSAL,
             Self::CreateLadderProposal => proposals::CREATE_LADDER_PROPOSAL,
+            Self::DraftMandate => mandate::DRAFT_MANDATE,
             Self::ListSupplyProfiles => proposals::LIST_SUPPLY_PROFILES,
             Self::SaveMemory => proposals::SAVE_MEMORY,
             Self::OpenView => screen::OPEN_VIEW,
@@ -485,31 +606,72 @@ impl ToolName {
     }
 
     fn available(self, role: DeskRole, voice: bool, untrusted_input: bool) -> bool {
-        let memory_blocked = untrusted_input && self == Self::SaveMemory;
+        let blocked = untrusted_input
+            && (matches!(self, Self::SaveMemory | Self::SpreadMonitor)
+                || self.mandate_tool()
+                || self.alert_tool());
         let in_mode = if voice {
             self.is_voice_safe()
         } else {
             !self.is_voice_only()
         };
-        self.allowed_for(role) && in_mode && !memory_blocked
+        self.allowed_for(role) && in_mode && !blocked
+    }
+
+    /// Use the same gate when offering and running a tool. A dictated
+    /// message is a text request with voice=false, but its mode is Dictate.
+    pub(crate) fn available_for(self, context: &ToolContext) -> bool {
+        let desk = &context.app.config.phase2.desk;
+        self.available(context.actor.role, context.voice, context.untrusted_input)
+            && (!self.is_manual_voyage() || (desk.enabled && desk.watches_enabled))
+            && (self != Self::SpreadMonitor
+                || (matches!(context.mode, ActorMode::Type | ActorMode::Dictate)
+                    && spread::can_monitor(desk, context.actor)))
+            && (!self.alert_tool()
+                || (matches!(context.mode, ActorMode::Type | ActorMode::Dictate)
+                    && desk.enabled
+                    && desk.proactive_enabled))
+            && (!self.mandate_tool()
+                || (context.mode == ActorMode::Type && desk.enabled && desk.proactive_enabled))
     }
 }
 
 /// The tools of one role. A voice session gets only the voice-safe tools.
 pub fn tool_specs(role: DeskRole, voice: bool) -> Vec<ToolSpec> {
-    tools_for(role, voice, false)
+    // A role alone cannot authorize a mandate draft.
+    tools_for(|tool| {
+        !tool.is_manual_voyage()
+            && !tool.alert_tool()
+            && !tool.mandate_tool()
+            && tool.available(role, voice, false)
+    })
+}
+
+/// Only an enabled buyer call can read voyages or prepare a reminder
+/// for review. No screen action or spoken instruction can save one.
+pub(in crate::desk) fn call_tool_specs(
+    role: DeskRole,
+    watches: bool,
+    untrusted: bool,
+    screen: bool,
+) -> Vec<ToolSpec> {
+    tools_for(|tool| {
+        tool.available(role, true, untrusted)
+            && (!tool.is_manual_voyage() || watches)
+            && (*tool != ToolName::OpenView || screen)
+    })
 }
 
 /// The tools of one turn: also without `save_memory` when the turn carries
 /// forwarded text.
 pub fn tool_specs_for(context: &ToolContext) -> Vec<ToolSpec> {
-    tools_for(context.actor.role, context.voice, context.untrusted_input)
+    tools_for(|tool| tool.available_for(context))
 }
 
-fn tools_for(role: DeskRole, voice: bool, untrusted_input: bool) -> Vec<ToolSpec> {
+fn tools_for(available: impl Fn(&ToolName) -> bool) -> Vec<ToolSpec> {
     ToolName::ALL
         .into_iter()
-        .filter(|tool| tool.available(role, voice, untrusted_input))
+        .filter(available)
         .map(ToolName::spec)
         .collect()
 }
@@ -531,8 +693,7 @@ fn parse_arguments<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolError
 
 /// Run one tool call. Every failure becomes content that the model can read.
 pub async fn dispatch(context: &ToolContext, name: &str, arguments: &str) -> ToolOutput {
-    let tool = ToolName::parse(name)
-        .filter(|tool| tool.available(context.actor.role, context.voice, context.untrusted_input));
+    let tool = ToolName::parse(name).filter(|tool| tool.available_for(context));
     let Some(tool) = tool else {
         return ToolOutput::error(&ToolError::forbidden("This tool is not available."));
     };
@@ -572,6 +733,24 @@ async fn run(
         }
         ToolName::GetMyOrders => account::get_my_orders(context, parse_arguments(arguments)?).await,
         ToolName::GetMyTrades => account::get_my_trades(context, parse_arguments(arguments)?).await,
+        ToolName::ListAlerts => alert::list_alerts(context, parse_arguments(arguments)?).await,
+        ToolName::DraftAlertChange => {
+            alert::draft_alert_change(context, parse_arguments(arguments)?).await
+        }
+        ToolName::ListMandates => pause::list(context, parse_arguments(arguments)?).await,
+        ToolName::DraftMandatePause => pause::draft(context, parse_arguments(arguments)?).await,
+        ToolName::VoyageAttention => {
+            chat::voyage_attention(context, parse_arguments(arguments)?).await
+        }
+        ToolName::DraftAlert => alert::draft_alert(context, parse_arguments(arguments)?).await,
+        ToolName::DraftVoyage => chat::draft_voyage(context, parse_arguments(arguments)?).await,
+        ToolName::FindVoyages => chat::find_voyages(context, parse_arguments(arguments)?).await,
+        ToolName::CheckVoyage => chat::check_voyage(context, parse_arguments(arguments)?).await,
+        ToolName::SpreadMonitor => spread::chat::review(context, parse_arguments(arguments)?).await,
+        ToolName::CheckDeliveredSpread => delivered::check(parse_arguments(arguments)?),
+        ToolName::CheckHedge => hedge::check_hedge(context, parse_arguments(arguments)?).await,
+        ToolName::ComparePortCosts => voyage::compare_port_costs(parse_arguments(arguments)?),
+        ToolName::CheckAnnualVolume => voyage::check_annual_volume(parse_arguments(arguments)?),
         ToolName::EvaluateCompliantOptions => {
             advisor::evaluate_compliant_options(context, parse_arguments(arguments)?).await
         }
@@ -581,6 +760,12 @@ async fn run(
         ToolName::CreateLadderProposal => {
             proposals::create_ladder_proposal(context, parse_arguments(arguments)?).await
         }
+        ToolName::DraftMandate => mandate::draft_mandate(
+            context.actor.role,
+            &context.app.policy,
+            context.now,
+            parse_arguments(arguments)?,
+        ),
         ToolName::ListSupplyProfiles => {
             proposals::list_supply_profiles(context, parse_arguments(arguments)?).await
         }
@@ -589,22 +774,86 @@ async fn run(
     }
 }
 
-/// Keep the model's content within the size limit. Artifacts are unchanged:
-/// the user sees the full result.
-fn bounded(mut output: ToolOutput) -> ToolOutput {
-    if output.content.to_string().chars().count() > MAX_CONTENT_CHARS {
-        output.content = json!({
-            "truncated": true,
-            "note": "The result is too long to show here; the cards show it in full.",
-            "artifact_count": output.artifacts.len(),
-        });
+/// Keep aggregate figures and a prefix of complete rows in the model's
+/// budget. Cards keep the original page. Count JSON characters, including
+/// escapes and separators, without repeatedly encoding the remaining rows.
+pub(super) fn fit_digest(content: &mut Value, limit: usize) -> bool {
+    let (key, shown) = if content.get("shown_orders").is_some() {
+        ("orders", "shown_orders")
+    } else if content.get("shown_trades").is_some() {
+        ("trades", "shown_trades")
+    } else {
+        return false;
+    };
+    content["truncated"] = json!(true);
+    let mut chars = content.to_string().chars().count();
+    let Some(rows) = content[key].as_array_mut() else {
+        return false;
+    };
+    let original_digits = rows.len().to_string().len();
+    while chars > limit {
+        let Some(tail) = rows.pop() else {
+            return false;
+        };
+        chars -= tail.to_string().chars().count() + usize::from(!rows.is_empty());
+        if chars <= limit + original_digits - rows.len().to_string().len() {
+            break;
+        }
     }
+    let count = rows.len();
+    content[shown] = json!(count);
+    true
+}
+
+fn bounded(mut output: ToolOutput) -> ToolOutput {
+    if output.content.to_string().chars().count() <= MAX_CONTENT_CHARS
+        || fit_digest(&mut output.content, MAX_CONTENT_CHARS)
+    {
+        return output;
+    }
+    output.content = json!({
+        "truncated": true,
+        "note": if output.artifacts.is_empty() {
+            "The result is too long. Try a narrower request."
+        } else {
+            "The result is too long. Review the attached cards."
+        },
+        "artifact_count": output.artifacts.len(),
+    });
     output
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_digests_keep_exact_totals_and_whole_recent_rows() {
+        for (key, shown) in [("orders", "shown_orders"), ("trades", "shown_trades")] {
+            let rows: Vec<_> = (0..50)
+                .map(|i| json!({"n":i, "label":"价\n".repeat(220)}))
+                .collect();
+            let content = json!({(key):rows, (shown):50, "total":"12345.67"});
+            let out = bounded(ToolOutput::content(content.clone())).content;
+            let kept = out[key].as_array().unwrap().len();
+            assert!((1..50).contains(&kept));
+            assert_eq!(out[key], json!(rows[..kept]));
+            assert_eq!(out[shown], kept);
+            assert_eq!(out["total"], "12345.67");
+            assert_eq!(out["truncated"], true);
+            assert!(out.to_string().chars().count() <= MAX_CONTENT_CHARS);
+            let mut next = out;
+            next[key].as_array_mut().unwrap().push(rows[kept].clone());
+            next[shown] = json!(kept + 1);
+            assert!(next.to_string().chars().count() > MAX_CONTENT_CHARS);
+            // Dropping the tenth row also frees one digit in shown_*.
+            let mut small = json!({(key):[0,1,2,3,4,5,6,7,8,9], (shown):10});
+            let expected = json!({(key):[0,1,2,3,4,5,6,7,8], (shown):9, "truncated":true});
+            assert!(fit_digest(&mut small, expected.to_string().len()));
+            assert_eq!(small, expected);
+            assert!(!fit_digest(&mut small, 1));
+        }
+    }
 
     #[test]
     fn every_tool_has_a_valid_object_schema_and_a_unique_name() {
@@ -641,14 +890,58 @@ mod tests {
         assert!(supplier_voice.contains(&"list_supply_profiles"));
         assert!(supplier_voice.contains(&"open_view"));
         assert!(!supplier_voice.contains(&"create_ladder_proposal"));
-        // The voice list is every tool except the ladder tool.
-        assert_eq!(voice.len(), ToolName::ALL.len() - 1);
-        let forwarded: Vec<&str> = tools_for(DeskRole::Buyer, false, true)
+        assert!(!voice.contains(&"draft_mandate"));
+        for tool in [
+            ToolName::DraftVoyage,
+            ToolName::FindVoyages,
+            ToolName::CheckVoyage,
+            ToolName::SpreadMonitor,
+            ToolName::VoyageAttention,
+        ] {
+            assert!(!buyer.contains(&tool.as_str()));
+            assert_eq!(
+                voice.contains(&tool.as_str()),
+                tool != ToolName::SpreadMonitor
+            );
+            for (role, enabled, offered) in [
+                (DeskRole::Buyer, true, tool != ToolName::SpreadMonitor),
+                (DeskRole::Buyer, false, false),
+                (DeskRole::Supplier, true, false),
+            ] {
+                assert_eq!(
+                    call_tool_specs(role, enabled, false, false)
+                        .iter()
+                        .any(|spec| spec.name == tool.as_str()),
+                    offered
+                );
+            }
+            assert!(!tool.allowed_for(DeskRole::Supplier));
+            assert!(!tool.verifies_prices(false) && !tool.verifies_prices(true));
+            assert!(!tool.writes());
+        }
+        assert!(!voice.contains(&"draft_alert") && !supplier_voice.contains(&"draft_alert"));
+        assert_eq!(voice.len(), ToolName::ALL.len() - 8);
+        let forwarded: Vec<&str> = tools_for(|tool| tool.available(DeskRole::Buyer, false, true))
             .iter()
             .map(|spec| spec.name)
             .collect();
         assert!(!forwarded.contains(&"save_memory"));
+        assert!(!forwarded.contains(&"draft_mandate"));
+        assert!(!forwarded.contains(&"draft_alert"));
+        assert!(!forwarded.contains(&"spread_monitor"));
         assert!(forwarded.contains(&"find_offers"));
+        for tool in [
+            ToolName::CheckDeliveredSpread,
+            ToolName::CheckHedge,
+            ToolName::ComparePortCosts,
+            ToolName::CheckAnnualVolume,
+        ] {
+            assert!(buyer.contains(&tool.as_str()));
+            assert!(voice.contains(&tool.as_str()));
+            assert!(!supplier_voice.contains(&tool.as_str()));
+            assert!(!tool.verifies_prices(false) && !tool.verifies_prices(true));
+            assert!(!tool.writes());
+        }
     }
 
     #[test]

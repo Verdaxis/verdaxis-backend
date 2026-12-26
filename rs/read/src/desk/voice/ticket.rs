@@ -47,6 +47,10 @@ const MAX_CONSUMED_TICKETS: usize = 4096;
 /// never fill the whole set and refuse the tickets of other users.
 const MAX_CONSUMED_TICKETS_PER_USER: usize = 16;
 
+// Only the signed claim uses this variant. Older sockets reject an unknown
+// mode, whereas they would silently ignore an extra precondition claim.
+const FIRST_CALL: &str = "call_if_empty";
+
 /// What one ticket admits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TicketGrant {
@@ -54,6 +58,7 @@ pub struct TicketGrant {
     pub organization_id: Uuid,
     pub thread_id: Uuid,
     pub mode: VoiceMode,
+    pub expect_empty: bool,
 }
 
 /// A signed ticket and its expiry.
@@ -100,12 +105,16 @@ impl TicketSigner {
     /// A new ticket for `grant`, with a new random `jti`.
     pub fn issue(&self, grant: TicketGrant, now: DateTime<Utc>) -> IssuedTicket {
         let expires_at = now + Duration::seconds(TICKET_TTL_SECONDS);
+        let mode = match grant.mode {
+            VoiceMode::Call if grant.expect_empty => FIRST_CALL,
+            mode => mode.as_str(),
+        };
         let claims = json!({
             "type": TokenType::DeskVoice.claim(),
             "sub": grant.user_id.to_string(),
             "org_id": grant.organization_id.to_string(),
             "thread_id": grant.thread_id.to_string(),
-            "mode": grant.mode.as_str(),
+            "mode": mode,
             "environment": self.environment,
             "jti": Uuid::new_v4().to_string(),
             "iat": now.timestamp(),
@@ -161,13 +170,16 @@ pub fn verify(
     if text("environment") != Some(normalized_environment(environment).as_str()) {
         return Err(TicketRefusal::Invalid);
     }
+    let (mode, expect_empty) = match text("mode").ok_or(TicketRefusal::Invalid)? {
+        FIRST_CALL => (VoiceMode::Call, true),
+        mode => (VoiceMode::parse(mode).ok_or(TicketRefusal::Invalid)?, false),
+    };
     let grant = TicketGrant {
         user_id: verified.subject(),
         organization_id: uuid("org_id").ok_or(TicketRefusal::Invalid)?,
         thread_id: uuid("thread_id").ok_or(TicketRefusal::Invalid)?,
-        mode: text("mode")
-            .and_then(VoiceMode::parse)
-            .ok_or(TicketRefusal::Invalid)?,
+        mode,
+        expect_empty,
     };
     Ok(VoiceTicket {
         jti: uuid("jti").ok_or(TicketRefusal::Invalid)?,
@@ -276,7 +288,28 @@ mod tests {
             organization_id: Uuid::from_u128(2),
             thread_id: Uuid::from_u128(3),
             mode: VoiceMode::Call,
+            expect_empty: false,
         }
+    }
+
+    #[test]
+    fn a_first_call_round_trips_only_through_the_guarded_ticket_parser() {
+        let signer = TicketSigner::from_options(&options(), "test").unwrap();
+        let now = Utc::now();
+        let grant = TicketGrant {
+            expect_empty: true,
+            ..grant()
+        };
+        let issued = signer.issue(grant, now);
+        let token = verify_token(&issued.ticket, &settings(), TokenType::DeskVoice, now).unwrap();
+        let mode = token.claim("mode").and_then(Value::as_str).unwrap();
+        assert_eq!(VoiceMode::parse(mode), None);
+        assert_eq!(
+            verify(&issued.ticket, &settings(), "test", now)
+                .unwrap()
+                .grant,
+            grant
+        );
     }
 
     #[test]

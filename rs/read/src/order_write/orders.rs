@@ -650,6 +650,98 @@ pub(crate) struct OwnerOrderRead {
     pub statuses: Option<Vec<String>>,
 }
 
+/// The visible orders and totals of the same filtered snapshot.
+pub(crate) struct OwnerOrderDigest {
+    pub orders: Vec<Value>,
+    pub count: i64,
+    pub open_value: Decimal,
+}
+
+pub(crate) async fn owner_digest(
+    conn: &mut PgConnection,
+    organization: Uuid,
+    user_id: Uuid,
+    statuses: Option<Vec<String>>,
+    limit: i64,
+    now: DateTime<Utc>,
+    policy: &MarketPolicy,
+) -> Result<OwnerOrderDigest, MarketWriteError> {
+    let read = OwnerOrderRead {
+        skip: 0,
+        limit,
+        template: false,
+        user_id: Some(user_id),
+        statuses,
+    };
+    let rows = owner_rows(conn, organization, &read, now, policy, true).await?;
+    let (count, open_value) = match rows.first() {
+        Some(row) => (
+            row.try_get("order_count")?,
+            Decimal::from_str_exact(row.try_get("open_value")?).map_err(|_| internal())?,
+        ),
+        None => (0, Decimal::ZERO),
+    };
+    Ok(OwnerOrderDigest {
+        orders: rows
+            .iter()
+            .map(owner_projection)
+            .collect::<Result<_, _>>()?,
+        count,
+        open_value,
+    })
+}
+
+async fn owner_rows(
+    conn: &mut PgConnection,
+    organization: Uuid,
+    request: &OwnerOrderRead,
+    now: DateTime<Utc>,
+    policy: &MarketPolicy,
+    personal_digest: bool,
+) -> Result<Vec<sqlx::postgres::PgRow>, MarketWriteError> {
+    // Only the Desk digest needs full-set aggregates. Recheck membership
+    // because the user's conversation may outlive the authentication read.
+    let (totals, membership) = if personal_digest {
+        (
+            ", count(*) OVER () AS order_count, \
+             coalesce(sum(o.remaining_quantity_mt * o.price_per_mt_usd) \
+               FILTER (WHERE o.status IN ('OPEN','PARTIALLY_FILLED')) OVER (), 0)::text AS open_value",
+            "AND EXISTS (SELECT 1 FROM users WHERE id = $7 AND organization_id = $1)",
+        )
+    } else {
+        ("", "")
+    };
+    let sql = format!(
+        "SELECT to_jsonb(o) || jsonb_build_object( \
+           'quantity_mt', o.quantity_mt::text, 'remaining_quantity_mt', o.remaining_quantity_mt::text, \
+           'price_per_mt_usd', o.price_per_mt_usd::text, 'carbon_intensity_gco2_mj', o.carbon_intensity_gco2_mj::text, \
+           'energy_density_mj_kg', o.energy_density_mj_kg::text) AS data, \
+         p.name AS product_name, (SELECT value->>'code' FROM jsonb_array_elements($6::jsonb->'products') \
+           WHERE value->>'id' = p.id::text) AS market_product, \
+         p.fuel_type AS fuel_type, p.fuel_grade AS fuel_grade, d.name AS point_name, d.region AS region, \
+         coalesce(org.supplier_tier::text,'INDEPENDENT') AS tier_label, \
+         (SELECT count(*) FROM trades t WHERE (o.side::text='ASK' AND t.ask_order_id=o.id) \
+           OR (o.side::text='BID' AND t.bid_order_id=o.id)) AS trade_count {totals} \
+         FROM orderbook_orders o JOIN products p ON p.id=o.product_id \
+         LEFT JOIN organizations org ON org.id=o.organization_id LEFT JOIN delivery_points d ON d.id=o.delivery_point_id \
+         WHERE o.organization_id=$1 AND ($7::uuid IS NULL OR o.owner_user_id=$7) \
+           AND ($8::text[] IS NULL OR o.status::text=ANY($8)) \
+           AND (NOT $2 OR (o.side::text='ASK' AND (o.expires_at IS NULL OR o.expires_at>$3))) \
+           {membership} ORDER BY o.created_at DESC,o.id DESC OFFSET $4 LIMIT $5"
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(organization)
+        .bind(request.template)
+        .bind(now)
+        .bind(if request.template { 0 } else { request.skip })
+        .bind(if request.template { 1 } else { request.limit })
+        .bind(serde_json::to_value(policy).map_err(|_| internal())?)
+        .bind(request.user_id)
+        .bind(&request.statuses)
+        .fetch_all(conn)
+        .await?)
+}
+
 pub(crate) async fn owner_read(
     conn: &mut PgConnection,
     organization: Uuid,
@@ -658,8 +750,7 @@ pub(crate) async fn owner_read(
     policy: &MarketPolicy,
     config: &crate::Config,
 ) -> Result<Value, MarketWriteError> {
-    let rows=sqlx::query("SELECT to_jsonb(o) || jsonb_build_object('quantity_mt',o.quantity_mt::text,'remaining_quantity_mt',o.remaining_quantity_mt::text,'price_per_mt_usd',o.price_per_mt_usd::text,'carbon_intensity_gco2_mj',o.carbon_intensity_gco2_mj::text,'energy_density_mj_kg',o.energy_density_mj_kg::text) AS data,p.name AS product_name,(SELECT value->>'code' FROM jsonb_array_elements($6::jsonb->'products') WHERE value->>'id'=p.id::text) AS market_product,p.fuel_type AS fuel_type,p.fuel_grade AS fuel_grade,d.name AS point_name,d.region AS region,COALESCE(org.supplier_tier::text,'INDEPENDENT') AS tier_label,(SELECT count(*) FROM trades t WHERE (o.side::text='ASK' AND t.ask_order_id=o.id) OR (o.side::text='BID' AND t.bid_order_id=o.id)) AS trade_count FROM orderbook_orders o JOIN products p ON p.id=o.product_id LEFT JOIN organizations org ON org.id=o.organization_id LEFT JOIN delivery_points d ON d.id=o.delivery_point_id WHERE o.organization_id=$1 AND ($7::uuid IS NULL OR o.owner_user_id=$7) AND ($8::text[] IS NULL OR o.status::text=ANY($8)) AND (NOT $2 OR (o.side::text='ASK' AND (o.expires_at IS NULL OR o.expires_at>$3))) ORDER BY o.created_at DESC,o.id DESC OFFSET $4 LIMIT $5")
-            .bind(organization).bind(request.template).bind(now).bind(if request.template{0}else{request.skip}).bind(if request.template{1}else{request.limit}).bind(serde_json::to_value(policy).map_err(|_|internal())?).bind(request.user_id).bind(&request.statuses).fetch_all(&mut *conn).await?;
+    let rows = owner_rows(conn, organization, request, now, policy, false).await?;
     if request.template {
         return rows
             .first()

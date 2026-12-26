@@ -1,5 +1,6 @@
 //! The user's proactive triggers: `GET/POST /api/desk/triggers` and
-//! `PATCH/DELETE /api/desk/triggers/{id}`.
+//! `PATCH/DELETE /api/desk/triggers/{id}`. Chat confirmations use only
+//! server-stored terms and apply the change once, even on a retried request.
 //!
 //! A trigger tells the proactive reactor which market condition to watch for
 //! the user. Each kind has one fixed `config` shape; the routes refuse other
@@ -28,9 +29,12 @@ use super::routes::{
     Gate, append_audit, authenticated, body, created, desk_actor, respond, user_event,
 };
 use super::{DeskActor, DeskRole, amounts, conflict, invalid_request, not_found};
+use super::{artifacts::DeskArtifact, profile};
 use crate::{ApiError, MarketPolicy, auth::AuthenticatedTransaction};
 
 pub const TRIGGERS: &str = "/api/desk/triggers";
+const CHAT_TRIGGER: &str = "/api/desk/triggers/from-chat/{artifact_id}";
+const CHAT_CHANGE: &str = "/api/desk/triggers/changes/{artifact_id}";
 pub const TRIGGER: &str = "/api/desk/triggers/{trigger_id}";
 
 /// The most triggers of one user.
@@ -156,17 +160,14 @@ pub fn validate_config(
     let mut stored = Map::new();
     if shape.product {
         let product = text_entry(entries, MARKET_PRODUCT)?;
-        if !policy.products.iter().any(|known| known.code == product) {
+        if shape.hub {
+            let point = text_entry(entries, DELIVERY_POINT)?;
+            super::check_market(policy, product, point)?;
+            stored.insert(DELIVERY_POINT.to_owned(), json!(point));
+        } else if !policy.products.iter().any(|known| known.code == product) {
             return Err(invalid_request("Use a market product of the catalog."));
         }
         stored.insert(MARKET_PRODUCT.to_owned(), json!(product));
-    }
-    if shape.hub {
-        let point = text_entry(entries, DELIVERY_POINT)?;
-        if !policy.points.iter().any(|known| known.name == point) {
-            return Err(invalid_request("Use a delivery point of the catalog."));
-        }
-        stored.insert(DELIVERY_POINT.to_owned(), json!(point));
     }
     if let Some(key) = shape.threshold {
         let text = text_entry(entries, key)?;
@@ -354,23 +355,30 @@ pub async fn scan_due_triggers(
     Ok(due)
 }
 
-/// Claim one alert of a trigger: true when this call set `last_fired_at` to
-/// `now`. The update succeeds only for an enabled trigger whose cooldown has
-/// elapsed, so of two concurrent claims at most one wins. Run it in a READ
-/// WRITE transaction: the pool's sessions are read only by default.
+/// Claim exactly the trigger that was evaluated. A market read may have
+/// waited behind an edit. A stale card must not consume the new rule's
+/// cooldown. The UPDATE rechecks the conditions under the same row lock.
 pub async fn claim_fire(
     conn: &mut PgConnection,
-    trigger_id: Uuid,
+    trigger: &StoredTrigger,
     now: DateTime<Utc>,
 ) -> Result<bool, ApiError> {
     let claimed: Option<Uuid> = sqlx::query_scalar(
         "UPDATE public.desk_proactive_triggers SET last_fired_at = $2 \
-         WHERE id = $1 AND enabled AND (last_fired_at IS NULL \
+         WHERE id = $1 AND enabled AND user_id = $3 AND organization_id = $4 \
+         AND kind = $5 AND config = $6 AND cooldown_seconds = $7 AND updated_at = $8 \
+         AND (last_fired_at IS NULL \
          OR last_fired_at + make_interval(secs => cooldown_seconds::double precision) <= $2) \
          RETURNING id",
     )
-    .bind(trigger_id)
+    .bind(trigger.id)
     .bind(now)
+    .bind(trigger.user_id)
+    .bind(trigger.organization_id)
+    .bind(trigger.kind.as_str())
+    .bind(&trigger.config)
+    .bind(trigger.cooldown_seconds)
+    .bind(trigger.updated_at)
     .fetch_optional(conn)
     .await
     .map_err(|_| ApiError::database())?;
@@ -408,6 +416,8 @@ async fn lock_owned_trigger(
 
 pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
+        .route(CHAT_TRIGGER, axum::routing::post(confirm_alert))
+        .route(CHAT_CHANGE, axum::routing::post(confirm_change))
         .route(TRIGGERS, get(list_triggers).post(create_trigger))
         .route(
             TRIGGER,
@@ -447,6 +457,14 @@ async fn list_triggers(State(runtime): State<DeskRuntime>, headers: HeaderMap) -
 
 async fn list_triggers_in(tx: &mut AuthenticatedTransaction<'_>) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
+    let triggers = owned_triggers(tx.connection(), &actor).await?;
+    Ok(json!({"triggers": triggers.iter().map(StoredTrigger::to_json).collect::<Vec<_>>()}))
+}
+
+pub(super) async fn owned_triggers(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+) -> Result<Vec<StoredTrigger>, ApiError> {
     let sql = format!(
         "SELECT {TRIGGER_COLUMNS} FROM public.desk_proactive_triggers t \
          WHERE t.user_id = $1 AND t.organization_id = $2 \
@@ -456,14 +474,10 @@ async fn list_triggers_in(tx: &mut AuthenticatedTransaction<'_>) -> Result<Value
         .bind(actor.user_id)
         .bind(actor.organization_id)
         .bind(MAX_TRIGGERS_PER_USER)
-        .fetch_all(tx.connection())
+        .fetch_all(conn)
         .await
         .map_err(|_| ApiError::database())?;
-    let triggers = rows
-        .iter()
-        .map(|row| trigger_from_row(row).map(|trigger| trigger.to_json()))
-        .collect::<Result<Vec<Value>, ApiError>>()?;
-    Ok(json!({"triggers": triggers}))
+    rows.iter().map(trigger_from_row).collect()
 }
 
 async fn create_trigger(State(runtime): State<DeskRuntime>, request: Request) -> Response {
@@ -493,6 +507,373 @@ async fn create_trigger_in(
     let input = parsed?;
     let config = validate_config(input.kind, &input.config, &policy)?;
     let cooldown = check_cooldown(input.cooldown_seconds.unwrap_or(DEFAULT_COOLDOWN_SECONDS))?;
+    insert_trigger(
+        tx,
+        actor,
+        Uuid::new_v4(),
+        input.kind,
+        config,
+        input.enabled.unwrap_or(true),
+        cooldown,
+    )
+    .await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmAlert {}
+
+async fn confirm_alert(
+    State(runtime): State<DeskRuntime>,
+    Path(id): Path<Uuid>,
+    request: Request,
+) -> Response {
+    confirm_review(runtime, id, request, CHAT_TRIGGER).await
+}
+
+async fn confirm_change(
+    State(runtime): State<DeskRuntime>,
+    Path(id): Path<Uuid>,
+    request: Request,
+) -> Response {
+    confirm_review(runtime, id, request, CHAT_CHANGE).await
+}
+
+async fn confirm_review(
+    runtime: DeskRuntime,
+    id: Uuid,
+    request: Request,
+    route: &'static str,
+) -> Response {
+    let headers = request.headers().clone();
+    let parsed = super::routes::optional_body::<ConfirmAlert>(request).await;
+    let desk = &runtime.app.config.phase2.desk;
+    let enabled = desk.proactive_enabled;
+    let policy = runtime.app.policy.clone();
+    let result = authenticated(
+        &runtime,
+        &headers,
+        "POST",
+        route,
+        Gate::ActiveTrader,
+        move |tx| {
+            Box::pin(async move {
+                parsed?;
+                if !enabled {
+                    return Err(super::refusal(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "DESK_PROACTIVE_OFF",
+                        "Alerts are unavailable.",
+                    ));
+                }
+                if route == CHAT_CHANGE {
+                    confirm_change_in(tx, id, &policy).await
+                } else {
+                    confirm_alert_in(tx, id, &policy).await
+                }
+            })
+        },
+    )
+    .await;
+    if route == CHAT_CHANGE {
+        respond(result)
+    } else {
+        created(result)
+    }
+}
+
+/// Read the effective clock without putting arbitrary profile fields in a model
+/// message. The reactor uses trigger.enabled for delivery, independently of
+/// the legacy profile flag.
+pub(super) async fn brief_clock(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+) -> Result<Value, ApiError> {
+    let settings = profile::read_profile(conn, actor).await?;
+    let schedule = &settings["brief_schedule"];
+    Ok(json!({
+        "enabled": schedule["enabled"].as_bool().unwrap_or(false),
+        "hour_utc": schedule["hour_utc"].as_u64().unwrap_or(23),
+        "minute_utc": schedule["minute_utc"].as_u64().unwrap_or(40),
+    }))
+}
+
+impl StoredTrigger {
+    pub(super) fn review(&self, clock: &Value) -> Value {
+        let mut review = self.to_json();
+        if self.kind == TriggerKind::MorningBrief {
+            review["brief_schedule"] = clock.clone();
+        }
+        review
+    }
+
+    /// Construct both the review and the only change the confirmation route
+    /// accepts. Product, place, cooldown and actor come from the stored rule.
+    pub(super) fn changed_review(
+        &self,
+        clock: &Value,
+        enabled: Option<bool>,
+        threshold: Option<&str>,
+        time: Option<(u8, u8)>,
+        policy: &MarketPolicy,
+    ) -> Result<Value, ApiError> {
+        let mut after = self.review(clock);
+        if let Some(enabled) = enabled {
+            after["enabled"] = json!(enabled);
+        }
+        if let Some(value) = threshold {
+            let key = self
+                .kind
+                .shape()
+                .threshold
+                .ok_or_else(|| invalid_request("This alert has no threshold."))?;
+            after["config"][key] = json!(value);
+        }
+        // Always allow a user to pause a market that has since closed.
+        if threshold.is_some() || after["enabled"] == true {
+            after["config"] = validate_config(self.kind, &after["config"], policy)?;
+        }
+        if let Some((hour, minute)) = time {
+            if self.kind != TriggerKind::MorningBrief || hour > 23 || minute > 59 {
+                return Err(invalid_request(
+                    "Only a daily brief can move to another UTC time.",
+                ));
+            }
+            after["brief_schedule"]["hour_utc"] = json!(hour);
+            after["brief_schedule"]["minute_utc"] = json!(minute);
+        }
+        if after == self.review(clock) {
+            return Err(invalid_request("This alert already has those settings."));
+        }
+        Ok(after)
+    }
+}
+
+async fn saved_alert(
+    tx: &mut AuthenticatedTransaction<'_>,
+    actor: &DeskActor,
+    id: Uuid,
+    artifact_type: &str,
+) -> Result<DeskArtifact, ApiError> {
+    let saved: Value = sqlx::query_scalar(
+        "SELECT card FROM public.desk_events e CROSS JOIN LATERAL jsonb_array_elements(e.artifacts) card \
+         WHERE e.user_id = $1 AND e.organization_id = $2 AND e.kind = 'assistant_turn' \
+         AND card->>'artifact_type' = $4 AND card->>'artifact_id' = $3 \
+         ORDER BY e.seq DESC LIMIT 1"
+    ).bind(actor.user_id).bind(actor.organization_id).bind(id.to_string()).bind(artifact_type)
+      .fetch_optional(tx.connection()).await.map_err(|_| ApiError::database())?.ok_or_else(trigger_not_found)?;
+    serde_json::from_value(saved).map_err(|_| trigger_not_found())
+}
+
+async fn store_brief(
+    tx: &mut AuthenticatedTransaction<'_>,
+    actor: &DeskActor,
+    schedule: Value,
+    policy: &MarketPolicy,
+) -> Result<(), ApiError> {
+    let update = profile::ProfileUpdate {
+        brief_schedule: Some(schedule),
+        ..profile::ProfileUpdate::default()
+    };
+    update.validate(policy)?;
+    let stored = profile::update_profile(tx.connection(), actor, &update).await?;
+    let event = user_event(actor, AuditKind::ProfileUpdated, json!({"profile":stored}));
+    append_audit(tx.connection(), event).await
+}
+
+/// Authenticated user-row lock serializes this with profile edits, API trigger
+/// mutations and retries. An old review cannot overwrite a newer decision.
+async fn confirm_change_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    id: Uuid,
+    policy: &MarketPolicy,
+) -> Result<Value, ApiError> {
+    let actor = desk_actor(tx)?;
+    let DeskArtifact::AlertChange {
+        mut before,
+        mut after,
+        ..
+    } = saved_alert(tx, &actor, id, "alert_change").await?
+    else {
+        return Err(trigger_not_found());
+    };
+    if !before.is_object() || !after.is_object() {
+        return Err(trigger_not_found());
+    }
+    let trigger_id =
+        serde_json::from_value(before["id"].clone()).map_err(|_| trigger_not_found())?;
+    let stored = lock_owned_trigger(tx.connection(), &actor, trigger_id).await?;
+    let clock = if stored.kind == TriggerKind::MorningBrief {
+        brief_clock(tx.connection(), &actor).await?
+    } else {
+        Value::Null
+    };
+    let current = stored.review(&clock);
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.desk_audit_events WHERE user_id = $1 AND organization_id = $2 \
+         AND kind = 'trigger_updated' AND payload->>'artifact_id' = $3)"
+    ).bind(actor.user_id).bind(actor.organization_id).bind(id.to_string())
+      .fetch_one(tx.connection()).await.map_err(|_| ApiError::database())?;
+    if applied {
+        return Ok(json!({"trigger":current}));
+    }
+    // A fire changes cooldown bookkeeping only. Don't invalidate a review
+    // or write back an old firing time just because the alert fired.
+    before["last_fired_at"] = current["last_fired_at"].clone();
+    after["last_fired_at"] = current["last_fired_at"].clone();
+    if current != before {
+        return Err(conflict(
+            "TRIGGER_CHANGED",
+            "This alert changed. Check its latest settings.",
+        ));
+    }
+    let threshold = stored
+        .kind
+        .shape()
+        .threshold
+        .filter(|key| after["config"][*key] != stored.config[*key])
+        .and_then(|key| after["config"][key].as_str());
+    let time = if after["brief_schedule"] != clock {
+        let part = |key: &str| {
+            after["brief_schedule"][key]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or_else(trigger_not_found)
+        };
+        Some((part("hour_utc")?, part("minute_utc")?))
+    } else {
+        None
+    };
+    let enabled = after["enabled"].as_bool().ok_or_else(trigger_not_found)?;
+    if stored.changed_review(&clock, Some(enabled), threshold, time, policy)? != after {
+        return Err(trigger_not_found());
+    }
+    if (enabled || threshold.is_some() || time.is_some())
+        && owned_triggers(tx.connection(), &actor)
+            .await?
+            .iter()
+            .any(|other| {
+                other.id != trigger_id
+                    && other.kind == stored.kind
+                    && other.config == after["config"]
+            })
+    {
+        return Err(conflict(
+            "TRIGGER_EXISTS",
+            "An alert with these terms already exists.",
+        ));
+    }
+    if enabled && stored.kind == TriggerKind::CompliantSavings {
+        validate_savings_route(tx.connection(), &actor, &after["config"], policy).await?;
+    }
+    if time.is_some() {
+        let mut settings = profile::read_profile(tx.connection(), &actor).await?;
+        let mut schedule = settings["brief_schedule"].take();
+        schedule["hour_utc"] = after["brief_schedule"]["hour_utc"].clone();
+        schedule["minute_utc"] = after["brief_schedule"]["minute_utc"].clone();
+        store_brief(tx, &actor, schedule, policy).await?;
+    }
+    let mut response = store_update(
+        tx,
+        &actor,
+        &stored,
+        &after["config"],
+        enabled,
+        stored.cooldown_seconds,
+        Some(id),
+    )
+    .await?;
+    if stored.kind == TriggerKind::MorningBrief {
+        response["trigger"]["brief_schedule"] = after["brief_schedule"].clone();
+    }
+    Ok(response)
+}
+
+// Use the saved review as the sole source of terms. The owner's row lock
+// covers retries, deletion, quota and the optional schedule update together.
+async fn confirm_alert_in(
+    tx: &mut AuthenticatedTransaction<'_>,
+    id: Uuid,
+    policy: &MarketPolicy,
+) -> Result<Value, ApiError> {
+    let actor = desk_actor(tx)?;
+    let DeskArtifact::AlertDraft {
+        kind,
+        config,
+        brief_schedule,
+        ..
+    } = saved_alert(tx, &actor, id, "alert_draft").await?
+    else {
+        return Err(trigger_not_found());
+    };
+    let config = validate_config(kind, &config, policy)?;
+    let rows = owned_triggers(tx.connection(), &actor).await?;
+    if let Some(trigger) = rows.iter().find(|row| row.id == id) {
+        return Ok(json!({"trigger": trigger.to_json()}));
+    }
+    let removed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.desk_audit_events WHERE user_id = $1 AND organization_id = $2 \
+         AND kind = 'trigger_deleted' AND payload->'trigger'->>'id' = $3)"
+    ).bind(actor.user_id).bind(actor.organization_id).bind(id.to_string())
+      .fetch_one(tx.connection()).await.map_err(|_| ApiError::database())?;
+    if removed {
+        return Err(conflict("TRIGGER_REMOVED", "This alert was deleted."));
+    }
+    if rows
+        .iter()
+        .any(|row| row.kind == kind && row.config == config)
+    {
+        return Err(conflict(
+            "TRIGGER_EXISTS",
+            "An alert with these terms already exists.",
+        ));
+    }
+    if kind == TriggerKind::CompliantSavings {
+        validate_savings_route(tx.connection(), &actor, &config, policy).await?;
+    }
+    if kind == TriggerKind::MorningBrief {
+        let schedule = brief_schedule.ok_or_else(trigger_not_found)?;
+        if schedule["enabled"] != true
+            || !matches!(schedule["hour_utc"].as_u64(), Some(0..=23))
+            || !matches!(schedule["minute_utc"].as_u64(), Some(0..=59))
+        {
+            return Err(trigger_not_found());
+        }
+        store_brief(tx, &actor, schedule, policy).await?;
+    }
+    insert_trigger(tx, actor, id, kind, config, true, DEFAULT_COOLDOWN_SECONDS).await
+}
+
+async fn validate_savings_route(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    config: &Value,
+    policy: &MarketPolicy,
+) -> Result<(), ApiError> {
+    let settings = profile::read_profile(conn, actor).await?;
+    if super::proactive::reactor::voyage_ports(&settings["fleet_defaults"], policy).is_none()
+        || config[MARKET_PRODUCT]
+            .as_str()
+            .and_then(super::tools::advisor::fuel_properties)
+            .is_none()
+    {
+        return Err(conflict(
+            "TRIGGER_ROUTE",
+            "Check your saved route and fuel first.",
+        ));
+    }
+    Ok(())
+}
+
+async fn insert_trigger(
+    tx: &mut AuthenticatedTransaction<'_>,
+    actor: DeskActor,
+    id: Uuid,
+    kind: TriggerKind,
+    config: Value,
+    enabled: bool,
+    cooldown: i32,
+) -> Result<Value, ApiError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.desk_proactive_triggers \
          WHERE user_id = $1 AND organization_id = $2",
@@ -514,12 +895,12 @@ async fn create_trigger_in(
          VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TRIGGER_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(Uuid::new_v4())
+        .bind(id)
         .bind(actor.user_id)
         .bind(actor.organization_id)
-        .bind(input.kind.as_str())
+        .bind(kind.as_str())
         .bind(&config)
-        .bind(input.enabled.unwrap_or(true))
+        .bind(enabled)
         .bind(cooldown)
         .fetch_one(tx.connection())
         .await
@@ -572,25 +953,37 @@ async fn update_trigger_in(
         None => stored.cooldown_seconds,
     };
     let enabled = update.enabled.unwrap_or(stored.enabled);
+    store_update(tx, &actor, &stored, &config, enabled, cooldown, None).await
+}
+
+async fn store_update(
+    tx: &mut AuthenticatedTransaction<'_>,
+    actor: &DeskActor,
+    stored: &StoredTrigger,
+    config: &Value,
+    enabled: bool,
+    cooldown: i32,
+    artifact_id: Option<Uuid>,
+) -> Result<Value, ApiError> {
     let sql = format!(
         "UPDATE public.desk_proactive_triggers AS t \
          SET config = $2, enabled = $3, cooldown_seconds = $4, updated_at = now() \
          WHERE t.id = $1 RETURNING {TRIGGER_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(trigger_id)
-        .bind(&config)
+        .bind(stored.id)
+        .bind(config)
         .bind(enabled)
         .bind(cooldown)
         .fetch_one(tx.connection())
         .await
         .map_err(|_| ApiError::database())?;
     let trigger = trigger_from_row(&row)?.to_json();
-    let event = user_event(
-        &actor,
-        AuditKind::TriggerUpdated,
-        json!({"trigger": trigger, "previous": stored.to_json()}),
-    );
+    let mut payload = json!({"trigger": trigger, "previous": stored.to_json()});
+    if let Some(id) = artifact_id {
+        payload["artifact_id"] = json!(id);
+    }
+    let event = user_event(actor, AuditKind::TriggerUpdated, payload);
     append_audit(tx.connection(), event).await?;
     Ok(json!({"trigger": trigger}))
 }
@@ -686,6 +1079,9 @@ mod tests {
         let top = json!({"market_product": product, "delivery_point": point,
             "threshold_usd_per_mt": "100000"});
         assert!(validate_config(TriggerKind::PriceAbove, &top, &policy).is_ok());
+        let mut suspended = policy.clone();
+        suspended.products[0].lanes.clear();
+        assert!(validate_config(TriggerKind::PriceBelow, &config, &suspended).is_err());
         let unknown_point = json!({"market_product": product, "delivery_point": "Atlantis",
             "threshold_usd_per_mt": "700"});
         assert!(validate_config(TriggerKind::PriceBelow, &unknown_point, &policy).is_err());

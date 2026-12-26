@@ -27,6 +27,10 @@
 //!
 //! Every input carries a provenance tag and every result is `CALCULATED` from
 //! tagged inputs. The model never computes any of these numbers.
+mod book;
+pub mod plan;
+pub(in crate::desk) mod review;
+
 use chrono::{DateTime, Datelike, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -43,6 +47,57 @@ use crate::market::visibility::{
 };
 use crate::{ApiError, AppState};
 
+/// Keep the offer identity on the buyer's review card. Neither model
+/// needs it, even when asked about a comparison from an earlier turn.
+pub(in crate::desk) fn model_view(item: &mut Value) {
+    // The saved comparison preserves the historical unit-price ranking.
+    // Scaling a partial ask to the whole voyage would invent a purchasable
+    // total. Keep its actual size and unit price in the model's evidence.
+    if let Some(rows) = item.get_mut("options").and_then(Value::as_array_mut) {
+        for option in rows.iter_mut().filter_map(Value::as_object_mut) {
+            if option
+                .get("covers_requested_quantity")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                option.remove("total_voyage_compliant_usd");
+            }
+        }
+    }
+    if let Some(legs) = item
+        .get_mut("recommendation")
+        .and_then(|plan| plan.get_mut("legs"))
+        .and_then(Value::as_array_mut)
+    {
+        for leg in legs.iter_mut().filter_map(Value::as_object_mut) {
+            leg.remove("offer_id");
+            leg.remove("offer_version");
+        }
+        // Keep the same cost boundary visible to the answering model and
+        // the verifier, including when they revisit an older recommendation.
+        item["pricing_scope"] = json!(
+            "Compare fuel and modeled compliance at the checked ports. Name the loading port. \
+             Delivery, transport and detours are unpriced except for any explicit second-delivery \
+             charge on a split. Never claim the lowest delivered cost. A limit bid can match \
+             several sellers and does not reserve the compared offer."
+        );
+        if item["recommendation"]["port_comparison"].is_object() {
+            item["detour_scope"] = json!(
+                "Compare the selected loading port with the full-volume offer at the voyage origin. \
+                 Both use the same route assumptions. Mention the whole-stem extra-cost budget. \
+                 Additional delivery, time, fuel, port and compliance costs must stay strictly \
+                 below break_even_usd or at most max_extra_usd. Ask what the diversion would cost."
+            );
+        }
+        if item["recommendation"]["reason"] == "split_for_coverage" {
+            item["savings_scope"] = json!(
+                "Only a split covers the requested quantity. There is no full single-offer \
+                 comparison, so net savings and any minimum savings goal are unverified."
+            );
+        }
+    }
+}
+
 /// Annex IV Part B: the energy of one tonne of VLSFO, in MJ.
 const VLSFO_ENERGY_MJ_PER_TONNE: Decimal = Decimal::from_parts(41_000, 0, 0, false, 0);
 const KG_PER_TONNE: Decimal = Decimal::from_parts(1_000, 0, 0, false, 0);
@@ -57,7 +112,13 @@ pub const EVALUATE_COMPLIANT_OPTIONS: (&str, &str) = (
     "Rank open offers for one supported product by Total Compliant Cost (fuel + EU ETS + FuelEU) \
      per tonne and for the whole quantity. Queries offers directly; do not scan with find_offers \
      first. All numbers are computed exactly from stated assumptions. Call list_markets for \
-     compliant_cost_products.",
+     compliant_cost_products. Lead with the loading port and whether a single offer covers \
+     the full quantity. A cheaper partial quote does not. Compare fuel and compliance only. \
+     Include alternative loading ports or a region only if the buyer requested them. \
+     Specialist products are informational only and require review in the full order form. For a split, \
+     use the buyer’s explicit incremental delivery charge for the entire purchase or leave \
+     it unknown. A recommendation is a snapshot. The buyer can request a bid for review \
+     only from the current recommendation in chat. Do not call create_proposal for it.",
     r#"{"type":"object","properties":{
         "market_product":{"type":"string"},
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
@@ -68,8 +129,14 @@ pub const EVALUATE_COMPLIANT_OPTIONS: (&str, &str) = (
         "ets_price_eur_per_tonne":{"type":"string","description":"Exact decimal text; default 68."},
         "eur_to_usd":{"type":"string","description":"Exact decimal text; default is the desk rate."},
         "vessel_name":{"type":"string"},
-        "delivery_points":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},
-        "region":{"type":"string"}
+        "delivery_points":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8,"description":"Loading ports requested by the buyer. Buyer recommendations default to the voyage origin."},
+        "region":{"type":"string","description":"Use only if the buyer requests a sourcing region instead of individual loading ports."},
+        "delivery_on":{"type":"string","description":"Only if requested, exact delivery date YYYY-MM-DD."},
+        "specification":{"type":"string","description":"Exact standard requested by the buyer."},
+        "max_quote_age_minutes":{"type":"integer","minimum":1,"maximum":10080},
+        "allow_split":{"type":"boolean","description":"False for a single offer only. True cannot override saved limits."},
+        "split_delivery_usd":{"type":"string","description":"Additional USD for a split, whole purchase, only if explicitly known."},
+        "min_net_savings_usd":{"type":"string","description":"Minimum total net USD savings requested for splitting."}
     },"required":["market_product","availability_window","quantity_mt","from_port","to_port"],
     "additionalProperties":false}"#,
 );
@@ -88,6 +155,12 @@ pub struct CompliantOptionsArguments {
     pub vessel_name: Option<String>,
     pub delivery_points: Option<Vec<String>>,
     pub region: Option<String>,
+    pub delivery_on: Option<chrono::NaiveDate>,
+    pub specification: Option<String>,
+    pub max_quote_age_minutes: Option<u32>,
+    pub allow_split: Option<bool>,
+    pub split_delivery_usd: Option<String>,
+    pub min_net_savings_usd: Option<String>,
 }
 
 /// The reviewed properties of one fuel from the voyage planner's data.
@@ -335,6 +408,76 @@ fn checked_port(app: &AppState, port: &str) -> Result<(), ToolError> {
     ))
 }
 
+/// Specialist offers remain available for price comparisons. Their typed
+/// terms cannot be represented by a standard Desk order or a split plan.
+#[derive(Clone, Debug, serde::Serialize)]
+struct SpecialistTerms {
+    delivery_on: Option<chrono::NaiveDate>,
+    specification: Option<String>,
+    max_quote_age_minutes: Option<u32>,
+    full_quantity_only: bool,
+}
+
+impl SpecialistTerms {
+    fn for_product(
+        product: &crate::ProductPolicy,
+        args: &CompliantOptionsArguments,
+    ) -> Result<Option<Self>, ToolError> {
+        if product.qualification_profile == "scalar" {
+            return Ok(None);
+        }
+        if args.allow_split == Some(true)
+            || args.split_delivery_usd.is_some()
+            || args.min_net_savings_usd.is_some()
+        {
+            return Err(ToolError::invalid(
+                "This product requires specialist terms. I can compare individual offers, \
+                 but cannot evaluate a split. Check the terms in the full order form.",
+            ));
+        }
+        Ok(Some(Self {
+            delivery_on: args.delivery_on,
+            specification: args.specification.clone(),
+            max_quote_age_minutes: args.max_quote_age_minutes,
+            full_quantity_only: args.allow_split == Some(false),
+        }))
+    }
+
+    fn apply_saved_age(&mut self, saved: Option<u32>) {
+        self.max_quote_age_minutes = self.max_quote_age_minutes.into_iter().chain(saved).min();
+    }
+}
+
+fn comparison_option(
+    option: &PricedOption,
+    rank: u32,
+    share: Decimal,
+    quantity: Decimal,
+    specialist: bool,
+) -> CompliantOption {
+    let mut description = reason(option, share, quantity);
+    if specialist {
+        description.push_str(". Specialist terms require review in the full order form.");
+    }
+    CompliantOption {
+        rank,
+        delivery_point: option.candidate.delivery_point.clone(),
+        fuel_price_usd_per_mt: amounts::money_text(option.candidate.price_usd_per_mt),
+        ets_cost_usd_per_mt: amounts::money_text(option.ets_usd_per_mt),
+        fueleu_delta_usd_per_mt: amounts::money_text(option.fueleu_delta_usd_per_mt),
+        total_compliant_usd_per_mt: amounts::money_text(option.total_usd_per_mt),
+        total_voyage_compliant_usd: amounts::money_text(option.total_voyage_usd),
+        provenance: option.candidate.provenance,
+        executable: !specialist && option.candidate.provenance == Provenance::Live,
+        reason: description,
+        available_quantity_mt: option.candidate.quantity_mt.map(amounts::plain_text),
+        covers_requested_quantity: option
+            .candidate
+            .quantity_mt
+            .map(|available| available >= quantity),
+    }
+}
+
 pub async fn evaluate_compliant_options(
     context: &ToolContext,
     args: CompliantOptionsArguments,
@@ -355,47 +498,96 @@ pub async fn evaluate_compliant_options(
             })?;
     checked_port(&context.app, &args.from_port)?;
     checked_port(&context.app, &args.to_port)?;
+    let constraints = book::Constraints::from_args(context, &args)?;
+    // An unspecified source means the vessel's departure port for a buying
+    // plan. Retain the existing catalog-wide search for legacy cost estimates.
+    let default_origin =
+        constraints.is_some() && args.delivery_points.is_none() && args.region.is_none();
     let search = FindOffersArguments {
         market_product: args.market_product.clone(),
         availability_window: args.availability_window.clone(),
-        delivery_points: args.delivery_points.clone(),
+        delivery_points: if default_origin {
+            Some(vec![args.from_port.clone()])
+        } else {
+            args.delivery_points.clone()
+        },
         region: args.region.clone(),
         certified_only: None,
         limit: Some(MAX_OPTIONS),
     }
     .search(&context.app.policy, context.now)?;
+    let product = context
+        .app
+        .policy
+        .products
+        .iter()
+        .find(|product| product.id == search.product_id)
+        .ok_or_else(|| ToolError::invalid("Choose a product from the market catalog."))?;
+    let specialist = SpecialistTerms::for_product(product, &args)?;
     let assumptions = build_assumptions(context, &args, &search.window)?;
     let app = context.app.clone();
-    let now = context.now;
+    let actor = context.actor;
+    let now = Utc::now();
     let query_search = search.clone();
-    let candidates = crate::run_admitted(&context.app, move |conn| {
-        Box::pin(async move { select_candidates(conn, &app, &query_search, now).await })
-    })
-    .await?;
-    let priced: Vec<PricedOption> = candidates
-        .iter()
-        .filter_map(|candidate| price_candidate(candidate, &fuel, &assumptions, quantity))
-        .collect();
-    let ranked = rank(priced);
+    let (ranked, recommendation, specialist) = if let Some(constraints) = constraints.as_ref()
+        && specialist.is_none()
+    {
+        let check = book::Check {
+            origin: args.from_port.clone(),
+            search: query_search,
+            constraints: constraints.clone(),
+            quantity,
+            fuel,
+            assumptions: assumptions.clone(),
+        };
+        let (ranked, mut plan) = crate::run_admitted(&context.app, move |conn| {
+            Box::pin(async move { check.read(conn, &app, actor, now).await })
+        })
+        .await?;
+        if context.untrusted_input || context.voice || plan.review_by <= Utc::now() {
+            plan.can_prepare_bid = false;
+            plan.limit_usd_per_mt = None;
+        }
+        (ranked, Some(Box::new(plan)), None)
+    } else {
+        let (candidates, terms) = crate::run_admitted(&context.app, move |conn| {
+            Box::pin(async move {
+                let mut terms = specialist;
+                if let Some(terms) = &mut terms
+                    && constraints.is_some()
+                {
+                    let profile = crate::desk::profile::read_profile(&mut *conn, &actor).await?;
+                    let preferences = crate::desk::profile::procurement_preferences(&profile)?;
+                    terms.apply_saved_age(preferences.max_quote_age_minutes);
+                }
+                let candidates = match &terms {
+                    Some(terms) => {
+                        read_candidates(conn, &app, &query_search, now, Some((terms, quantity)))
+                            .await?
+                    }
+                    None => select_candidates(conn, &app, &query_search, now).await?,
+                };
+                Ok((candidates, terms))
+            })
+        })
+        .await?;
+        let priced = candidates
+            .iter()
+            .filter_map(|candidate| price_candidate(candidate, &fuel, &assumptions, quantity))
+            .collect();
+        (rank(priced), None, terms)
+    };
     let options: Vec<CompliantOption> = ranked
         .iter()
         .zip(1_u32..)
-        .map(|(option, rank)| CompliantOption {
-            rank,
-            delivery_point: option.candidate.delivery_point.clone(),
-            fuel_price_usd_per_mt: amounts::money_text(option.candidate.price_usd_per_mt),
-            ets_cost_usd_per_mt: amounts::money_text(option.ets_usd_per_mt),
-            fueleu_delta_usd_per_mt: amounts::money_text(option.fueleu_delta_usd_per_mt),
-            total_compliant_usd_per_mt: amounts::money_text(option.total_usd_per_mt),
-            total_voyage_compliant_usd: amounts::money_text(option.total_voyage_usd),
-            provenance: option.candidate.provenance,
-            executable: option.candidate.provenance == Provenance::Live,
-            reason: reason(option, assumptions.eu_share, quantity),
-            available_quantity_mt: option.candidate.quantity_mt.map(amounts::plain_text),
-            covers_requested_quantity: option
-                .candidate
-                .quantity_mt
-                .map(|available| available >= quantity),
+        .map(|(option, rank)| {
+            comparison_option(
+                option,
+                rank,
+                assumptions.eu_share,
+                quantity,
+                specialist.is_some(),
+            )
         })
         .collect();
     let cost_assumptions = CostAssumptions {
@@ -403,7 +595,12 @@ pub async fn evaluate_compliant_options(
         from_port: args.from_port.clone(),
         to_port: args.to_port.clone(),
         reporting_year: assumptions.reporting_year,
-        ets_price_eur_per_tonne: amounts::money_text(assumptions.ets_price_eur),
+        // A review must be able to reproduce the same ETS calculation.
+        ets_price_eur_per_tonne: if amounts::has_cent_scale(assumptions.ets_price_eur) {
+            amounts::money_text(assumptions.ets_price_eur)
+        } else {
+            amounts::plain_text(assumptions.ets_price_eur)
+        },
         eur_to_usd: amounts::plain_text(assumptions.eur_to_usd),
         fueleu_target_gco2_mj: amounts::plain_text(assumptions.fueleu_target),
     };
@@ -425,9 +622,36 @@ pub async fn evaluate_compliant_options(
              so changing ets_price_eur_per_tonne does not change its ETS cost."
         );
     }
-    if options.is_empty() {
+    if let Some(terms) = &specialist {
+        content["specialist_terms"] = json!(terms);
+        content["searched_points"] = json!(
+            search
+                .points
+                .iter()
+                .map(|(_, point)| point)
+                .collect::<Vec<_>>()
+        );
+        content["decision"] = json!(
+            "Show these as indicative fuel and compliance estimates at the checked ports. \
+             Specialist terms and eligibility require review in the full order form. \
+             Do not offer a Desk bid or split, or claim a delivered price."
+        );
+    }
+    if let Some(plan) = &recommendation {
+        content["recommendation"] = json!(plan);
+        if default_origin {
+            content["sourcing"] = json!(
+                "Explain that this comparison uses the voyage origin as the loading port. \
+                 Ask for another port or region if the buyer wants a wider search."
+            );
+        }
+        content["decision"] = json!(
+            "Use recommendation for full coverage. A wait or manual review is never a bid. Additional delivery is a total USD charge. Do not treat a price as reserved."
+        );
+    } else if options.is_empty() {
         return Ok(ToolOutput::content(content));
     }
+    model_view(&mut content);
     let artifact = DeskArtifact::CompliantCostRanking {
         artifact_id: Uuid::new_v4(),
         market_product: args.market_product,
@@ -435,6 +659,7 @@ pub async fn evaluate_compliant_options(
         quantity_mt: amounts::plain_text(quantity),
         assumptions: cost_assumptions,
         options,
+        recommendation,
     };
     Ok(ToolOutput::with_artifact(content, artifact))
 }
@@ -506,16 +731,46 @@ const CANDIDATES_TAIL: &str = "SELECT delivery_point_name, price_per_mt_usd::tex
      WHERE delivery_point_id = ANY($14::uuid[]) \
      ORDER BY price_per_mt_usd, remaining_quantity_mt, acceptance_ordinal LIMIT $15";
 
+// A specialist declaration can carry energy density even when the
+// order's scalar projection omits it. Apply terms before limiting rows.
+const SPECIALIST_TAIL: &str = "SELECT delivery_point_name, price_per_mt_usd::text AS price,
+     remaining_quantity_mt::text AS quantity,
+     COALESCE(fame_terms->>'ci_gco2e_mj', carbon_intensity_gco2_mj::text) AS intensity,
+     COALESCE(fame_terms->>'lhv_mj_kg', energy_density_mj_kg::text) AS energy,
+     provenance::text AS provenance FROM eligible_orders
+     WHERE delivery_point_id = ANY($14::uuid[])
+       AND updated_at <= $2::timestamptz
+       AND (expires_at IS NULL OR expires_at > clock_timestamp())
+       AND ($16::date IS NULL OR $16::date BETWEEN delivery_window_start AND delivery_window_end)
+       AND ($17::text IS NULL OR specification_standard = $17)
+       AND ($18::timestamptz IS NULL OR updated_at > $18)
+       AND ($19::numeric IS NULL OR remaining_quantity_mt >= $19)
+     ORDER BY price_per_mt_usd, remaining_quantity_mt, acceptance_ordinal LIMIT $15";
+
 pub(crate) async fn select_candidates(
     conn: &mut PgConnection,
     app: &AppState,
     search: &OfferSearch,
     now: DateTime<Utc>,
 ) -> Result<Vec<Candidate>, ApiError> {
+    read_candidates(conn, app, search, now, None).await
+}
+
+async fn read_candidates(
+    conn: &mut PgConnection,
+    app: &AppState,
+    search: &OfferSearch,
+    now: DateTime<Utc>,
+    specialist: Option<(&SpecialistTerms, Decimal)>,
+) -> Result<Vec<Candidate>, ApiError> {
     if search.points.is_empty() {
         return Ok(Vec::new());
     }
-    let query = order_query_sql(CANDIDATES_TAIL);
+    let query = order_query_sql(if specialist.is_some() {
+        SPECIALIST_TAIL
+    } else {
+        CANDIDATES_TAIL
+    });
     let filters = PublicOrderFilters {
         side: Some("ASK"),
         product_id: Some(search.product_id),
@@ -523,7 +778,7 @@ pub(crate) async fn select_candidates(
         ..Default::default()
     };
     let point_ids: Vec<Uuid> = search.points.iter().map(|(id, _)| *id).collect();
-    let rows = bind_order_query(
+    let mut bound = bind_order_query(
         &query,
         &app.policy,
         &VisibilityClock::at(now),
@@ -532,10 +787,22 @@ pub(crate) async fn select_candidates(
     )
     .map_err(|_| ApiError::internal())?
     .bind(point_ids)
-    .bind(search.limit)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(|_| ApiError::database())?;
+    .bind(search.limit);
+    if let Some((terms, quantity)) = specialist {
+        bound = bound
+            .bind(terms.delivery_on)
+            .bind(terms.specification.as_deref())
+            .bind(
+                terms
+                    .max_quote_age_minutes
+                    .map(|age| now - chrono::Duration::minutes(i64::from(age))),
+            )
+            .bind(terms.full_quantity_only.then_some(quantity));
+    }
+    let rows = bound
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|_| ApiError::database())?;
     rows.iter().map(candidate_from_row).collect()
 }
 
@@ -599,6 +866,73 @@ mod tests {
             energy_density_mj_kg: None,
             provenance: Provenance::Live,
         }
+    }
+
+    fn specialist_request() -> (crate::ProductPolicy, CompliantOptionsArguments) {
+        let policy: crate::MarketPolicy = serde_json::from_str(include_str!(
+            "../../../../../deploy/rust/market-policy.json"
+        ))
+        .unwrap();
+        let product = policy
+            .products
+            .into_iter()
+            .find(|p| p.qualification_profile != "scalar" && fuel_properties(&p.code).is_some())
+            .unwrap();
+        let args = serde_json::from_value(json!({
+            "market_product": product.code, "availability_window": "SPOT",
+            "from_port": "Singapore", "to_port": "Busan", "quantity_mt": "500",
+            "delivery_on": "2027-01-17", "specification": "EN_14214 2012",
+            "max_quote_age_minutes": 30, "allow_split": false,
+        }))
+        .unwrap();
+        (product, args)
+    }
+
+    #[test]
+    fn specialist_prices_preserve_buyer_filters_and_are_informational_even_when_live() {
+        let (product, args) = specialist_request();
+        let mut terms = SpecialistTerms::for_product(&product, &args)
+            .unwrap()
+            .unwrap();
+        terms.apply_saved_age(Some(60));
+        assert_eq!(terms.max_quote_age_minutes, Some(30));
+        terms.apply_saved_age(Some(10));
+        assert_eq!(terms.max_quote_age_minutes, Some(10));
+        assert_eq!(terms.delivery_on, args.delivery_on);
+        assert_eq!(terms.specification, args.specification);
+        assert!(terms.full_quantity_only);
+
+        let quantity = decimal("500");
+        let mut ask = candidate("Singapore", "880", None);
+        ask.quantity_mt = Some(quantity);
+        let fuel = fuel_properties(&product.code).unwrap();
+        let priced = price_candidate(&ask, &fuel, &assumptions(Decimal::ZERO), quantity).unwrap();
+        let row = comparison_option(&priced, 1, Decimal::ZERO, quantity, true);
+        assert_eq!(row.provenance, Provenance::Live);
+        assert_eq!(row.covers_requested_quantity, Some(true));
+        assert_eq!(row.total_voyage_compliant_usd, "440000.00");
+        assert!(!row.executable);
+        assert!(row.reason.contains("Specialist terms"));
+        assert!(comparison_option(&priced, 1, Decimal::ZERO, quantity, false).executable);
+    }
+
+    #[test]
+    fn specialist_splits_and_fees_require_terms_the_comparison_cannot_check() {
+        let (mut product, mut args) = specialist_request();
+        args.allow_split = Some(true);
+        assert!(SpecialistTerms::for_product(&product, &args).is_err());
+        args.allow_split = None;
+        args.split_delivery_usd = Some("0".into());
+        assert!(SpecialistTerms::for_product(&product, &args).is_err());
+        args.split_delivery_usd = None;
+        args.min_net_savings_usd = Some("100".into());
+        assert!(SpecialistTerms::for_product(&product, &args).is_err());
+        product.qualification_profile = "scalar".into();
+        assert!(
+            SpecialistTerms::for_product(&product, &args)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -745,6 +1079,44 @@ mod tests {
             Decimal::ONE,
         );
         assert!(priced.is_none());
+    }
+
+    #[test]
+    fn model_evidence_omits_unavailable_totals_without_losing_the_partial_quote() {
+        let mut view = json!({
+            "options": [
+                {"covers_requested_quantity":false, "available_quantity_mt":"200",
+                 "fuel_price_usd_per_mt":"880", "total_voyage_compliant_usd":"440000.00"},
+                {"covers_requested_quantity":true, "total_voyage_compliant_usd":"452625.00"},
+            ]
+        });
+        model_view(&mut view);
+        assert!(
+            view["options"][0]
+                .get("total_voyage_compliant_usd")
+                .is_none()
+        );
+        assert_eq!(view["options"][0]["available_quantity_mt"], "200");
+        assert_eq!(view["options"][0]["fuel_price_usd_per_mt"], "880");
+        assert_eq!(
+            view["options"][1]["total_voyage_compliant_usd"],
+            "452625.00"
+        );
+
+        view["recommendation"] = json!({"reason":"split_for_coverage","legs":[{
+            "offer_id":"private", "offer_version":2, "size_mt":"200"
+        }]});
+        model_view(&mut view);
+        assert!(!view.to_string().contains("private"));
+        assert!(
+            view["savings_scope"]
+                .as_str()
+                .unwrap()
+                .contains("unverified")
+        );
+        let prior = view.clone();
+        model_view(&mut view);
+        assert_eq!(view, prior);
     }
 
     #[test]

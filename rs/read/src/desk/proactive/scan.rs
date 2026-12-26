@@ -1,6 +1,6 @@
 //! The round-robin scan positions of the proactive passes.
 //!
-//! A pass reads at most a bounded page of mandates or triggers. A pass that
+//! A pass reads a bounded page of reservations, mandates or triggers. A pass that
 //! always read the oldest rows would never reach a row after the first page
 //! while the earlier rows stay active, so each pass continues after the last
 //! row that the previous pass evaluated, in `(created_at, id)` order, and
@@ -58,6 +58,8 @@ pub struct ScanCursor {
 /// The independent scans of the reactor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanLane {
+    /// Automatic orders whose recording is unresolved.
+    Reservations,
     /// The mandate engine's active mandates.
     Mandates,
     /// The triggers that a market change can fire.
@@ -68,6 +70,7 @@ pub enum ScanLane {
 
 #[derive(Debug, Default)]
 struct Positions {
+    reservations: Option<ScanCursor>,
     mandates: Option<ScanCursor>,
     market_triggers: Option<ScanCursor>,
     scheduled_triggers: Option<ScanCursor>,
@@ -76,6 +79,7 @@ struct Positions {
 impl Positions {
     fn slot(&mut self, lane: ScanLane) -> &mut Option<ScanCursor> {
         match lane {
+            ScanLane::Reservations => &mut self.reservations,
             ScanLane::Mandates => &mut self.mandates,
             ScanLane::MarketTriggers => &mut self.market_triggers,
             ScanLane::ScheduledTriggers => &mut self.scheduled_triggers,
@@ -177,6 +181,7 @@ mod tests {
     #[test]
     fn each_lane_keeps_its_own_position() {
         let positions = ScanPositions::default();
+        positions.advance(ScanLane::Reservations, cursor(1));
         assert_eq!(positions.position(ScanLane::Mandates), None);
         positions.advance(ScanLane::MarketTriggers, cursor(7));
         assert_eq!(
@@ -187,5 +192,6 @@ mod tests {
         let shared = positions.clone();
         shared.advance(ScanLane::Mandates, cursor(9));
         assert_eq!(positions.position(ScanLane::Mandates), Some(cursor(9)));
+        assert_eq!(shared.position(ScanLane::Reservations), Some(cursor(1)));
     }
 }

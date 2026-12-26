@@ -85,6 +85,15 @@ pub struct OfferRow {
     pub is_cheapest: bool,
 }
 
+/// A snapshot of annual asks that met the same criteria as a morning brief.
+/// The first quote to age out ends the validity of the comparison as a whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnualScreen {
+    pub as_of: chrono::DateTime<chrono::Utc>,
+    pub max_age_minutes: i32,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostAssumptions {
     pub vessel_name: Option<String>,
@@ -154,6 +163,9 @@ pub struct TradeRow {
     pub value_usd: String,
     pub traded_at: String,
     pub is_yours: bool,
+    /// Older digests and trades with unknown origin omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +206,63 @@ pub enum ExecutedVia {
     SupplierQuoteRule,
 }
 
+/// Immutable evidence for rechecking the same spot market. A trigger can
+/// be edited or deleted after its card has reached the feed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriceAlert {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub availability_window: String,
+    pub side: Side,
+    pub threshold_usd_per_mt: String,
+    pub price_usd_per_mt: String,
+    pub quantity_mt: String,
+}
+
+/// A point-in-time brief. A missing side is null, never a zero price.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MorningBriefMarket {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub ask_usd_per_mt: Option<String>,
+    pub bid_usd_per_mt: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MorningBrief {
+    pub pending_proposals: i64,
+    pub active_mandates: i64,
+    pub mandate_orders_today: i64,
+    pub markets: Vec<MorningBriefMarket>,
+}
+
+/// A single, expiring calendar-window ask alongside the buyer's recorded
+/// deliveries. It contains no seller or trade identifiers and grants no
+/// authority to reserve volume. The historical period is [start, end).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnualAvailability {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub availability_window: String,
+    pub remaining_mt: String,
+    pub recorded_mt: String,
+    pub delivery_months: u8,
+    pub period_start: chrono::DateTime<chrono::Utc>,
+    pub period_end: chrono::DateTime<chrono::Utc>,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A physical ask observed for a scenario. No swap data comes from this book.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HedgeBookSnapshot {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub availability_window: String,
+    pub observed_at: String,
+    pub available_mt: String,
+}
+
 /// One card. The JSON field `artifact_type` names the variant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "artifact_type", rename_all = "snake_case")]
@@ -206,6 +275,8 @@ pub enum DeskArtifact {
         region_alias_used: Option<String>,
         certified_only: bool,
         rows: Vec<OfferRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annual_screen: Option<AnnualScreen>,
     },
     CompliantCostRanking {
         artifact_id: Uuid,
@@ -214,6 +285,26 @@ pub enum DeskArtifact {
         quantity_mt: String,
         assumptions: CostAssumptions,
         options: Vec<CompliantOption>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommendation: Option<Box<super::tools::advisor::plan::ProcurementPlan>>,
+    },
+    HedgeCheck {
+        artifact_id: Uuid,
+        provenance: Provenance,
+        quantity_mt: String,
+        entry_usd_per_mt: String,
+        exit_bid_usd_per_mt: String,
+        physical_ask_usd_per_mt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        physical_book: Option<Box<HedgeBookSnapshot>>,
+        delivery_usd_per_mt: String,
+        other_costs_usd_per_mt: String,
+        delivered_usd_per_mt: String,
+        spread_usd_per_mt: String,
+        swap_gain_usd_per_mt: String,
+        effective_usd_per_mt: String,
+        target_usd_per_mt: Option<String>,
+        target_met: Option<bool>,
     },
     SpreadSnapshot {
         artifact_id: Uuid,
@@ -239,6 +330,9 @@ pub enum DeskArtifact {
         total_quantity_mt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_value_usd: Option<String>,
+        /// Covers the entire period, including trades beyond the displayed page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        includes_demo_trades: Option<bool>,
         trades: Vec<TradeRow>,
     },
     OrderProposal {
@@ -286,15 +380,97 @@ pub enum DeskArtifact {
         mandate_id: Option<Uuid>,
         kind: MandateKind,
         label: String,
+        /// A draft for activation always names one product and delivery point.
+        /// Older cards without a market are display-only.
+        #[serde(default)]
+        rules: serde_json::Value,
         max_order_qty_mt: String,
         max_daily_qty_mt: String,
         max_price_usd: Option<String>,
         spread_over_index_usd: Option<String>,
+        last_look_threshold_mt: Option<String>,
         expires_at: String,
         status: MandateStatus,
     },
+    AlertChange {
+        artifact_id: Uuid,
+        before: serde_json::Value,
+        after: serde_json::Value,
+    },
+    MandatePause {
+        artifact_id: Uuid,
+        mandate: serde_json::Value,
+        resume_at: Option<String>,
+    },
+    VoyageAttention {
+        artifact_id: Uuid,
+        summary: serde_json::Value,
+    },
+    /// An inactive proposal. Only its owner can enable it from the saved turn.
+    AlertDraft {
+        artifact_id: Uuid,
+        kind: super::triggers::TriggerKind,
+        config: serde_json::Value,
+        brief_schedule: Option<serde_json::Value>,
+    },
+    /// The buyer reviews these terms before confirming the match and saving.
+    VoyageDraft {
+        artifact_id: Uuid,
+        terms: serde_json::Value,
+    },
+    /// A one-off calculation. No market feed or order is implied.
+    VoyageQuote {
+        artifact_id: Uuid,
+        watch: serde_json::Value,
+        quote: serde_json::Value,
+        result: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_check: Option<serde_json::Value>,
+    },
+    /// Only the private monitor route can supply the current pair.
+    SpreadMonitor {
+        /// A request for an in-app calculation, with no observed prices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_version: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_enabled: Option<bool>,
+        /// Buyer-specified validity, measured from the original message.
+        /// An approval can only use the time that is still left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_until: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<serde_json::Value>,
+        artifact_id: Uuid,
+        watch_id: Uuid,
+        revision: i32,
+        kind: String,
+        vessel: String,
+        port: String,
+        cutoff_at: String,
+        timezone: String,
+    },
+    /// A private deadline, independent of price and execution alerts.
+    BookingReminder {
+        artifact_id: Uuid,
+        watch_id: Uuid,
+        revision: i32,
+        cutoff_at: String,
+        vessel: String,
+        port: String,
+        timezone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heads_up_hours: Option<u16>,
+    },
     ProactiveOpportunity {
         artifact_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        morning_brief: Option<Box<MorningBrief>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annual_availability: Option<Box<AnnualAvailability>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price_alert: Option<Box<PriceAlert>>,
         trigger_kind: String,
         headline: String,
         summary: String,
@@ -305,6 +481,10 @@ pub enum DeskArtifact {
     ExecutionReceipt {
         artifact_id: Uuid,
         order_id: Uuid,
+        /// Source of an automatic feed receipt. Older receipts and human
+        /// confirmations, including Last Look, have no such reference.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mandate_id: Option<Uuid>,
         side: Side,
         market_product: String,
         delivery_point: String,
@@ -321,12 +501,21 @@ impl DeskArtifact {
         match self {
             Self::OfferTable { .. } => "offer_table",
             Self::CompliantCostRanking { .. } => "compliant_cost_ranking",
+            Self::HedgeCheck { .. } => "hedge_check",
             Self::SpreadSnapshot { .. } => "spread_snapshot",
             Self::TradeDigest { .. } => "trade_digest",
             Self::OrderProposal { .. } => "order_proposal",
             Self::LadderProposal { .. } => "ladder_proposal",
             Self::Clarification { .. } => "clarification",
             Self::MandateProposal { .. } => "mandate_proposal",
+            Self::AlertChange { .. } => "alert_change",
+            Self::MandatePause { .. } => "mandate_pause",
+            Self::VoyageAttention { .. } => "voyage_attention",
+            Self::AlertDraft { .. } => "alert_draft",
+            Self::VoyageDraft { .. } => "voyage_draft",
+            Self::VoyageQuote { .. } => "voyage_quote",
+            Self::SpreadMonitor { .. } => "spread_monitor",
+            Self::BookingReminder { .. } => "booking_reminder",
             Self::ProactiveOpportunity { .. } => "proactive_opportunity",
             Self::ExecutionReceipt { .. } => "execution_receipt",
         }
@@ -348,6 +537,7 @@ mod tests {
             searched_points: vec!["Rotterdam".to_owned()],
             region_alias_used: Some("ARA".to_owned()),
             certified_only: false,
+            annual_screen: None,
             rows: vec![OfferRow {
                 delivery_point: "Rotterdam".to_owned(),
                 price_usd_per_mt: "748.00".to_owned(),
@@ -360,6 +550,7 @@ mod tests {
         };
         let value = serde_json::to_value(&artifact).unwrap();
         assert_eq!(value["artifact_type"], "offer_table");
+        assert!(value.get("annual_screen").is_none());
         assert_eq!(value["rows"][0]["price_usd_per_mt"], "748.00");
         assert_eq!(value["rows"][0]["provenance"], "LIVE");
         assert_eq!(artifact.artifact_type(), "offer_table");
@@ -372,6 +563,7 @@ mod tests {
         let receipt = DeskArtifact::ExecutionReceipt {
             artifact_id: Uuid::nil(),
             order_id: Uuid::nil(),
+            mandate_id: None,
             side: Side::Ask,
             market_product: "B100".to_owned(),
             delivery_point: "Singapore".to_owned(),
@@ -383,6 +575,11 @@ mod tests {
         let value = serde_json::to_value(&receipt).unwrap();
         assert_eq!(value["side"], "ASK");
         assert_eq!(value["executed_via"], "human_confirm");
+        assert!(value.get("mandate_id").is_none());
+        assert_eq!(
+            serde_json::from_value::<DeskArtifact>(value).unwrap(),
+            receipt
+        );
         assert_eq!(
             serde_json::to_value(ProposalStatus::AutoExecuted).unwrap(),
             json!("auto_executed")

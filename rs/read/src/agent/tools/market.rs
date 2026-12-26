@@ -126,7 +126,7 @@ pub(super) async fn get_market_slice(
         .as_deref()
         .map(reference_price)
         .transpose()?;
-    let crate::mcp::prices::SliceWithOrders { slice, orders } =
+    let crate::mcp::prices::SliceWithOrders { slice, orders, .. } =
         crate::mcp::prices::market_slice_with_orders(
             &context.state,
             &args.market_product,

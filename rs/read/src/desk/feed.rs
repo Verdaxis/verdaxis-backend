@@ -107,9 +107,24 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 /// proposal exactly as the feed page and the proposal routes show them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FeedMessage {
-    ProactiveCard { event: Value },
-    ExecutionReceipt { event: Value },
-    ProposalUpdated { proposal: Value },
+    ProactiveCard {
+        event: Value,
+    },
+    ExecutionReceipt {
+        event: Value,
+    },
+    ProposalUpdated {
+        proposal: Value,
+    },
+    /// Ephemeral instruction to discard a previously priced pair. No price,
+    /// provider identity or cause of the invalidation belongs on the stream.
+    SpreadUnavailable {
+        watch_id: Uuid,
+    },
+    /// Refresh a visible comparison. Never a feed row or a notification.
+    SpreadChanged {
+        watch_id: Uuid,
+    },
 }
 
 impl FeedMessage {
@@ -119,16 +134,21 @@ impl FeedMessage {
             Self::ProactiveCard { .. } => "proactive_card",
             Self::ExecutionReceipt { .. } => "execution_receipt",
             Self::ProposalUpdated { .. } => "proposal_updated",
+            Self::SpreadUnavailable { .. } => "spread_unavailable",
+            Self::SpreadChanged { .. } => "spread_changed",
         }
     }
 
-    /// The SSE data: `{"event": ...}` or `{"proposal": ...}`.
+    /// SSE data for the named event.
     pub fn data(&self) -> Value {
         match self {
             Self::ProactiveCard { event } | Self::ExecutionReceipt { event } => {
                 json!({"event": event})
             }
             Self::ProposalUpdated { proposal } => json!({"proposal": proposal}),
+            Self::SpreadUnavailable { watch_id } | Self::SpreadChanged { watch_id } => {
+                json!({"watch_id": watch_id})
+            }
         }
     }
 
@@ -222,7 +242,16 @@ impl FeedHub {
             return;
         };
         let before = streams.len();
-        streams.retain(|_, sender| sender.try_send(message.clone()).is_ok());
+        streams.retain(|_, sender| {
+            // Repricing is a hint. Leave at least half the queue for
+            // withdrawals, receipts and alerts when a reader falls behind.
+            if matches!(message, FeedMessage::SpreadChanged { .. })
+                && sender.capacity() <= sender.max_capacity().div_ceil(2)
+            {
+                return !sender.is_closed();
+            }
+            sender.try_send(message.clone()).is_ok()
+        });
         let removed = before - streams.len();
         if streams.is_empty() {
             registry.scopes.remove(&scope);
@@ -450,6 +479,8 @@ impl FeedCursor {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FeedQuery {
+    /// Notifications can target an event older than the first page.
+    event_id: Option<Uuid>,
     before: Option<String>,
     limit: Option<i64>,
 }
@@ -458,6 +489,7 @@ pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
         .route(FEED, get(read_feed))
         .route(FEED_STREAM, get(feed_stream))
+        .route(super::alert_price::PATH, get(super::alert_price::check))
 }
 
 async fn read_feed(
@@ -488,6 +520,9 @@ async fn read_feed_in(
     if !(1..=MAX_PAGE).contains(&limit) {
         return Err(invalid_request("Use a limit from 1 to 50."));
     }
+    if query.event_id.is_some() && query.before.is_some() {
+        return Err(invalid_request("Use either an event ID or a page cursor."));
+    }
     let cursor = match query.before.as_deref() {
         None => None,
         Some(text) => Some(
@@ -495,25 +530,39 @@ async fn read_feed_in(
                 .ok_or_else(|| invalid_request("The feed cursor is invalid."))?,
         ),
     };
+    // The targeted read uses the event primary key. For a page, keep ownership
+    // as one filter so a generic plan can scan (thread_id, seq) in order.
+    // Treating thread and user as independent index keys can instead build a
+    // bitmap and sort an entire feed. All eligibility checks precede LIMIT.
+    let position = if query.event_id.is_some() {
+        "e.user_id = $2 AND e.organization_id = $3 AND e.id = $4"
+    } else {
+        "CASE WHEN e.user_id = $2 THEN e.organization_id = $3 ELSE false END AND e.seq <= $4"
+    };
     // Every feed event of the user in this organization is in one thread,
     // whose row lock orders its `seq`.
     let sql = format!(
         "SELECT {FEED_EVENT_JSON} AS event, e.seq FROM public.desk_events e \
-         WHERE e.thread_id = $1 AND e.user_id = $2 AND e.organization_id = $3 \
+         WHERE e.thread_id = $1 AND {position} \
          AND e.mode = 'proactive' AND e.kind IN ('proactive_card', 'system_event') \
-         AND ($4::integer IS NULL OR e.seq < $4::integer) \
          ORDER BY e.seq DESC LIMIT $5"
     );
     // One row more than the page tells whether an older page exists.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(feed_thread_id(actor.user_id, actor.organization_id))
+    let thread_id = feed_thread_id(actor.user_id, actor.organization_id);
+    let statement = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(thread_id)
         .bind(actor.user_id)
-        .bind(actor.organization_id)
-        .bind(cursor.map(|cursor| cursor.seq))
-        .bind(limit + 1)
-        .fetch_all(tx.connection())
-        .await
-        .map_err(|_| ApiError::database())?;
+        .bind(actor.organization_id);
+    let rows = match query.event_id {
+        Some(id) => statement.bind(id),
+        // Parsed cursors are positive. The inclusive bound also admits the
+        // final possible integer sequence number on the newest page.
+        None => statement.bind(cursor.map_or(i32::MAX, |cursor| cursor.seq - 1)),
+    }
+    .bind(limit + 1)
+    .fetch_all(tx.connection())
+    .await
+    .map_err(|_| ApiError::database())?;
     let page_size = usize::try_from(limit).map_err(|_| ApiError::internal())?;
     let mut items = Vec::with_capacity(page_size);
     let mut last = None;
@@ -524,6 +573,8 @@ async fn read_feed_in(
             seq: row.try_get("seq").map_err(read)?,
         });
     }
+    super::orchestrator::refresh_event_cards(tx.connection(), &actor, thread_id, &mut items)
+        .await?;
     let next_cursor = if rows.len() > page_size {
         last.map(FeedCursor::encode)
     } else {
@@ -642,6 +693,10 @@ async fn check_access(
     .await
     .map_err(StreamRefusal::Token)?;
     let role = DeskRole::from_user_role(role.as_deref()).ok_or(StreamRefusal::TraderRequired)?;
+    // The reminder-only stream is for buyers, including on each authorization refresh.
+    if !app.config.phase2.desk.proactive_enabled && role != DeskRole::Buyer {
+        return Err(StreamRefusal::TraderRequired);
+    }
     let paused = profile::pause_reason(&mut connection, identity.user_id, organization_id)
         .await
         .map_err(|_| unavailable)?;
@@ -666,7 +721,7 @@ async fn feed_stream(
     let Some(settings) = app.phase2.as_ref() else {
         return stream_unavailable("DESK_UNAVAILABLE", "The desk is unavailable.");
     };
-    if !app.config.phase2.desk.proactive_enabled {
+    if !app.config.phase2.desk.proactive_enabled && !app.config.phase2.desk.watches_enabled {
         return stream_unavailable("DESK_PROACTIVE_OFF", "The proactive desk is off.");
     }
     if app.shutdown.is_stopping() {
@@ -952,6 +1007,33 @@ mod tests {
         };
         assert_eq!(updated.event_name(), "proposal_updated");
         assert_eq!(updated.data(), json!({"proposal": {"id": "p"}}));
+        let watch_id = Uuid::new_v4();
+        let unavailable = FeedMessage::SpreadUnavailable { watch_id };
+        assert_eq!(unavailable.event_name(), "spread_unavailable");
+        assert_eq!(unavailable.data(), json!({"watch_id": watch_id}));
+        let changed = FeedMessage::SpreadChanged { watch_id };
+        assert_eq!(changed.event_name(), "spread_changed");
+        assert_eq!(changed.data(), json!({"watch_id": watch_id}));
+    }
+
+    #[tokio::test]
+    async fn repricing_bursts_leave_room_for_withdrawals_and_alerts() {
+        let hub = small_hub(2, 3, 4);
+        let user = scope(1, 10);
+        let mut stream = hub.subscribe(user).unwrap();
+        let watch_id = Uuid::new_v4();
+        let change = FeedMessage::SpreadChanged { watch_id };
+        let withdrawal = FeedMessage::SpreadUnavailable { watch_id };
+        for _ in 0..100 {
+            hub.publish(user, change.clone());
+        }
+        hub.publish(user, withdrawal.clone());
+        hub.publish(user, card(1));
+        assert_eq!(hub.subscriber_count(), 1);
+        for item in [change.clone(), change, withdrawal, card(1)] {
+            assert_eq!(stream.receiver.try_recv().unwrap(), item);
+        }
+        assert!(stream.receiver.try_recv().is_err());
     }
 
     #[test]

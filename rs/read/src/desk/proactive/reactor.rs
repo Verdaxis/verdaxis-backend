@@ -22,6 +22,8 @@
 //! trigger that the previous pass evaluated (`proactive::scan`); market and
 //! scheduled triggers keep separate positions. A stop is checked between
 //! triggers, so a shutdown does not wait for the rest of a pass.
+pub(crate) mod annual;
+
 use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
@@ -38,8 +40,8 @@ use crate::{
     ApiError, AppState, MarketPolicy,
     compliance::scoring::DEFAULT_ETS_PRICE_EUR,
     desk::{
-        DeskActor, USER_ORGANIZATION_LOCK, amounts,
-        artifacts::{DeskArtifact, Provenance, Side},
+        DeskActor, DeskRole, USER_ORGANIZATION_LOCK, amounts,
+        artifacts::{DeskArtifact, MorningBrief, MorningBriefMarket, PriceAlert, Provenance, Side},
         audit::{self, ActorMode, AuditEvent, AuditKind},
         audit_unavailable,
         feed::{self, FeedEventKind, FeedMessage, FeedScope},
@@ -93,6 +95,18 @@ pub struct ReactorHandle {
 }
 
 impl ReactorHandle {
+    /// Start one independently gated worker, with its own shutdown signal.
+    pub(super) fn spawn<F>(run: impl FnOnce(watch::Receiver<bool>) -> F) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (stop, stopped) = watch::channel(false);
+        Self {
+            stop,
+            task: Some(tokio::spawn(run(stopped))),
+        }
+    }
+
     pub async fn shutdown(mut self) {
         self.stop.send_replace(true);
         if let Some(task) = self.task.take() {
@@ -112,12 +126,7 @@ pub fn start(app: &AppState) -> Option<ReactorHandle> {
     if !crate::runtime::desk::proactive_mounts(app) {
         return None;
     }
-    let (stop, stopped) = watch::channel(false);
-    let task = tokio::spawn(run(app.clone(), stopped));
-    Some(ReactorHandle {
-        stop,
-        task: Some(task),
-    })
+    Some(ReactorHandle::spawn(|stopped| run(app.clone(), stopped)))
 }
 
 /// Why the reactor woke.
@@ -251,7 +260,7 @@ pub async fn market_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassSt
         }
         app.desk_scans.advance(lane, trigger.scan_cursor());
         if let Some(card) = market_card(app, actor, &trigger, &mut markets, now).await {
-            fire_logged(app, actor, &trigger, card, now).await;
+            fire_logged(app, actor, &trigger, card, None, now).await;
         }
     }
 }
@@ -264,6 +273,12 @@ pub async fn scheduled_pass(app: &AppState, now: DateTime<Utc>) {
 /// One scheduled pass: a page of morning briefs and matched-trade triggers
 /// after the last one that the previous pass evaluated.
 pub async fn scheduled_pass_until(app: &AppState, now: DateTime<Utc>, stop: &PassStop) {
+    if stop.requested(app) {
+        return;
+    }
+    if crate::desk::mandates::resume_due(app, now).await.is_err() {
+        tracing::warn!("scheduled mandate restart check failed");
+    }
     let lane = ScanLane::ScheduledTriggers;
     let Ok(due) = due_page(app, &SCHEDULED_KINDS, lane, now).await else {
         tracing::warn!("desk trigger read failed");
@@ -279,11 +294,13 @@ pub async fn scheduled_pass_until(app: &AppState, now: DateTime<Utc>, stop: &Pas
             TriggerKind::MorningBrief => {
                 morning_brief(app, actor, &trigger, &mut markets, now).await
             }
-            TriggerKind::MatchApproval => match_approval(app, actor, &trigger, now).await,
+            TriggerKind::MatchApproval => match_approval(app, actor, &trigger, now)
+                .await
+                .map(|card| (card, None)),
             _ => None,
         };
-        if let Some(card) = card {
-            fire_logged(app, actor, &trigger, card, now).await;
+        if let Some((card, brief)) = card {
+            fire_logged(app, actor, &trigger, card, brief, now).await;
         }
     }
 }
@@ -335,6 +352,7 @@ impl MarketCache {
 /// The text of one proactive card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
+    pub price_alert: Option<Box<PriceAlert>>,
     pub headline: String,
     pub summary: String,
     pub savings_usd_per_mt: Option<String>,
@@ -372,45 +390,20 @@ pub fn price_card(
     threshold: Decimal,
 ) -> Option<Card> {
     let market = format!("{} at {}", snapshot.market_product, snapshot.delivery_point);
-    let card = |headline: String, summary: String| Card {
+    let card = |headline, summary, price_alert| Card {
         headline,
         summary,
+        price_alert,
         savings_usd_per_mt: None,
         provenance: Provenance::Live,
         critical: false,
     };
-    match kind {
-        TriggerKind::PriceBelow => {
-            let (price, quantity) = snapshot.best_real(Side::Ask)?;
-            (price <= threshold).then(|| {
-                card(
-                    format!("{market}: offer at {} USD/t", amounts::money_text(price)),
-                    format!(
-                        "The best live offer is {} USD/t for {} t, at or below your {} USD/t alert.",
-                        amounts::money_text(price),
-                        amounts::plain_text(quantity),
-                        amounts::money_text(threshold),
-                    ),
-                )
-            })
-        }
-        TriggerKind::PriceAbove => {
-            let (price, quantity) = snapshot.best_real(Side::Bid)?;
-            (price >= threshold).then(|| {
-                card(
-                    format!("{market}: bid at {} USD/t", amounts::money_text(price)),
-                    format!(
-                        "The best live bid is {} USD/t for {} t, at or above your {} USD/t alert.",
-                        amounts::money_text(price),
-                        amounts::plain_text(quantity),
-                        amounts::money_text(threshold),
-                    ),
-                )
-            })
-        }
+    let (side, name, relation) = match kind {
+        TriggerKind::PriceBelow => (Side::Ask, "offer", "at or below"),
+        TriggerKind::PriceAbove => (Side::Bid, "bid", "at or above"),
         TriggerKind::BidDemand => {
             let quantity = snapshot.real_quantity(Side::Bid)?;
-            (quantity >= threshold && quantity > Decimal::ZERO).then(|| {
+            return (quantity >= threshold && quantity > Decimal::ZERO).then(|| {
                 card(
                     format!("{market}: demand of {} t", amounts::plain_text(quantity)),
                     format!(
@@ -418,11 +411,34 @@ pub fn price_card(
                         amounts::plain_text(quantity),
                         amounts::plain_text(threshold),
                     ),
+                    None,
                 )
-            })
+            });
         }
-        _ => None,
+        _ => return None,
+    };
+    let (price, quantity) = snapshot.best_real(side)?;
+    if !crate::desk::alert_price::meets(side, price, threshold) {
+        return None;
     }
+    let price = crate::desk::alert_price::price_text(price);
+    let threshold = crate::desk::alert_price::price_text(threshold);
+    let quantity = amounts::plain_text(quantity);
+    Some(card(
+        format!("{market}: {name} at {price} USD/t"),
+        format!(
+            "The best live {name} is {price} USD/t for {quantity} t, {relation} your {threshold} USD/t alert."
+        ),
+        Some(Box::new(PriceAlert {
+            market_product: snapshot.market_product.clone(),
+            delivery_point: snapshot.delivery_point.clone(),
+            availability_window: snapshot.availability_window.clone(),
+            side,
+            threshold_usd_per_mt: threshold,
+            price_usd_per_mt: price,
+            quantity_mt: quantity,
+        })),
+    ))
 }
 
 /// The compliant savings card of a product, by Total Compliant Cost (fuel +
@@ -510,6 +526,7 @@ pub fn compliant_savings_card(
     }
     let point = &offer.candidate.delivery_point;
     Some(Card {
+        price_alert: None,
         headline: format!(
             "{product} at {point}: {} USD/t below the index, compliance included",
             amounts::money_text(saving)
@@ -532,7 +549,10 @@ pub fn compliant_savings_card(
 
 /// The voyage of the profile's fleet defaults: both ports, each a catalog
 /// delivery point.
-fn voyage_ports(fleet_defaults: &Value, policy: &MarketPolicy) -> Option<(String, String)> {
+pub(in crate::desk) fn voyage_ports(
+    fleet_defaults: &Value,
+    policy: &MarketPolicy,
+) -> Option<(String, String)> {
     let port = |key: &str| {
         let name = fleet_defaults.get(key)?.as_str()?.trim();
         policy
@@ -557,6 +577,11 @@ async fn read_offers(
     .await
 }
 
+struct Brief {
+    snapshot: Box<MorningBrief>,
+    annual_market: Option<AppState>,
+}
+
 /// The morning brief of one user, when it is due: the user's open work and
 /// the best live prices of the user's preferred markets.
 async fn morning_brief(
@@ -565,12 +590,18 @@ async fn morning_brief(
     trigger: &StoredTrigger,
     markets: &mut MarketCache,
     now: DateTime<Utc>,
-) -> Option<Card> {
+) -> Option<(Card, Option<Brief>)> {
     let settings = read_settings(app, actor).await.ok()?;
     if !brief_due(&settings.brief_schedule, trigger.last_fired_at, now) {
         return None;
     }
     let work = read_open_work(app, actor).await.ok()?;
+    let mut snapshot = MorningBrief {
+        pending_proposals: work.pending_proposals,
+        active_mandates: work.active_mandates,
+        mandate_orders_today: work.mandate_orders_today,
+        markets: Vec::new(),
+    };
     let mut lines = vec![format!(
         "{} pending proposals, {} active mandates, {} mandate orders today.",
         work.pending_proposals, work.active_mandates, work.mandate_orders_today
@@ -587,32 +618,64 @@ async fn morning_brief(
         .take(MAX_BRIEF_SLICES)
         .collect::<Vec<_>>();
     for (product, hub) in slices {
-        let Some(snapshot) = markets.get(app, &product, &hub, now).await else {
+        let Some(market) = markets.get(app, &product, &hub, now).await else {
             continue;
         };
-        lines.push(slice_line(snapshot));
+        let line = brief_market(market);
+        lines.push(market_line(&line));
+        snapshot.markets.push(line);
     }
-    Some(Card {
-        headline: "Morning brief".to_owned(),
-        summary: lines.join(" "),
-        savings_usd_per_mt: None,
-        provenance: Provenance::Live,
-        critical: false,
-    })
+    let desk = &app.config.phase2.desk;
+    let brief = Brief {
+        snapshot: Box::new(snapshot),
+        annual_market: (actor.role == DeskRole::Buyer
+            && desk.proactive_enabled
+            && desk.procurement_configured())
+        .then(|| app.clone()),
+    };
+    Some((
+        Card {
+            price_alert: None,
+            headline: "Morning brief".to_owned(),
+            summary: lines.join(" "),
+            savings_usd_per_mt: None,
+            provenance: Provenance::Live,
+            critical: false,
+        },
+        Some(brief),
+    ))
 }
 
 /// One market line of a brief, with exact prices or "no live offer".
 pub fn slice_line(snapshot: &MarketSnapshot) -> String {
-    let side_text = |side: Side, name: &str| match snapshot.best_real(side) {
-        Some((price, _)) => format!("best live {name} {} USD/t", amounts::money_text(price)),
+    market_line(&brief_market(snapshot))
+}
+
+fn brief_market(snapshot: &MarketSnapshot) -> MorningBriefMarket {
+    let price = |side| {
+        snapshot
+            .best_real(side)
+            .map(|(p, _)| amounts::money_text(p))
+    };
+    MorningBriefMarket {
+        market_product: snapshot.market_product.clone(),
+        delivery_point: snapshot.delivery_point.clone(),
+        ask_usd_per_mt: price(Side::Ask),
+        bid_usd_per_mt: price(Side::Bid),
+    }
+}
+
+fn market_line(snapshot: &MorningBriefMarket) -> String {
+    let side_text = |side: &Option<String>, name: &str| match side {
+        Some(price) => format!("best live {name} {price} USD/t"),
         None => format!("no live {name}"),
     };
     format!(
         "{} at {}: {}, {}.",
         snapshot.market_product,
         snapshot.delivery_point,
-        side_text(Side::Ask, "offer"),
-        side_text(Side::Bid, "bid"),
+        side_text(&snapshot.ask_usd_per_mt, "offer"),
+        side_text(&snapshot.bid_usd_per_mt, "bid"),
     )
 }
 
@@ -643,6 +706,7 @@ async fn match_approval(
     .await
     .ok()?;
     (waiting > 0).then(|| Card {
+        price_alert: None,
         headline: "Matched trades wait for you".to_owned(),
         summary: format!("{waiting} matched trades wait for your confirmation."),
         savings_usd_per_mt: None,
@@ -794,9 +858,10 @@ async fn fire_logged(
     actor: DeskActor,
     trigger: &StoredTrigger,
     card: Card,
+    brief: Option<Brief>,
     now: DateTime<Utc>,
 ) {
-    if let Err(error) = fire(app, actor, trigger, card, now).await {
+    if let Err(error) = fire_with_brief(app, actor, trigger, card, brief, now).await {
         tracing::warn!(status = error.status.as_u16(), "desk proactive card failed");
     }
 }
@@ -819,12 +884,37 @@ pub async fn fire(
     card: Card,
     now: DateTime<Utc>,
 ) -> Result<bool, ApiError> {
+    fire_with_brief(app, actor, trigger, card, None, now).await
+}
+
+async fn fire_with_brief(
+    app: &AppState,
+    actor: DeskActor,
+    trigger: &StoredTrigger,
+    card: Card,
+    brief: Option<Brief>,
+    now: DateTime<Utc>,
+) -> Result<bool, ApiError> {
     let trigger_id = trigger.id;
-    let trigger_kind = trigger.kind;
+    if trigger.user_id != actor.user_id || trigger.organization_id != actor.organization_id {
+        return Ok(false);
+    }
+    let trigger = trigger.clone();
     let headline = card.headline.clone();
     let critical = card.critical;
+    let desk = &app.config.phase2.desk;
+    let reserve_finals =
+        desk.enabled && desk.watches_enabled && actor.role == DeskRole::Buyer && !critical;
     let stored = crate::run_admitted(app, move |conn| {
-        Box::pin(store_card(conn, actor, trigger_id, trigger_kind, card, now))
+        Box::pin(store_card(
+            conn,
+            actor,
+            trigger,
+            card,
+            now,
+            reserve_finals,
+            brief,
+        ))
     })
     .await?;
     let Stored::Card { event, quiet_hours } = stored else {
@@ -836,7 +926,7 @@ pub async fn fire(
     if critical || !in_quiet_hours(&quiet_hours, now) {
         push::dispatch(
             app,
-            actor.user_id,
+            actor,
             PushNotice {
                 title: headline,
                 body: "Open the Desk to see the card.".to_owned(),
@@ -848,33 +938,38 @@ pub async fn fire(
     Ok(true)
 }
 
-async fn store_card(
+pub(in crate::desk) enum WakeBudget {
+    Paused,
+    Capped,
+    Available { remaining: i64 },
+}
+
+/// Call within the same transaction as the feed append to share the cap
+/// between the market reactor and the independent booking worker.
+pub(in crate::desk) async fn wake_budget(
     conn: &mut PgConnection,
     actor: DeskActor,
-    trigger_id: Uuid,
-    trigger_kind: TriggerKind,
-    card: Card,
     now: DateTime<Utc>,
-) -> Result<Stored, ApiError> {
+) -> Result<WakeBudget, ApiError> {
     let database = |_| ApiError::database();
-    let mut tx = conn.begin_with(BEGIN_READ_WRITE).await.map_err(database)?;
-    // Two triggers of one user can be due at once. One lock per user and
+    // A market alert and a reminder can race. One lock per user and
     // organization, held from the count of today's wakes to the commit of
     // the card, stops both from taking the last wake.
     sqlx::query(USER_ORGANIZATION_LOCK)
         .bind(WAKE_BUDGET_SPACE)
         .bind(actor.user_id)
         .bind(actor.organization_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await
         .map_err(database)?;
-    let paused = profile::pause_reason(&mut tx, actor.user_id, actor.organization_id)
+    let paused = profile::pause_reason(&mut *conn, actor.user_id, actor.organization_id)
         .await?
         .is_some();
     if paused {
-        return Ok(Stored::HeldBack);
+        return Ok(WakeBudget::Paused);
     }
-    let limits = profile::effective_limits(&mut tx, actor.user_id, actor.organization_id).await?;
+    let limits =
+        profile::effective_limits(&mut *conn, actor.user_id, actor.organization_id).await?;
     let wakes_today: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.desk_events WHERE user_id = $1 AND organization_id = $2 \
          AND kind = 'proactive_card' AND mode = 'proactive' \
@@ -883,16 +978,55 @@ async fn store_card(
     .bind(actor.user_id)
     .bind(actor.organization_id)
     .bind(now)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await
     .map_err(database)?;
     if wakes_today >= limits.max_daily_proactive_wakes {
+        return Ok(WakeBudget::Capped);
+    }
+    Ok(WakeBudget::Available {
+        remaining: limits.max_daily_proactive_wakes - wakes_today,
+    })
+}
+
+async fn store_card(
+    conn: &mut PgConnection,
+    actor: DeskActor,
+    trigger: StoredTrigger,
+    card: Card,
+    now: DateTime<Utc>,
+    reserve_finals: bool,
+    brief: Option<Brief>,
+) -> Result<Stored, ApiError> {
+    let database = |_| ApiError::database();
+    let mut tx = conn.begin_with(BEGIN_READ_WRITE).await.map_err(database)?;
+    let WakeBudget::Available { remaining } = wake_budget(&mut tx, actor, now).await? else {
+        return Ok(Stored::HeldBack);
+    };
+    // Keep the wake lock through the reservation check and feed append.
+    // A deferred market alert or brief must not start its cooldown.
+    if reserve_finals && super::booking::reserve_for_closing(&mut tx, actor, now, remaining).await?
+    {
         return Ok(Stored::HeldBack);
     }
-    if !triggers::claim_fire(&mut tx, trigger_id, now).await? {
+    let trigger_id = trigger.id;
+    let trigger_kind = trigger.kind;
+    if !triggers::claim_fire(&mut tx, &trigger, now).await? {
         return Ok(Stored::HeldBack);
     }
+    let settings = read_settings_on(&mut tx, actor).await?;
+    // Only after the brief has won its ordinary budget and cooldown. The
+    // observation never creates a second feed event or enters the push text.
+    let annual_availability = match brief.as_ref().and_then(|b| b.annual_market.as_ref()) {
+        Some(app) if brief_due(&settings.brief_schedule, trigger.last_fired_at, now) => {
+            annual::read(&mut tx, app, actor, &settings, now).await
+        }
+        _ => None,
+    };
     let artifact = DeskArtifact::ProactiveOpportunity {
+        morning_brief: brief.map(|b| b.snapshot),
+        annual_availability,
+        price_alert: card.price_alert,
         artifact_id: Uuid::new_v4(),
         trigger_kind: trigger_kind.as_str().to_owned(),
         headline: card.headline.clone(),
@@ -924,7 +1058,6 @@ async fn store_card(
     audit::append(&mut tx, evidence)
         .await
         .map_err(|_| audit_unavailable())?;
-    let settings = read_settings_on(&mut tx, actor).await?;
     tx.commit().await.map_err(database)?;
     Ok(Stored::Card {
         event,
@@ -1014,6 +1147,28 @@ mod tests {
         assert!(price_card(TriggerKind::MorningBrief, &book, Decimal::ONE).is_none());
     }
 
+    #[test]
+    fn price_alerts_keep_the_exact_level_when_the_threshold_lies_between_cents() {
+        let mut snapshot = book();
+        let threshold = Decimal::new(905255, 3);
+        let below = price_card(TriggerKind::PriceBelow, &snapshot, threshold).unwrap();
+        assert!(
+            below
+                .summary
+                .contains("at or below your 905.255 USD/t alert")
+        );
+        let alert = below.price_alert.unwrap();
+        assert_eq!(alert.threshold_usd_per_mt, "905.255");
+        assert_eq!(alert.price_usd_per_mt, "905.25");
+        assert_eq!(alert.quantity_mt, "500");
+        assert_eq!(alert.side, Side::Ask);
+        snapshot.orders[0]["price"] = json!("905.26");
+        snapshot.orders[1]["price"] = json!("905.26");
+        assert!(price_card(TriggerKind::PriceBelow, &snapshot, threshold).is_none());
+        let demand = price_card(TriggerKind::BidDemand, &snapshot, Decimal::ONE).unwrap();
+        assert!(demand.price_alert.is_none());
+    }
+
     fn methanol_offer(price: &str, intensity: &str) -> Candidate {
         Candidate {
             delivery_point: "Rotterdam".to_owned(),
@@ -1086,6 +1241,27 @@ mod tests {
         ] {
             assert_eq!(voyage_ports(&missing, &policy), None, "{missing}");
         }
+    }
+
+    #[test]
+    fn structured_brief_preserves_exact_real_prices_and_nulls() {
+        let row = brief_market(&book());
+        assert_eq!(row.ask_usd_per_mt.as_deref(), Some("905.25"));
+        assert_eq!(row.bid_usd_per_mt.as_deref(), Some("901.00"));
+        assert_eq!(market_line(&row), slice_line(&book()));
+        let demo = snapshot(
+            json!([
+                {"side":"ASK","price":"880","quantity":"900","provenance":"DEMO"}
+            ]),
+            Some("900"),
+        );
+        assert_eq!(
+            json!(brief_market(&demo)),
+            json!({
+                "market_product":"B100","delivery_point":"Singapore",
+                "ask_usd_per_mt":null,"bid_usd_per_mt":null
+            })
+        );
     }
 
     #[test]

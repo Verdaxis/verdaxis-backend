@@ -1,0 +1,344 @@
+//! Matched long swap math. The price to close is an external bid supplied
+//! for this scenario, never a benchmark or an order on the physical book.
+use super::{ToolContext, ToolError, ToolOutput, market, voyage::amount};
+use crate::desk::{
+    amounts::{self, MAX_PRICE_USD, MAX_QUANTITY_MT, plain_text},
+    artifacts::{DeskArtifact, HedgeBookSnapshot, Provenance},
+};
+use chrono::{SecondsFormat, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+use uuid::Uuid;
+
+pub const CHECK_HEDGE: (&str, &str) = (
+    "Standalone scenarios only. For fresh quotes following a booking reminder or voyage draft, use voyage lookup instead. Calculate a buyer's delivered physical premium over a matched long swap and effective hedged cost. Use decimal strings from the buyer's scenario. Require same size, underlying, pricing period and currency. Ask for missing charges or an actual exit bid, never substitute an index. Use zero only for included or known zero costs. The target is a signed maximum net spread. Supply exactly one physical source: buyer ask OR physical_book for an explicit Verdaxis lookup. Only the physical leg can use the book. No execution or saved alert.",
+    r#"{"type":"object","properties":{
+        "matched_long":{"type":"boolean","description":"True only for an explicitly matched, unexpired linear long swap without partial fixings."},
+        "quantity_mt":{"type":"string","description":"Matched physical and hedge size."},
+        "entry_usd_per_mt":{"type":"string","description":"Price paid to enter the swap."},
+        "exit_bid_usd_per_mt":{"type":"string","description":"Bid to sell the hedge for this size, paired with the physical ask."},
+        "physical_ask_usd_per_mt":{"type":"string","description":"Ask from the buyer. Omit for a book lookup."},
+        "physical_book":{"type":"object","description":"Only for an explicit request to check the Verdaxis physical book.","properties":{
+            "market_product":{"type":"string"},"delivery_point":{"type":"string"},"availability_window":{"type":"string"}
+        },"required":["market_product","delivery_point","availability_window"],"additionalProperties":false},
+        "delivery_usd_per_mt":{"type":"string","description":"Barging and delivery excluded from the ask."},
+        "other_costs_usd_per_mt":{"type":"string","description":"Any other incremental charges for the two legs."},
+        "earlier_quotes":{"type":"object","description":"Only for an explicit comparison with an earlier pair of quotes on exactly the same matched stem and hedge. Supply all earlier inputs including charges.","properties":{
+            "physical_ask_usd_per_mt":{"type":"string"},"delivery_usd_per_mt":{"type":"string"},
+            "other_costs_usd_per_mt":{"type":"string"},"exit_bid_usd_per_mt":{"type":"string"}
+        },"required":["physical_ask_usd_per_mt","delivery_usd_per_mt","other_costs_usd_per_mt","exit_bid_usd_per_mt"],"additionalProperties":false},
+        "target_usd_per_mt":{"type":"string","description":"Optional maximum signed net spread specified by the user."}
+    },"required":["matched_long","quantity_mt","entry_usd_per_mt","exit_bid_usd_per_mt","delivery_usd_per_mt","other_costs_usd_per_mt"],"additionalProperties":false}"#,
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookRequest {
+    market_product: String,
+    delivery_point: String,
+    availability_window: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EarlierQuotes {
+    physical_ask_usd_per_mt: String,
+    delivery_usd_per_mt: String,
+    other_costs_usd_per_mt: String,
+    exit_bid_usd_per_mt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hedge {
+    matched_long: bool,
+    quantity_mt: String,
+    entry_usd_per_mt: String,
+    exit_bid_usd_per_mt: String,
+    physical_ask_usd_per_mt: Option<String>,
+    physical_book: Option<BookRequest>,
+    delivery_usd_per_mt: String,
+    other_costs_usd_per_mt: String,
+    target_usd_per_mt: Option<String>,
+    earlier_quotes: Option<EarlierQuotes>,
+}
+
+pub async fn check_hedge(context: &ToolContext, mut args: Hedge) -> Result<ToolOutput, ToolError> {
+    let Some(book) = args.physical_book.take() else {
+        return calculate(args, None);
+    };
+    if args.physical_ask_usd_per_mt.is_some() {
+        return Err(ToolError::invalid(
+            "Choose either a supplied physical ask or the Verdaxis book.",
+        ));
+    }
+    // Read at tool invocation. A long conversation may have started before an order expired.
+    let now = Utc::now();
+    let read = market::read_slice(
+        &context.app,
+        &book.market_product,
+        &book.delivery_point,
+        &book.availability_window,
+        now,
+    )
+    .await?;
+    let level = read
+        .summary
+        .best_real_ask_usd_per_mt
+        .zip(read.summary.best_real_ask_quantity_mt);
+    let (ask, size) = level.ok_or_else(|| {
+        ToolError::invalid(
+            "No real physical ask with known size for this market. Ask for a supplier quote.",
+        )
+    })?;
+    args.physical_ask_usd_per_mt = Some(ask);
+    let snapshot = HedgeBookSnapshot {
+        market_product: book.market_product,
+        delivery_point: book.delivery_point,
+        availability_window: read.window,
+        observed_at: now.to_rfc3339_opts(SecondsFormat::Millis, true),
+        available_mt: plain_text(amounts::parse_exact(&size).ok_or_else(ToolError::unavailable)?),
+    };
+    calculate(args, Some(snapshot))
+}
+
+/// One matched quote set, shared between the chat calculator and manual
+/// reviews. All components are required, including explicitly zero costs.
+/// Validating scale and range before doing arithmetic keeps six-place
+/// prices times six-place quantities exact within Decimal's precision.
+pub(in crate::desk) struct MatchedQuotes {
+    ask: Decimal,
+    delivery: Decimal,
+    other: Decimal,
+    bid: Decimal,
+}
+
+impl MatchedQuotes {
+    pub(in crate::desk) fn parse(
+        physical_ask: &str,
+        delivery: &str,
+        other_costs: &str,
+        exit_bid: &str,
+    ) -> Result<Self, ToolError> {
+        Ok(Self {
+            ask: amount("physical ask", physical_ask, MAX_PRICE_USD, false)?,
+            delivery: amount("delivery", delivery, MAX_PRICE_USD, true)?,
+            other: amount("other costs", other_costs, MAX_PRICE_USD, true)?,
+            bid: amount("exit bid", exit_bid, MAX_PRICE_USD, false)?,
+        })
+    }
+
+    pub(in crate::desk) fn delivered(&self) -> Decimal {
+        self.ask + self.delivery
+    }
+
+    pub(in crate::desk) fn spread(&self) -> Decimal {
+        self.delivered() + self.other - self.bid
+    }
+
+    pub(in crate::desk) fn effective(&self, entry: Decimal) -> Decimal {
+        entry + self.spread()
+    }
+
+    /// The bid at which spread equals target. A strict "below" watch
+    /// requires a bid strictly above this value.
+    pub(in crate::desk) fn bid_boundary(&self, target: Decimal) -> Decimal {
+        self.delivered() + self.other - target
+    }
+}
+
+fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput, ToolError> {
+    if !args.matched_long {
+        return Err(ToolError::invalid(
+            "Confirm the matched long volume, index and pricing period first. Separate any residual exposure.",
+        ));
+    }
+    let quantity = amount("quantity_mt", &args.quantity_mt, MAX_QUANTITY_MT, false)?;
+    let entry = amount("entry", &args.entry_usd_per_mt, MAX_PRICE_USD, false)?;
+    if let Some(snapshot) = &book
+        && amounts::parse_exact(&snapshot.available_mt).is_none_or(|available| available < quantity)
+    {
+        return Err(ToolError::invalid(
+            "The best real ask does not cover the full stem. Ask for a full-size quote.",
+        ));
+    }
+    let quotes = MatchedQuotes::parse(
+        args.physical_ask_usd_per_mt.as_deref().ok_or_else(|| {
+            ToolError::invalid("Provide a physical ask or specify the Verdaxis market.")
+        })?,
+        &args.delivery_usd_per_mt,
+        &args.other_costs_usd_per_mt,
+        &args.exit_bid_usd_per_mt,
+    )?;
+    let target = args
+        .target_usd_per_mt
+        .as_deref()
+        .map(|s| {
+            amounts::parse_exact(s)
+                .map(|v| v.normalize())
+                .filter(|v| v.abs() <= MAX_PRICE_USD && v.scale() <= 6)
+                .ok_or_else(|| {
+                    ToolError::invalid(
+                        "Use a signed spread up to 100000 USD/MT with up to six decimals.",
+                    )
+                })
+        })
+        .transpose()?;
+    let delivered = quotes.delivered();
+    let gain = quotes.bid - entry;
+    let spread = quotes.spread();
+    let effective = quotes.effective(entry);
+    let artifact = DeskArtifact::HedgeCheck {
+        artifact_id: Uuid::new_v4(),
+        provenance: Provenance::Calculated,
+        quantity_mt: plain_text(quantity),
+        entry_usd_per_mt: plain_text(entry),
+        exit_bid_usd_per_mt: plain_text(quotes.bid),
+        physical_ask_usd_per_mt: plain_text(quotes.ask),
+        physical_book: book.map(Box::new),
+        delivery_usd_per_mt: plain_text(quotes.delivery),
+        other_costs_usd_per_mt: plain_text(quotes.other),
+        delivered_usd_per_mt: plain_text(delivered),
+        spread_usd_per_mt: plain_text(spread),
+        swap_gain_usd_per_mt: plain_text(gain),
+        effective_usd_per_mt: plain_text(effective),
+        target_usd_per_mt: target.map(plain_text),
+        target_met: target.map(|t| spread <= t),
+    };
+    let mut content = json!({
+        "input_source":"scenario","executable":false,"provenance":"CALCULATED",
+        "hedge":artifact,
+        "minimum_exit_bid_usd_per_mt":target.map(|t| quotes.bid_boundary(t)).filter(|bid| bid.is_sign_positive() && !bid.is_zero()).map(plain_text),
+        "effective_total_usd":plain_text(quantity*effective),
+        "distance_to_target_usd_per_mt":target.map(|t|plain_text((spread-t).abs())),
+        "note":"Quoted inputs only. Recheck both legs together. Broker handles the swap. No alert created."
+    });
+    if let Some(prev) = args.earlier_quotes {
+        let old = MatchedQuotes::parse(
+            &prev.physical_ask_usd_per_mt,
+            &prev.delivery_usd_per_mt,
+            &prev.other_costs_usd_per_mt,
+            &prev.exit_bid_usd_per_mt,
+        )?;
+        let old_delivered = old.delivered();
+        let old_spread = old.spread();
+        // For an unchanged entry and size, a lower spread reduces the whole cost by this delta.
+        content["comparison"] = json!({
+            "earlier_delivered_usd_per_mt": plain_text(old_delivered),
+            "earlier_bid_usd_per_mt": plain_text(old.bid),
+            "earlier_other_costs_usd_per_mt": plain_text(old.other),
+            "earlier_spread_usd_per_mt": plain_text(old_spread),
+            "delivered_change_usd_per_mt": plain_text(delivered - old_delivered),
+            "bid_change_usd_per_mt": plain_text(quotes.bid - old.bid),
+            "spread_change_usd_per_mt": plain_text(spread - old_spread),
+            "effective_total_change_usd": plain_text(quantity * (spread - old_spread)),
+            "note": "Current minus earlier. Negative total change means lower hypothetical cost. No realized profit."
+        });
+    }
+    Ok(ToolOutput::with_artifact(content, artifact))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    fn inputs() -> Value {
+        json!({"matched_long":true,"quantity_mt":"500","entry_usd_per_mt":"2000",
+            "exit_bid_usd_per_mt":"2050","physical_ask_usd_per_mt":"2060",
+            "delivery_usd_per_mt":"20","other_costs_usd_per_mt":"0","target_usd_per_mt":"35"})
+    }
+    fn run(v: Value) -> Result<ToolOutput, ToolError> {
+        calculate(super::super::parse_arguments(v)?, None)
+    }
+    #[test]
+    fn delivered_premium_uses_exit_bid_and_cost_uses_entry() {
+        let r = run(inputs()).unwrap();
+        assert!(r.proposal_ids.is_empty());
+        assert_eq!(r.artifacts.len(), 1);
+        let c = &r.content["hedge"];
+        assert_eq!(c["spread_usd_per_mt"], "30");
+        assert_eq!(c["effective_usd_per_mt"], "2030");
+        assert_eq!(c["swap_gain_usd_per_mt"], "50");
+        assert_eq!(c["target_met"], true);
+        assert_eq!(r.content["minimum_exit_bid_usd_per_mt"], "2045");
+        assert_eq!(r.content["effective_total_usd"], "1015000");
+        assert_eq!(r.content["distance_to_target_usd_per_mt"], "5");
+        assert_eq!(
+            serde_json::from_value::<DeskArtifact>(c.clone()).unwrap(),
+            r.artifacts[0]
+        );
+    }
+    #[test]
+    fn a_higher_fuel_price_can_lower_the_total_and_delivery_can_reverse_it() {
+        let mut v = inputs();
+        v["earlier_quotes"] = json!({"physical_ask_usd_per_mt":"2040", "delivery_usd_per_mt":"20",
+            "other_costs_usd_per_mt":"0", "exit_bid_usd_per_mt":"2000"});
+        let r = run(v.clone()).unwrap();
+        let change = &r.content["comparison"];
+        assert_eq!(change["earlier_spread_usd_per_mt"], "60");
+        assert_eq!(change["delivered_change_usd_per_mt"], "20");
+        assert_eq!(change["bid_change_usd_per_mt"], "50");
+        assert_eq!(change["spread_change_usd_per_mt"], "-30");
+        assert_eq!(change["effective_total_change_usd"], "-15000");
+        v["delivery_usd_per_mt"] = json!("50.01");
+        assert_eq!(
+            run(v.clone()).unwrap().content["comparison"]["effective_total_change_usd"],
+            "5"
+        );
+        v["earlier_quotes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delivery_usd_per_mt");
+        assert!(run(v).is_err());
+    }
+    #[test]
+    fn parallel_moves_leave_a_matched_stem_unchanged_even_at_a_loss() {
+        for shift in -100..=100 {
+            let mut v = inputs();
+            v["physical_ask_usd_per_mt"] = json!((2060 + shift).to_string());
+            v["exit_bid_usd_per_mt"] = json!((2050 + shift).to_string());
+            let r = run(v).unwrap();
+            assert_eq!(r.content["hedge"]["effective_usd_per_mt"], "2030");
+            assert_eq!(
+                r.content["hedge"]["swap_gain_usd_per_mt"],
+                (50 + shift).to_string()
+            );
+        }
+    }
+    #[test]
+    fn signed_threshold_is_inclusive_and_optional() {
+        let mut v = inputs();
+        v["exit_bid_usd_per_mt"] = json!("2100");
+        v["other_costs_usd_per_mt"] = json!("0.004001");
+        v["target_usd_per_mt"] = json!("-19.995999");
+        let r = run(v.clone()).unwrap();
+        assert_eq!(r.content["hedge"]["target_met"], true);
+        assert_eq!(r.content["hedge"]["effective_usd_per_mt"], "1980.004001");
+        v["target_usd_per_mt"] = json!("-19.996");
+        assert_eq!(
+            run(v.clone()).unwrap().content["hedge"]["target_met"],
+            false
+        );
+        v.as_object_mut().unwrap().remove("target_usd_per_mt");
+        assert!(run(v).unwrap().content["hedge"]["target_met"].is_null());
+    }
+    #[test]
+    fn refuse_unmatched_incomplete_or_unsafe_terms() {
+        for (name, value) in [
+            ("matched_long", json!(false)),
+            ("physical_ask_usd_per_mt", Value::Null),
+            ("other_costs_usd_per_mt", Value::Null),
+            ("quantity_mt", json!("0")),
+            ("exit_bid_usd_per_mt", json!("1e3")),
+            ("target_usd_per_mt", json!("-100001")),
+            ("delivery_usd_per_mt", json!("-1")),
+            ("physical_ask_usd_per_mt", json!("1.0000001")),
+            ("place_order", json!(true)),
+        ] {
+            let mut v = inputs();
+            v[name] = value;
+            assert!(run(v).is_err(), "{name}");
+        }
+    }
+}

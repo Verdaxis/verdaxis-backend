@@ -25,7 +25,7 @@ pub const TURN_COST_CENTS: i64 = 2;
 /// advisory lock form never shares keys with the one-key form.
 const BUDGET_LOCK_SPACE: i32 = i32::from_be_bytes(*b"DSKB");
 /// The most preferred hubs or products in one profile.
-const MAX_PREFERENCES: usize = 8;
+pub(super) const MAX_PREFERENCES: usize = 8;
 /// The largest JSON object in one profile setting.
 const MAX_SETTING_BYTES: usize = 8 * 1024;
 /// The largest value of one memory fact, as JSON text.
@@ -80,6 +80,136 @@ fn default_profile(actor: &DeskActor) -> Value {
         "created_at": null,
         "updated_at": null,
     })
+}
+
+/// Advisory limits for a single-port purchase. No preference authorizes an order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcurementPreferences {
+    pub allow_split: bool,
+    pub max_quote_age_minutes: Option<u32>,
+    pub minimum_net_split_savings_usd: Option<Decimal>,
+}
+
+/// Read the buyer's stored profile. A malformed legacy setting must not silently
+/// widen the set of eligible quotes or lower the buyer's savings threshold.
+pub fn procurement_preferences(profile: &Value) -> Result<ProcurementPreferences, ApiError> {
+    if !profile.is_object() {
+        return Err(invalid_request("Use a profile object."));
+    }
+    match profile.get("compliance_posture") {
+        None => Ok(ProcurementPreferences::default()),
+        Some(Value::Object(posture)) => match posture.get("procurement") {
+            None => Ok(ProcurementPreferences::default()),
+            Some(settings) => parse_procurement(settings),
+        },
+        _ => Err(invalid_request("Use a compliance settings object.")),
+    }
+}
+
+fn parse_procurement(settings: &Value) -> Result<ProcurementPreferences, ApiError> {
+    let settings = settings
+        .as_object()
+        .ok_or_else(|| invalid_request("Use a buying preferences object."))?;
+    let allow_split = match settings.get("allow_split") {
+        None => false,
+        Some(Value::Bool(allow)) => *allow,
+        _ => return Err(invalid_request("Use true or false for split purchases.")),
+    };
+    let max_quote_age_minutes = match settings.get("max_quote_age_minutes") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|minutes| (1..=10_080).contains(minutes))
+                .ok_or_else(|| invalid_request("Use 1 to 10080 whole minutes for quote age."))?
+                as u32,
+        ),
+    };
+    let minimum_net_split_savings_usd = match settings.get("minimum_net_split_savings_usd") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_str().and_then(split_savings).ok_or_else(|| {
+            invalid_request(
+                "Use decimal text from 0 to 1000000 USD with at most two decimal places.",
+            )
+        })?),
+    };
+    Ok(ProcurementPreferences {
+        allow_split,
+        max_quote_age_minutes,
+        minimum_net_split_savings_usd,
+    })
+}
+
+fn split_savings(text: &str) -> Option<Decimal> {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let whole = match text.split_once('.') {
+        Some((whole, cents)) if digits(cents) && cents.len() <= 2 => whole,
+        Some(_) => return None,
+        None => text,
+    };
+    if !digits(whole) {
+        return None;
+    }
+    amounts::parse_exact(text).filter(|value| *value <= Decimal::from(1_000_000))
+}
+
+/// Older clients can omit buying preferences or echo an existing value even
+/// when the switch is off. Explicit null limits clear individual preferences.
+fn updated_posture(
+    current: &Value,
+    incoming: Option<&Value>,
+    role: DeskRole,
+    procurement_enabled: bool,
+) -> Result<Value, ApiError> {
+    let Some(incoming) = incoming else {
+        return Ok(current.clone());
+    };
+    let mut next = incoming
+        .as_object()
+        .ok_or_else(|| invalid_request("Use a compliance settings object."))?
+        .clone();
+    let stored = current.get("procurement");
+    // A client changing a split preference alone must not reset an existing
+    // quote age or savings limit. An explicit null still clears either limit.
+    if let (Some(Value::Object(existing)), Some(Value::Object(changes))) =
+        (stored, next.get_mut("procurement"))
+    {
+        for (key, value) in existing {
+            changes.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    match next.get("procurement") {
+        None => {
+            if let Some(existing) = stored {
+                next.insert("procurement".to_owned(), existing.clone());
+            }
+        }
+        Some(given) if Some(given) == stored => {}
+        Some(given) => {
+            if role != DeskRole::Buyer {
+                return Err(refusal(
+                    StatusCode::FORBIDDEN,
+                    "BUYER_REQUIRED",
+                    "Only buyers can change buying preferences.",
+                ));
+            }
+            if !procurement_enabled {
+                return Err(refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DESK_PROCUREMENT_OFF",
+                    "Buying preferences are unavailable.",
+                ));
+            }
+            parse_procurement(given)?;
+        }
+    }
+    let next = Value::Object(next);
+    if next.to_string().len() > MAX_SETTING_BYTES {
+        return Err(invalid_request(
+            "Profile settings must be small JSON objects.",
+        ));
+    }
+    Ok(next)
 }
 
 /// A partial profile update. An absent field keeps its stored value.
@@ -140,13 +270,29 @@ impl ProfileUpdate {
     }
 }
 
-/// Insert or update the actor's profile and return it.
+/// Internal changes such as brief delivery time never modify buying preferences.
 pub async fn update_profile(
     conn: &mut PgConnection,
     actor: &DeskActor,
     update: &ProfileUpdate,
 ) -> Result<Value, ApiError> {
+    update_profile_with_procurement(conn, actor, update, false).await
+}
+
+/// Read, validate and persist under the authenticated transaction's user lock.
+pub(super) async fn update_profile_with_procurement(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    update: &ProfileUpdate,
+    procurement_enabled: bool,
+) -> Result<Value, ApiError> {
     let current = read_profile(&mut *conn, actor).await?;
+    let posture = updated_posture(
+        &current["compliance_posture"],
+        update.compliance_posture.as_ref(),
+        actor.role,
+        procurement_enabled,
+    )?;
     let setting =
         |given: &Option<Value>, key: &str| given.clone().unwrap_or_else(|| current[key].clone());
     let list = |given: &Option<Vec<String>>, key: &str| -> Vec<String> {
@@ -182,7 +328,7 @@ pub async fn update_profile(
     .bind(setting(&update.fleet_defaults, "fleet_defaults"))
     .bind(list(&update.preferred_hubs, "preferred_hubs"))
     .bind(list(&update.preferred_products, "preferred_products"))
-    .bind(setting(&update.compliance_posture, "compliance_posture"))
+    .bind(posture)
     .bind(setting(&update.brief_schedule, "brief_schedule"))
     .bind(setting(&update.quiet_hours, "quiet_hours"))
     .bind(budget)
@@ -865,6 +1011,117 @@ mod tests {
 
     fn policy() -> MarketPolicy {
         serde_json::from_str(include_str!("../../../../deploy/rust/market-policy.json")).unwrap()
+    }
+
+    #[test]
+    fn procurement_preferences_default_to_one_offer_and_preserve_exact_savings() {
+        for profile in [
+            json!({}),
+            json!({"compliance_posture":{"region":"EU"}}),
+            json!({"compliance_posture":{"procurement":{"max_quote_age_minutes":null,
+                "minimum_net_split_savings_usd":null}}}),
+        ] {
+            assert_eq!(
+                procurement_preferences(&profile).unwrap(),
+                ProcurementPreferences::default()
+            );
+        }
+        for (minutes, usd, cents) in [
+            (1, "0.00", 0),
+            (90, "72.50", 7250),
+            (10080, "1000000.00", 100000000),
+        ] {
+            let profile = json!({"compliance_posture":{"region":"EU","procurement":{
+                "allow_split":true,"max_quote_age_minutes":minutes,"minimum_net_split_savings_usd":usd,
+            }}});
+            let preferences = procurement_preferences(&profile).unwrap();
+            assert!(preferences.allow_split);
+            assert_eq!(preferences.max_quote_age_minutes, Some(minutes));
+            assert_eq!(
+                preferences.minimum_net_split_savings_usd,
+                Some(Decimal::new(cents, 2))
+            );
+        }
+    }
+
+    #[test]
+    fn procurement_preferences_reject_malformed_values_instead_of_widening_a_search() {
+        for invalid in [json!(null), json!([]), json!({"compliance_posture":null})] {
+            assert!(procurement_preferences(&invalid).is_err(), "{invalid}");
+        }
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!(false),
+            json!({"allow_split": "true"}),
+            json!({"allow_split": null}),
+            json!({"max_quote_age_minutes": "25"}),
+            json!({"max_quote_age_minutes": 0}),
+            json!({"max_quote_age_minutes": 1.5}),
+            json!({"max_quote_age_minutes": 10081}),
+            json!({"max_quote_age_minutes": -1}),
+            json!({"minimum_net_split_savings_usd": 12.5}),
+        ] {
+            let profile = json!({"compliance_posture":{"procurement":invalid}});
+            assert!(procurement_preferences(&profile).is_err(), "{invalid}");
+        }
+        for invalid in [
+            "",
+            " 1",
+            ".5",
+            "1.",
+            "1e2",
+            "1.000",
+            "12.345",
+            "+1",
+            "-0",
+            "1000000.01",
+        ] {
+            let settings = json!({"minimum_net_split_savings_usd":invalid});
+            assert!(parse_procurement(&settings).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn procurement_preferences_survive_disabled_or_legacy_profile_saves() {
+        // A previous deployment could store arbitrary data. Only an actual change
+        // needs the new schema, the buyer role and an enabled recommendation engine.
+        let old = json!({"procurement":{"max_quote_age_minutes":0},"region":"EU"});
+        let changed_region = json!({"procurement":old["procurement"],"region":"UK"});
+        let corrected = json!({"procurement":{"max_quote_age_minutes":60}});
+        for (role, enabled) in [
+            (DeskRole::Buyer, false),
+            (DeskRole::Supplier, true),
+            (DeskRole::Buyer, true),
+        ] {
+            assert_eq!(updated_posture(&old, None, role, enabled).unwrap(), old);
+            for given in [&changed_region, &json!({"region":"UK"})] {
+                assert_eq!(
+                    updated_posture(&old, Some(given), role, enabled).unwrap(),
+                    changed_region
+                );
+            }
+            let result = updated_posture(&old, Some(&corrected), role, enabled);
+            assert_eq!(result.is_ok(), enabled && role == DeskRole::Buyer);
+        }
+        let old = json!({"procurement":{"allow_split":true, "max_quote_age_minutes":60,
+            "minimum_net_split_savings_usd":"18.70","future_setting":"keep"}});
+        let partial = json!({"procurement":{"allow_split":false,"max_quote_age_minutes":null}});
+        let merged = updated_posture(&old, Some(&partial), DeskRole::Buyer, true).unwrap();
+        assert_eq!(
+            merged,
+            json!({"procurement":{"allow_split":false,"max_quote_age_minutes":null,
+            "minimum_net_split_savings_usd":"18.70","future_setting":"keep"}})
+        );
+    }
+
+    #[test]
+    fn procurement_preferences_cannot_push_a_merged_setting_over_the_size_bound() {
+        let current = json!({"procurement":{"allow_split":true}});
+        let mut change = json!({"notes":""});
+        change["notes"] = json!("x".repeat(MAX_SETTING_BYTES - change.to_string().len()));
+        assert_eq!(change.to_string().len(), MAX_SETTING_BYTES);
+        assert!(updated_posture(&current, Some(&change), DeskRole::Buyer, true).is_err());
     }
 
     #[test]
