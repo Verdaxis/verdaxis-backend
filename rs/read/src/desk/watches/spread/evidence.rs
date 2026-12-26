@@ -217,9 +217,7 @@ fn fields(text: &str) -> Option<[Option<Charge>; 3]> {
             {
                 return None;
             }
-            let Some(value) = parse_exact(&n.as_str().replace(',', "")) else {
-                return None;
-            };
+            let value = parse_exact(&n.as_str().replace(',', ""))?;
             Part::Amount(Charge {
                 value,
                 total: token.name("stem").is_some(),

@@ -566,7 +566,7 @@ enum TurnStart {
     Replay(Value),
     Answer {
         user_event: Value,
-        input: TurnInput,
+        input: Box<TurnInput>,
         attempt: Attempt,
     },
 }
@@ -879,7 +879,7 @@ async fn start_turn(
             };
             Ok(TurnStart::Answer {
                 user_event,
-                input,
+                input: Box::new(input),
                 attempt,
             })
         })

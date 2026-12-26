@@ -789,15 +789,15 @@ pub(in crate::desk) fn resolve(
         if !(open || labelled && numeric || correction && (labelled || numeric)) {
             return None;
         }
-        if !numeric
-            && !correction
-            && !mentions(&text, &["included", "include delivery", "均含送船"])
-            && !(open
+        let relevant = numeric
+            || correction
+            || mentions(&text, &["included", "include delivery", "均含送船"])
+            || (open
                 && policy
                     .products
                     .iter()
                     .any(|p| text == p.name.to_lowercase()))
-            && !mentions(
+            || mentions(
                 &text,
                 &[
                     "plan to",
@@ -808,8 +808,8 @@ pub(in crate::desk) fn resolve(
                     "绕航",
                     "计划",
                 ],
-            )
-        {
+            );
+        if !relevant {
             return None;
         }
     }

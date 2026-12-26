@@ -88,14 +88,13 @@ fn draft(
     fleet_defaults: &Value,
 ) -> Result<ToolOutput, ToolError> {
     let kind = input.kind;
-    if let Some(window) = input.availability_window {
-        if window != crate::desk::policy::MANDATE_WINDOW
-            || matches!(kind, TriggerKind::MatchApproval | TriggerKind::MorningBrief)
-        {
-            return Err(ToolError::invalid(
-                "Only SPOT market alerts are available. Ask before changing the delivery window.",
-            ));
-        }
+    if let Some(window) = input.availability_window
+        && (window != crate::desk::policy::MANDATE_WINDOW
+            || matches!(kind, TriggerKind::MatchApproval | TriggerKind::MorningBrief))
+    {
+        return Err(ToolError::invalid(
+            "Only SPOT market alerts are available. Ask before changing the delivery window.",
+        ));
     }
     let config = validate_config(kind, &input.config, policy)?;
     if kind == TriggerKind::CompliantSavings {

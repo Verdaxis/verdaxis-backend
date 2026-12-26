@@ -1292,14 +1292,14 @@ pub(super) async fn reservation_page(
          ORDER BY CASE WHEN (p.created_at, p.id) <= ($1::timestamptz, $2::uuid) \
                        THEN 1 ELSE 0 END, p.created_at, p.id LIMIT $3"
     );
-    let rows: Vec<(Uuid, Uuid, Uuid, String, Uuid, String, DateTime<Utc>)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(after.map(|cursor| cursor.created_at))
-            .bind(after.map(|cursor| cursor.id))
-            .bind(limit)
-            .fetch_all(conn)
-            .await
-            .map_err(|_| ApiError::database())?;
+    type ReservationRow = (Uuid, Uuid, Uuid, String, Uuid, String, DateTime<Utc>);
+    let rows: Vec<ReservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(after.map(|cursor| cursor.created_at))
+        .bind(after.map(|cursor| cursor.id))
+        .bind(limit)
+        .fetch_all(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
     rows.into_iter()
         .map(
             |(proposal_id, user_id, organization_id, side, mandate_id, kind, created_at)| {

@@ -143,7 +143,7 @@ pub(super) fn prices(
             }
             if !current
                 && SHIP_NUMBER.is_match(&text[end..])
-                && !SIZE.find(&text[end..]).is_some_and(|m| m.start() == 1)
+                && SIZE.find(&text[end..]).is_none_or(|m| m.start() != 1)
             {
                 continue;
             }

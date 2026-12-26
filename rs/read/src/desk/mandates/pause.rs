@@ -70,16 +70,15 @@ async fn approve(
         .await?
         .ok_or_else(mandate_not_found)?;
     require_kind(actor.role, stored.kind)?;
-    if stored.status() == MandateStatus::Paused {
-        if let Some(payload) = latest_pause(conn, &stored).await? {
-            if payload["artifact_id"] == json!(id) {
-                let mut value = stored.to_json();
-                if let Some(time) = payload["resume_at"].as_str() {
-                    value["resume_at"] = json!(time);
-                }
-                return Ok(json!({"mandate":value}));
-            }
+    if stored.status() == MandateStatus::Paused
+        && let Some(payload) = latest_pause(conn, &stored).await?
+        && payload["artifact_id"] == json!(id)
+    {
+        let mut value = stored.to_json();
+        if let Some(time) = payload["resume_at"].as_str() {
+            value["resume_at"] = json!(time);
         }
+        return Ok(json!({"mandate":value}));
     }
     if stored.status() != MandateStatus::Active || stored.to_json() != mandate {
         return Err(stale());
@@ -257,7 +256,8 @@ async fn restart(
         .map_err(database)?;
     // Keep the ordinary user -> mandate lock order. Do not let the worker
     // reissue trading authority after a sign-out, credential or role change.
-    let owner: Option<(bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+    type OwnerStatusRow = (bool, Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+    let owner: Option<OwnerStatusRow> = sqlx::query_as(
         "SELECT status::text='APPROVED' AND offboarded_at IS NULL AND email_verified AND NOT must_change_password
          AND role::text=$3,password_changed_at,authentication_revoked_at
          FROM public.users WHERE id=$1 AND organization_id=$2 FOR UPDATE SKIP LOCKED",
