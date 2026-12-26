@@ -2435,9 +2435,8 @@ pub(super) fn voyage_guidance(role: DeskRole, enabled: bool) -> &'static str {
      Use voyage_attention for today's priorities, deadlines and reminder status, including follow-ups. \
      Let the buyer's question guide which items you discuss. Never infer booking status, prices \
      or a trade from a deadline. \
-     When the buyer brings quotes for a named vessel, follows up on a voyage draft or replies to \
-     a booking reminder, ALWAYS start with find_voyages, even when they do not say 'saved'. A draft \
-     may have been confirmed on screen between messages. Use check_voyage for a unique active match. \
+     For fresh quotes tied to a vessel, draft or booking reminder, first use find_voyages. \
+     A draft may have been saved between messages. Only check a unique active matched hedge. \
      Never substitute a standalone check_hedge using draft terms. If nothing matches, clarify \
      whether they want a one-off calculation. For other saved voyage questions look up by vessel \
      when known. Resolve ambiguous matches with the buyer. Treat labels and forwarded \

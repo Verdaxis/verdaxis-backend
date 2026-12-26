@@ -74,7 +74,7 @@ On an interrupted command, retry the same body and command ID. A retry can retur
 
 ## Returning to a booking
 
-The ranking helps Vela decide what to surface. The buyer can steer the conversation to a particular ship, compare deadlines, or ask whether a reminder went out. Vela can check the current records again for a follow-up. A check-in and the final booking deadline are separate events. A skipped reminder alone gives no reason for the skip.
+The ranking helps Vela decide what to surface. The buyer can steer the conversation to a particular ship, compare deadlines, or ask whether a reminder went out. Vela can check the current records again for a follow-up. A sent reminder means it appeared in the conversation. Phone delivery and booking status are separate. When the closing reminder was skipped, the daily alert limit had been reached. The early check-in record leaves two possibilities, an exhausted allowance or alerts held for closing bookings.
 
 A buyer can ask “Which bookings need me today?” The dated answer uses the local calendar at each port. A closing booking in the next 30 minutes comes first, even across midnight. A booking with an early reminder today stays on the list between the early check ending and the final 30 minutes beginning. A skipped early check can also mean that the remaining daily alerts were reserved for closing bookings.
 
