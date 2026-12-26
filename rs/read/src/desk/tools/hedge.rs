@@ -148,6 +148,44 @@ impl MatchedQuotes {
     }
 }
 
+/// A bid-only what-if keeps the buyer's two charges separate and compares
+/// with the last calculation. A book price must always be fetched afresh.
+pub(in crate::desk) fn reprice(card: &DeskArtifact, bid: &str) -> Option<ToolOutput> {
+    let DeskArtifact::HedgeCheck {
+        provenance: Provenance::Calculated,
+        physical_book: None,
+        quantity_mt,
+        entry_usd_per_mt,
+        physical_ask_usd_per_mt,
+        exit_bid_usd_per_mt,
+        delivery_usd_per_mt,
+        other_costs_usd_per_mt,
+        target_usd_per_mt,
+        ..
+    } = card
+    else {
+        return None;
+    };
+    let terms = Hedge {
+        matched_long: true,
+        quantity_mt: quantity_mt.clone(),
+        entry_usd_per_mt: entry_usd_per_mt.clone(),
+        physical_ask_usd_per_mt: Some(physical_ask_usd_per_mt.clone()),
+        physical_book: None,
+        exit_bid_usd_per_mt: bid.to_owned(),
+        delivery_usd_per_mt: delivery_usd_per_mt.clone(),
+        other_costs_usd_per_mt: other_costs_usd_per_mt.clone(),
+        target_usd_per_mt: target_usd_per_mt.clone(),
+        earlier_quotes: Some(EarlierQuotes {
+            physical_ask_usd_per_mt: physical_ask_usd_per_mt.clone(),
+            delivery_usd_per_mt: delivery_usd_per_mt.clone(),
+            other_costs_usd_per_mt: other_costs_usd_per_mt.clone(),
+            exit_bid_usd_per_mt: exit_bid_usd_per_mt.clone(),
+        }),
+    };
+    calculate(terms, None).ok()
+}
+
 fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput, ToolError> {
     if !args.matched_long {
         return Err(ToolError::invalid(

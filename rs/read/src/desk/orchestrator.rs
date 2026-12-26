@@ -21,6 +21,7 @@
 //! confirmable cards, also when a retry chose other terms.
 mod annual;
 mod booking_chat;
+mod hedge_chat;
 mod mandate_statuses;
 pub(super) mod offer_chat;
 pub(super) mod port_chat;
@@ -1178,7 +1179,7 @@ async fn answer_turn(
     if quick && let Some(answer) = tools::delivered::answer(&[], &input.text) {
         return finish_calculation(runtime, attempt, input, user_event, answer).await;
     }
-    let context = read_context(&runtime.app, attempt.actor, attempt.thread_id, input).await?;
+    let mut context = read_context(&runtime.app, attempt.actor, attempt.thread_id, input).await?;
     if quick && context.awaiting_prices && tools::delivered::followup(&input.text) {
         return ask_for_full_prices(runtime, attempt, input, user_event).await;
     }
@@ -1241,7 +1242,9 @@ async fn answer_turn(
         )
         .await?);
     }
-    let mut direct = if quick && input.port_comparison_id.is_none() {
+    let mut direct = if let Some(reply) = context.hedge_reply.take() {
+        Some(reply)
+    } else if quick && input.port_comparison_id.is_none() {
         match offer_chat::typed(&tool_context, context.offer_prompt.as_ref()).await? {
             Some(review) => Some(review),
             None => booking_chat::typed(&tool_context, context.booking_prompt.as_ref()).await?,
@@ -1501,6 +1504,7 @@ struct TurnContext {
     shown_cards_history: Vec<Value>,
     /// Only the preceding trusted review can ask for an unqualified price reply.
     spread_prompt: Option<spread_chat::Prompt>,
+    hedge_reply: Option<(String, LoopOutcome)>,
     port_prompt: Option<port_chat::Prompt>,
     booking_prompt: Option<booking_chat::Prompt>,
     offer_prompt: Option<offer_chat::Prompt>,
@@ -1545,6 +1549,7 @@ async fn read_context(
     input: &TurnInput,
 ) -> Result<TurnContext, ApiError> {
     let current_seq = input.seq;
+    let update = hedge_chat::Update::from_input(actor.role, input);
     let choice = input
         .clarification
         .map(|reference| (reference, input.text.clone()));
@@ -1619,6 +1624,7 @@ async fn read_context(
                 earlier_evidence,
                 shown_cards_history,
                 spread_prompt,
+                hedge_reply: update.map(|update| update.answer(&events, untrusted_history)),
                 booking_prompt,
                 offer_prompt,
                 port_prompt,
@@ -2539,6 +2545,7 @@ fn initial_messages(
 struct LoopOutcome {
     coverage: Option<super::watches::coverage_hold::Pending>,
     reply: String,
+    hedge_source: Option<hedge_chat::Origin>,
     artifacts: Vec<DeskArtifact>,
     proposal_ids: Vec<Uuid>,
     tool_names: Vec<String>,
@@ -2881,7 +2888,11 @@ async fn finish_turn(
     model_id: &str,
 ) -> Result<Value, ApiError> {
     let pricing = super::watches::coverage_hold::priced_watches(&outcome.artifacts)?;
-    let artifacts = serde_json::to_value(&outcome.artifacts).map_err(|_| ApiError::internal())?;
+    let mut artifacts =
+        serde_json::to_value(&outcome.artifacts).map_err(|_| ApiError::internal())?;
+    let hedge = outcome
+        .hedge_source
+        .map(|source| (source, input.seq, contains_cjk(&input.text)));
     let ([stored], names) = bounded_evidence([&outcome.evidence], MAX_STORED_TURN_EVIDENCE_CHARS);
     let mut content = json!({
         "reply": checked.reply,
@@ -2901,7 +2912,7 @@ async fn finish_turn(
     let user_event_id = input.event_id;
     let model_id = model_id.to_owned();
     let proposal_ids = outcome.proposal_ids.clone();
-    let audit_payload = json!({
+    let mut audit_payload = json!({
         "tool_calls": outcome.tool_names,
         "proposal_ids": outcome.proposal_ids,
         "usage": outcome.usage,
@@ -2936,6 +2947,17 @@ async fn finish_turn(
                 .await?;
             if let Some(change) = outcome.coverage {
                 change.apply(&mut tx, actor, user_event_id).await?;
+            }
+            // Under the thread lock, a resumed or concurrent reply cannot
+            // silently inherit an expired or superseded physical price.
+            if let Some((source, seq, zh)) = hedge
+                && !source.current(&mut tx, thread_id, seq).await?
+            {
+                content["reply"] = json!(hedge_chat::clarify(zh));
+                content["tool_calls"] = json!([]);
+                content["turn_evidence"] = json!([]);
+                audit_payload["tool_calls"] = json!([]);
+                artifacts = json!([]);
             }
             let event = NewEvent {
                 kind: "assistant_turn",
@@ -3821,6 +3843,7 @@ mod tests {
             earlier_evidence: Vec::new(),
             shown_cards_history: Vec::new(),
             spread_prompt: None,
+            hedge_reply: None,
             port_prompt: None,
             booking_prompt: None,
             offer_prompt: None,

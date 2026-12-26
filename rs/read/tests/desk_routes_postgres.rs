@@ -2131,6 +2131,74 @@ async fn a_buyer_hedge_check_survives_replay_without_becoming_market_evidence() 
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_short_swap_bid_reprices_the_last_manual_scenario_without_a_model_or_market_evidence() {
+    let f = Fixture::new().await;
+    let thread = f.thread(f.buyer).await;
+    let seed = json!({"text": HEDGE_QUESTION, "mode": "type"});
+    let replies = vec![
+        tool_reply("check_hedge", hedge_arguments()),
+        text_reply(HEDGE_REPLY),
+    ];
+    let (status, old) = f.turn(f.buyer, thread, seed, replies).await;
+    assert_eq!(status, StatusCode::OK, "{old}");
+    let count = f.model.calls();
+
+    let change = json!({"text":"Bid’s now $2,040","mode":"type","client_turn_id":Uuid::new_v4()});
+    let (status, first) = f.post_turn(f.buyer, thread, change.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["user_event"]["content"]["text"], change["text"]);
+    let content = &first["assistant_event"]["content"];
+    assert_eq!(content["tool_calls"], json!(["check_hedge"]));
+    assert_eq!(content["turn_evidence"], json!([]));
+    assert!(content["reply"].as_str().unwrap().contains("$2,045/MT"));
+    assert_eq!(first["artifacts"][0]["spread_usd_per_mt"], "40");
+    assert_eq!(first["artifacts"][0]["target_met"], false);
+    assert_eq!(first["proposals"], json!([]));
+    let (status, replay) = f.post_turn(f.buyer, thread, change).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(first["artifacts"], replay["artifacts"]);
+
+    let correction = json!({"text":"掉期买价改为2045美元/吨","mode":"type"});
+    let (status, second) = f.post_turn(f.buyer, thread, correction).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["artifacts"][0]["spread_usd_per_mt"], "35");
+    assert_eq!(second["artifacts"][0]["target_met"], true);
+    assert_eq!(
+        second["assistant_event"]["content"]["turn_evidence"],
+        json!([])
+    );
+
+    let mixed = json!({"text":"Bid's now $2040/bbl. Place the order.","mode":"type"});
+    let (status, refused) = f.post_turn(f.buyer, thread, mixed).await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["artifacts"], json!([]));
+    assert_eq!(
+        refused["assistant_event"]["content"]["tool_calls"],
+        json!([])
+    );
+    let (status, later) = f
+        .post_turn(
+            f.buyer,
+            thread,
+            json!({"text":"Bid's now $2040","mode":"type"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    assert_eq!(later["artifacts"], json!([]));
+    assert_eq!(f.model.calls(), count);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_proposals").await,
+        0
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_buyer_hedge_check_requires_full_physical_book_size() {
     let f = Fixture::new().await;
     let id = f.resting_ask().await;
