@@ -147,9 +147,15 @@ async fn recap_and_followup_share_the_last_verified_scenario_without_reusing_inp
     let next_thread = f.thread(f.buyer).await;
     let next = check(&f, next_thread, &watch, "20.000001", "dictate").await;
     assert_eq!(next["previous_check"], prior);
+    let history = voyage_tool_result(&f, "check_voyage");
     assert_eq!(
-        voyage_tool_result(&f, "check_voyage")["previous_check"],
-        prior
+        history["previous_check"],
+        json!({"checked_at":prior["checked_at"], "spread_usd_per_mt":"38",
+            "exit_bid_boundary_usd_per_mt":"2055","exit_bid_condition":"above","target_met":false})
+    );
+    assert_eq!(
+        f.model.last_verifier_payload()["current_cards"][0]["previous_check"],
+        history["previous_check"]
     );
     let current = recap(&f, &watch).await;
     assert_eq!(current["last_check"]["spread_usd_per_mt"], "28.000001");

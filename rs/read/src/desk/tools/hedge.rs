@@ -64,7 +64,44 @@ pub struct Hedge {
     earlier_quotes: Option<EarlierQuotes>,
 }
 
+/// A standalone scenario needs its own buyer-supplied position. A lookup
+/// can reveal a saved quantity without revealing the entry. Never let a
+/// prior exit bid silently stand in for that missing purchase price.
+fn position_supplied(args: &Hedge, text: &str, earlier: &[String]) -> bool {
+    let mut mentions = Vec::new();
+    for line in earlier.iter().map(String::as_str).chain([text]) {
+        mentions.extend(amounts::quoted_numbers(&line.to_ascii_lowercase()));
+    }
+    let Some(entry) = amounts::parse_exact(&args.entry_usd_per_mt) else {
+        return false;
+    };
+    let Some(quantity) = amounts::parse_exact(&args.quantity_mt) else {
+        return false;
+    };
+    let prior_bid = args
+        .earlier_quotes
+        .as_ref()
+        .and_then(|q| amounts::parse_exact(&q.exit_bid_usd_per_mt));
+    for price in [quantity, entry]
+        .into_iter()
+        .chain(prior_bid.filter(|bid| *bid == entry))
+    {
+        let Some(index) = mentions.iter().position(|n| *n == price) else {
+            return false;
+        };
+        mentions.swap_remove(index);
+    }
+    true
+}
+
 pub async fn check_hedge(context: &ToolContext, mut args: Hedge) -> Result<ToolOutput, ToolError> {
+    if context.app.config.phase2.desk.watches_enabled
+        && !position_supplied(&args, &context.source_text, &context.recent_buyer_texts)
+    {
+        return Err(ToolError::invalid(
+            "No independent swap size and entry from the buyer. For a saved position use check_voyage or clarify the missing inputs. A previous exit bid is not the entry.",
+        ));
+    }
     let Some(book) = args.physical_book.take() else {
         return calculate(args, None);
     };
@@ -315,6 +352,36 @@ mod tests {
     fn run(v: Value) -> Result<ToolOutput, ToolError> {
         calculate(super::super::parse_arguments(v)?, None)
     }
+    #[test]
+    fn standalone_terms_cannot_come_from_a_saved_size_and_a_previous_exit_bid() {
+        let mut raw = inputs();
+        raw["entry_usd_per_mt"] = json!("2052");
+        raw["earlier_quotes"] = json!({"physical_ask_usd_per_mt":"2060","delivery_usd_per_mt":"20",
+            "other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2052"});
+        let args: Hedge = serde_json::from_value(raw).unwrap();
+        let new = "Aurora fuel 2100, delivery 25, exit bid 2110.";
+        assert!(!position_supplied(
+            &args,
+            new,
+            &["Aurora 2060 plus 20, swap bid 2052".into()]
+        ));
+        assert!(!position_supplied(
+            &args,
+            new,
+            &["Aurora 500 MT, swap bid 2052".into()]
+        ));
+        assert!(position_supplied(
+            &args,
+            new,
+            &["Long 500 MT at $2,052.".into(), "Exit bid 2052".into()]
+        ));
+        assert!(position_supplied(
+            &args,
+            "500 吨，开仓价 2052，原买价 2052。",
+            &[]
+        ));
+    }
+
     #[test]
     fn delivered_premium_uses_exit_bid_and_cost_uses_entry() {
         let r = run(inputs()).unwrap();

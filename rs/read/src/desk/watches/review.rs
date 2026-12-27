@@ -11,7 +11,7 @@ use super::{Comparator, Watch};
 use crate::{
     ApiError,
     desk::{
-        amounts::{parse_exact, plain_text},
+        amounts::{parse_exact, plain_text, quoted_numbers},
         invalid_request,
         tools::hedge::MatchedQuotes,
     },
@@ -65,13 +65,6 @@ impl ReviewRequest {
         delivery: &str,
         other: &str,
     ) -> bool {
-        static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"[0-9]+:[0-9]+(?::[0-9]+)?|",
-                r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
-            ))
-            .unwrap()
-        });
         static INCLUDED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"\b(?:all[- ]in|nothing else|everything included|no extras|both zero|",
@@ -93,40 +86,39 @@ impl ReviewRequest {
                 r"(?:没有|无|零)(?:其他|其它|额外)(?:费|成本)|(?:其他|其它|额外)费用?(?:为零|已含|已包含|没有)"
             )).unwrap()
         });
+        static NO_FEES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\b(?:zero|no) fees\s*(?:[,.;!]|$)").unwrap());
+        static EXCEPTION: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b(?:except|excluding|apart from|other than)\b").unwrap()
+        });
         let text = text.to_ascii_lowercase();
         let affirmed = |phrase: &Regex| {
             phrase.find_iter(&text).any(|m| {
                 let before = text[..m.start()].trim_end();
                 !before.ends_with("not")
                     && !before.ends_with("n't")
+                    && !before.ends_with("n’t")
                     && !before.ends_with(['不', '未', '非'])
             })
         };
-        let mut amounts: Vec<_> = NUMBER
-            .find_iter(&text)
-            .filter(|m| {
-                let before = &text[..m.start()];
-                let prefix = before.trim_end_matches('$').trim_end_matches("usd");
-                !prefix.ends_with(['-', '−', '.'])
-                    && (prefix != before || !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
-                    && !text[m.end()..].starts_with('%')
-            })
-            .filter_map(|m| parse_exact(&m.as_str().replace(',', "")))
-            .collect();
+        let mut amounts = quoted_numbers(&text).collect::<Vec<_>>();
+        // A bare fee waiver covers only other costs. Delivery still needs its
+        // own evidence, and an exception or unexplained amount needs review.
+        let no_fees = affirmed(&NO_FEES);
         let mut zeros = 0;
-        for (field, phrase) in ask.into_iter().map(|value| (value, None)).chain([
+        for (field, covered) in ask.into_iter().map(|value| (value, None)).chain([
             (bid, None),
-            (delivery, Some(&*DELIVERY)),
-            (other, Some(&*OTHER)),
+            (delivery, Some(affirmed(&DELIVERY))),
+            (other, Some(no_fees || affirmed(&OTHER))),
         ]) {
             let Some(value) = parse_exact(field) else {
                 return false;
             };
             if value.is_zero() {
-                let Some(phrase) = phrase else {
+                let Some(covered) = covered else {
                     return false;
                 };
-                if !affirmed(phrase) && !affirmed(&INCLUDED) {
+                if !covered && !affirmed(&INCLUDED) {
                     zeros += 1;
                 }
             } else if let Some(index) = amounts.iter().position(|n| *n == value) {
@@ -134,6 +126,13 @@ impl ReviewRequest {
             } else {
                 return false;
             }
+        }
+        if no_fees
+            && (parse_exact(other) != Some(rust_decimal::Decimal::ZERO)
+                || EXCEPTION.is_match(&text)
+                || amounts.iter().any(|n| !n.is_zero()))
+        {
+            return false;
         }
         amounts.iter().filter(|n| n.is_zero()).count() >= zeros
     }
@@ -227,11 +226,23 @@ mod tests {
             "2060 physical, 20.00 delivery, 2052 exit bid, zero other costs in USD/MT.",
             "现货每吨 2,060 美元，配送 20 美元，掉期买价 2,052 美元，没有其他费用。",
             "2060 plus 20 delivery, swap bid to close 2052. No other charges.",
+            "2060 plus 20 delivery, swap bid 2052. No fees.",
             "2060, 2052, 20, 0.00",
             "$2060 + 20, bid 2052. Nothing else.",
         ] {
             assert!(quote().supported_by(text), "{text}");
         }
+        let next = ReviewRequest {
+            physical_ask_usd_per_mt: "2100".into(),
+            delivery_usd_per_mt: "25".into(),
+            exit_bid_usd_per_mt: "2110".into(),
+            ..quote()
+        };
+        next.verify(
+            &watch(),
+            "The supplier wants more for Aurora. Fuel 2100, delivery 25, same swap now bids 2110, zero fees, all USD/mt. Am I worse off than on that first pair? Just comparing.",
+            &["Check my saved Aurora voyage in Singapore. In USD/mt, physical 2060, delivery 20, bid to exit the swap 2052. No other charges.".into()],
+        ).unwrap();
     }
 
     #[test]
@@ -240,6 +251,11 @@ mod tests {
             "Check again.",
             "2060, delivery 20, bid 2052",
             "2060, delivery 20, bid 2052, other fees not included",
+            "2060, delivery 20, bid 2052, not zero fees.",
+            "2060, delivery 20, bid 2052, no fees?",
+            "2060, delivery 20, bid 2052, zero fees except brokerage.",
+            "2060, delivery 20, bid 2052, no fees, except brokerage.",
+            "2060, delivery 20, bid 2052, no fees, other costs $9.",
             "2060, 2052, 20.000001, 0",
             "2060, 2052, -20, 0",
             "2060, 2052, B20, 0",
@@ -251,6 +267,7 @@ mod tests {
         }
         let mut request = quote();
         request.other_costs_usd_per_mt = "20".into();
+        assert!(!request.supported_by("2060, 2052, delivery 20, no fees, other costs 20."));
         assert!(!request.supported_by("2060, 2052, 20"));
         assert!(request.supported_by("2060, 2052, 20, 20.00"));
     }
@@ -277,6 +294,8 @@ mod tests {
             "0",
             "delivery included",
             "no other costs",
+            "zero fees",
+            "no fees",
             "无其他费用",
             "not all-in",
             "不含配送，无其他费用",

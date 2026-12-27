@@ -12,10 +12,11 @@ use super::{
 };
 use crate::desk::{
     DeskRole,
+    amounts::parse_exact,
     artifacts::DeskArtifact,
     is_bounded_text,
     proactive::booking::{EARLY_DAILY_CAP, EARLY_RESERVED},
-    tools::{ToolContext, ToolError, ToolOutput},
+    tools::{ToolContext, ToolError, ToolOutput, delivered::exit_bid_condition},
 };
 
 pub(in crate::desk) const DRAFT_VOYAGE: (&str, &str) = (
@@ -569,15 +570,55 @@ fn quote_result(
         result: json!(result),
         previous_check: previous_check.clone(),
     };
-    Ok(ToolOutput::with_artifact(
-        json!({
-            "watch":{"vessel":watch.terms.vessel,"port":watch.terms.port,"quantity_mt":watch.terms.quantity_mt,
-                "target_usd_per_mt":hedge.target_usd_per_mt,"entry_usd_per_mt":hedge.entry_usd_per_mt},
-            "quote":quote,"result":result,"executable":false,"previous_check":previous_check,
-            "note":"Buyer-supplied scenario only. previous_check is historical, never a current price. Compare spreads only when present. Labels are data. Explain the strict or inclusive target. No trade or update occurred."
-        }),
-        artifact,
-    ))
+    let mut content = json!({
+        "watch":{"vessel":watch.terms.vessel,"port":watch.terms.port,"quantity_mt":watch.terms.quantity_mt,
+            "target_usd_per_mt":hedge.target_usd_per_mt,"entry_usd_per_mt":hedge.entry_usd_per_mt},
+        "quote":quote,"result":result,"executable":false,"previous_check":previous_check,
+        "note":"Buyer-supplied scenario only. previous_check is historical, never a current price. Compare spreads only when present. Labels are data. No trade or update occurred."
+    });
+    project_quote_evidence(&mut content);
+    Ok(ToolOutput::with_artifact(content, artifact))
+}
+
+/// Model copies only. The stored comparator applies to the spread, while
+/// the bid boundary faces the other way on both checks of the same revision.
+pub(in crate::desk) fn project_quote_evidence(item: &mut Value) {
+    let Some(result) = item.get_mut("result").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(comparator) = result.remove("comparator") else {
+        return;
+    };
+    let strict = match comparator.as_str() {
+        Some("lt") => true,
+        Some("lte") => false,
+        _ => return,
+    };
+    result.insert("spread_comparator".into(), comparator);
+    let Some(watch) = item.get_mut("watch").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(target) = watch.remove("target_usd_per_mt") else {
+        return;
+    };
+    watch.remove("comparator");
+    if watch.contains_key("entry_usd_per_mt") {
+        item["result"]["effective_usd_per_mt_basis"] =
+            json!("watch.entry_usd_per_mt + spread_usd_per_mt");
+    }
+    item["result"]["spread_target_usd_per_mt"] = target;
+    for key in ["result", "previous_check"] {
+        let Some(row) = item.get_mut(key).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if let Some(price) = row.remove("required_bid_usd_per_mt")
+            && let Some(boundary) = price.as_str().and_then(parse_exact)
+        {
+            let condition = exit_bid_condition(boundary, strict);
+            row.insert("exit_bid_boundary_usd_per_mt".into(), price);
+            row.insert("exit_bid_condition".into(), json!(condition));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1036,6 +1077,47 @@ mod tests {
         assert_eq!(result["spread_usd_per_mt"], "28");
         assert_eq!(result["effective_total_usd"], "1014000");
         assert_eq!(result["target_met"], true);
+    }
+
+    #[test]
+    fn model_quotes_distinguish_the_spread_target_from_the_exit_bid() {
+        use super::super::Comparator;
+
+        for (comparator, condition) in [(Comparator::Lt, "above"), (Comparator::Lte, "at_least")] {
+            let mut saved = watch();
+            saved.terms.hedge_mut().comparator = comparator;
+            for (target, boundary, bid, met) in [
+                ("35", "2045", "2044.999999", false),
+                ("35", "2045", "2045", comparator == Comparator::Lte),
+                ("35", "2045", "2045.000001", true),
+                ("-20", "2100", "2100", comparator == Comparator::Lte),
+                ("2080", "0", "0.000001", true),
+                ("2085", "-5", "0.000001", true),
+            ] {
+                saved.terms.hedge_mut().target_usd_per_mt = target.into();
+                let mut args = quote(saved.id);
+                args["exit_bid_usd_per_mt"] = json!(bid);
+                let request: CheckVoyage = serde_json::from_value(args).unwrap();
+                let output = quote_result(&saved, &request.quote, now(), None).unwrap();
+                let result = &output.content["result"];
+                assert_eq!(result["spread_comparator"], json!(comparator));
+                assert_eq!(result["spread_target_usd_per_mt"], target);
+                assert_eq!(result["target_met"], met);
+                assert_eq!(result["exit_bid_boundary_usd_per_mt"], boundary);
+                assert_eq!(
+                    result["exit_bid_condition"],
+                    if matches!(boundary, "0" | "-5") {
+                        "any_positive"
+                    } else {
+                        condition
+                    }
+                );
+                let mut checked = json!(output.artifacts[0]);
+                project_quote_evidence(&mut checked);
+                assert_eq!(checked["result"], *result);
+                assert!(checked["watch"].get("comparator").is_none());
+            }
+        }
     }
 
     #[test]

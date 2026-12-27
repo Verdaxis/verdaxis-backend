@@ -393,6 +393,17 @@ fn parse_target(raw: &str) -> Result<Decimal, ToolError> {
         })
 }
 
+/// The spread falls as the exit bid rises. Only positive bids are valid.
+pub(in crate::desk) fn exit_bid_condition(boundary: Decimal, strict: bool) -> &'static str {
+    if boundary <= Decimal::ZERO {
+        "any_positive"
+    } else if strict {
+        "above"
+    } else {
+        "at_least"
+    }
+}
+
 fn add_target(
     facts: &mut serde_json::Value,
     prices: &MatchedQuotes,
@@ -401,14 +412,9 @@ fn add_target(
 ) {
     facts["target_usd_per_mt"] = json!(plain_text(target));
     facts["target_comparator"] = json!(if strict { "lt" } else { "lte" });
-    facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(prices.bid_boundary(target)));
-    facts["exit_bid_condition"] = json!(if prices.bid_boundary(target) <= Decimal::ZERO {
-        "any_positive"
-    } else if strict {
-        "above"
-    } else {
-        "at_least"
-    });
+    let boundary = prices.bid_boundary(target);
+    facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(boundary));
+    facts["exit_bid_condition"] = json!(exit_bid_condition(boundary, strict));
     facts["target_met"] = json!(prices.spread() < target || (!strict && prices.spread() == target));
     facts["spread_minus_target_usd_per_mt"] = json!(plain_text(prices.spread() - target));
 }

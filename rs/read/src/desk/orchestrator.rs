@@ -3687,6 +3687,9 @@ async fn verify_with_history(
         if let Some(items) = payload[key].as_array_mut() {
             for item in items {
                 tools::advisor::model_view(item);
+                if item["artifact_type"] == "voyage_quote" {
+                    super::watches::chat::project_quote_evidence(item);
+                }
                 if key == "current_cards" && item["artifact_type"] == "voyage_attention" {
                     super::watches::chat::add_attention_evidence(&mut item["summary"]);
                 }

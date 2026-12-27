@@ -1982,6 +1982,29 @@ async fn voyage_draft_survives_replay_and_only_an_explicit_save_enables_quote_ch
     assert_eq!(card["result"]["spread_usd_per_mt"], "28");
     assert_eq!(card["result"]["effective_total_usd"], "1014000");
     assert_eq!(card["result"]["target_met"], true);
+    assert_eq!(card["result"]["comparator"], "lt");
+    assert_eq!(card["result"]["required_bid_usd_per_mt"], "2045");
+    assert!(card["result"].get("exit_bid_condition").is_none());
+    let generated = voyage_tool_result(&f, "check_voyage");
+    let checked = f.model.last_verifier_payload();
+    let result = &generated["result"];
+    assert_eq!(checked["current_cards"][0]["result"], *result);
+    assert_eq!(result["spread_comparator"], "lt");
+    assert_eq!(result["spread_target_usd_per_mt"], "35");
+    assert_eq!(result["exit_bid_condition"], "above");
+    assert_eq!(result["exit_bid_boundary_usd_per_mt"], "2045");
+    assert_eq!(generated["watch"]["entry_usd_per_mt"], "2000");
+    assert_eq!(
+        result["effective_usd_per_mt_basis"],
+        "watch.entry_usd_per_mt + spread_usd_per_mt"
+    );
+    assert!(result.get("required_bid_usd_per_mt").is_none());
+    assert!(result.get("comparator").is_none());
+    assert!(
+        checked["current_cards"][0]["watch"]
+            .get("comparator")
+            .is_none()
+    );
     assert_eq!(turn["proposals"], json!([]));
     assert_eq!(
         turn["assistant_event"]["content"]["turn_evidence"],

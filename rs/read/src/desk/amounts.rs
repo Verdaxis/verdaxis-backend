@@ -1,6 +1,8 @@
 //! Exact decimal parsing and text for desk numbers. No desk number passes
 //! through a binary floating-point value.
+use regex::Regex;
 use rust_decimal::{Decimal, RoundingStrategy};
+use std::sync::LazyLock;
 
 /// The largest quantity of one proposal, in metric tonnes (the schema bound).
 pub const MAX_QUANTITY_MT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
@@ -26,6 +28,28 @@ pub fn parse_exact(text: &str) -> Option<Decimal> {
 /// Exact decimal text above `minimum_exclusive` and at most `maximum`.
 pub fn parse_bounded(text: &str, minimum_exclusive: Decimal, maximum: Decimal) -> Option<Decimal> {
     parse_exact(text).filter(|value| *value > minimum_exclusive && *value <= maximum)
+}
+
+/// Complete numeric mentions in lowercased buyer text. A product code,
+/// partial decimal, time or percentage is not an independent price.
+pub(super) fn quoted_numbers(text: &str) -> impl Iterator<Item = Decimal> + '_ {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"[0-9]+:[0-9]+(?::[0-9]+)?|",
+            r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
+        ))
+        .unwrap()
+    });
+    NUMBER
+        .find_iter(text)
+        .filter(move |m| {
+            let before = &text[..m.start()];
+            let prefix = before.trim_end_matches('$').trim_end_matches("usd");
+            !prefix.ends_with(['-', '−', '.'])
+                && (prefix != before || !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
+                && !text[m.end()..].starts_with('%')
+        })
+        .filter_map(|m| parse_exact(&m.as_str().replace(',', "")))
 }
 
 /// True when `value` has at most two decimal places after trailing zeros
