@@ -1619,7 +1619,13 @@ fn last_scenario(events: &[HistoryEvent]) -> Option<Value> {
     if !last.adjacent || last.kind != "assistant_turn" || last.content["interrupted"] == true {
         return None;
     }
-    last.content["comparison_basis"].get("scenario").cloned()
+    // A comparison appears in the conversation, but the buyer's
+    // voyage has not acquired a new dated check.
+    let mut scenario = last.content["comparison_basis"]["scenario"]
+        .as_object()?
+        .clone();
+    scenario.insert("saved_as_voyage_check".into(), json!(false));
+    Some(Value::Object(scenario))
 }
 
 /// Only the last completed calculation in this thread can supply a
@@ -3976,6 +3982,7 @@ pub(super) async fn verify_with_history(
                 .iter()
                 .any(tools::market::has_indicative_price)
             || input.desk_context["previous_spread_check"].is_object()
+            || input.desk_context["previous_scenario"].is_object()
             || input.desk_context["saved_settings"]["watches"].is_array()
             || input.desk_context["saved_settings"]["voyage_attention"].is_object()
             || input
@@ -4370,7 +4377,8 @@ mod tests {
         standalone.adjacent = true;
         let pair = last_scenario(std::slice::from_ref(&standalone)).unwrap();
         assert_eq!(pair["spread_usd_per_mt"], "20");
-        assert_eq!(pair.as_object().unwrap().len(), 4);
+        assert_eq!(pair["saved_as_voyage_check"], false);
+        assert_eq!(pair.as_object().unwrap().len(), 5);
         assert!(last_spread_check(std::slice::from_ref(&standalone)).is_none());
         standalone.content["interrupted"] = json!(true);
         assert!(last_scenario(&[standalone]).is_none());
@@ -5353,6 +5361,23 @@ mod tests {
         let (result, usage) = verify_reply(&over, "model-a", plain).await;
         assert_eq!(usage.prompt_tokens, 50);
         assert_eq!(result.reply, "That is over the limit.");
+        assert!(result.replaced);
+
+        // A hypothetical can be mistaken for a saved check without
+        // mentioning a single price. Check the claim against its source.
+        let saved = "Yes, it’s saved.";
+        assert!(!needs_verification(saved));
+        let follow = VerifierInput {
+            user_text: "Was that saved against her?",
+            desk_context: json!({"previous_scenario":{"saved_as_voyage_check":false,"delivered_usd_per_mt":"2080",
+                "exit_bid_usd_per_mt":"2052","other_costs_usd_per_mt":"0","spread_usd_per_mt":"28"}}),
+            ..input(saved, false)
+        };
+        let scenario_check = VerifierMock::new(vec![verifier_reply(
+            r#"{"key_fact":"scenario only","ok":false,"edits":[{"find":"Yes, it’s saved.","replace":"That was just a comparison."}]}"#,
+        )]);
+        let (result, _) = verify_reply(&scenario_check, "model-a", follow).await;
+        assert_eq!(result.reply, "That was just a comparison.");
         assert!(result.replaced);
 
         // No number or English keyword is required to claim delivery. A

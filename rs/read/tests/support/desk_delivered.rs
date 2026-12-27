@@ -1562,6 +1562,7 @@ async fn a_conditional_pair_can_explain_a_new_price_without_becoming_a_voyage_ch
         assert!(payload["earlier_evidence"].as_array().unwrap().is_empty());
         let mut expected = first_pair;
         expected["spread_usd_per_mt"] = json!("28");
+        expected["saved_as_voyage_check"] = json!(false);
         assert_eq!(payload["desk_context"]["previous_scenario"], expected);
         assert_eq!(change["spread_change_usd_per_mt"], movement);
         assert_eq!(change["for_buyer_at_same_terms"], direction);
