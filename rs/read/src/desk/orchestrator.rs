@@ -1370,7 +1370,7 @@ async fn answer_turn(
     if runtime.app.config.phase2.desk.physical_voyages_enabled
         && ToolName::DraftVoyage.available_for(&tool_context)
     {
-        desk_context["physical_voyages"] = json!(true);
+        desk_context["physical_booking_tool_enabled"] = json!(true);
     }
     if role == DeskRole::Buyer && runtime.app.config.phase2.desk.procurement_configured() {
         desk_context["procurement_enabled"] = json!(true);
@@ -1392,6 +1392,10 @@ async fn answer_turn(
         } else if let Some(prior) = context.previous_scenario.take() {
             desk_context["previous_scenario"] = prior;
         }
+    }
+    if context.previous_indicative {
+        desk_context["previous_market"] =
+            json!("Historical snapshot. Read the book again for current availability.");
     }
     let messages = initial_messages(
         role,
@@ -1419,7 +1423,11 @@ async fn answer_turn(
             &mut tool_context,
             context.spread_prompt,
             tools::delivered::FollowUp {
-                previous: &desk_context["previous_spread_check"],
+                // The calculator can compare the latest confirmed pair. A
+                // standalone pair has neither a saved target nor a position.
+                previous: desk_context
+                    .get("previous_spread_check")
+                    .unwrap_or(&desk_context["previous_scenario"]),
                 bid: context.revised_bid.as_deref(),
                 quoted: &quote_mentions,
                 source: &input.text,
@@ -2708,7 +2716,7 @@ fn initial_messages(
     if role == DeskRole::Buyer {
         prompt.push_str(BUYER_SCENARIOS);
         prompt.push_str(voyage_guidance(role, manual_voyages));
-        if manual_voyages && desk_context["physical_voyages"] == true {
+        if manual_voyages && desk_context["physical_booking_tool_enabled"] == true {
             prompt.push_str(PHYSICAL_BOOKING);
         }
         match desk_context["spread_source"].as_str() {
@@ -3529,7 +3537,9 @@ once. Include enough context to disambiguate repeated numbers. Never overlap edi
 replace corrects only that statement, in the same language, with exact figures \
 from the relevant evidence. An empty replace removes the statement. Never add a new sentence, offer or \
 suggestion, and never remove an honest refusal.\n\
-Give the decisive fact in a few words before the verdict. Correct an inverted answer as a whole, \
+In key_fact give the result and any arithmetic behind the draft’s totals before the verdict. \
+For a cost change, multiply the change in spread by matched tonnes. Do not mistake the current premium for the change. \
+Evaluate hypothetical bids at the stated costs, separately from the current bid. Correct an inverted answer as a whole, \
 including any yes or no. Preserve accurate statements even when they could be phrased differently.";
 
 const VERIFIER_KEYWORDS: &[&str] = &[
@@ -4017,6 +4027,11 @@ pub(super) async fn verify_with_history(
     let ([evidence, earlier_evidence], names) =
         bounded_evidence([input.evidence, earlier], MAX_VERIFIER_EVIDENCE_CHARS);
     let mut desk_context = input.desk_context;
+    if previous_indicative && !input.evidence.iter().any(tools::market::is_book) {
+        desk_context["previous_market"] = json!(
+            "No book refresh this turn. Earlier offers were observed then. Their availability now is unknown."
+        );
+    }
     if !names.is_empty()
         && let Some(fields) = desk_context.as_object_mut()
     {

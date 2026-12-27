@@ -48,8 +48,7 @@ impl ReviewRequest {
     /// Each amount needs its own evidence, even when prices coincide.
     /// Name the gap so a one-off comparison can keep the supported inputs.
     fn evidence(&self, text: &str) -> Result<(), &'static str> {
-        const FUEL: &str =
-            "The fuel price for a dated voyage check is unconfirmed in this message.";
+        const FUEL: &str = "The fuel price for a dated voyage check is unconfirmed in this message. To compare a revised bid at earlier costs, use check_delivered_spread with just exit_bid_usd_per_mt. Include changes to fees if supplied.";
         const BID: &str =
             "The swap exit bid for a dated voyage check is unconfirmed in this message.";
         const MISSING_DELIVERY: &str =

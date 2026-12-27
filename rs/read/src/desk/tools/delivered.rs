@@ -90,6 +90,16 @@ fn incompatible_rate(source: &str) -> bool {
 }
 
 impl FollowUp<'_> {
+    // Only this conditional calculator can use a fully priced one-off
+    // pair. It has no saved volume, identity, entry or target.
+    fn costs(&self) -> &Value {
+        if self.previous["saved_as_voyage_check"] == false {
+            self.previous
+        } else {
+            &self.previous["earlier_costs"]
+        }
+    }
+
     // Quantities, targets, bids and brokerage can all appear in one
     // question. None gives the calculator a new price for the fuel.
     fn same_physical(self, bid: Decimal, fees: Option<Decimal>) -> bool {
@@ -98,7 +108,7 @@ impl FollowUp<'_> {
             fees,
             decimal(&self.previous["quantity_mt"]),
             decimal(&self.previous["target_usd_per_mt"]),
-            decimal(&self.previous["earlier_costs"]["other_costs_usd_per_mt"]),
+            decimal(&self.costs()["other_costs_usd_per_mt"]),
         ];
         self.quoted
             .iter()
@@ -114,7 +124,7 @@ impl FollowUp<'_> {
     fn apply(self, terms: &mut Quotes) -> Result<(), ToolError> {
         let target = &self.previous["target_usd_per_mt"];
         let condition = &self.previous["target_comparator"];
-        let costs = &self.previous["earlier_costs"];
+        let costs = self.costs();
         let supplied_bid = parse_exact(&terms.exit_bid_usd_per_mt);
         let supplied_fees = terms
             .other_costs_usd_per_mt
@@ -176,7 +186,7 @@ impl FollowUp<'_> {
         if self.bid.is_some() || change.is_empty() || !self.source.contains(change) {
             return None;
         }
-        let costs = &self.previous["earlier_costs"];
+        let costs = self.costs();
         let delivered = decimal(&costs["delivered_usd_per_mt"])?;
         let fees = decimal(&costs["other_costs_usd_per_mt"])?;
         // A quoted waiver of a separate charge cannot also discount
@@ -197,7 +207,7 @@ impl FollowUp<'_> {
         if !self.previous["spread_usd_per_mt"].is_string() {
             return false;
         }
-        let costs = &self.previous["earlier_costs"];
+        let costs = self.costs();
         let delivery_changed = costs.is_object()
             && decimal(&facts["delivered_usd_per_mt"]) != decimal(&costs["delivered_usd_per_mt"]);
         let fees = decimal(&facts["other_costs_usd_per_mt"]);
@@ -222,6 +232,36 @@ impl FollowUp<'_> {
                         || (fees_changed && !fees.is_some_and(|fee| self.quoted.contains(&fee))))
             })
     }
+}
+
+/// Current minus previous at the same terms. Without a fully specified
+/// pair on both sides there is no like-for-like per-tonne comparison.
+pub(in crate::desk) fn compare_pair(prior: &Value, result: &Value, quote: &Value) -> Option<Value> {
+    let costs = prior.get("earlier_costs").unwrap_or(prior);
+    let delta = |value: &Value, old: &Value, key: &str| {
+        decimal(&value[key])?
+            .checked_sub(decimal(&old[key])?)
+            .map(plain_text)
+    };
+    let before = decimal(&prior["spread_usd_per_mt"])?;
+    let after = decimal(&result["spread_usd_per_mt"])?;
+    let change = after.checked_sub(before)?;
+    let direction = match after.cmp(&before) {
+        std::cmp::Ordering::Less => "better",
+        std::cmp::Ordering::Greater => "worse",
+        std::cmp::Ordering::Equal => "unchanged",
+    };
+    Some(json!({
+        "earlier_exit_bid_usd_per_mt":prior["exit_bid_usd_per_mt"],
+        "earlier_spread_usd_per_mt":plain_text(before),
+        "current_spread_usd_per_mt":plain_text(after),
+        "spread_change_usd_per_mt":plain_text(change),
+        "for_buyer_at_same_terms":direction,
+        "delivered_change_usd_per_mt":delta(result,costs,"delivered_usd_per_mt")?,
+        "exit_bid_change_usd_per_mt":delta(quote,prior,"exit_bid_usd_per_mt")?,
+        "other_costs_change_usd_per_mt":delta(quote,costs,"other_costs_usd_per_mt")?,
+        "basis":"Conditional price comparison only. No prior saved check or matched volume implied."
+    }))
 }
 
 pub(super) fn check(
@@ -280,6 +320,11 @@ pub(super) fn check(
                 "Keep the checked costs for a new bid. Supply just the exit bid to include the checked delivery and fees. To remove a separate fee, also set other costs to zero and quote the waiver in cost_change_quote.",
             ))?;
         facts["cost_change_quote"] = json!(change);
+    }
+    if let Some(prior) = follow_up
+        && let Some(change) = compare_pair(prior.previous, &facts, &facts)
+    {
+        facts["vs_previous_pair"] = change;
     }
     Ok(ToolOutput::content(facts))
 }
@@ -616,6 +661,7 @@ fn add_target(
     facts["target_usd_per_mt"] = json!(plain_text(target));
     facts["target_comparator"] = json!(if strict { "lt" } else { "lte" });
     let boundary = prices.bid_boundary(target);
+    facts["delivered_plus_other_costs_usd_per_mt"] = json!(plain_text(boundary + target));
     facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(boundary));
     facts["exit_bid_condition"] = json!(exit_bid_condition(boundary, strict));
     facts["target_met"] = json!(prices.spread() < target || (!strict && prices.spread() == target));

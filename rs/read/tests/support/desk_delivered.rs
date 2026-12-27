@@ -1489,6 +1489,16 @@ async fn consecutive_bids_keep_the_checked_delivery_and_the_latest_fee_privately
             if fee == "9" { "38" } else { "29" }
         );
         assert_eq!(values[0]["target_met"], fee == "0");
+        let change = &values[0]["vs_previous_pair"];
+        assert_eq!(
+            change["current_spread_usd_per_mt"],
+            values[0]["spread_usd_per_mt"]
+        );
+        assert_eq!(change["earlier_spread_usd_per_mt"], spread);
+        assert_eq!(change["earlier_exit_bid_usd_per_mt"], bid);
+        assert_eq!(change["delivered_change_usd_per_mt"], "0");
+        assert_eq!(change["other_costs_change_usd_per_mt"], "0");
+        assert!(change.get("effective_total_change_usd").is_none());
         assert_eq!(third["artifacts"], json!([]));
         assert_eq!(third["proposals"], json!([]));
     }
@@ -1584,4 +1594,76 @@ async fn a_conditional_pair_can_explain_a_new_price_without_becoming_a_voyage_ch
         assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
         f.assert_chain_valid().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_standalone_bid_can_reprice_a_checked_pair_but_never_save_or_recover_a_rejected_one() {
+    let f = Fixture::with_watches(true).await;
+    for (rejected, fee) in [(false, Some("9")), (false, None), (true, Some("9"))] {
+        let thread = f.thread(f.buyer).await;
+        let mut pair = json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2052"});
+        if let Some(fee) = fee {
+            pair["other_costs_usd_per_mt"] = json!(fee);
+        }
+        if rejected {
+            f.model.push_verifier(Ok(text_reply(
+                r#"{"ok":false,"corrected_reply":"I need to confirm the fees."}"#,
+            )));
+        }
+        let text = if fee.is_some() {
+            "I have $2080 delivered, $2052 swap exit and $9 brokerage. Compare these."
+        } else {
+            "Can you compare $2080 delivered and $2052 to close the swap before any other costs?"
+        };
+        let (status, first) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":text}),
+                vec![
+                    tool_reply(CHECK, pair),
+                    text_reply(if fee.is_some() {
+                        "The spread is $37/MT."
+                    } else {
+                        "That's $28 before any other costs."
+                    }),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            first["assistant_event"]["content"]["guard"]["replaced"],
+            rejected
+        );
+        assert!(first["artifacts"] == json!([]));
+        let supported = !rejected && fee.is_some();
+        let (status,second)=f.turn(f.buyer,thread,json!({"mode":"type","text":"What if I can exit at $2054 per tonne instead? Same costs."}),
+            vec![tool_reply(CHECK,json!({"exit_bid_usd_per_mt":"2054"})),text_reply(if supported {"At the earlier costs that's $35 a tonne."} else {"Which other costs should I include?"})]).await;
+        assert_eq!(status, StatusCode::OK);
+        let verifier = f.model.last_verifier_payload();
+        let basis = &verifier["desk_context"];
+        assert_eq!(basis["previous_scenario"].is_object(), supported);
+        assert!(basis["previous_spread_check"].is_null());
+        let cases = verifier["scenario_calculations"].as_array().unwrap();
+        assert_eq!(cases.len(), usize::from(supported));
+        if supported {
+            let calc = &cases[0];
+            assert_eq!(calc["other_costs_usd_per_mt"], "9");
+            assert_eq!(calc["spread_usd_per_mt"], "35");
+            assert!(calc["target_met"].is_null());
+            let change = &calc["vs_previous_pair"];
+            assert_eq!(change["earlier_exit_bid_usd_per_mt"], "2052");
+            assert_eq!(change["earlier_spread_usd_per_mt"], "37");
+            assert_eq!(change["spread_change_usd_per_mt"], "-2");
+            assert_eq!(change["exit_bid_change_usd_per_mt"], "2");
+            assert_eq!(change["for_buyer_at_same_terms"], "better");
+        }
+        assert_eq!(second["artifacts"], json!([]));
+        assert_eq!(second["proposals"], json!([]));
+        assert!(second["assistant_event"]["content"]["comparison_basis"].is_null());
+    }
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    f.assert_chain_valid().await;
 }

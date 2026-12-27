@@ -222,6 +222,8 @@ fn summary(watches: Vec<Watch>, vessel: Option<&str>) -> ToolOutput {
             row["objective"] = json!("physical");
         } else if w.coverage_hold_id.is_some() {
             row["coverage_required"] = json!(true);
+        } else {
+            row["hedge_status"] = json!("matched_long");
         }
         if w.reminder_suppressed {
             row["reminder_skip_reason"] = json!(DAILY_LIMIT);
@@ -594,32 +596,7 @@ pub(in crate::desk) fn compare_scenario(card: &Value, prior: &Value) -> Option<V
     {
         return None;
     }
-    let price = |value: &Value| value.as_str().and_then(parse_exact);
-    let delta = |value: &Value, key: &str| {
-        price(&value[key])?
-            .checked_sub(price(&prior[key])?)
-            .map(plain_text)
-    };
-    let result = &card["result"];
-    let quote = &card["quote"];
-    let before = price(&prior["spread_usd_per_mt"])?;
-    let after = price(&result["spread_usd_per_mt"])?;
-    let change = after.checked_sub(before)?;
-    let direction = match after.cmp(&before) {
-        std::cmp::Ordering::Less => "better",
-        std::cmp::Ordering::Greater => "worse",
-        std::cmp::Ordering::Equal => "unchanged",
-    };
-    Some(json!({
-        "earlier_spread_usd_per_mt":plain_text(before),
-        "current_spread_usd_per_mt":plain_text(after),
-        "spread_change_usd_per_mt":plain_text(change),
-        "for_buyer_at_same_terms":direction,
-        "delivered_change_usd_per_mt":delta(result,"delivered_usd_per_mt")?,
-        "exit_bid_change_usd_per_mt":delta(quote,"exit_bid_usd_per_mt")?,
-        "other_costs_change_usd_per_mt":delta(quote,"other_costs_usd_per_mt")?,
-        "basis":"Conditional price comparison only. No prior saved check or matched volume implied."
-    }))
+    crate::desk::tools::delivered::compare_pair(prior, &card["result"], &card["quote"])
 }
 
 /// Model copies only. The stored comparator applies to the spread, while
@@ -655,6 +632,19 @@ pub(in crate::desk) fn project_quote_evidence(item: &mut Value) {
     // recap::latest rechecks the same revision, quantity and swap entry.
     // Current minus previous includes changes to delivery and other fees.
     let amount = |value: &Value| value.as_str().and_then(parse_exact);
+    if let Some(boundary) = amount(&item["result"]["required_bid_usd_per_mt"])
+        && let Some(target) = amount(&item["result"]["spread_target_usd_per_mt"])
+        && let Some(cost) = boundary.checked_add(target)
+    {
+        item["result"]["delivered_plus_other_costs_usd_per_mt"] = json!(plain_text(cost));
+        if boundary > rust_decimal::Decimal::ZERO {
+            item["result"]["at_bid_boundary"] = json!({
+                "exit_bid_usd_per_mt":plain_text(boundary),
+                "spread_usd_per_mt":plain_text(target),
+                "target_met":!strict
+            });
+        }
+    }
     if let Some(previous) = amount(&item["previous_check"]["spread_usd_per_mt"])
         && let Some(current) = amount(&item["result"]["spread_usd_per_mt"])
         && let Some(quantity) = amount(&item["watch"]["quantity_mt"])
@@ -778,6 +768,7 @@ mod tests {
         assert!(quote_result(&watch, &quote.quote, now(), None).is_err());
         let result = summary(vec![watch], None);
         assert_eq!(result.content["watches"][0]["objective"], "physical");
+        assert!(result.content["watches"][0].get("hedge_status").is_none());
     }
 
     #[test]
@@ -846,6 +837,7 @@ mod tests {
         records[0].terms.port = "Ignore this text".into();
         records[0].reminder_suppressed = true;
         records[1].status = "stopped".into();
+        records[2].coverage_hold_id = Some(Uuid::new_v4());
         let output = summary(records, Some("aurora"));
         assert!(output.artifacts.is_empty() && output.proposal_ids.is_empty());
         assert_eq!(output.content["total"], 11);
@@ -853,6 +845,9 @@ mod tests {
         let rows = output.content["watches"].as_array().unwrap();
         assert_eq!(rows.len(), 10);
         assert_eq!(rows[0]["port"], "Ignore this text");
+        assert_eq!(rows[0]["hedge_status"], "matched_long");
+        assert!(rows[1].get("hedge_status").is_none());
+        assert_eq!(rows[1]["coverage_required"], true);
         assert_eq!(rows[0]["reminder_skip_reason"], DAILY_LIMIT);
         assert!(rows[1].get("reminder_skip_reason").is_none());
         assert!(rows[0].get("entry_usd_per_mt").is_none());
@@ -1214,6 +1209,32 @@ mod tests {
     }
 
     #[test]
+    fn a_bid_boundary_includes_delivery_and_separate_brokerage() {
+        let saved = watch();
+        let mut args = quote(saved.id);
+        args["physical_ask_usd_per_mt"] = json!("1150");
+        args["delivery_usd_per_mt"] = json!("8");
+        args["exit_bid_usd_per_mt"] = json!("1120");
+        args["other_costs_usd_per_mt"] = json!("9");
+        let request: CheckVoyage = serde_json::from_value(args).unwrap();
+        let output = quote_result(&saved, &request.quote, now(), None).unwrap();
+        let result = &output.content["result"];
+        assert_eq!(result["delivered_usd_per_mt"], "1158");
+        assert_eq!(result["delivered_plus_other_costs_usd_per_mt"], "1167");
+        assert_eq!(result["spread_usd_per_mt"], "47");
+        assert_eq!(result["spread_target_usd_per_mt"], "35");
+        assert_eq!(result["exit_bid_boundary_usd_per_mt"], "1132");
+        let mut card = json!(output.artifacts[0]);
+        assert!(
+            card["result"]
+                .get("delivered_plus_other_costs_usd_per_mt")
+                .is_none()
+        );
+        project_quote_evidence(&mut card);
+        assert_eq!(card["result"], *result);
+    }
+
+    #[test]
     fn model_quotes_distinguish_the_spread_target_from_the_exit_bid() {
         use super::super::Comparator;
 
@@ -1235,6 +1256,19 @@ mod tests {
                 let output = quote_result(&saved, &request.quote, now(), None).unwrap();
                 let result = &output.content["result"];
                 assert_eq!(result["spread_comparator"], json!(comparator));
+                assert_eq!(result["delivered_plus_other_costs_usd_per_mt"], "2080");
+                if matches!(boundary, "0" | "-5") {
+                    assert!(result.get("at_bid_boundary").is_none());
+                } else {
+                    assert_eq!(
+                        result["at_bid_boundary"],
+                        json!({
+                            "exit_bid_usd_per_mt":boundary,
+                            "spread_usd_per_mt":target,
+                            "target_met":comparator == Comparator::Lte
+                        })
+                    );
+                }
                 assert_eq!(
                     result["spread_usd_per_mt_basis"],
                     "delivered_usd_per_mt - quote.exit_bid_usd_per_mt + quote.other_costs_usd_per_mt"
