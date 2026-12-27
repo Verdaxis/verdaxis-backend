@@ -234,6 +234,16 @@ For an ask of $908 with $18 delivery and $2 of other charges, the assumed $900 e
 
 Open **Quotes and costs** to see how much delivery alone can cost at those prices. Keeping the $900 bid, $908 ask and $2 of other charges fixed, delivery has to stay below $25/MT or $6,262.50 for 250.5 MT. This is the total charge outside the ask. With $18/MT already quoted, a further $7/MT reaches the boundary and misses a strict target.
 
+### Replying to an alert
+
+A buyer opens a notification for Aurora and starts typing “Which vessel was that for? Did I buy anything?” A notice for Vega arrives before they send. Vela should still be able to explain the Aurora alert. Meeting a level records a comparison. An order, a fill and a physical booking each need their own evidence.
+
+When the server advertises `spread_alert_context`, the first words of a new typed question can attach one visible alert. An explicit notification link resolves the selected event for one question. Otherwise the latest conversation item must be the only visible spread alert and less than 15 minutes old. The client sends the original feed event UUID as `spread_alert_id` alongside the text and `client_turn_id`. Clearing the draft allows a new selection. Replaying a send preserves both the question and the reference. Voice, forwarded material and other kinds of replies use their own context.
+
+The server checks the buyer, organization, feed, price source and crossing record. A matching event posted by the time of the question can supply its time, vessel, port and whether the crossing used a firm or assumed exit bid. The answer and its review receive the same dated evidence. Missing or inaccessible notices supply no voyage. A previous supplier message leaves the buyer's own notification readable and the existing tool restrictions intact.
+
+When a buyer opens yesterday’s notification, Vela can still explain that dated event. Only a question sent within 15 minutes of the event can use its reference to focus an automatic calculation such as “What changed?” The original approval must still cover the same watch revision and episode. The buyer's app reads current prices privately. Stopping or changing the watch, withdrawing a price or letting it expire cannot turn the old notice into an executable quote.
+
 ### Following up in chat
 
 After confirming a watch, the buyer can ask a short question in English or Simplified Chinese. A direct follow-up within 15 minutes of the last trusted review or calculation can skip the model when there is exactly one current approval in that mode. The server checks the voyage, owner, revision and approval version. Other topics and ambiguous requests go through normal chat.

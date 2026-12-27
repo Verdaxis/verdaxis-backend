@@ -40,7 +40,9 @@ pub(in crate::desk) async fn alert_context(
     event_id: Uuid,
 ) -> Result<(Value, Option<Prompt>), ApiError> {
     let unavailable = (json!({"available":false}), None);
-    if !crate::desk::tools::ToolName::SpreadMonitor.available_for(context) {
+    // Reading the buyer's own dated notification grants no tool access.
+    // An earlier forwarded message still blocks the live review in Prompt::answer.
+    if !can_monitor(&context.app.config.phase2.desk, context.actor) {
         return Ok(unavailable);
     }
     let actor = context.actor;
@@ -60,7 +62,8 @@ pub(in crate::desk) async fn alert_context(
                 "SELECT jsonb_build_object(
                     'kind',e.artifacts->0->>'kind','posted_at',e.created_at,
                     'vessel',e.artifacts->0->>'vessel','port',e.artifacts->0->>'port'),
-                   c.watch_id,c.watch_revision,m.version
+                   c.watch_id,c.watch_revision,
+                   CASE WHEN e.created_at >= u.created_at - interval '15 minutes' THEN m.version END
                  FROM public.desk_events e
                  JOIN public.desk_spread_crossings c ON c.event_id = e.id
                    AND c.user_id=e.user_id AND c.organization_id=e.organization_id
@@ -71,7 +74,7 @@ pub(in crate::desk) async fn alert_context(
                    AND u.user_id=e.user_id AND u.organization_id=e.organization_id
                  WHERE e.id=$1 AND e.thread_id=$2 AND e.user_id=$3 AND e.organization_id=$4
                    AND u.kind='user_text' AND e.kind='proactive_card' AND e.mode='proactive'
-                   AND e.created_at BETWEEN u.created_at - interval '15 minutes' AND u.created_at
+                   AND e.created_at <= u.created_at
                    AND c.mode=$6 AND e.artifacts->0->>'artifact_type'='spread_monitor'
                    AND e.artifacts->0->>'kind' = CASE c.mode WHEN 'firm' THEN 'crossing' ELSE 'book_crossing' END
                    AND e.artifacts->0->>'watch_id'=c.watch_id::text
@@ -83,8 +86,9 @@ pub(in crate::desk) async fn alert_context(
     let Some((alert, watch_id, revision, version)) = result else {
         return Ok(unavailable);
     };
-    // Only an unchanged approval and the same crossing can focus an
-    // existing read-only calculation. prepare() rechecks it at use.
+    // An explicitly opened notice can explain yesterday's crossing.
+    // Only a recent one from the same episode can focus a calculation.
+    // Prompt::answer and prepare recheck live access and the approval.
     let prompt = version
         .filter(|_| question::parse(&context.source_text).is_some())
         .map(|version| Prompt {

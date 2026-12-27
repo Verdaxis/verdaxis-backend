@@ -799,6 +799,10 @@ async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
     let missing = json!(Uuid::new_v4());
     let unavailable = json!({"available":false});
     let mut normal_tools = None;
+    let mut posted_at = timestamp(&event["created_at"]);
+    let mut supplier_history = false;
+    let forward = "Here is a supplier quote.";
+    let historical = "What changed?";
     let cases = [
         (
             f.buyer,
@@ -810,9 +814,44 @@ async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
         (f.buyer, &owner, None, "How do I change my language?"),
         (f.buyer, &owner, Some(&missing), "What was that alert?"),
         (f.other_buyer, &other, Some(alert), "What was that alert?"),
+        (f.buyer, &owner, Some(alert), historical),
+        (f.buyer, &owner, None, forward),
+        (
+            f.buyer,
+            &owner,
+            Some(alert),
+            "Which vessel did you just flag?",
+        ),
     ];
     for (index, (user, url, reference, text)) in cases.into_iter().enumerate() {
         let mut body = json!({"mode":"type","text":text,"client_turn_id":Uuid::new_v4()});
+        if text == historical {
+            // Yesterday's price cannot focus an automatic calculation.
+            // Both model calls still receive the dated event.
+            posted_at = sqlx::query_scalar(
+                "UPDATE public.desk_events SET created_at=clock_timestamp()-interval '1 day'
+                 WHERE id=$1 RETURNING created_at",
+            )
+            .bind(Uuid::parse_str(alert.as_str().unwrap()).unwrap())
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+        }
+        if text == forward {
+            // The next question refers to a fresh posting. Forwarded
+            // material still cannot supply or start a price review.
+            posted_at = sqlx::query_scalar(
+                "UPDATE public.desk_events SET created_at=$2 WHERE id=$1 RETURNING created_at",
+            )
+            .bind(Uuid::parse_str(alert.as_str().unwrap()).unwrap())
+            .bind(timestamp(&event["created_at"]))
+            .fetch_one(&f.admin)
+            .await
+            .unwrap();
+            supplier_history = true;
+            body["mode"] = json!("forwarded");
+            body["attached_untrusted_text"] = json!("Please confirm supply at the anchorage.");
+        }
         if let Some(value) = reference {
             body["spread_alert_id"] = value.clone();
         }
@@ -838,7 +877,12 @@ async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
             panic!("expected one answer and one verification");
         };
         assert!(!tools.is_empty() && none.is_empty());
-        if user == f.buyer {
+        if supplier_history {
+            // An earlier forwarded note cannot grant tool access. It also
+            // should not erase a system-generated notice in this buyer's feed.
+            assert!(!tools.contains(&"spread_monitor"));
+        } else if user == f.buyer {
+            assert!(tools.contains(&"spread_monitor"));
             let first = normal_tools.get_or_insert_with(|| tools.clone());
             assert_eq!(first.as_slice(), tools.as_slice());
         }
@@ -865,9 +909,10 @@ async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
             } else {
                 let hint = hint.unwrap();
                 assert_eq!(
-                    timestamp(&hint["posted_at"]),
-                    timestamp(&event["created_at"])
+                    hint["kind"], "crossing",
+                    "missing owner receipt on turn {index}"
                 );
+                assert_eq!(timestamp(&hint["posted_at"]), posted_at);
                 assert_eq!(
                     *hint,
                     json!({"kind":"crossing","posted_at":hint["posted_at"],
