@@ -2130,8 +2130,13 @@ fn history_shown_cards(events: &[HistoryEvent]) -> Vec<Value> {
         .iter()
         .filter_map(|event| event.shown_cards.as_array())
         .flatten()
-        .cloned()
-        .map(|mut card| {
+        .map(|card| {
+            // A private review was shown. Its identifiers and old terms
+            // cannot establish today's spread or the buyer's approval.
+            if card["artifact_type"] == "spread_monitor" {
+                return json!({"artifact_type":"spread_monitor","kind":card["kind"]});
+            }
+            let mut card = card.clone();
             // A handover can refer back to a dated check. Preserve its
             // recorded cause for both models without repeating the tool note.
             if card["artifact_type"] == "voyage_attention" {
@@ -5635,6 +5640,21 @@ mod tests {
                 digest["trades"].as_array().unwrap().len()
             );
         }
+    }
+
+    #[test]
+    fn a_prior_spread_review_supplies_neither_terms_nor_identifiers_to_the_verifier() {
+        let mut event = history_event(1, "assistant_turn", json!({}));
+        event.shown_cards = json!([{
+            "artifact_type":"spread_monitor","kind":"review",
+            "watch_id":Uuid::from_u128(2),"artifact_id":Uuid::from_u128(3),
+            "reference":{"exit_bid_usd_per_mt":"2052","delivery_usd_per_mt":"20"},
+            "expected_enabled":true,"revision":2,"expected_version":4
+        }]);
+        assert_eq!(
+            history_shown_cards(&[event]),
+            vec![json!({"artifact_type":"spread_monitor","kind":"review"})]
+        );
     }
 
     #[test]

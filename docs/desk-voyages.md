@@ -242,7 +242,7 @@ When the server advertises `spread_alert_context`, the first words of a new type
 
 The server checks the buyer, organization, feed, price source and crossing record. A matching event posted by the time of the question can supply its time, vessel, port and whether the crossing used a firm or assumed exit bid. The answer and its review receive the same dated evidence. Missing or inaccessible notices supply no voyage. A previous supplier message leaves the buyer's own notification readable and the existing tool restrictions intact.
 
-When a buyer opens yesterday’s notification, Vela can still explain that dated event. Only a question sent within 15 minutes of the event can use its reference to focus an automatic calculation such as “What changed?” The original approval must still cover the same watch revision and episode. The buyer's app reads current prices privately. Stopping or changing the watch, withdrawing a price or letting it expire cannot turn the old notice into an executable quote.
+When a buyer opens yesterday’s notification, Vela can still explain that dated event. Only a question sent within 15 minutes of the event can use its reference to focus an automatic calculation such as “What changed?” The original approval must still cover the same watch revision and episode. The buyer's app reads current prices privately. A calculation rendered by the app needs no second model call to review its label. On a later turn the answer checker can see that a review was shown. That history supplies neither approved terms nor a watch ID. Stopping or changing the watch, withdrawing a price or letting it expire cannot turn the old notice into an executable quote.
 
 ### Following up in chat
 
