@@ -232,6 +232,15 @@ fn bind_each_amount_to_its_original_role_before_reusing_any_prices() {
     ] {
         assert!(manual(text, &card()), "{text}");
     }
+    let mut strict = card();
+    strict["target_comparator"] = json!("lt");
+    for text in [
+        "What’s the spread? Long 500 MT at $2000, physical $2060 + $20 delivery + $0 other costs, swap bid $2050/MT. Target below $35/MT.",
+        "掉期多头 500 吨，开仓价 2000，现货卖价 2060，交付费 20，其他费用 0，平仓买价 2050。每吨价差多少美元？目标价差低于35美元/吨。",
+    ] {
+        assert!(manual(text, &strict), "{text}");
+        assert!(!manual(text, &card()), "{text}");
+    }
     let mut discount = card();
     discount["target_usd_per_mt"] = json!("-35");
     discount["target_met"] = json!(false);
@@ -384,6 +393,43 @@ fn the_quote_uses_each_buyer_price_once_across_turns() {
         assert_eq!(source.request, events[0].id);
         assert_eq!(source.distance, 4);
         assert_eq!(source.previous_reply, Some(events[3].id));
+    }
+}
+
+#[test]
+fn a_revised_bid_keeps_the_strict_spread_limit_across_messages() {
+    for (setup, prices, bid, condition) in [
+        (
+            "Long 500 MT at $2000. Target below $35/MT.",
+            PRICES,
+            "Bid’s now $2045",
+            "above $2,045",
+        ),
+        (
+            "我有500吨多头掉期，开仓价2000美元。",
+            "目标价差低于35美元/吨。现货2060美元，配送费20美元，掉期买价2050美元，没有其他费用。",
+            "掉期买价改为2045美元",
+            "高于 2,045",
+        ),
+    ] {
+        let mut events = question(setup).to_vec();
+        let (_, checked) = fragment(prices).answer(&events).unwrap();
+        let initial = &checked.evidence[0]["hedge"];
+        assert_eq!(initial["target_comparator"], "lt");
+        assert_eq!(initial["target_met"], true);
+        events.extend(pair(prices, initial.clone()));
+        let (reply, next) = Update::parse(bid).unwrap().answer(&events, false);
+        let facts = &next.evidence[0];
+        assert_eq!(facts["hedge"]["target_comparator"], "lt");
+        assert_eq!(facts["hedge"]["spread_usd_per_mt"], "35");
+        assert_eq!(facts["hedge"]["target_met"], false);
+        assert_eq!(facts["comparison"]["effective_total_change_usd"], "2500");
+        assert!(reply.contains(condition), "{reply}");
+        events[3].evidence_cards[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_comparator");
+        unpriced(Update::parse(bid).unwrap().answer(&events, false));
     }
 }
 

@@ -192,6 +192,8 @@ A fresh standalone pair can go straight to the calculator. In a conversation the
 
 A buyer can type “Long 500 MT at $2,000. Physical $2,060, delivery $20, no other costs. Swap bid $2,050. Am I inside $35/MT?” The spread is $30/MT. The buyer can then say “Bid’s now $2,040”. The cost rises by $5,000 across 500 MT, the spread is $40/MT and a $2,045/MT swap bid would reach the $35/MT target. A subsequent $2,045 bid lowers the cost by $2,500 from the immediately preceding check.
 
+If the buyer says “target below $35”, a $2,045 bid produces a spread of exactly $35 and misses. A bid **above** $2,045 is needed. The standalone check, subsequent bids and saved voyage use the same comparison. For a strict limit, `check_hedge` takes `target_comparator: "lt"` alongside the target. Missing comparators on older cards mean “at most”. The price preview and reminder draft keep the distinction.
+
 This correction reuses only the buyer's recent, explicitly identified inputs in the same conversation. The original 15-minute clock continues across corrections. An interrupted answer, unrelated turn, forwarded quote, book lookup, changed unit or ambiguous source requires a fresh check. The calculation cannot approve a change to a watch, provide an executable quote or create a bid.
 
 ## Delivery and failure cases

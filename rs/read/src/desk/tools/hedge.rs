@@ -3,7 +3,7 @@
 use super::{ToolContext, ToolError, ToolOutput, market, voyage::amount};
 use crate::desk::{
     amounts::{self, MAX_PRICE_USD, MAX_QUANTITY_MT, plain_text},
-    artifacts::{DeskArtifact, HedgeBookSnapshot, Provenance},
+    artifacts::{DeskArtifact, HedgeBookSnapshot, Provenance, TargetComparator},
 };
 use chrono::{SecondsFormat, Utc};
 use rust_decimal::Decimal;
@@ -28,7 +28,8 @@ pub const CHECK_HEDGE: (&str, &str) = (
             "physical_ask_usd_per_mt":{"type":"string"},"delivery_usd_per_mt":{"type":"string"},
             "other_costs_usd_per_mt":{"type":"string"},"exit_bid_usd_per_mt":{"type":"string"}
         },"required":["physical_ask_usd_per_mt","delivery_usd_per_mt","other_costs_usd_per_mt","exit_bid_usd_per_mt"],"additionalProperties":false},
-        "target_usd_per_mt":{"type":"string","description":"Optional maximum signed net spread specified by the user."}
+        "target_usd_per_mt":{"type":"string","description":"Optional signed net spread limit specified by the user."},
+        "target_comparator":{"type":"string","enum":["lt","lte"],"description":"With a target, lt for below, lte for at most. Defaults to lte."}
     },"required":["matched_long","quantity_mt","entry_usd_per_mt","exit_bid_usd_per_mt","delivery_usd_per_mt","other_costs_usd_per_mt"],"additionalProperties":false}"#,
 );
 
@@ -61,6 +62,7 @@ pub struct Hedge {
     delivery_usd_per_mt: String,
     other_costs_usd_per_mt: String,
     target_usd_per_mt: Option<String>,
+    target_comparator: Option<TargetComparator>,
     earlier_quotes: Option<EarlierQuotes>,
 }
 
@@ -182,6 +184,11 @@ impl MatchedQuotes {
         entry + self.spread()
     }
 
+    pub(in crate::desk) fn meets_target(&self, target: Decimal, strict: bool) -> bool {
+        let spread = self.spread();
+        spread < target || (!strict && spread == target)
+    }
+
     /// The bid at which spread equals target. A strict "below" watch
     /// requires a bid strictly above this value.
     pub(in crate::desk) fn bid_boundary(&self, target: Decimal) -> Decimal {
@@ -195,7 +202,7 @@ pub(in crate::desk) fn supplied(
     quantity: Decimal,
     entry: Decimal,
     quotes: MatchedQuotes,
-    target: Option<Decimal>,
+    target: Option<(Decimal, bool)>,
 ) -> Option<ToolOutput> {
     calculate(
         Hedge {
@@ -207,7 +214,9 @@ pub(in crate::desk) fn supplied(
             exit_bid_usd_per_mt: plain_text(quotes.bid),
             delivery_usd_per_mt: plain_text(quotes.delivery),
             other_costs_usd_per_mt: plain_text(quotes.other),
-            target_usd_per_mt: target.map(plain_text),
+            target_usd_per_mt: target.map(|(value, _)| plain_text(value)),
+            target_comparator: target
+                .and_then(|(_, strict)| strict.then_some(TargetComparator::Lt)),
             earlier_quotes: None,
         },
         None,
@@ -228,6 +237,7 @@ pub(in crate::desk) fn reprice(card: &DeskArtifact, bid: &str) -> Option<ToolOut
         delivery_usd_per_mt,
         other_costs_usd_per_mt,
         target_usd_per_mt,
+        target_comparator,
         ..
     } = card
     else {
@@ -243,6 +253,7 @@ pub(in crate::desk) fn reprice(card: &DeskArtifact, bid: &str) -> Option<ToolOut
         delivery_usd_per_mt: delivery_usd_per_mt.clone(),
         other_costs_usd_per_mt: other_costs_usd_per_mt.clone(),
         target_usd_per_mt: target_usd_per_mt.clone(),
+        target_comparator: *target_comparator,
         earlier_quotes: Some(EarlierQuotes {
             physical_ask_usd_per_mt: physical_ask_usd_per_mt.clone(),
             delivery_usd_per_mt: delivery_usd_per_mt.clone(),
@@ -290,6 +301,10 @@ fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput,
                 })
         })
         .transpose()?;
+    if target.is_none() && args.target_comparator.is_some() {
+        return Err(ToolError::invalid("Specify a target spread in USD/mt."));
+    }
+    let strict = args.target_comparator == Some(TargetComparator::Lt);
     let delivered = quotes.delivered();
     let gain = quotes.bid - entry;
     let spread = quotes.spread();
@@ -309,16 +324,27 @@ fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput,
         swap_gain_usd_per_mt: plain_text(gain),
         effective_usd_per_mt: plain_text(effective),
         target_usd_per_mt: target.map(plain_text),
-        target_met: target.map(|t| spread <= t),
+        target_comparator: strict.then_some(TargetComparator::Lt),
+        target_met: target.map(|t| quotes.meets_target(t, strict)),
     };
     let mut content = json!({
         "input_source":"scenario","executable":false,"provenance":"CALCULATED",
         "hedge":artifact,
-        "minimum_exit_bid_usd_per_mt":target.map(|t| quotes.bid_boundary(t)).filter(|bid| bid.is_sign_positive() && !bid.is_zero()).map(plain_text),
+        "minimum_exit_bid_usd_per_mt":null,
         "effective_total_usd":plain_text(quantity*effective),
         "distance_to_target_usd_per_mt":target.map(|t|plain_text((spread-t).abs())),
         "note":"Quoted inputs only. Recheck both legs together. Broker handles the swap. No alert created."
     });
+    if let Some(target) = target {
+        let boundary = quotes.bid_boundary(target);
+        let condition = super::delivered::exit_bid_condition(boundary, strict);
+        content["exit_bid_boundary_usd_per_mt"] = json!(plain_text(boundary));
+        content["exit_bid_condition"] = json!(condition);
+        if condition == "at_least" {
+            content["minimum_exit_bid_usd_per_mt"] =
+                content["exit_bid_boundary_usd_per_mt"].clone();
+        }
+    }
     if let Some(prev) = args.earlier_quotes {
         let old = MatchedQuotes::parse(
             &prev.physical_ask_usd_per_mt,
@@ -446,6 +472,39 @@ mod tests {
         }
     }
     #[test]
+    fn strict_and_inclusive_limits_differ_only_at_the_boundary() {
+        let mut v = inputs();
+        v["exit_bid_usd_per_mt"] = json!("2045");
+        let legacy = run(v.clone()).unwrap();
+        assert!(legacy.content["hedge"].get("target_comparator").is_none());
+        assert_eq!(legacy.content["hedge"]["target_met"], true);
+        for (mode, met, condition) in [("lt", false, "above"), ("lte", true, "at_least")] {
+            v["target_comparator"] = json!(mode);
+            let checked = run(v.clone()).unwrap();
+            let facts = &checked.content;
+            assert_eq!(facts["hedge"]["target_met"], met);
+            assert_eq!(facts["exit_bid_condition"], condition);
+            assert_eq!(facts["exit_bid_boundary_usd_per_mt"], "2045");
+            assert_eq!(facts["minimum_exit_bid_usd_per_mt"].is_string(), met);
+            let card: DeskArtifact = serde_json::from_value(facts["hedge"].clone()).unwrap();
+            for (bid, inside) in [("2044.999999", false), ("2045", met), ("2045.000001", true)] {
+                let revised = reprice(&card, bid).unwrap();
+                assert_eq!(revised.content["hedge"]["target_met"], inside);
+                assert_eq!(revised.content["exit_bid_condition"], condition);
+            }
+        }
+        v["target_comparator"] = json!("gt");
+        assert!(run(v.clone()).is_err());
+        v["target_comparator"] = json!("lt");
+        v["target_usd_per_mt"] = json!("2080");
+        let any = run(v.clone()).unwrap();
+        assert_eq!(any.content["exit_bid_condition"], "any_positive");
+        assert!(any.content["minimum_exit_bid_usd_per_mt"].is_null());
+        v.as_object_mut().unwrap().remove("target_usd_per_mt");
+        assert!(run(v).is_err());
+    }
+
+    #[test]
     fn signed_threshold_is_inclusive_and_optional() {
         let mut v = inputs();
         v["exit_bid_usd_per_mt"] = json!("2100");
@@ -454,13 +513,26 @@ mod tests {
         let r = run(v.clone()).unwrap();
         assert_eq!(r.content["hedge"]["target_met"], true);
         assert_eq!(r.content["hedge"]["effective_usd_per_mt"], "1980.004001");
+        v["target_comparator"] = json!("lt");
+        assert_eq!(
+            run(v.clone()).unwrap().content["hedge"]["target_met"],
+            false
+        );
+        v.as_object_mut().unwrap().remove("target_comparator");
         v["target_usd_per_mt"] = json!("-19.996");
         assert_eq!(
             run(v.clone()).unwrap().content["hedge"]["target_met"],
             false
         );
         v.as_object_mut().unwrap().remove("target_usd_per_mt");
-        assert!(run(v).unwrap().content["hedge"]["target_met"].is_null());
+        let unbounded = run(v).unwrap();
+        assert!(unbounded.content["hedge"]["target_met"].is_null());
+        assert!(
+            unbounded.content["hedge"]
+                .get("target_comparator")
+                .is_none()
+        );
+        assert!(unbounded.content.get("exit_bid_condition").is_none());
     }
     #[test]
     fn refuse_unmatched_incomplete_or_unsafe_terms() {

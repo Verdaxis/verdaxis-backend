@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::artifacts::TargetComparator as Comparator;
 use super::audit::AuditKind;
 use super::orchestrator::DeskRuntime;
 use super::routes::{
@@ -59,13 +60,6 @@ pub(super) fn user_routes() -> Router<DeskRuntime> {
         .route(PAUSE, change_route(Action::Pause, PAUSE))
         .route(RESUME, change_route(Action::Resume, RESUME))
         .route(STOP, change_route(Action::Stop, STOP))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Comparator {
-    Lt,
-    Lte,
 }
 
 #[derive(Debug, Serialize)]

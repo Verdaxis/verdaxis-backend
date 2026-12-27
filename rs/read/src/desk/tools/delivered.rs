@@ -414,6 +414,34 @@ pub(super) fn check(
             ))?;
         facts["cost_change_quote"] = json!(change);
     }
+    // Show the inputs separately from the delivered total. The model and
+    // the verifier can see where a new number went, even if it matched no
+    // price. Numeric equality alone cannot determine what the buyer meant.
+    if let (Some(fuel), Some(delivery)) = (&quotes.fuel_usd_per_mt, &quotes.delivery_usd_per_mt) {
+        facts["fuel_usd_per_mt"] = json!(fuel);
+        facts["delivery_usd_per_mt"] = json!(delivery);
+    }
+    if let Some(FollowUp {
+        quoted: [amount], ..
+    }) = follow_up
+    {
+        let fields = [
+            "fuel_usd_per_mt",
+            "delivery_usd_per_mt",
+            "delivered_usd_per_mt",
+            "exit_bid_usd_per_mt",
+            "other_costs_usd_per_mt",
+            "target_usd_per_mt",
+        ];
+        let matches = fields
+            .into_iter()
+            .filter(|field| {
+                *field != "delivered_usd_per_mt" || quotes.delivered_usd_per_mt.is_some()
+            })
+            .filter(|field| decimal(&facts[*field]) == Some(*amount))
+            .collect::<Vec<_>>();
+        facts["follow_up_amount"] = json!({"value":plain_text(*amount),"matching_inputs":matches});
+    }
     if let Some(prior) = follow_up
         && let Some(change) = compare_pair(prior.previous, &facts, &facts)
     {
@@ -757,7 +785,7 @@ fn add_target(
     facts["delivered_plus_other_costs_usd_per_mt"] = json!(plain_text(boundary + target));
     facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(boundary));
     facts["exit_bid_condition"] = json!(exit_bid_condition(boundary, strict));
-    facts["target_met"] = json!(prices.spread() < target || (!strict && prices.spread() == target));
+    facts["target_met"] = json!(prices.meets_target(target, strict));
     facts["spread_minus_target_usd_per_mt"] = json!(plain_text(prices.spread() - target));
 }
 
@@ -815,6 +843,73 @@ mod tests {
                 proptest::prop_assert!(check(serde_json::from_value(terms).unwrap(),Some(follow)).is_err());
             }
         }
+    }
+
+    #[test]
+    fn a_single_correction_shows_which_inputs_matched_the_number() {
+        let previous = json!({"saved_as_voyage_check":false,"delivered_usd_per_mt":"2125","other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2110","spread_usd_per_mt":"15"});
+        let run = |input: Value, text: &str| {
+            let numbers = crate::desk::amounts::quoted_numbers(text).collect::<Vec<_>>();
+            let prior = FollowUp {
+                previous: &previous,
+                bid: None,
+                quoted: &numbers,
+                source: text,
+            };
+            check(serde_json::from_value(input).unwrap(), Some(prior))
+                .unwrap()
+                .content
+        };
+        // The same amount has opposite implications depending on its role.
+        let broker = run(
+            json!({"exit_bid_usd_per_mt":"2090.00"}),
+            "They cut it to $2,090.",
+        );
+        assert_eq!(broker["spread_usd_per_mt"], "35");
+        assert_eq!(
+            broker["follow_up_amount"],
+            json!({"value":"2090","matching_inputs":["exit_bid_usd_per_mt"]})
+        );
+        let fuel = run(
+            json!({"fuel_usd_per_mt":"2090","delivery_usd_per_mt":"25","other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2110"}),
+            "They cut it to $2,090.",
+        );
+        assert_eq!(fuel["spread_usd_per_mt"], "5");
+        assert_eq!(fuel["fuel_usd_per_mt"], "2090");
+        assert_eq!(fuel["delivery_usd_per_mt"], "25");
+        assert_eq!(
+            fuel["follow_up_amount"]["matching_inputs"],
+            json!(["fuel_usd_per_mt"])
+        );
+        let all = run(
+            json!({"delivered_usd_per_mt":"2090","other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2110"}),
+            "They cut it to $2,090.",
+        );
+        assert_eq!(all["spread_usd_per_mt"], "-20");
+        assert_eq!(
+            all["follow_up_amount"]["matching_inputs"],
+            json!(["delivered_usd_per_mt"])
+        );
+        let same = json!({"delivered_usd_per_mt":"2125","other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2110"});
+        let unused = run(same.clone(), "They cut it to $2,090.");
+        assert_eq!(unused["follow_up_amount"]["matching_inputs"], json!([]));
+        assert!(
+            run(same.clone(), "Same costs.")
+                .get("follow_up_amount")
+                .is_none()
+        );
+        assert!(
+            run(same.clone(), "2125 against 2110.")
+                .get("follow_up_amount")
+                .is_none()
+        );
+        let mut edge = same;
+        edge["target_usd_per_mt"] = json!("15");
+        let target = run(edge, "At most $15?");
+        assert_eq!(
+            target["follow_up_amount"]["matching_inputs"],
+            json!(["target_usd_per_mt"])
+        );
     }
 
     #[test]

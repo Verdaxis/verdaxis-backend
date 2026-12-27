@@ -263,6 +263,13 @@ pub struct HedgeBookSnapshot {
     pub available_mt: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetComparator {
+    Lt,
+    Lte,
+}
+
 /// One card. The JSON field `artifact_type` names the variant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "artifact_type", rename_all = "snake_case")]
@@ -316,6 +323,9 @@ pub enum DeskArtifact {
         swap_gain_usd_per_mt: String,
         effective_usd_per_mt: String,
         target_usd_per_mt: Option<String>,
+        // Legacy hedge cards use an inclusive target.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_comparator: Option<TargetComparator>,
         target_met: Option<bool>,
     },
     SpreadSnapshot {

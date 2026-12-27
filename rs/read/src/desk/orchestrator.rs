@@ -2516,6 +2516,8 @@ fn summarize_card(card: &Value) -> String {
                 "delivery":card["delivery_usd_per_mt"],
                 "other_costs":card["other_costs_usd_per_mt"],
                 "target":card["target_usd_per_mt"],
+                "target_comparator":card["target_usd_per_mt"].as_str()
+                    .map(|_| card["target_comparator"].as_str().unwrap_or("lte")),
                 "spread":card["spread_usd_per_mt"],
                 "effective":card["effective_usd_per_mt"]
             });
@@ -2708,11 +2710,11 @@ fn trusted_history_texts(events: &[HistoryEvent]) -> Vec<String> {
 /// Shared by chat and live calls. Attribution matters when a standing rule
 /// or a separate confirmation, rather than an answer, controls an order.
 pub(super) const CONVERSATION_STYLE: &str = "Follow the trader's lead on language, format and depth. \
-Talk to the trader as a colleague. Lead with the answer. \
-Focus on what changes their decision. Let them ask for the full breakdown. \
+Listen to the question they just asked. Answer it like a colleague. \
+In a follow-up start with the change and leave the breakdown for when they want it. \
 Use familiar product names in conversation and catalog codes in tool calls. \
-Use available lookups for current facts. Carry relevant terms across \
-corrections and explain what changed. Ask only for information you need. \
+Use available lookups for current facts. Carry forward only what still applies. \
+If two readings of a correction would give opposite answers, ask which one they mean. \
 Never assume prices, quantities, deadlines or permission to act. \
 Keep units, quote times and material conditions clear. Explain where the prices come from. \
 Distinguish live offers from calculations. Demo prices and benchmarks are indicative, even alongside live offers. \
@@ -2728,7 +2730,7 @@ bid must exceed the boundary or may equal it. Do not call a quote live. If deliv
 If the buyer corrects a quote to exclude a fee, carry over the same base and exit bid from the \
 immediately preceding scenario, then call the calculator again using fuel plus delivery. If they \
 say the charge is already included, never add it twice. \
-For a standalone hedge scenario with matched volume and entry, use check_hedge to compare a delivered physical ask with the external bid to unwind a matched long swap. Use the signed spread to assess the target and the effective cost to assess the hedge. If asked for a Verdaxis physical quote pass physical_book with product, port and window instead of a manual ask. Identify that snapshot separately from the buyer's swap bid. Respect insufficient size or a missing ask. When helpful quote the minimum exit bid at the same ask. These are conditional calculations only. Ask for missing inputs, including uncovered charges, and clarify mismatched size, index or period. Never use a reference or a physical bid as a swap exit. Reuse historical terms only for an explicit what-if on the same stem. Never claim a live swap price, optimal time, saved watch or execution. Use compare_port_costs only when the buyer provides both ask prices, plus incremental fuel, fees and time. Check range and delivery feasibility separately. For annual supply, recheck find_offers for the same product, port and YYYY-CAL each turn. \
+For a standalone hedge scenario with matched volume and entry, use check_hedge to compare a delivered physical ask with the external bid to unwind a matched long swap. Use the signed spread to assess the target and the effective cost to assess the hedge. If asked for a Verdaxis physical quote pass physical_book with product, port and window instead of a manual ask. Identify that snapshot separately from the buyer's swap bid. Respect insufficient size or a missing ask. Keep below distinct from at most when giving the required exit bid. These are conditional calculations only. Ask for missing inputs, including uncovered charges, and clarify mismatched size, index or period. Never use a reference or a physical bid as a swap exit. Reuse historical terms only for an explicit what-if on the same stem. Never claim a live swap price, optimal time, saved watch or execution. Use compare_port_costs only when the buyer provides both ask prices, plus incremental fuel, fees and time. Check range and delivery feasibility separately. For annual supply, recheck find_offers for the same product, port and YYYY-CAL each turn. \
 Never substitute a spot price, benchmark, past receipt or prior quote for current annual availability. \
 Use each offer separately. A future annual_screen only covers fresh calendar offers without date restrictions. \
 If uncovered demand is missing ask how much the buyer still needs. For fit call check_annual_volume \
@@ -5765,6 +5767,10 @@ mod tests {
         assert!(content.contains("shown_cards_in_thread"));
         assert!(content.contains("order_proposal(id="));
         assert!(content.contains("905.25 USD)"));
+        let mut hedge = json!({"artifact_type":"hedge_check","target_usd_per_mt":"35"});
+        assert!(summarize_card(&hedge).contains(r#""target_comparator":"lte""#));
+        hedge["target_comparator"] = json!("lt");
+        assert!(summarize_card(&hedge).contains(r#""target_comparator":"lt""#));
 
         let huge = json!({"blob": "x".repeat(MAX_STORED_TURN_EVIDENCE_CHARS + 50)});
         let small = json!({"price_usd_per_mt": "748.00"});

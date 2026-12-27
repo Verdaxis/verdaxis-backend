@@ -64,6 +64,29 @@ async fn an_immediate_reply_keeps_the_original_quote_clock_through_replay_and_ne
         assert_eq!(after["artifacts"][0]["spread_usd_per_mt"], spread);
     }
     assert_eq!(second["artifacts"][0]["target_met"], true);
+    assert!(second["artifacts"][0].get("target_comparator").is_none());
+
+    // Same numbers on a separate stem, but the buyer excludes equality.
+    let strict = f.thread(f.buyer).await;
+    let setup = ask(&f, strict, "Long 500 MT at $2000. Target below $35/MT.").await;
+    unpriced(&setup);
+    let check = ask(&f, strict, QUOTES).await;
+    assert_eq!(check["artifacts"][0]["target_comparator"], "lt");
+    assert_eq!(check["artifacts"][0]["target_met"], true);
+    let tie = ask(&f, strict, "Bid’s now $2,045").await;
+    assert_eq!(tie["artifacts"][0]["spread_usd_per_mt"], "35");
+    assert_eq!(tie["artifacts"][0]["target_comparator"], "lt");
+    assert_eq!(tie["artifacts"][0]["target_met"], false);
+    let reply = &tie["assistant_event"]["content"];
+    assert_eq!(reply["hedge_reprices"], check["assistant_event"]["id"]);
+    assert_eq!(
+        reply["hedge_reply_until"],
+        check["assistant_event"]["content"]["hedge_reply_until"]
+    );
+    assert!(reply["reply"].as_str().unwrap().contains("above $2,045"));
+    let inside = ask(&f, strict, "Bid’s now $2,045.000001").await;
+    assert_eq!(inside["artifacts"][0]["target_comparator"], "lt");
+    assert_eq!(inside["artifacts"][0]["target_met"], true);
     assert_eq!(f.model.calls(), 0);
     assert_eq!(
         f.count("SELECT count(*) FROM public.desk_proposals").await,

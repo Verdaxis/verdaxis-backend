@@ -199,10 +199,7 @@ pub(super) fn calculate(
         spread_usd_per_mt: plain_text(spread),
         effective_usd_per_mt: plain_text(effective),
         effective_total_usd: plain_text(quantity * effective),
-        target_met: match hedge.comparator {
-            Comparator::Lt => spread < target,
-            Comparator::Lte => spread <= target,
-        },
+        target_met: quotes.meets_target(target, hedge.comparator == Comparator::Lt),
         required_bid_usd_per_mt: plain_text(quotes.bid_boundary(target)),
         comparator: hedge.comparator,
     })

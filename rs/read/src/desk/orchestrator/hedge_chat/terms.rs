@@ -42,7 +42,9 @@ static FIELDS: LazyLock<Regex> = LazyLock::new(|| {
             |(?:没有|无)其[他它](?:费用|成本))
       | (?P<included>all\s+(?:fees|costs|charges)\s+included|全部费用已含|费用全包)
       | (?P<target_usd_per_mt>
-            (?:(?:(?:am\s+i|are\s+we)\s+)?inside(?:\s+my)?|(?:my\s+)?(?:spread\s+)?target(?:\s+is)?|目标(?:价差)?(?:不超过)?)\s*{target}(?:\s+spread)?
+            (?:(?:(?:am\s+i|are\s+we)\s+)?inside(?:\s+my)?
+               |(?:my\s+)?(?:spread\s+)?target(?:\s+is)?(?:\s+(?P<strict>below|under))?
+               |目标(?:价差)?(?:不超过|(?P<strict_zh>低于|小于))?)\s*{target}(?:\s+spread)?
             |is\s+my\s+{target}\s*spread\s+target\s+met|在\s*{target}的目标内吗|价差到\s*{target}\s*了吗)
     ")).unwrap()
 });
@@ -92,6 +94,7 @@ fn per_tonne(label: &str) -> bool {
 #[derive(Default)]
 pub(super) struct Terms {
     fields: HashMap<&'static str, Decimal>,
+    strict: bool,
     // An amount was given, but no per-tonne basis has been established.
     unqualified: HashSet<&'static str>,
     needs_rate: HashSet<&'static str>,
@@ -145,6 +148,7 @@ impl Terms {
                 .map_or("0", |v| v.as_str())
                 .replace(',', "");
             let mut amount = amounts::parse_exact(&number)?;
+            terms.strict |= part.name("strict").is_some() || part.name("strict_zh").is_some();
             if whole.as_str().contains('-') && part.name(TARGET).is_some() {
                 amount = -amount;
             }
@@ -275,6 +279,7 @@ impl Terms {
             return None;
         }
         self.barging |= extra.barging;
+        self.strict |= extra.strict;
         self.unqualified.extend(extra.unqualified);
         self.fields.extend(extra.fields);
         self.needs_rate.extend(extra.needs_rate);
@@ -296,7 +301,7 @@ impl Terms {
             *self.fields.get(SIZE)?,
             *self.fields.get(ENTRY)?,
             quotes,
-            self.fields.get(TARGET).copied(),
+            self.fields.get(TARGET).map(|value| (*value, self.strict)),
         )
     }
 

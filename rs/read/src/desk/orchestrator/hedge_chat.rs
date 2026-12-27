@@ -423,7 +423,14 @@ fn target_result(facts: &Value, zh: bool) -> Option<String> {
     Some(
         if let Some(gap) = facts["distance_to_target_usd_per_mt"].as_str() {
             let gap = grouped(gap);
-            if gap == "0" {
+            if card["target_met"] == false && facts["exit_bid_condition"] == "above" {
+                let boundary = grouped(facts["exit_bid_boundary_usd_per_mt"].as_str()?);
+                if zh {
+                    format!("还没达标。掉期平仓买价要高于 {boundary} 美元/吨。")
+                } else {
+                    format!("That misses your target. You need a swap bid above ${boundary}/MT.")
+                }
+            } else if gap == "0" {
                 if zh {
                     "价差刚好达到目标。".to_owned()
                 } else {
