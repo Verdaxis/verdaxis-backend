@@ -829,7 +829,15 @@ async fn run(
         ToolName::CheckVoyage => chat::check_voyage(context, parse_arguments(arguments)?).await,
         ToolName::SpreadMonitor => spread::chat::review(context, parse_arguments(arguments)?).await,
         ToolName::CheckDeliveredSpread => delivered::check(parse_arguments(arguments)?),
-        ToolName::CheckHedge => hedge::check_hedge(context, parse_arguments(arguments)?).await,
+        ToolName::CheckHedge => {
+            // A saved quote has no standalone entry or size. A bare schema
+            // error here led to the same failed call on every model round.
+            let args = match parse_arguments(arguments) {
+                Err(_) if context.checked_voyage => return Err(hedge::position_error()),
+                result => result?,
+            };
+            hedge::check_hedge(context, args).await
+        }
         ToolName::ComparePortCosts => voyage::compare_port_costs(parse_arguments(arguments)?),
         ToolName::ComparePortOffers => {
             port_comparison::compare(context, parse_arguments(arguments)?).await

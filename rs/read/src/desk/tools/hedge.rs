@@ -92,11 +92,15 @@ fn independent_position(args: &Hedge, text: &str) -> bool {
     true
 }
 
+pub(super) fn position_error() -> ToolError {
+    ToolError::invalid(
+        "For a saved position use find_voyages and check_voyage. A standalone hedge needs independent quantity_mt and entry_usd_per_mt from the buyer. A previous exit bid is not the entry.",
+    )
+}
+
 pub async fn check_hedge(context: &ToolContext, mut args: Hedge) -> Result<ToolOutput, ToolError> {
     if context.checked_voyage && !independent_position(&args, &context.source_text) {
-        return Err(ToolError::invalid(
-            "No independent swap size and entry from the buyer. For a saved position use check_voyage or clarify the missing inputs. A previous exit bid is not the entry.",
-        ));
+        return Err(position_error());
     }
     let Some(book) = args.physical_book.take() else {
         return calculate(args, None);
@@ -166,8 +170,12 @@ impl MatchedQuotes {
         self.ask + self.delivery
     }
 
+    pub(in crate::desk) fn spread_before_other_costs(&self) -> Decimal {
+        self.delivered() - self.bid
+    }
+
     pub(in crate::desk) fn spread(&self) -> Decimal {
-        self.delivered() + self.other - self.bid
+        self.spread_before_other_costs() + self.other
     }
 
     pub(in crate::desk) fn effective(&self, entry: Decimal) -> Decimal {

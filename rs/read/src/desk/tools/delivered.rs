@@ -66,8 +66,13 @@ pub(super) fn check(quotes: Quotes) -> Result<ToolOutput, ToolError> {
         "delivered_usd_per_mt": plain_text(prices.delivered()),
         "exit_bid_usd_per_mt": quotes.exit_bid_usd_per_mt,
         "other_costs_usd_per_mt": quotes.other_costs_usd_per_mt,
+        "spread_before_other_costs_usd_per_mt": plain_text(prices.spread_before_other_costs()),
         "spread_usd_per_mt": plain_text(prices.spread()),
-        "basis": "Only the quoted amounts. Positive means physical costs more. No hedge P&L or live market check."
+        "basis": if quotes.other_costs_usd_per_mt.is_some() {
+            "Delivered price minus exit bid plus the specified other costs."
+        } else {
+            "Delivered price minus exit bid. Delivery is included. No other fees were included in this calculation."
+        }
     });
     if let Some(raw) = quotes.target_usd_per_mt.as_deref() {
         let strict = match quotes.target_comparator.as_deref() {
@@ -270,7 +275,8 @@ impl Scenario {
         let mut facts = json!({
             "input_source":"scenario","provenance":"CALCULATED","executable":false,
             "quoted_usd_per_mt":self.ask,"additional_delivery_usd_per_mt":self.barge,
-            "delivered_usd_per_mt":delivered,"exit_bid_usd_per_mt":self.bid,"spread_usd_per_mt":value,
+            "delivered_usd_per_mt":delivered,"exit_bid_usd_per_mt":self.bid,
+            "spread_before_other_costs_usd_per_mt":value,"spread_usd_per_mt":value,
         });
         if let Some((target, strict)) = self.target {
             add_target(&mut facts, &quotes, target, strict);
@@ -438,6 +444,8 @@ mod tests {
         let result =
             quote(json!({"delivered_usd_per_mt":"1150","exit_bid_usd_per_mt":"1120"})).unwrap();
         assert_eq!(result["spread_usd_per_mt"], "30");
+        assert_eq!(result["spread_before_other_costs_usd_per_mt"], "30");
+        assert!(result["other_costs_usd_per_mt"].is_null());
         assert_eq!(result["input_source"], "scenario");
         assert_eq!(result["executable"], false);
         assert!(result.get("effective_usd_per_mt").is_none());
@@ -460,7 +468,17 @@ mod tests {
             assert!(quote(args).is_err());
         }
         let result = quote(json!({"delivered_usd_per_mt":"1120.01","exit_bid_usd_per_mt":"1150","other_costs_usd_per_mt":"0.02"})).unwrap();
+        assert_eq!(result["spread_before_other_costs_usd_per_mt"], "-29.99");
         assert_eq!(result["spread_usd_per_mt"], "-29.97");
+
+        let with_fee = quote(json!({
+            "fuel_usd_per_mt":"1100","delivery_usd_per_mt":"20","exit_bid_usd_per_mt":"1121",
+            "other_costs_usd_per_mt":"2","target_usd_per_mt":"0"
+        }))
+        .unwrap();
+        assert_eq!(with_fee["spread_before_other_costs_usd_per_mt"], "-1");
+        assert_eq!(with_fee["spread_usd_per_mt"], "1");
+        assert_eq!(with_fee["target_met"], false);
     }
 
     #[test]

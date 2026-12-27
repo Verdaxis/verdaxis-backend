@@ -278,6 +278,54 @@ async fn hang_up(mut socket: Socket) {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_comparison_with_a_fee_from_chat_does_not_become_a_fresh_voyage_check() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let (status, _) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"mode":"type","text":"For Aurora include a $9/mt broker fee. Quotes coming."}),
+            vec![
+                tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+                text_reply("What are the quotes?"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let incomplete = json!({"watch_id":saved["watch_id"],"expected_revision":saved["revision"],
+        "physical_ask_usd_per_mt":"1150","delivery_usd_per_mt":"0",
+        "exit_bid_usd_per_mt":"1120","other_costs_usd_per_mt":"9"});
+    let comparison = json!({"delivered_usd_per_mt":"1150","exit_bid_usd_per_mt":"1120",
+        "other_costs_usd_per_mt":"9","target_usd_per_mt":"35","target_comparator":"lt"});
+    let (status, turn) = f.turn(f.buyer,thread,
+        json!({"mode":"type","text":"Delivered $1,150/mt including delivery. Exit bid $1,120/mt. Are we below $35?"}),
+        vec![tool_reply("check_voyage",incomplete),tool_reply(CHECK,comparison),
+            text_reply("The $30 spread comes to $39 per tonne with the broker fee, over your limit.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(turn["proposals"], json!([]));
+    assert_eq!(turn["artifacts"], json!([]));
+    let unavailable = voyage_tool_result(&f, "check_voyage");
+    assert!(
+        unavailable["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(CHECK)
+    );
+    let payload = f.model.last_verifier_payload();
+    let facts = &payload["scenario_calculations"][0];
+    assert_eq!(facts["spread_before_other_costs_usd_per_mt"], "30");
+    assert_eq!(facts["spread_usd_per_mt"], "39");
+    assert_eq!(facts["other_costs_usd_per_mt"], "9");
+    assert_eq!(facts["target_met"], false);
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_call_after_a_typed_check_keeps_the_question_and_refreshes_the_receipt_privately() {
     use verdaxis_read::desk::proactive::booking::reminder_pass;
     let f = Fixture::with_watches(true).await;
@@ -383,6 +431,7 @@ async fn a_spoken_pair_does_not_overwrite_a_fee_from_the_previous_utterance() {
         hang_up(socket).await;
         let result = &f.voice.tool_results()[usize::from(repeat)].response;
         assert_eq!(result["spread_usd_per_mt"], "39");
+        assert_eq!(result["spread_before_other_costs_usd_per_mt"], "30");
         assert_eq!(result["other_costs_usd_per_mt"], "9");
         assert_eq!(spoken_reply(&frames), [answer]);
         assert_eq!(audio, 1);
@@ -661,6 +710,77 @@ async fn a_call_distinguishes_the_saved_swap_from_a_separate_position() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let mut pair = voyage_quote_args(&saved);
+    let (status, first) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"Aurora. Physical 2060, delivery 20, no other fees, exit bid 2052, USD/mt."}),
+        vec![tool_reply("check_voyage", pair.clone()), text_reply("At $28 a tonne that works.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
+
+    pair["exit_bid_usd_per_mt"] = json!("2045");
+    let body = json!({"mode":"type","client_turn_id":Uuid::new_v4(),
+        "text":"Same Aurora. Fuel 2060, delivery 20, no other fees, swap exit bid 2045. Still inside?"});
+    let draft = "Yes, still $28 a tonne.";
+    let (status, next) = f
+        .turn(
+            f.buyer,
+            thread,
+            body.clone(),
+            vec![
+                text_reply(draft),
+                tool_reply("create_proposal", proposal_arguments()),
+                tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+                tool_reply("check_voyage", pair),
+                text_reply("No. You're right at $35 a tonne, not below it."),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(f.model.last_tools().contains(&"check_voyage".to_owned()));
+    assert!(!f.model.last_tools().contains(&"create_proposal".to_owned()));
+    assert_eq!(
+        voyage_tool_result(&f, "create_proposal")["error"]["code"],
+        "not_allowed"
+    );
+    assert_eq!(next["proposals"], json!([]));
+    assert_eq!(next["artifacts"].as_array().unwrap().len(), 1);
+    let result = &next["artifacts"][0]["result"];
+    assert_eq!(result["spread_usd_per_mt"], "35");
+    assert_eq!(result["target_met"], false);
+    assert!(!next.to_string().contains(draft));
+    assert!(!f.model.last_verifier_payload().to_string().contains(draft));
+    let calls = f.model.calls();
+    let (status, replay) = f.post_turn(f.buyer, thread, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["artifacts"], next["artifacts"]);
+    assert_eq!(f.model.calls(), calls);
+
+    // An old check can still answer a question without a new quote.
+    let (status, history) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"mode":"type","text":"How wide was that first spread, again?"}),
+            vec![text_reply("The first spread was $28 a tonne.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["artifacts"], json!([]));
+    assert_eq!(f.model.calls(), calls + 1);
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM desk_proposals").await, 0);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn higher_fuel_can_be_a_better_pair_without_changing_the_saved_swap_entry() {
     let f = Fixture::with_watches(true).await;
     let thread = f.thread(f.buyer).await;
@@ -705,10 +825,15 @@ async fn higher_fuel_can_be_a_better_pair_without_changing_the_saved_swap_entry(
     updated["exit_bid_usd_per_mt"] = json!("2090");
     let (status,final_turn)=f.turn(f.buyer,thread,
         json!({"mode":"type","text":"One more for Aurora. In USD/mt that's 2100 fuel plus 25 delivery against a 2090 exit bid, no other costs. Are we still inside the level I set?"}),
-        vec![tool_reply("check_hedge",wrong),find(),tool_reply("check_voyage",updated),text_reply("That's $35 per tonne, right at your limit.")],
+        vec![tool_reply("check_hedge",wrong),tool_reply("check_hedge",updated.clone()),find(),tool_reply("check_voyage",updated),text_reply("That's $35 per tonne, right at your limit.")],
     ).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(voyage_tool_result(&f, "check_hedge")["error"].is_object());
+    let unavailable = voyage_tool_result(&f, "check_hedge");
+    assert_eq!(unavailable["error"]["code"], "invalid_arguments");
+    let hint = unavailable["error"]["message"].as_str().unwrap();
+    assert!(hint.contains("check_voyage") && hint.contains("entry_usd_per_mt"));
+    assert!(!hint.contains(watch["watch_id"].as_str().unwrap()));
+
     assert_eq!(final_turn["artifacts"].as_array().unwrap().len(), 1);
     let result = &final_turn["artifacts"][0]["result"];
     assert_eq!(result["spread_usd_per_mt"], "35");

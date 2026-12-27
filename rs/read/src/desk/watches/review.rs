@@ -43,7 +43,7 @@ impl ReviewRequest {
             recent,
         )?;
         self.supported_by(&prices).then_some(()).ok_or(
-            "Ask for a fresh physical ask, swap exit bid and any uncovered charges together. Use numeric prices and confirm when costs are included or zero.",
+            "A dated voyage check needs fresh fuel, delivery, exit bid and other charges in the same message. For a comparison across messages, check_delivered_spread can calculate the difference with the buyer's charges without recording a new voyage check.",
         )
     }
 

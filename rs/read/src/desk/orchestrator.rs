@@ -2455,7 +2455,9 @@ fn trusted_history_texts(events: &[HistoryEvent]) -> Vec<String> {
 /// Shared by chat and live calls. Attribution matters when a standing rule
 /// or a separate confirmation, rather than an answer, controls an order.
 pub(super) const CONVERSATION_STYLE: &str = "Follow the trader's lead on language, format and depth. \
-Be concise by default. Use available lookups for current facts. Carry relevant terms across \
+Talk to the trader as a colleague. Lead with the answer. \
+A quick take on what matters is usually enough. Let them pull you into more detail. \
+Use available lookups for current facts. Carry relevant terms across \
 corrections and explain what changed. Ask only for information you need. \
 Never assume prices, quantities, deadlines or permission to act. \
 Keep units, sources, quote times and material conditions clear. Mention limitations only when \
@@ -2646,7 +2648,7 @@ async fn tool_loop(
     spread_prompt: Option<spread_chat::Prompt>,
     prior_plan: bool,
 ) -> Result<LoopOutcome, ModelError> {
-    let tools = tools::tool_specs_for(context);
+    let mut tools = tools::tool_specs_for(context);
     let mut outcome = LoopOutcome::default();
     if let Some(prompt) = spread_prompt
         && let Some(card) = prompt.answer(context).await
@@ -2675,7 +2677,8 @@ async fn tool_loop(
         .to_owned();
         return Ok(outcome);
     }
-    for _ in 0..MAX_MODEL_ROUNDS {
+    let mut quote_review = false;
+    for round in 0..MAX_MODEL_ROUNDS {
         let request = ChatRequest {
             model: model_id.to_owned(),
             messages: messages.clone(),
@@ -2692,6 +2695,38 @@ async fn tool_loop(
             .completion_tokens
             .saturating_add(reply.usage.completion_tokens);
         if reply.tool_calls.is_empty() {
+            // A new pair needs at least two amounts. If the first draft after a
+            // saved check used no tools, let the agent revisit it once within
+            // the same budget. The verifier cannot reprice a historical card.
+            if round == 0
+                && context.checked_voyage
+                && !context.untrusted_input
+                && ToolName::CheckVoyage.available_for(context)
+                && amounts::quoted_numbers(&context.source_text)
+                    .nth(1)
+                    .is_some()
+                && let Some(ChatMessage::System(prompt)) = messages.first_mut()
+            {
+                quote_review = true;
+                tools.retain(|tool| {
+                    matches!(
+                        ToolName::parse(tool.name),
+                        Some(
+                            ToolName::FindVoyages
+                                | ToolName::CheckVoyage
+                                | ToolName::CheckDeliveredSpread
+                                | ToolName::CheckHedge
+                        )
+                    )
+                });
+                prompt.push_str(
+                    " The last voyage result applies only at its original prices. \
+                    No calculation has been made for this message. If these are new prices \
+                    for a saved voyage, use find_voyages and check_voyage. Otherwise answer \
+                    the buyer's question on its own terms.",
+                );
+                continue;
+            }
             outcome.reply = reply.content;
             return Ok(outcome);
         }
@@ -2702,9 +2737,10 @@ async fn tool_loop(
         // A supported request already took the grounded, read-only path.
         // A model may suggest missing inputs but cannot fill in the buyer's
         // cost assumptions or create a bid alongside a route comparison.
-        if calls
-            .iter()
-            .any(|call| call.name == ToolName::ComparePortOffers.as_str())
+        if !quote_review
+            && calls
+                .iter()
+                .any(|call| call.name == ToolName::ComparePortOffers.as_str())
             && ToolName::ComparePortOffers.available_for(context)
         {
             outcome.reply = port_chat::clarify(&context.source_text).to_owned();
@@ -2720,15 +2756,21 @@ async fn tool_loop(
                 .iter()
                 .any(|call| call.name == "evaluate_compliant_options");
         for call in calls {
-            let content = run_call(
-                context,
-                &call,
-                &mut outcome,
-                reply.tool_calls.len() == 1,
-                prior_plan,
-                comparison,
-            )
-            .await;
+            // Enforce the reduced set on dispatch as well as in the request.
+            // A lookup during review cannot open a watch draft either.
+            let content = if quote_review && !tools.iter().any(|tool| tool.name == call.name) {
+                json!({"error":{"code":"not_allowed","message":"Only quote checks are available during this review."}}).to_string()
+            } else {
+                run_call(
+                    context,
+                    &call,
+                    &mut outcome,
+                    !quote_review && reply.tool_calls.len() == 1,
+                    prior_plan,
+                    comparison,
+                )
+                .await
+            };
             messages.push(ChatMessage::Tool {
                 tool_call_id: call.id,
                 name: call.name,
@@ -2780,7 +2822,7 @@ async fn run_call(
     context: &ToolContext,
     call: &ToolCall,
     outcome: &mut LoopOutcome,
-    single_call: bool,
+    allow_watch_draft: bool,
     prior_plan: bool,
     comparison: bool,
 ) -> String {
@@ -2832,7 +2874,7 @@ async fn run_call(
         return json!({"error":{"code":"draft_already_shown","message":"A draft is already displayed for review. No changes were made."}}).to_string();
     }
     let output = tools::dispatch(context, &call.name, &call.arguments).await;
-    if single_call
+    if allow_watch_draft
         && outcome.tool_names.len() == 1
         && call.name == "find_voyages"
         && let Some(card) =
