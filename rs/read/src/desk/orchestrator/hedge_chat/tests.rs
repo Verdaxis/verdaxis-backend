@@ -259,13 +259,27 @@ fn bind_each_amount_to_its_original_role_before_reusing_any_prices() {
 #[test]
 fn complete_watch_terms_stay_separate_from_manual_corrections() {
     for text in [
+        "Swap bid is now $2,045/MT. Same costs.",
+        "掉期买价改成每吨 905 美元，费用不变",
+    ] {
+        assert!(Update::parse(text).unwrap().has_bid(), "{text}");
+    }
+    for text in [
+        "Swap bid is now $0, delivery $18 and other costs $2",
+        "Swap bid is now $905, delivery $18 and other costs $2",
+        "Swap bid is now €905, same costs",
+        "My bid is now $905, same costs",
+    ] {
+        assert!(!Update::parse(text).unwrap().has_bid(), "{text}");
+    }
+    for text in [
         "My swap bid is now $905/MT, same costs",
         "Swap bid is now $905/MT, same costs, valid for five minutes.",
         "掉期买价改成每吨 905 美元，费用不变",
         "Swap bid is now $905, delivery $18 and other costs $2",
     ] {
         let update = Update::parse(text).unwrap();
-        assert!(update.watch_prices, "{text}");
+        assert!(update.watch_prices.is_some(), "{text}");
         unpriced(update.answer(&pair(LONG, card()), false));
     }
     for text in [
@@ -273,7 +287,10 @@ fn complete_watch_terms_stay_separate_from_manual_corrections() {
         "Bid’s now €2,040",
         "Swap bid is now $905, same costs, place my order",
     ] {
-        assert!(!Update::parse(text).unwrap().watch_prices, "{text}");
+        assert!(
+            Update::parse(text).unwrap().watch_prices.is_none(),
+            "{text}"
+        );
     }
 }
 

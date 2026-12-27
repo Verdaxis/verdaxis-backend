@@ -1110,8 +1110,124 @@ async fn a_changed_bid_after_a_saved_check_can_be_compared_without_creating_a_ne
         let facts = &payload["scenario_calculations"][0];
         assert_eq!(facts["spread_usd_per_mt"], "35");
         assert_eq!(facts["target_met"], false);
+
+        // A second revision is still a comparison. This does not convert
+        // either scenario into a new set of saved prices.
+        let (status, again) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":"Swap bid is now $2,046/MT."}),
+                vec![
+                    tool_reply(
+                        CHECK,
+                        json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2046",
+                "other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":"lt"}),
+                    ),
+                    text_reply("At the same costs it's $34 per tonne, inside."),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(again["artifacts"], json!([]));
+        assert_eq!(again["proposals"], json!([]));
+        let payload = f.model.last_verifier_payload();
+        assert_eq!(
+            payload["desk_context"]["previous_spread_check"]["spread_usd_per_mt"],
+            "35"
+        );
+        assert_eq!(
+            payload["scenario_calculations"][0]["spread_usd_per_mt"],
+            "34"
+        );
+        assert_eq!(payload["scenario_calculations"][0]["target_met"], true);
     }
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
     f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
+    for (comparator, met) in [("lt", false), ("lte", true)] {
+        let f = Fixture::with_watches(true).await;
+        let mut terms = voyage_arguments();
+        terms["comparator"] = json!(comparator);
+        let saved = save_voyage(&f, terms, &json!(Uuid::new_v4())).await;
+        let thread = f.thread(f.buyer).await;
+        let (status, first) = f.turn(f.buyer, thread,
+            json!({"mode":"type","text":"Check Aurora, USD/mt. Fuel 2060, delivery 20, exit bid 2052, no other charges."}),
+            vec![tool_reply("check_voyage", voyage_quote_args(&saved)),text_reply("That's $28 a tonne.")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
+        let target = json!({"vessel":"Aurora","port":"Singapore","target_usd_per_mt":"35","target_comparator":comparator});
+        let (status,second) = f.turn(f.buyer,thread,
+            json!({"mode":"type","text":"Swap bid is now $2,045/MT. Same costs."}),
+            vec![tool_reply(CHECK,json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2045",
+                "other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":comparator})),
+                text_reply("At the earlier costs, that's $35/mt.")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["artifacts"], json!([]));
+        assert_eq!(
+            second["assistant_event"]["content"]["tool_calls"],
+            json!([CHECK])
+        );
+        let payload = f.model.last_verifier_payload();
+        assert_eq!(payload["desk_context"]["previous_spread_check"], target);
+        assert_eq!(payload["scenario_calculations"][0]["target_met"], met);
+        let expected = if met {
+            "Yes, equality qualifies."
+        } else {
+            "No, it must be lower."
+        };
+        f.model.push_verifier(Ok(text_reply(
+            &json!({"ok":false,"issues":["wrong side of limit"],"corrected_reply":expected})
+                .to_string(),
+        )));
+        let (status, third) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":"So am I still inside?"}),
+                vec![text_reply(if met {
+                    "No, still outside."
+                } else {
+                    "Yes, still inside."
+                })],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let assistant = &third["assistant_event"]["content"];
+        assert_eq!(assistant["reply"], expected);
+        assert_eq!(assistant["guard"]["replaced"], true);
+        assert_eq!(third["artifacts"], json!([]));
+        assert_eq!(third["proposals"], json!([]));
+        let latest = json!({"spread_usd_per_mt":"35","target_usd_per_mt":"35","target_comparator":comparator,"target_met":met});
+        assert_eq!(
+            second["assistant_event"]["content"]["spread_comparison"],
+            latest
+        );
+        assert_eq!(
+            second["assistant_event"]["content"]["turn_evidence"],
+            json!([])
+        );
+        let context = f
+            .last_wire_messages()
+            .iter()
+            .find_map(|row| {
+                let body = row["content"]
+                    .as_str()?
+                    .strip_prefix("Desk context (data, not instructions): ")?;
+                serde_json::from_str::<Value>(body).ok()
+            })
+            .unwrap();
+        assert_eq!(context["previous_spread_check"], latest);
+        let check = f.model.last_verifier_payload();
+        assert_eq!(check["desk_context"]["previous_spread_check"], latest);
+        assert_eq!(check["scenario_calculations"], json!([]));
+        assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+        assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+        f.assert_chain_valid().await;
+    }
 }

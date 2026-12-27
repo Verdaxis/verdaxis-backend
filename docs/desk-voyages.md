@@ -152,6 +152,8 @@ When a buyer gives two or more amounts after a saved check and the first draft u
 
 A buyer can change just the swap bid. After a saved check, Vela can explain what that bid would mean at the earlier costs without asking for the whole position again. The comparison does not refresh the saved prices.
 
+“Below $35” and “at most $35” lead to opposite decisions at equality. Immediately after a single trusted quote, both models can see which target was checked for that vessel and port. For a follow-up comparison with an explicit target, the assistant event keeps the calculated spread, target, condition and outcome. A short question like “Am I still inside?” can refer to that result. The checker reviews a verdict even when the draft contains no numbers. This reference expires after 15 minutes or the next exchange. It supplies no prices, swap entry, watch identifier or authority to act.
+
 Even one amount immediately after a recent saved check can change the answer. A deadline, a different calculation or a failed lookup provides no evidence of the new spread. Without a new spread calculation the verifier can accept a supported answer as written or withhold it. It cannot rewrite an answer using an earlier price. A question about a missing charge, general advice or an explanation of the previous checks can still be useful. This distinction depends on the model. Measure both missed price checks and unnecessary interruptions in the pilot.
 
 ### Quoting in several messages

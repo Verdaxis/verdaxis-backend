@@ -43,7 +43,7 @@ fn rate(text: &str, asked_in_usd: bool) -> Option<String> {
 }
 
 pub(super) struct Update {
-    pub(super) watch_prices: bool,
+    pub(super) watch_prices: Option<super::spread_chat::PriceReply>,
     bid: Option<String>,
     zh: bool,
 }
@@ -51,6 +51,10 @@ pub(super) struct Update {
 impl Update {
     pub(super) fn has_bid(&self) -> bool {
         self.bid.is_some()
+            || matches!(
+                self.watch_prices,
+                Some(super::spread_chat::PriceReply::SameCharges)
+            )
     }
 
     pub(super) fn from_input(role: DeskRole, input: &TurnInput) -> Option<Self> {
@@ -65,7 +69,7 @@ impl Update {
         let mut update = Self::parse(&input.text)?;
         if input.mode != TurnMode::Type || input.is_untrusted() {
             update.bid = None;
-            update.watch_prices = false;
+            update.watch_prices = None;
         }
         Some(update)
     }
@@ -78,11 +82,15 @@ impl Update {
         let own = change.name("own").is_some() || change.name("own_zh").is_some();
         let tail = &text[change.get(0)?.end()..];
         let bid = if own { None } else { rate(tail, false) };
-        let watch_prices = !own && bid.is_none() && super::spread_chat::price_reply(text);
+        let watch_prices = if !own && bid.is_none() {
+            super::spread_chat::price_reply(text)
+        } else {
+            None
+        };
         // A second price makes this a new question, even if the bid comes
         // first. Leave the whole message to the agent and its calculators.
         if !own
-            && !watch_prices
+            && watch_prices.is_none()
             && bid.is_none()
             && let Some(more) = RATE.captures(tail).and_then(|c| c.name("more"))
             && amounts::quoted_numbers(&more.as_str().to_ascii_lowercase())

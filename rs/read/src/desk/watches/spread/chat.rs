@@ -46,12 +46,20 @@ pub(in crate::desk) const CHECK_WATCH: (&str, &str) = (
     "我会用这条提醒的最新价格来算。",
 );
 
-/// Keep a complete price reply or explicitly unchanged charges on the
-/// watch path, including when the buyer gives a shorter validity period.
-pub(in crate::desk) fn price_reply(text: &str) -> bool {
-    lifetime::parse(text).is_ok_and(|(prices, _)| {
-        evidence::prices_only(&prices) || evidence::revised_bid(&prices).is_some()
-    })
+pub(in crate::desk) enum PriceReply {
+    AllCharges,
+    SameCharges,
+}
+
+/// A complete set of watch prices and a bid with explicitly unchanged
+/// charges can both follow a watch. Only the latter revises just one leg.
+pub(in crate::desk) fn price_reply(text: &str) -> Option<PriceReply> {
+    let (prices, _) = lifetime::parse(text).ok()?;
+    if evidence::prices_only(&prices) {
+        Some(PriceReply::AllCharges)
+    } else {
+        evidence::revised_bid(&prices).map(|_| PriceReply::SameCharges)
+    }
 }
 
 /// Identifiers and an in-memory equality check. No prices, quantities
