@@ -885,6 +885,21 @@ pub(in crate::desk) fn spoken_reply(e: &Evidence, zh: bool, previous: Option<&Pr
 /// the price ceiling, target and cost inputs available without a second
 /// burst of figures competing with the buyer's next correction.
 pub(in crate::desk) fn spoken_lead(e: &Evidence, zh: bool) -> String {
+    // Positive savings can still miss the buyer's minimum. Use the
+    // calculator's verdict so the spoken comparison keeps its exact boundary.
+    if let Some(result) = &e.result
+        && !result.meets_target
+        && amounts::parse_exact(&result.net_savings_usd)
+            .is_some_and(|saving| saving.is_sign_positive() && !saving.is_zero())
+    {
+        let port = &e.terms.alternate_port;
+        let saving = grouped(&result.net_savings_usd);
+        return if zh {
+            format!("计入绕航成本后，{port} 可净省 {saving} 美元，低于你的目标。")
+        } else {
+            format!("{port} saves ${saving} after detour costs, short of your target.")
+        };
+    }
     decision(e, zh, false)
 }
 

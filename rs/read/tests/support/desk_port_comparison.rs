@@ -685,6 +685,32 @@ async fn spoken_detour_uses_the_final_buyer_words_even_when_the_model_supplies_o
         spoken_claim("You save $31,000."),
         Step::Event(UpstreamEvent::TurnComplete),
     ]);
+    // The revised detour becomes cheaper, but still misses the original
+    // $25,000 minimum. Both languages should give the outcome in one figure.
+    let shortfall = [
+        (
+            "Check again.",
+            "Houston saves $17,000 after detour costs, short of your target.",
+        ),
+        (
+            "再查一下。",
+            "计入绕航成本后，Houston 可净省 17,000 美元，低于你的目标。",
+        ),
+    ];
+    for (request, verdict) in shortfall {
+        f.script_turn(vec![
+            heard(request),
+            Step::Event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+                id: "recheck".into(),
+                name: "compare_port_offers".into(),
+                arguments: json!({}),
+            }])),
+            Step::AwaitToolResults,
+            audio(),
+            spoken_claim(verdict),
+            Step::Event(UpstreamEvent::TurnComplete),
+        ]);
+    }
     let url = f.voice_url_for(address, f.buyer, thread, "call").await;
     let mut socket = open_voice(url.as_str()).await;
     frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
@@ -736,10 +762,24 @@ async fn spoken_detour_uses_the_final_buyer_words_even_when_the_model_supplies_o
         );
         saved.push((reply, cards));
     }
+    quote(&f, alternate, 788).await;
+    for (_, verdict) in shortfall {
+        let (frames, audio) = voice_turn(&mut socket).await;
+        assert_eq!(audio, 1);
+        assert_eq!(spoken_reply(&frames), [verdict]);
+        let card = frames.iter().find(|fr| fr["type"] == "artifact").unwrap()["artifact"].clone();
+        let result = &card["comparison"]["result"];
+        assert_eq!(result["net_savings_usd"], "17000");
+        assert_eq!(result["meets_target"], false);
+        saved.push((verdict.to_owned(), vec![card]));
+    }
     send_json(&mut socket, json!({"type":"hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
     let results = f.voice.tool_results();
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 6);
+    for (result, (_, verdict)) in results[4..].iter().zip(shortfall) {
+        assert_eq!(result.response, json!({"read_verbatim":verdict}));
+    }
     // Provider responses contain a single line, never quotes that can
     // be mistaken for current data on the next turn.
     assert_eq!(results[0].response, json!({"read_verbatim":saved[0].0}));
