@@ -62,6 +62,13 @@ pub(in crate::desk) fn price_reply(text: &str) -> Option<PriceReply> {
     }
 }
 
+/// A review can contain terms beyond the price. For an adjacent
+/// comparison require the whole statement to refer to this vessel.
+pub(in crate::desk) fn comparison_bid(text: &str, vessel: &str) -> Option<rust_decimal::Decimal> {
+    let bid = evidence::revised_bid(text)?;
+    evidence::bid_subject(text, vessel, true).then_some(bid)
+}
+
 /// Identifiers and an in-memory equality check. No prices, quantities
 /// or model text from history.
 #[derive(Clone, Copy)]

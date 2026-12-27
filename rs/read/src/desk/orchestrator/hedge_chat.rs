@@ -56,6 +56,16 @@ pub(super) struct Update {
 }
 
 impl Update {
+    pub(super) fn bid_only(&self, text: &str, vessel: &str) -> Option<String> {
+        match self.watch_prices {
+            Some(super::spread_chat::PriceReply::SameCharges) => {
+                super::spread_chat::comparison_bid(text, vessel).map(amounts::plain_text)
+            }
+            Some(super::spread_chat::PriceReply::AllCharges) => None,
+            None => self.bid.clone(),
+        }
+    }
+
     pub(super) fn from_input(role: DeskRole, input: &TurnInput) -> Option<Self> {
         if role != DeskRole::Buyer
             || input.review_plan_id.is_some()

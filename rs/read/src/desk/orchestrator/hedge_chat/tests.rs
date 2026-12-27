@@ -257,6 +257,30 @@ fn bind_each_amount_to_its_original_role_before_reusing_any_prices() {
 }
 
 #[test]
+fn only_a_sole_bid_can_reuse_the_previous_delivery_and_fees() {
+    let bid = |text: &str| Update::parse(text).and_then(|u| u.bid_only(text, "Aurora"));
+    for request in [
+        "Swap bid is now $2,054/MT.",
+        "My swap bid is now $2,054/MT. Same costs.",
+        "掉期买价改成每吨 2054 美元，费用不变",
+    ] {
+        assert_eq!(bid(request).as_deref(), Some("2054"), "{request}");
+    }
+    for request in [
+        "Swap bid is now $2,054/MT for Vega, same costs.",
+        "Swap bid is now 2054 NOK, same costs.",
+        "Swap bid is now $78 per barrel. Same costs.",
+        "Swap bid is now $78/bbl.",
+        "Swap bid is now $2,054, free delivery.",
+        "Swap bid is now $2,054/MT. Same costs. Am I inside?",
+        "Swap bid is now $2,054/MT. Delivery $12. Fees $3.",
+        "My bid is now $2,054.",
+    ] {
+        assert_eq!(bid(request), None, "{request}");
+    }
+}
+
+#[test]
 fn complete_watch_terms_stay_separate_from_manual_corrections() {
     for text in [
         "Swap bid is now $2,045/MT. Same costs.",

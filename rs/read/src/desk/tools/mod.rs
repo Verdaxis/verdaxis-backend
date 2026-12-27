@@ -774,6 +774,15 @@ fn parse_arguments<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolError
 
 /// Run one tool call. Every failure becomes content that the model can read.
 pub async fn dispatch(context: &ToolContext, name: &str, arguments: &str) -> ToolOutput {
+    dispatch_with_comparison(context, name, arguments, None).await
+}
+
+pub(super) async fn dispatch_with_comparison(
+    context: &ToolContext,
+    name: &str,
+    arguments: &str,
+    follow_up: Option<delivered::FollowUp<'_>>,
+) -> ToolOutput {
     let tool = ToolName::parse(name).filter(|tool| tool.available_for(context));
     let Some(tool) = tool else {
         return ToolOutput::error(&ToolError::forbidden("This tool is not available."));
@@ -785,7 +794,7 @@ pub async fn dispatch(context: &ToolContext, name: &str, arguments: &str) -> Too
             .map_err(|_| ToolError::invalid("The arguments are not JSON."))
     };
     let result = match arguments {
-        Ok(arguments) => run(context, tool, arguments).await,
+        Ok(arguments) => run(context, tool, arguments, follow_up).await,
         Err(error) => Err(error),
     };
     match result {
@@ -798,6 +807,7 @@ async fn run(
     context: &ToolContext,
     tool: ToolName,
     arguments: Value,
+    follow_up: Option<delivered::FollowUp<'_>>,
 ) -> Result<ToolOutput, ToolError> {
     match tool {
         ToolName::ListMarkets => market::list_markets(parse_arguments(arguments)?),
@@ -828,7 +838,7 @@ async fn run(
         ToolName::FindVoyages => chat::find_voyages(context, parse_arguments(arguments)?).await,
         ToolName::CheckVoyage => chat::check_voyage(context, parse_arguments(arguments)?).await,
         ToolName::SpreadMonitor => spread::chat::review(context, parse_arguments(arguments)?).await,
-        ToolName::CheckDeliveredSpread => delivered::check(parse_arguments(arguments)?),
+        ToolName::CheckDeliveredSpread => delivered::check(parse_arguments(arguments)?, follow_up),
         ToolName::CheckHedge => {
             // A saved quote has no standalone entry or size. A bare schema
             // error here led to the same failed call on every model round.

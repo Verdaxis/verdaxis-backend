@@ -1415,9 +1415,9 @@ async fn answer_turn(
     let quote_mentions = if can_compare && context.following_quote {
         amounts::quoted_numbers(&input.text.to_ascii_lowercase())
             .take(2)
-            .count()
+            .collect::<Vec<_>>()
     } else {
-        0
+        Vec::new()
     };
     let looped = tokio::time::timeout(
         TURN_DEADLINE,
@@ -1427,7 +1427,12 @@ async fn answer_turn(
             messages,
             &mut tool_context,
             context.spread_prompt,
-            quote_mentions == 2,
+            tools::delivered::FollowUp {
+                previous: &desk_context["previous_spread_check"],
+                bid: context.revised_bid.as_deref(),
+                quoted: &quote_mentions,
+                source: &input.text,
+            },
             role == DeskRole::Buyer
                 && context.shown_cards_history.iter().any(|card| {
                     card["artifact_type"] == "port_comparison"
@@ -1473,7 +1478,7 @@ async fn answer_turn(
         for (key, value) in std::mem::take(&mut outcome.settings) {
             desk_context["saved_settings"][key] = value;
         }
-        if quote_mentions > 0 && !outcome.calculated_spread() {
+        if !quote_mentions.is_empty() && !outcome.calculated_spread() {
             desk_context["current_voyage_check"] = json!(
                 "No new pair was calculated. Earlier results apply only at the earlier prices."
             );
@@ -1575,6 +1580,7 @@ struct TurnContext {
     recent_attention: bool,
     checked_voyage: bool,
     following_quote: bool,
+    revised_bid: Option<String>,
     previous_check: Option<Value>,
     /// Only the preceding trusted review can ask for an unqualified price reply.
     spread_prompt: Option<spread_chat::Prompt>,
@@ -1667,6 +1673,10 @@ async fn read_context(
 ) -> Result<TurnContext, ApiError> {
     let current_seq = input.seq;
     let update = hedge_chat::Update::from_input(actor.role, input);
+    let bid_text = update
+        .as_ref()
+        .filter(|u| u.revises_bid)
+        .map(|_| input.text.clone());
     let fragment = hedge_chat::Fragment::from_input(actor.role, input);
     let choice = input
         .clarification
@@ -1757,6 +1767,9 @@ async fn read_context(
                 .any(|card| card["artifact_type"] == "voyage_attention");
             let untrusted_history =
                 untrusted_text_before(&mut *conn, &actor, thread_id, current_seq).await?;
+            let revised_bid = update.as_ref()
+                .filter(|_| !untrusted_history && events.last().is_some_and(|e| e.adjacent))
+                .and_then(|u| u.bid_only(bid_text.as_deref()?, previous_check.as_ref()?["vessel"].as_str()?));
             let update = update.filter(|u| untrusted_history || !following_quote || !u.revises_bid);
             let awaiting_prices = events.last().is_some_and(|e| e.adjacent && asks_for_prices(e));
             Ok(TurnContext {
@@ -1770,6 +1783,7 @@ async fn read_context(
                 recent_attention,
                 checked_voyage,
                 following_quote,
+                revised_bid,
                 previous_check,
                 spread_prompt,
                 hedge_reply: update.map(|update| update.answer(&events, untrusted_history))
@@ -2783,7 +2797,7 @@ async fn tool_loop(
     mut messages: Vec<ChatMessage>,
     context: &mut ToolContext,
     spread_prompt: Option<spread_chat::Prompt>,
-    possible_pair: bool,
+    follow_up: tools::delivered::FollowUp<'_>,
     prior_plan: bool,
 ) -> Result<LoopOutcome, ModelError> {
     let mut tools = tools::tool_specs_for(context);
@@ -2834,7 +2848,7 @@ async fn tool_loop(
         if reply.tool_calls.is_empty() {
             // A single read-only second look within the same turn budget.
             if round == 0
-                && possible_pair
+                && follow_up.quoted.len() == 2
                 && !context.untrusted_input
                 && let Some(ChatMessage::System(prompt)) = messages.first_mut()
             {
@@ -2904,8 +2918,16 @@ async fn tool_loop(
             CallScope::Batch
         };
         for call in calls {
-            let content =
-                run_call(context, &call, &mut outcome, scope, prior_plan, comparison).await;
+            let content = run_call(
+                context,
+                &call,
+                &mut outcome,
+                scope,
+                prior_plan,
+                comparison,
+                follow_up,
+            )
+            .await;
             messages.push(ChatMessage::Tool {
                 tool_call_id: call.id,
                 name: call.name,
@@ -2969,6 +2991,7 @@ async fn run_call(
     scope: CallScope<'_>,
     prior_plan: bool,
     comparison: bool,
+    follow_up: tools::delivered::FollowUp<'_>,
 ) -> String {
     if outcome.tool_names.len() >= MAX_TOOL_CALLS {
         return json!({"error": {"code": "tool_limit", "message": "No more tool calls in this turn."}}).to_string();
@@ -3022,7 +3045,9 @@ async fn run_call(
     }) {
         return json!({"error":{"code":"draft_already_shown","message":"A draft is already displayed for review. No changes were made."}}).to_string();
     }
-    let output = tools::dispatch(context, &call.name, &call.arguments).await;
+    let output =
+        tools::dispatch_with_comparison(context, &call.name, &call.arguments, Some(follow_up))
+            .await;
     if matches!(scope, CallScope::Single)
         && outcome.tool_names.len() == 1
         && call.name == "find_voyages"
@@ -4277,6 +4302,7 @@ mod tests {
             recent_attention: false,
             checked_voyage: false,
             following_quote: false,
+            revised_bid: None,
             previous_check: None,
             spread_prompt: None,
             hedge_reply: None,

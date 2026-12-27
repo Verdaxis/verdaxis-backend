@@ -1,11 +1,11 @@
 //! Two user quotes are enough for a delivered premium. The economics of
 //! the hedge (entry, covered size, fixings) belong to check_hedge instead.
 use super::{ToolError, ToolOutput, hedge::MatchedQuotes};
-use crate::desk::amounts::plain_text;
+use crate::desk::amounts::{parse_exact, plain_text};
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const CHECK: (&str, &str) = (
@@ -16,6 +16,7 @@ pub const CHECK: (&str, &str) = (
         "delivery_usd_per_mt":{"type":"string","description":"Delivery excluded from the fuel-only quote."},
         "other_costs_usd_per_mt":{"type":"string","description":"Additional fees per tonne if specified."},
         "exit_bid_usd_per_mt":{"type":"string","description":"External swap sale bid for comparison."},
+        "cost_change_quote":{"type":"string","description":"If changing a previous cost without a new amount (for example, a waived fee), quote the buyer's exact words about the change from this message."},
         "target_usd_per_mt":{"type":"string","description":"Maximum signed spread requested by the buyer."},
         "target_comparator":{"type":"string","enum":["lt","lte"],"description":"lt for below, lte for at most. Defaults to lte."}
     },"required":["exit_bid_usd_per_mt"],"additionalProperties":false}"#,
@@ -29,6 +30,7 @@ pub(super) struct Quotes {
     delivery_usd_per_mt: Option<String>,
     other_costs_usd_per_mt: Option<String>,
     exit_bid_usd_per_mt: String,
+    cost_change_quote: Option<String>,
     target_usd_per_mt: Option<String>,
     target_comparator: Option<String>,
 }
@@ -57,7 +59,100 @@ impl Quotes {
     }
 }
 
-pub(super) fn check(quotes: Quotes) -> Result<ToolOutput, ToolError> {
+/// The last trusted result and up to two numeric mentions in the
+/// current message. Applies only to this hypothetical comparison.
+#[derive(Clone, Copy)]
+pub(in crate::desk) struct FollowUp<'a> {
+    pub previous: &'a Value,
+    pub bid: Option<&'a str>,
+    pub quoted: &'a [Decimal],
+    pub source: &'a str,
+}
+
+fn decimal(value: &Value) -> Option<Decimal> {
+    value.as_str().and_then(parse_exact)
+}
+
+impl FollowUp<'_> {
+    /// Do not lose delivery or fees if the model repeats only the fuel
+    /// price for a bid change. Keep the buyer's exact condition at equality.
+    fn apply(self, terms: &mut Quotes) {
+        let target = &self.previous["target_usd_per_mt"];
+        let condition = &self.previous["target_comparator"];
+        let costs = &self.previous["earlier_costs"];
+        if let (Some(bid), Some(delivered), Some(fees)) = (
+            self.bid,
+            costs["delivered_usd_per_mt"].as_str(),
+            costs["other_costs_usd_per_mt"].as_str(),
+        ) {
+            terms.exit_bid_usd_per_mt = bid.to_owned();
+            terms.delivered_usd_per_mt = Some(delivered.to_owned());
+            terms.fuel_usd_per_mt = None;
+            terms.delivery_usd_per_mt = None;
+            terms.other_costs_usd_per_mt = Some(fees.to_owned());
+            if terms.target_usd_per_mt.is_some() || terms.target_comparator.is_some() {
+                terms.target_usd_per_mt = target.as_str().map(str::to_owned);
+                terms.target_comparator = condition.as_str().map(str::to_owned);
+            }
+        } else if terms.target_comparator.is_none()
+            && let Some(requested) = terms.target_usd_per_mt.as_deref().and_then(parse_exact)
+            && Some(requested) == decimal(target)
+        {
+            terms.target_comparator = condition.as_str().map(str::to_owned);
+        }
+    }
+
+    /// A buyer can waive a fee in words. Preserve their wording for the
+    /// verifier and check the bid independently of the change in costs.
+    fn cost_change<'a>(self, phrase: Option<&'a str>, facts: &Value) -> Option<&'a str> {
+        let change = phrase?.trim();
+        if self.bid.is_some() || change.is_empty() || !self.source.contains(change) {
+            return None;
+        }
+        let costs = &self.previous["earlier_costs"];
+        let delivered = decimal(&costs["delivered_usd_per_mt"])?;
+        let fees = decimal(&costs["other_costs_usd_per_mt"])?;
+        let spread = decimal(&self.previous["spread_usd_per_mt"])?;
+        let bid = self
+            .quoted
+            .first()
+            .copied()
+            .unwrap_or(delivered + fees - spread);
+        (decimal(&facts["exit_bid_usd_per_mt"]) == Some(bid)).then_some(change)
+    }
+
+    /// Keep unsupported reconstructions out of verifier evidence. Free-form
+    /// questions can include other changes, so never substitute terms there.
+    fn contradicts(self, facts: &Value) -> bool {
+        if !self.previous["spread_usd_per_mt"].is_string() {
+            return false;
+        }
+        let costs = &self.previous["earlier_costs"];
+        match self.quoted {
+            [] => {
+                facts["spread_usd_per_mt"] != self.previous["spread_usd_per_mt"]
+                    || (facts["target_met"].is_boolean()
+                        && facts["target_met"] != self.previous["target_met"])
+            }
+            [amount]
+                if costs.is_object() && decimal(&facts["exit_bid_usd_per_mt"]) == Some(*amount) =>
+            {
+                decimal(&facts["delivered_usd_per_mt"]) != decimal(&costs["delivered_usd_per_mt"])
+                    || decimal(&facts["other_costs_usd_per_mt"]).unwrap_or_default()
+                        != decimal(&costs["other_costs_usd_per_mt"]).unwrap_or_default()
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn check(
+    mut quotes: Quotes,
+    follow_up: Option<FollowUp<'_>>,
+) -> Result<ToolOutput, ToolError> {
+    if let Some(prior) = follow_up {
+        prior.apply(&mut quotes);
+    }
     let prices = quotes.prices()?;
     let mut facts = json!({
         "input_source": "scenario",
@@ -83,6 +178,15 @@ pub(super) fn check(quotes: Quotes) -> Result<ToolOutput, ToolError> {
         add_target(&mut facts, &prices, parse_target(raw)?, strict);
     } else if quotes.target_comparator.is_some() {
         return Err(ToolError::invalid("Specify a target spread in USD/mt."));
+    }
+    if let Some(prior) = follow_up
+        && prior.contradicts(&facts)
+    {
+        let change = prior.cost_change(quotes.cost_change_quote.as_deref(),&facts)
+            .ok_or_else(|| ToolError::invalid(
+                "Keep the checked costs for a new bid. If a cost changed in words, quote them in cost_change_quote.",
+            ))?;
+        facts["cost_change_quote"] = json!(change);
     }
     Ok(ToolOutput::content(facts))
 }
@@ -433,10 +537,115 @@ fn direct_reply(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
     fn quote(value: Value) -> Result<Value, ToolError> {
-        check(serde_json::from_value(value).unwrap()).map(|output| output.content)
+        check(serde_json::from_value(value).unwrap(), None).map(|output| output.content)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn revising_a_bid_keeps_the_checked_costs_and_condition(
+            physical in 1..=90_000_000_000_i64, delivery in 0..=10_000_000_000_i64,
+            fees in 0..=10_000_000_000_i64, bid in 1..=100_000_000_000_i64,
+            strict in proptest::bool::ANY, offset in -1..=1_i64,
+        ) {
+            // Use integer millionths as an independent check at equality
+            // and on either side of a strict or inclusive target.
+            let spread = physical + delivery + fees - bid;
+            let target = spread + offset;
+            proptest::prop_assume!(target.abs() <= 100_000_000_000);
+            let price = |n| plain_text(Decimal::new(n, 6));
+            let bid = price(bid);
+            let previous = json!({"target_usd_per_mt":price(target),
+                "target_comparator":if strict {"lt"} else {"lte"},
+                "earlier_costs":{"delivered_usd_per_mt":price(physical+delivery),
+                    "other_costs_usd_per_mt":price(fees)}});
+            let original = json!({"delivered_usd_per_mt":price(physical),
+                "exit_bid_usd_per_mt":bid, "target_usd_per_mt":"0", "target_comparator":"lte"});
+            let quoted = [parse_exact(&bid).unwrap()];
+            let result = check(serde_json::from_value(original).unwrap(),
+                Some(FollowUp{previous:&previous, bid:Some(&bid), quoted:&quoted,source:""})).unwrap().content;
+            proptest::prop_assert_eq!(&result["spread_usd_per_mt"], &json!(price(spread)));
+            proptest::prop_assert_eq!(&result["target_met"], &json!(if strict {spread < target} else {spread <= target}));
+            proptest::prop_assert_eq!(&result["executable"], &json!(false));
+        }
+    }
+
+    #[test]
+    fn a_waiver_can_be_given_in_words_but_cannot_change_the_bid() {
+        let previous = json!({
+            "earlier_costs":{"delivered_usd_per_mt":"2080", "other_costs_usd_per_mt":"9"},
+            "spread_usd_per_mt":"37","target_usd_per_mt":"35","target_comparator":"lt","target_met":false
+        });
+        let waiver = "the broker waives the fee";
+        let run = |source: &str, bid: &str, change: &str| {
+            let quoted = crate::desk::amounts::quoted_numbers(source)
+                .take(2)
+                .collect::<Vec<_>>();
+            let terms = json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":bid,
+                "other_costs_usd_per_mt":"0","cost_change_quote":change, "target_usd_per_mt":"35"});
+            check(
+                serde_json::from_value(terms).unwrap(),
+                Some(FollowUp {
+                    previous: &previous,
+                    bid: None,
+                    quoted: &quoted,
+                    source,
+                }),
+            )
+            .map(|output| output.content)
+        };
+        let source = "What if the broker waives the fee?";
+        let same = run(source, "2052", waiver).unwrap();
+        assert_eq!(same["cost_change_quote"], waiver);
+        assert_eq!(same["spread_usd_per_mt"], "28");
+        assert!(run(source, "2054", waiver).is_err());
+        assert!(run("Am I inside?", "2052", waiver).is_err());
+        assert!(run(source, "2052", " ").is_err());
+        let new = run(
+            "Bid is $2,054 and the broker waives the fee",
+            "2054",
+            waiver,
+        )
+        .unwrap();
+        assert_eq!(new["spread_usd_per_mt"], "26");
+        assert_eq!(new["target_met"], true);
+    }
+
+    #[test]
+    fn a_free_form_question_needs_evidence_for_changed_costs() {
+        let previous = json!({
+            "earlier_costs":{"delivered_usd_per_mt":"2080", "other_costs_usd_per_mt":"9"},
+            "spread_usd_per_mt":"37","target_usd_per_mt":"35","target_comparator":"lt","target_met":false
+        });
+        let bid = Decimal::from(2054);
+        let quoted = [bid];
+        let run = |delivered: &str, fees: Option<&str>, quoted: &[Decimal]| {
+            let terms = json!({"delivered_usd_per_mt":delivered, "other_costs_usd_per_mt":fees,
+                "exit_bid_usd_per_mt":"2054.00","target_usd_per_mt":"35.00"});
+            check(
+                serde_json::from_value(terms).unwrap(),
+                Some(FollowUp {
+                    previous: &previous,
+                    bid: None,
+                    quoted,
+                    source: "",
+                }),
+            )
+            .map(|output| output.content)
+        };
+        assert!(run("2060", Some("9"), &quoted).is_err());
+        assert!(run("2080", None, &quoted).is_err());
+        assert!(run("2080", Some("0"), &quoted).is_err());
+        let same = run("2080.00", Some("9.00"), &quoted).unwrap();
+        assert_eq!(same["spread_usd_per_mt"], "35");
+        assert_eq!(same["target_met"], false);
+        // A new delivered quote, or a separate change to fees, stands on its own.
+        let changed = run("2060", None, &[Decimal::from(2060), bid]).unwrap();
+        assert_eq!(changed["spread_usd_per_mt"], "6");
+        let waived = run("2080", Some("0"), &[bid, Decimal::ZERO]).unwrap();
+        assert_eq!(waived["spread_usd_per_mt"], "26");
+        assert_eq!(waived["target_met"], true);
     }
 
     #[test]
