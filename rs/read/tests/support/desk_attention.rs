@@ -316,3 +316,98 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
         updated
     );
 }
+
+/// A supplier's claims cannot establish whether the buyer's reminder fired.
+/// A subsequent question can still check the worker's receipt privately.
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_supplier_forward_does_not_hide_the_buyers_later_reminder_receipt() {
+    let f = Fixture::with_watches(true).await;
+    let mut terms = voyage_arguments();
+    terms["cutoff_at"] = json!(
+        (Utc::now() + chrono::Duration::minutes(15))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    let saved = save_voyage(&f, terms, &json!(Uuid::new_v4())).await;
+    let thread = f.thread(f.buyer).await;
+    let message = |mode: &str, text: &str| {
+        json!({
+            "mode":mode,"text":text,"client_turn_id":Uuid::new_v4()
+        })
+    };
+    let (status, first) = f
+        .turn(
+            f.buyer,
+            thread,
+            message("type", "Which reminder is next?"),
+            vec![
+                tool_reply("voyage_attention", json!({})),
+                text_reply("Aurora is due first."),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let initial = &first["artifacts"][0]["summary"]["items"];
+    assert_eq!(initial[0]["reminder"], "pending");
+    let id: Uuid = saved["watch_id"].as_str().unwrap().parse().unwrap();
+    sqlx::query(
+        "INSERT INTO desk_watch_notices (watch_id, user_id, organization_id, cutoff_at, suppression_reason)
+         SELECT id, user_id, organization_id, cutoff_at, 'daily_cap' FROM desk_spread_watches WHERE id = $1"
+    ).bind(id).execute(&f.admin).await.unwrap();
+    let (status, note) = f
+        .turn(
+            f.buyer,
+            thread,
+            message("forwarded", "Supplier says Aurora's reminder went out."),
+            vec![text_reply("I have the supplier's note.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert!(
+        !f.model
+            .last_messages()
+            .contains("daily alert limit reached")
+    );
+    assert!(
+        f.model.last_verifier_payload()["desk_context"]["saved_settings"]
+            .get("voyage_attention")
+            .is_none()
+    );
+    let (status, followup) = f
+        .turn(
+            f.buyer,
+            thread,
+            message("type", "Did hers actually go out?"),
+            vec![text_reply("I saw the earlier reminder.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{followup}");
+    // The receipt is for checking the draft only, separate from tool
+    // selection, remembered facts, earlier cards and market prices.
+    assert!(
+        !f.model
+            .last_messages()
+            .contains("daily alert limit reached")
+    );
+    for name in ["save_memory", "spread_monitor", "compare_port_offers"] {
+        assert!(!f.model.last_tools().iter().any(|n| n == name), "{name}");
+    }
+    let verified = f.model.last_verifier_payload();
+    let latest = &verified["desk_context"]["saved_settings"]["voyage_attention"]["items"];
+    assert_eq!(latest[0]["reminder"], "suppressed");
+    assert_eq!(
+        latest[0]["reminder_skip_reason"],
+        "daily alert limit reached"
+    );
+    assert_eq!(latest[0]["vessel"], "Aurora");
+    assert!(latest[0].get("watch_id").is_none());
+    assert_eq!(
+        verified["shown_cards_in_history"][0]["summary"]["items"],
+        *initial
+    );
+    assert_eq!(verified["evidence"], json!([]));
+    assert_eq!(followup["artifacts"], json!([]));
+    assert_eq!(followup["proposals"], json!([]));
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+}

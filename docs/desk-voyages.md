@@ -190,11 +190,13 @@ This correction reuses only the buyer's recent, explicitly identified inputs in 
 
 ## Delivery and failure cases
 
-The local booking time is converted to a UTC instant. Time-zone validation rejects a nonexistent local time and checks the offset at a repeated hour. The worker scans every 15 seconds for reminders due from 30 minutes before booking until the cutoff. A late save enters the next eligible pass. This is an in-app service, so buyers away from Vela see the reminder when they return. Booking reminders use no price feed and send no device notification.
+The local booking time is converted to a UTC instant. Time-zone validation rejects a nonexistent local time and checks the offset at a repeated hour. The worker scans every 15 seconds for reminders due from 30 minutes before booking until the cutoff. A late save enters the next eligible pass. The buyer can read the reminder in the app when they return. Booking reminders need no price feed. With proactive Web Push enabled, an enrolled device may also receive a generic notification outside quiet hours.
 
 A pause defers an eligible delivery. An exhausted shared daily alert budget records a suppressed notice, visible in the voyage details. The worker rechecks membership, account status, deadline and controls under lock. Feed entry, audit, notice and processed status commit together before stream publication. The unique watch and cutoff pair prevents duplicate reminders, including after resume. If publication is interrupted, the saved feed is available on reload.
 
 ## Watching the spread
+
+Looking up a voyage returns the saved facts. Vela can answer a reminder question about Aurora even if the buyer mentions discussing the spread later. When the buyer asks to check a watch, Vela can use `spread_monitor` to open its private review. The buyer decides whether to make a change.
 
 A spread answers “when do the two prices work together?” Vela uses the supplier's ask plus excluded delivery, barging, other incremental charges and unwind fees, then subtracts the dealer’s bid to close the long swap. The swap entry matters for the effective hedged cost. It stays out of the comparison to the target. All figures are USD per metric tonne. Count any included charge once.
 

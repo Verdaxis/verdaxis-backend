@@ -319,10 +319,8 @@ fn duration_only(text: &str, vessel: Option<&str>) -> bool {
     )
 }
 
-// When the model has already looked up exactly one named voyage on a
-// direct monitoring request, its private review is the answer. Don't pay
-// for a second round just to repeat the ID or risk a claim about live prices.
-// All other questions and ambiguous matches keep the ordinary tool loop.
+// Only used to recover explicit prices from the buyer's own request
+// after spread_monitor has been called without a reference.
 fn requested(text: &str, vessel: &str) -> bool {
     use regex::Regex;
     use std::sync::LazyLock;
@@ -353,34 +351,6 @@ fn named(text: &str, vessel: &str) -> bool {
         !text[..start].ends_with(|c: char| c.is_ascii_alphanumeric())
             && !text[end..].starts_with(|c: char| c.is_ascii_alphanumeric())
     })
-}
-
-pub(in crate::desk) async fn from_lookup(
-    context: &ToolContext,
-    result: &Value,
-) -> Option<DeskArtifact> {
-    if !crate::desk::tools::ToolName::SpreadMonitor.available_for(context)
-        || result["total"] != 1
-        || result["more"] != false
-    {
-        return None;
-    }
-    let [watch] = result["watches"].as_array()?.as_slice() else {
-        return None;
-    };
-    let text = &context.source_text;
-    let vessel = watch["vessel"].as_str()?;
-    let firm = eligible(&context.app.config.phase2.desk, context.actor);
-    let update = !firm && named_revision(&lifetime::parse(text).ok()?.0, vessel).is_some();
-    if watch["status"] != "active" || !(requested(text, vessel) || update) {
-        return None;
-    }
-    let args = Open {
-        watch_id: watch["watch_id"].as_str()?.parse().ok()?,
-        expected_revision: watch["revision"].as_i64()?.try_into().ok()?,
-        reference: None,
-    };
-    review(context, args).await.ok()?.artifacts.pop()
 }
 
 // A delivery-only update outside the immediate watch conversation must

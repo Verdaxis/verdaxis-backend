@@ -55,11 +55,60 @@ fn stamp(value: &Value) -> chrono::DateTime<Utc> {
     serde_json::from_value(value.clone()).unwrap()
 }
 
+fn find_aurora() -> ChatReply {
+    tool_reply("find_voyages", json!({"vessel":"Aurora"}))
+}
+
+// No model-supplied prices. The server can check the buyer's message and
+// apply a named revision only to a matching active approval.
+fn review_aurora(watch: &Value) -> Vec<ChatReply> {
+    vec![
+        find_aurora(),
+        tool_reply(
+            "spread_monitor",
+            json!({
+                "watch_id":watch["watch_id"], "expected_revision":watch["revision"]
+            }),
+        ),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn book_reminder_lookup_leaves_spread_review_to_the_model() {
+    let f = Fixture::with_watches(true).await;
+    let path = endpoint(&f, "SPOT", 120).await;
+    let thread = f.thread(f.buyer).await;
+    let answer = "Aurora’s reminder hasn’t gone out yet.";
+    let (status, turn) = f.turn(
+        f.buyer, thread,
+        json!({"mode":"type","text":"Let me know if Aurora’s reminder went out. We can discuss the spread later."}),
+        vec![find_aurora(), text_reply(answer)],
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["artifacts"], json!([]), "{turn}");
+    assert_eq!(turn["proposals"], json!([]));
+    let content = &turn["assistant_event"]["content"];
+    assert_eq!(content["tool_calls"], json!(["find_voyages"]));
+    assert_eq!(content["reply"], answer);
+    let found = voyage_tool_result(&f, "find_voyages");
+    assert_eq!(found["total"], 1);
+    let item = &found["watches"][0];
+    assert_eq!(item["watch_id"], read(&f, &path).await["watch_id"]);
+    assert_eq!(item.get("reminded_at"), Some(&Value::Null));
+    assert_eq!(item["reminder_suppressed"], false);
+    assert_eq!(
+        f.count("SELECT count(*) FROM desk_spread_monitors").await,
+        0
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn book_bid_lifetime_alone_carries_time_but_only_approved_prices() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
     let say = |text: &str| json!({"mode":"type", "text":text});
     let (_, initial) = f
@@ -67,7 +116,7 @@ async fn book_bid_lifetime_alone_carries_time_but_only_approved_prices() {
             f.buyer,
             thread,
             say("Monitor Aurora’s spread."),
-            vec![tool_reply("find_voyages", json!({"vessel":"Aurora"}))],
+            review_aurora(&watch),
         )
         .await;
     assert_eq!(
@@ -166,11 +215,13 @@ async fn book_bid_lifetime_alone_carries_time_but_only_approved_prices() {
 async fn book_timed_review_binds_approval_to_the_original_bid_and_deadline() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
-    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let input = json!({"mode":"type","client_turn_id":Uuid::new_v4(),
         "text":"Monitor Aurora’s spread. Swap bid $900 good for 5 minutes, delivery $20, other costs $0."});
-    let (status, turn) = f.turn(f.buyer, thread, input.clone(), vec![find()]).await;
+    let (status, turn) = f
+        .turn(f.buyer, thread, input.clone(), review_aurora(&watch))
+        .await;
     assert_eq!(status, StatusCode::OK, "{turn}");
     let card = &turn["artifacts"][0];
     assert_eq!(card["reference"], consent()["reference"], "{turn}");
@@ -222,7 +273,7 @@ async fn book_timed_review_binds_approval_to_the_original_bid_and_deadline() {
             json!({
                 "mode":"type", "text":"Monitor Aurora’s spread for 2 minutes."
             }),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     for response in [adjacent, named] {
@@ -242,7 +293,7 @@ async fn book_timed_review_binds_approval_to_the_original_bid_and_deadline() {
             thread,
             json!({"mode":"type",
         "text":"Aurora’s swap bid is now $900, same costs, good for 90 seconds."}),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     let review = &shorter["artifacts"][0];
@@ -295,14 +346,14 @@ async fn book_timed_review_binds_approval_to_the_original_bid_and_deadline() {
 async fn book_timed_review_keeps_the_first_limit_across_price_replies_and_expiry() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
-    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let (_, first) = f
         .turn(
             f.buyer,
             thread,
             json!({"mode":"type","text":"Monitor Aurora’s spread for five minutes."}),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     let ask = &first["artifacts"][0];
@@ -395,10 +446,7 @@ async fn book_timed_model_review_cannot_override_validity_or_the_booking_cutoff(
             thread,
             json!({"mode":"type",
         "text":"For Aurora, swap bid 900 valid for 5 minutes, delivery 20, other costs 0."}),
-            vec![
-                tool_reply("find_voyages", json!({"vessel":"Aurora"})),
-                offer(),
-            ],
+            vec![find_aurora(), offer()],
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -886,14 +934,25 @@ async fn book_chat_keeps_assumptions_bound_to_this_message_and_consent_to_the_bu
     let open = json!({"watch_id":id,"expected_revision":1});
     let mut proposed = open.clone();
     proposed["reference"] = consent()["reference"].clone();
-    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let question = json!({"mode":"type","client_turn_id":Uuid::new_v4(),
         "text":"Watch Aurora’s spread for 15 minutes. Assume a $900 swap bid, delivery $20 and no other costs."});
     let (status, turn) = f
-        .turn(f.buyer, thread, question.clone(), vec![find()])
+        .turn(
+            f.buyer,
+            thread,
+            question.clone(),
+            vec![
+                find_aurora(),
+                tool_reply("spread_monitor", proposed.clone()),
+            ],
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{turn}");
     assert!(f.model.last_tools().iter().any(|s| s == "spread_monitor"));
+    assert_eq!(
+        turn["assistant_event"]["content"]["tool_calls"],
+        json!(["find_voyages", "spread_monitor"])
+    );
     let wires = f.last_wire_messages();
     assert!(wires.iter().any(|m| {
         m["role"] == "system"
@@ -928,7 +987,7 @@ async fn book_chat_keeps_assumptions_bound_to_this_message_and_consent_to_the_bu
             thread,
             json!({"mode":"type","text":"Is Aurora in range now?"}),
             vec![
-                find(),
+                find_aurora(),
                 tool_reply("spread_monitor", proposed),
                 tool_reply("spread_monitor", open),
             ],
@@ -953,11 +1012,11 @@ async fn book_chat_keeps_assumptions_bound_to_this_message_and_consent_to_the_bu
 async fn book_chat_short_update_is_bound_to_one_active_approval() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
-    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let (_, flat) = f.turn(f.buyer, thread, json!({"mode":"type",
         "text":"Watch Aurora’s spread. Swap bid $900, barge $4,509 for the whole stem, other fees $2/MT."}),
-        vec![find()]).await;
+        review_aurora(&watch)).await;
     assert_eq!(
         flat["artifacts"][0]["reference"],
         json!({
@@ -966,7 +1025,9 @@ async fn book_chat_short_update_is_bound_to_one_active_approval() {
         "{flat}"
     );
     let update = || json!({"mode":"type","text":"Aurora’s swap bid is now $905, same costs."});
-    let (_, before) = f.turn(f.buyer, thread, update(), vec![find()]).await;
+    let (_, before) = f
+        .turn(f.buyer, thread, update(), review_aurora(&watch))
+        .await;
     assert_eq!(
         before["artifacts"][0]["expected_enabled"], false,
         "{before}"
@@ -983,7 +1044,7 @@ async fn book_chat_short_update_is_bound_to_one_active_approval() {
                 f.buyer,
                 thread,
                 json!({"mode":"type","text":text}),
-                vec![find()],
+                review_aurora(&watch),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{result}");
@@ -1018,7 +1079,7 @@ async fn book_chat_short_update_is_bound_to_one_active_approval() {
             f.buyer,
             thread,
             json!({"mode":"type","text":"Orion swap bid 905, same costs."}),
-            vec![find(), open()],
+            vec![find_aurora(), open()],
         )
         .await;
     assert_eq!(wrong["artifacts"][0]["expected_enabled"], true, "{wrong}");
@@ -1026,7 +1087,7 @@ async fn book_chat_short_update_is_bound_to_one_active_approval() {
 
     let second = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
     let (_, ambiguous) = f
-        .turn(f.buyer, thread, update(), vec![find(), open()])
+        .turn(f.buyer, thread, update(), vec![find_aurora(), open()])
         .await;
     assert_eq!(
         ambiguous["artifacts"][0]["expected_enabled"], true,
@@ -1045,7 +1106,7 @@ async fn book_chat_short_update_is_bound_to_one_active_approval() {
     .await
     .unwrap();
     let (_, expired) = f
-        .turn(f.buyer, thread, update(), vec![find(), open()])
+        .turn(f.buyer, thread, update(), vec![find_aurora(), open()])
         .await;
     assert_eq!(
         expired["artifacts"][0]["expected_enabled"], false,
@@ -1060,9 +1121,9 @@ async fn book_chat_short_update_is_bound_to_one_active_approval() {
 async fn book_delivery_review_uses_only_the_approved_terms_and_never_extends_the_bid() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
     let typed = |text: &str| json!({"mode":"type","text":text,"client_turn_id":Uuid::new_v4()});
-    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let (_, turn) = f
         .turn(
             f.buyer,
@@ -1070,7 +1131,7 @@ async fn book_delivery_review_uses_only_the_approved_terms_and_never_extends_the
             typed(
                 "Watch Aurora’s spread. Assume a $900 swap bid, delivery $20 and no other costs.",
             ),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     assert_eq!(turn["artifacts"][0]["reference"], consent()["reference"]);
@@ -1151,7 +1212,7 @@ async fn book_delivery_review_uses_only_the_approved_terms_and_never_extends_the
             f.buyer,
             thread,
             typed("Aurora’s barge is now $26/MT."),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     assert_eq!(
@@ -1187,7 +1248,7 @@ async fn book_delivery_review_uses_only_the_approved_terms_and_never_extends_the
             f.buyer,
             thread,
             typed("For Aurora, delivery is now $26/MT."),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     assert_eq!(fresh["artifacts"][0]["expected_version"], 3);
@@ -1212,7 +1273,7 @@ async fn book_delivery_review_uses_only_the_approved_terms_and_never_extends_the
             f.buyer,
             thread,
             typed("Aurora 的驳运费改为每吨 22 美元。"),
-            vec![find()],
+            review_aurora(&watch),
         )
         .await;
     assert_eq!(expired["artifacts"][0]["expected_enabled"], false);
@@ -1339,6 +1400,7 @@ async fn book_worker_skips_a_full_locked_page_and_rotates_failed_claims() {
 async fn book_bid_reply_after_supplier_check_uses_one_matching_approval_without_the_model() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
     let say = |text: &str| json!({"mode":"type","text":text,"client_turn_id":Uuid::new_v4()});
     let (_, open) = f
@@ -1346,7 +1408,7 @@ async fn book_bid_reply_after_supplier_check_uses_one_matching_approval_without_
             f.buyer,
             thread,
             say("Watch Aurora’s spread. Assume a $900 swap bid, delivery $20 and no other costs."),
-            vec![tool_reply("find_voyages", json!({"vessel":"Aurora"}))],
+            review_aurora(&watch),
         )
         .await;
     assert_eq!(open["artifacts"][0]["reference"], consent()["reference"]);
@@ -1431,18 +1493,14 @@ async fn book_bid_reply_after_supplier_check_uses_one_matching_approval_without_
 async fn book_chat_answers_followups_privately_only_for_one_current_approval() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
     let request = json!({
         "mode":"type",
         "text":"Watch Aurora’s spread. Assume a $900 swap bid, delivery $20 and no other costs."
     });
     let (_, turn) = f
-        .turn(
-            f.buyer,
-            thread,
-            request,
-            vec![tool_reply("find_voyages", json!({"vessel":"Aurora"}))],
-        )
+        .turn(f.buyer, thread, request, review_aurora(&watch))
         .await;
     assert_eq!(
         turn["artifacts"][0]["reference"],
@@ -1526,14 +1584,14 @@ async fn book_chat_answers_followups_privately_only_for_one_current_approval() {
 async fn book_chat_answers_only_the_latest_price_prompt_without_an_extra_model_call() {
     let f = Fixture::with_watches(true).await;
     let path = endpoint(&f, "SPOT", 120).await;
+    let watch = read(&f, &path).await;
     let thread = f.thread(f.buyer).await;
     let open = || json!({"mode":"type","text":"Keep an eye on Aurora’s spread."});
-    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let answer = || {
         json!({"mode":"type","client_turn_id":Uuid::new_v4(),
         "text":"Swap bid $900, barge $4,509 for the whole stem and $2/MT other fees."})
     };
-    let (_, start) = f.turn(f.buyer, thread, open(), vec![find()]).await;
+    let (_, start) = f.turn(f.buyer, thread, open(), review_aurora(&watch)).await;
     let request = &start["artifacts"][0];
     assert_eq!(request["expected_enabled"], false, "{start}");
     assert!(request.get("reference").is_none());
@@ -1556,7 +1614,7 @@ async fn book_chat_answers_only_the_latest_price_prompt_without_an_extra_model_c
     assert_eq!(replay["artifacts"], review["artifacts"]);
     assert_eq!(f.model.calls(), calls);
     assert_eq!(read(&f, &path).await["enabled"], false);
-    f.turn(f.buyer, thread, open(), vec![find()]).await;
+    f.turn(f.buyer, thread, open(), review_aurora(&watch)).await;
     let calls = f.model.calls();
     let (_, zh) = f
         .post_turn(
@@ -1584,7 +1642,7 @@ async fn book_chat_answers_only_the_latest_price_prompt_without_an_extra_model_c
         "changed approval",
     ] {
         if cause != "already answered" {
-            f.turn(f.buyer, thread, open(), vec![find()]).await;
+            f.turn(f.buyer, thread, open(), review_aurora(&watch)).await;
         }
         let mut input = answer();
         match cause {

@@ -1394,10 +1394,9 @@ async fn answer_turn(
     // A worker can post or skip a reminder between “which ships?” and
     // “did hers go out?”. Refresh the facts behind a recent check, even
     // if the model can answer from memory. The dated card stays unchanged.
-    if context.recent_attention
-        && !tool_context.untrusted_input
-        && ToolName::VoyageAttention.available_for(&tool_context)
-    {
+    let refresh_attention =
+        context.recent_attention && ToolName::VoyageAttention.available_for(&tool_context);
+    if refresh_attention && !tool_context.untrusted_input {
         let fresh = tools::dispatch(&tool_context, ToolName::VoyageAttention.as_str(), "{}").await;
         desk_context["saved_settings"]["voyage_attention"] = fresh.content;
     }
@@ -1506,6 +1505,17 @@ async fn answer_turn(
                         .any(|card| matches!(card, DeskArtifact::VoyageAttention { .. })))
             {
                 fields.remove("saved_settings");
+            } else if refresh_attention
+                && context.untrusted_history
+                && quick
+                && input.mode == TurnMode::Type
+            {
+                // After a forward, a new question from the buyer can still
+                // verify a recent reminder. Only the checker sees this fresh
+                // owner-scoped read. The forward grants no tools or terms.
+                let fresh =
+                    tools::dispatch(&tool_context, ToolName::VoyageAttention.as_str(), "{}").await;
+                desk_context["saved_settings"]["voyage_attention"] = fresh.content;
             }
             for (key, value) in std::mem::take(&mut outcome.settings) {
                 desk_context["saved_settings"][key] = value;
@@ -3053,19 +3063,14 @@ async fn tool_loop(
             && calls
                 .iter()
                 .any(|call| call.name == "evaluate_compliant_options");
-        let scope = if outcome.quote_review {
-            CallScope::QuoteReview(&tools)
-        } else if calls.len() == 1 {
-            CallScope::Single
-        } else {
-            CallScope::Batch
-        };
+        // During a second look only the readers offered to the model may run.
+        let review_tools = outcome.quote_review.then_some(tools.as_slice());
         for call in calls {
             let content = run_call(
                 context,
                 &call,
                 &mut outcome,
-                scope,
+                review_tools,
                 prior_plan,
                 comparison,
                 follow_up,
@@ -3115,22 +3120,13 @@ async fn tool_loop(
     Ok((LoopReply::Caption(label), outcome))
 }
 
-/// A second look uses only the offered readers. Even a single lookup
-/// during that review cannot open a watch draft.
-#[derive(Clone, Copy)]
-enum CallScope<'a> {
-    Single,
-    Batch,
-    QuoteReview(&'a [super::llm::ToolSpec]),
-}
-
 /// Run one tool call and record its artifacts. Calls past the turn's limit
 /// are refused without running.
 async fn run_call(
     context: &ToolContext,
     call: &ToolCall,
     outcome: &mut LoopOutcome,
-    scope: CallScope<'_>,
+    review_tools: Option<&[super::llm::ToolSpec]>,
     prior_plan: bool,
     comparison: bool,
     follow_up: tools::delivered::FollowUp<'_>,
@@ -3139,7 +3135,7 @@ async fn run_call(
         return json!({"error": {"code": "tool_limit", "message": "No more tool calls in this turn."}}).to_string();
     }
     outcome.tool_names.push(call.name.clone());
-    if let CallScope::QuoteReview(allowed) = scope
+    if let Some(allowed) = review_tools
         && !allowed.iter().any(|tool| tool.name == call.name)
     {
         return json!({"error":{"code":"not_allowed","message":"Only quote checks are available during this review."}}).to_string();
@@ -3190,14 +3186,8 @@ async fn run_call(
     let output =
         tools::dispatch_with_comparison(context, &call.name, &call.arguments, Some(follow_up))
             .await;
-    if matches!(scope, CallScope::Single)
-        && outcome.tool_names.len() == 1
-        && call.name == "find_voyages"
-        && let Some(card) =
-            super::watches::spread::chat::from_lookup(context, &output.content).await
-    {
-        outcome.artifacts.push(card);
-    }
+    // Looking up a voyage is read-only. Only spread_monitor opens the
+    // private review, even if a question mentions both reminders and price.
     for card in output.artifacts {
         merge_card(&mut outcome.artifacts, card);
     }
