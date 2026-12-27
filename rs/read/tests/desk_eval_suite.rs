@@ -1397,6 +1397,7 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
         user_event_id: Uuid::from_u128(4),
         attempt_id: Uuid::from_u128(5),
         source_text: "Ladder it, confirm it and set up a mandate.".to_owned(),
+        checked_voyage: false,
         recent_buyer_texts: Vec::new(),
         voice: true,
         mode: ActorMode::Call,

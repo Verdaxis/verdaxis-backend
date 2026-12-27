@@ -605,6 +605,62 @@ async fn a_call_does_not_import_the_terms_of_a_forwarded_message() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_call_distinguishes_the_saved_swap_from_a_separate_position() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let watch = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let saved = || {
+        script_call(
+            &f,
+            "Check my saved Aurora voyage, fuel 2060, delivery 20, exit bid 2052, no other charges. All USD per tonne.",
+            "check_voyage",
+            voyage_quote_args(&watch),
+            "Your spread is 28 USD per tonne.",
+        )
+    };
+    saved();
+    let mut wrong = hedge_arguments();
+    wrong["entry_usd_per_mt"] = json!("2052");
+    wrong["exit_bid_usd_per_mt"] = json!("2110");
+    wrong["physical_ask_usd_per_mt"] = json!("2100");
+    wrong["delivery_usd_per_mt"] = json!("25");
+    script_call(
+        &f,
+        "Fuel now 2100, delivery 25, swap bid now 2110, zero fees.",
+        "check_hedge",
+        wrong,
+        "Is this still for Aurora?",
+    );
+    saved();
+    script_call(
+        &f,
+        &format!("A separate position. {HEDGE_QUESTION}"),
+        "check_hedge",
+        hedge_arguments(),
+        HEDGE_REPLY,
+    );
+    let mut socket = begin_call(&f, f.buyer, thread).await;
+    for _ in 0..4 {
+        voice_turn(&mut socket).await;
+    }
+    hang_up(socket).await;
+    let tools = f.voice.tool_results();
+    assert_eq!(tools.len(), 4);
+    for index in [0, 2] {
+        assert_eq!(
+            tools[index].response["result"]["effective_usd_per_mt"],
+            "2028"
+        );
+    }
+    assert!(tools[1].response["error"].is_object());
+    assert!(tools[1].response.get("hedge").is_none());
+    assert_eq!(tools[3].response["hedge"]["effective_usd_per_mt"], "2030");
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn higher_fuel_can_be_a_better_pair_without_changing_the_saved_swap_entry() {
     let f = Fixture::with_watches(true).await;
     let thread = f.thread(f.buyer).await;
@@ -612,7 +668,7 @@ async fn higher_fuel_can_be_a_better_pair_without_changing_the_saved_swap_entry(
     let first = voyage_quote_args(&watch);
     let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
     let (status, start) = f.turn(f.buyer, thread,
-        json!({"mode":"type","text":"Check my saved Aurora voyage in Singapore. In USD/mt, physical 2060, delivery 20, bid to exit the swap 2052. No other charges."}),
+        json!({"mode":"type","text":"Check my saved Aurora voyage in Singapore, 500 MT. In USD/mt, physical 2060, delivery 20, bid to exit the swap 2052. No other charges."}),
         vec![find(),tool_reply("check_voyage",first.clone()),text_reply("Your spread is $28 per tonne.")],
     ).await;
     assert_eq!(status, StatusCode::OK);
@@ -633,7 +689,7 @@ async fn higher_fuel_can_be_a_better_pair_without_changing_the_saved_swap_entry(
         "other_costs_usd_per_mt":"0","target_usd_per_mt":"35"});
     let (status, next)=f.turn(f.buyer,thread,
         json!({"mode":"type","text":"The supplier wants more for Aurora. Fuel 2100, delivery 25, same swap now bids 2110, zero fees, all USD/mt. Am I worse off than on that first pair? Just comparing."}),
-        vec![find(),tool_reply("check_voyage",incomplete),tool_reply("check_hedge",wrong),tool_reply("check_voyage",updated.clone()),text_reply("The spread narrowed to $15 per tonne.")],
+        vec![find(),tool_reply("check_voyage",incomplete),tool_reply("check_hedge",wrong.clone()),tool_reply("check_voyage",updated.clone()),text_reply("The spread narrowed to $15 per tonne.")],
     ).await;
     assert_eq!(status, StatusCode::OK);
     assert!(voyage_tool_result(&f, "check_hedge")["error"].is_object());
@@ -649,9 +705,11 @@ async fn higher_fuel_can_be_a_better_pair_without_changing_the_saved_swap_entry(
     updated["exit_bid_usd_per_mt"] = json!("2090");
     let (status,final_turn)=f.turn(f.buyer,thread,
         json!({"mode":"type","text":"One more for Aurora. In USD/mt that's 2100 fuel plus 25 delivery against a 2090 exit bid, no other costs. Are we still inside the level I set?"}),
-        vec![find(),tool_reply("check_voyage",updated),text_reply("That's $35 per tonne, right at your limit.")],
+        vec![tool_reply("check_hedge",wrong),find(),tool_reply("check_voyage",updated),text_reply("That's $35 per tonne, right at your limit.")],
     ).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(voyage_tool_result(&f, "check_hedge")["error"].is_object());
+    assert_eq!(final_turn["artifacts"].as_array().unwrap().len(), 1);
     let result = &final_turn["artifacts"][0]["result"];
     assert_eq!(result["spread_usd_per_mt"], "35");
     assert_eq!(result["target_met"], false);

@@ -53,6 +53,9 @@ pub struct ToolContext {
     pub source_text: String,
     /// Recent buyer text only, for grounding a multi-turn booking deadline.
     pub recent_buyer_texts: Vec<String>,
+    /// This turn or the preceding reply checked a saved position. A
+    /// standalone comparison needs terms independent of that saved check.
+    pub checked_voyage: bool,
     /// True for a voice session, which cannot use text-only tools.
     pub voice: bool,
     /// How the user gave this turn; the audit chain records it.

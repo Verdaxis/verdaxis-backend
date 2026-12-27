@@ -75,6 +75,7 @@ fn context(f: &Fixture, mode: ActorMode) -> ToolContext {
         user_event_id: Uuid::new_v4(),
         attempt_id: Uuid::new_v4(),
         source_text: question(),
+        checked_voyage: false,
         recent_buyer_texts: vec![],
         voice: mode == ActorMode::Call,
         mode,

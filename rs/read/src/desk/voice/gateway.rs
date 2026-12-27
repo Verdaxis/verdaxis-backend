@@ -1007,6 +1007,7 @@ pub(crate) struct CallWords {
     recent: Vec<String>,
     /// A short suffix or a new call can omit a previously stated charge.
     complete: bool,
+    checked_voyage: bool,
 }
 
 const RECENT_UTTERANCES: usize = 4;
@@ -1018,6 +1019,7 @@ const RECENT_UTTERANCES: usize = 4;
 pub(crate) struct CallHistory {
     truncated: bool,
     verifier_only: Vec<Option<String>>,
+    checked_voyage: bool,
     recent: Vec<String>,
     /// While a deadline check remains in the recent turn window, the
     /// verifier can refresh the receipt without giving it to the live model.
@@ -1040,8 +1042,9 @@ impl CallHistory {
         }
         // One bounded read. Reuse the buyer's completed turns in this thread,
         // including a call's final transcript if it superseded a partial one.
-        let rows = sqlx::query_as::<_, (bool, bool, Option<String>)>(
+        let rows = sqlx::query_as::<_, (bool, bool, bool, Option<String>)>(
             r#"SELECT e.artifacts @> '[{"artifact_type":"voyage_attention"}]'::jsonb,
+                      coalesce(e.content->'tool_calls' ? 'check_voyage', false),
                       coalesce(u.kind = 'user_voice', false),
                       CASE WHEN u.id IS NOT NULL THEN coalesce(e.content->>'heard', u.content->>'text') END
                  FROM (SELECT seq, content, artifacts FROM public.desk_events
@@ -1068,7 +1071,8 @@ impl CallHistory {
             truncated: !rows.is_empty(),
             ..Self::default()
         };
-        for (deadline, voice, text) in rows {
+        for (deadline, checked_voyage, voice, text) in rows {
+            history.checked_voyage = checked_voyage;
             history
                 .verifier_only
                 .push(text.filter(|line| !voice || !quotes::ambiguous(line)));
@@ -1098,9 +1102,9 @@ impl CallHistory {
 
     fn interrupt(&mut self) {
         self.truncated = true;
-        self.verifier_only.clear();
-        self.recent.clear();
-        self.deadline_turns_left = 0;
+        // Do not use interrupted context to fill in tool arguments.
+        // The verifier can still reconcile earlier completed buyer terms.
+        self.verifier_only.extend(self.recent.drain(..).map(Some));
     }
 }
 
@@ -2397,6 +2401,9 @@ impl<C: ClientChannel> Session<'_, C> {
     /// at once. The market of a lookup waits for the answer, because the model
     /// can compare markets with one batch after the other.
     async fn run_tools(&mut self, calls: Vec<ToolInvocation>) -> Result<Next, Ending> {
+        self.history.checked_voyage |= calls
+            .iter()
+            .any(|c| c.name == ToolName::CheckVoyage.as_str());
         let mut results = Vec::with_capacity(calls.len());
         let comparing = calls
             .iter()
@@ -2480,6 +2487,7 @@ impl<C: ClientChannel> Session<'_, C> {
             current: self.turn.heard_text(),
             recent: self.history.recent.clone(),
             complete: !self.history.truncated,
+            checked_voyage: self.history.checked_voyage,
         }
     }
 
@@ -2824,13 +2832,21 @@ impl<C: ClientChannel> Session<'_, C> {
             // doesn't erase a fee the caller had already supplied.
             let current = self.turn.heard.trim().to_owned();
             self.awaiting_prices = self.needs_prices();
-            if current.is_empty() || self.turn.heard_cut || self.turn.interrupted {
-                self.history.interrupt();
-            } else if !self.awaiting_prices {
-                self.history.remember(current, self.turn.showed_attention());
-            }
+            let incomplete = current.is_empty() || self.turn.heard_cut || self.turn.interrupted;
+            let checked_voyage = self
+                .turn
+                .tool_names
+                .iter()
+                .any(|n| n == ToolName::CheckVoyage.as_str());
+            let attention = self.turn.showed_attention();
             match self.store_turn(answer.clone(), None).await? {
                 TurnFinishOutcome::Completed => {
+                    if incomplete {
+                        self.history.interrupt();
+                    } else if !self.awaiting_prices {
+                        self.history.checked_voyage = checked_voyage;
+                        self.history.remember(current, attention);
+                    }
                     if let Some(card) = port_card {
                         self.deliver(Outgoing::Frame(ServerFrame::Artifact {
                             artifact: Box::new(card),
@@ -3336,6 +3352,7 @@ impl VoiceDesk for PgVoiceDesk {
                 attempt_id: turn.attempt_id,
                 source_text: words.current,
                 recent_buyer_texts: words.recent,
+                checked_voyage: words.checked_voyage,
                 voice: true,
                 mode: ActorMode::Call,
                 untrusted_input: turn.untrusted,
@@ -4321,14 +4338,32 @@ mod tests {
         assert_eq!(handoff.verifier_only, [None, Some("Last term".into())]);
         assert_eq!(handoff.recent, ["One", "Two"]);
         handoff.interrupt();
-        assert!(handoff.verifier_only.is_empty());
+        assert_eq!(
+            handoff.verifier_only,
+            [
+                None,
+                Some("Last term".into()),
+                Some("One".into()),
+                Some("Two".into())
+            ]
+        );
+        handoff.remember("Three".into(), false);
+        assert_eq!(
+            handoff.verifier_only.len() + handoff.recent.len(),
+            RECENT_UTTERANCES
+        );
+        assert_eq!(handoff.recent, ["Three"]);
 
         let mut interrupted = CallHistory::default();
         interrupted.remember("Add the separate broker fee.".into(), true);
         interrupted.interrupt();
         assert!(interrupted.truncated);
         assert!(interrupted.recent.is_empty());
-        assert_eq!(interrupted.deadline_turns_left, 0);
+        assert_eq!(interrupted.deadline_turns_left, RECENT_UTTERANCES);
+        assert_eq!(
+            interrupted.verifier_only,
+            [Some("Add the separate broker fee.".into())]
+        );
     }
 
     #[test]
