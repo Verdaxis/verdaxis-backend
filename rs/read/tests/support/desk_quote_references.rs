@@ -198,3 +198,106 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
         assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_buyer_can_correct_which_price_changed_without_retyping_it() {
+    for (applied_to, message, spread, difference) in [
+        (
+            "fuel_usd_per_mt",
+            "I meant the bid to unwind the swap. Fuel and barge are unchanged.",
+            "31",
+            "8000",
+        ),
+        (
+            "exit_bid_usd_per_mt",
+            "我是指油价，掉期买价和驳船费没变。",
+            "9",
+            "-3000",
+        ),
+        (
+            "delivered_usd_per_mt",
+            "The broker’s side. The rest is unchanged.",
+            "31",
+            "8000",
+        ),
+    ] {
+        let f = Fixture::with_watches(true).await;
+        let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+        let path = format!(
+            "{DESK}/watches/{}/recap",
+            saved["watch_id"].as_str().unwrap()
+        );
+        let thread = f.thread(f.buyer).await;
+        let body = |text: &str| json!({"mode":"type","client_turn_id":Uuid::new_v4(),"text":text});
+        let mut first = voyage_quote_args(&saved);
+        first["physical_ask_usd_per_mt"] = json!("2100");
+        first["delivery_usd_per_mt"] = json!("25");
+        first["exit_bid_usd_per_mt"] = json!("2110");
+        let (status, _) = f.turn(f.buyer, thread, body(
+            "Check Aurora. Supplier wants 2100 plus 25 barge. My swap broker bids 2110. No other charges. All USD/mt."),
+            vec![find_aurora(), tool_reply("check_voyage", first), text_reply("That gives you a $15 spread.")]).await;
+        assert_eq!(status, StatusCode::OK);
+        let dated = read(&f, &path).await["last_check"].clone();
+        assert_eq!(dated["spread_usd_per_mt"], "15");
+
+        let terms = |fuel: bool| {
+            json!({
+                "fuel_usd_per_mt": if fuel {"2094"} else {"2100"}, "delivery_usd_per_mt":"25",
+                "other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":if fuel {"2110"} else {"2094"}
+            })
+        };
+        let (assumption, hypothesis) = match applied_to {
+            "fuel_usd_per_mt" => (terms(true), "If you mean fuel, the spread would be $9."),
+            "exit_bid_usd_per_mt" => (
+                terms(false),
+                "If you mean the swap bid, the spread would be $31.",
+            ),
+            _ => (
+                json!({"delivered_usd_per_mt":"2094","other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2110"}),
+                "If that's delivered, the spread would be minus $16.",
+            ),
+        };
+        let (_, assumed) = f
+            .turn(
+                f.buyer,
+                thread,
+                body("They're at $2,094. How does it look?"),
+                vec![tool_reply(CHECK, assumption), text_reply(hypothesis)],
+            )
+            .await;
+        assert_eq!(
+            assumed["assistant_event"]["content"]["guard"]["replaced"],
+            false
+        );
+        let (status, corrected) = f
+            .turn(
+                f.buyer,
+                thread,
+                body(message),
+                vec![
+                    tool_reply(CHECK, terms(applied_to == "exit_bid_usd_per_mt")),
+                    text_reply(&format!("That gives a spread of {spread} USD/mt.")),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let result = voyage_tool_result(&f, CHECK);
+        assert_eq!(result["spread_usd_per_mt"], spread);
+        let verifier = f.model.last_verifier_payload();
+        let update = &verifier["desk_context"]["previous_scenario"]["single_price_update"];
+        assert_eq!(update["used_as"], applied_to);
+        assert_eq!(update["amount_usd_per_mt"], "2094");
+        assert_eq!(update["before"]["exit_bid_usd_per_mt"], "2110");
+        for check in [&result, &verifier["scenario_calculations"][0]] {
+            let original = &check["comparison_references"]["vs_earlier_voyage_check"];
+            assert_eq!(original["from_spread_usd_per_mt"], "15");
+            assert_eq!(original["cost_change_if_same_size_usd"], difference);
+        }
+        assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+        assert_eq!(corrected["artifacts"], json!([]));
+        assert_eq!(corrected["proposals"], json!([]));
+        assert_eq!(read(&f, &path).await["last_check"], dated);
+        assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    }
+}

@@ -1723,6 +1723,15 @@ fn mark_scenario(prior: &mut Value, events: &[HistoryEvent]) {
     let Some(card) = preceding_voyage_card(events) else {
         return;
     };
+    // Keep a possible change of speaker in this exchange only.
+    if let [.., question, last] = events
+        && last.content["guard"]["replaced"] != true
+        && last.content["stopped"].is_null()
+        && let Some(text) = trusted_text(question, &final_speech(std::slice::from_ref(last)))
+        && let Some(update) = tools::delivered::single_price_update(&card["quote"], prior, text)
+    {
+        prior["single_price_update"] = update;
+    }
     let bid = |row: &Value| {
         row["exit_bid_usd_per_mt"]
             .as_str()
@@ -2763,10 +2772,13 @@ delivered price, swap exit bid and any extra charges. Keep separately quoted fee
 No tonnage, entry, port, window or hedge confirmation is needed for this calculation. \
 For the bid needed to reach a target use the same tool with target_usd_per_mt. Say whether the \
 bid must exceed the boundary or may equal it. Do not call a quote live. If delivery is extra and missing, ask how much to add. \
-If the buyer corrects a quote to exclude a fee, carry over the same base and exit bid from the \
-immediately preceding scenario, then call the calculator again using fuel plus delivery. If they \
-say the charge is already included, never add it twice. \
-For a standalone hedge scenario with matched volume and entry, use check_hedge to compare a delivered physical ask with the external bid to unwind a matched long swap. Use the signed spread to assess the target and the effective cost to assess the hedge. If asked for a Verdaxis physical quote pass physical_book with product, port and window instead of a manual ask. Identify that snapshot separately from the buyer's swap bid. Respect insufficient size or a missing ask. Keep below distinct from at most when giving the required exit bid. These are conditional calculations only. Ask for missing inputs, including uncovered charges, and clarify mismatched size, index or period. Never use a reference or a physical bid as a swap exit. Reuse historical terms only for an explicit what-if on the same stem. Never claim a live swap price, optimal time, saved watch or execution. Use compare_port_costs only when the buyer provides both ask prices, plus incremental fuel, fees and time. Check range and delivery feasibility separately. For annual supply, recheck find_offers for the same product, port and YYYY-CAL each turn. \
+Distinguish the supplier’s ask for fuel from the broker’s bid to close a long swap. \
+Check your assumptions with the buyer when they could change the decision. \
+Use check_hedge for a matched long with size and entry. Compare the signed spread to their target, \
+and use the effective cost for the invoice after the hedge. For a requested Verdaxis ask in this calculation, \
+use physical_book. Check its size and date separately from the buyer's swap bid. \
+Ask about missing costs or a mismatch in volume, index or period. Earlier terms are for explicit what-ifs only. \
+Use compare_port_costs only when the buyer provides both ask prices, plus incremental fuel, fees and time. Check range and delivery feasibility separately. For annual supply, recheck find_offers for the same product, port and YYYY-CAL each turn. \
 Never substitute a spot price, benchmark, past receipt or prior quote for current annual availability. \
 Use each offer separately. A future annual_screen only covers fresh calendar offers without date restrictions. \
 If uncovered demand is missing ask how much the buyer still needs. For fit call check_annual_volume \
@@ -4209,6 +4221,7 @@ pub(super) async fn verify_with_history(
         if let Some(items) = payload[key].as_array_mut() {
             for item in items {
                 tools::advisor::model_view(item);
+                tools::hedge::model_view(item);
                 if item["artifact_type"] == "voyage_quote" {
                     super::watches::chat::project_quote_evidence(item);
                     if key == "current_cards" {
@@ -4486,9 +4499,10 @@ mod tests {
         let mut dated = history_event(1, "assistant_turn", json!({}));
         let card = json!({"artifact_type":"voyage_quote","watch":{"vessel":"Aurora","port":"Singapore",
             "quantity_mt":"500","watch_id":"hidden","entry_usd_per_mt":"2000"},
-            "quote":{"exit_bid_usd_per_mt":"2053.125"},"result":{"spread_usd_per_mt":"29"}});
+            "quote":{"exit_bid_usd_per_mt":"2053.125","physical_ask_usd_per_mt":"2068.125",
+            "delivery_usd_per_mt":"20","other_costs_usd_per_mt":"2"},"result":{"spread_usd_per_mt":"37"}});
         dated.evidence_cards = json!([card]);
-        let question = history_event(2, "user_text", json!({}));
+        let question = history_event(2, "user_text", json!({"text":"They say 2062.125."}));
         let mut last = history_event(
             3,
             "assistant_turn",
@@ -4501,10 +4515,24 @@ mod tests {
         last.adjacent = true;
         let history = [dated, question, last];
         let expected = json!({"vessel":"Aurora","port":"Singapore","quantity_mt":"500",
-            "spread_usd_per_mt":"29","bid_change_to_scenario_usd_per_mt":"9"});
+            "spread_usd_per_mt":"37","bid_change_to_scenario_usd_per_mt":"9"});
         let context = last_scenario(&history).unwrap();
         assert_eq!(context["preceding_voyage_check"], expected);
         assert!(context.get("quantity_mt").is_none());
+        let change = &context["single_price_update"];
+        assert_eq!(change["amount_usd_per_mt"], "2062.125");
+        assert_eq!(change["used_as"], "exit_bid_usd_per_mt");
+        assert_eq!(change["before"]["fuel_usd_per_mt"], "2068.125");
+        assert!(!context.to_string().contains("hidden"));
+        let mut voice = history.clone();
+        voice[1].kind = "user_voice".into();
+        voice[2].content["heard"] = json!("2062.125 and 2099");
+        assert!(
+            last_scenario(&voice)
+                .unwrap()
+                .get("single_price_update")
+                .is_none()
+        );
 
         // A verifier edit can include issues. The edited prices must not
         // become inputs. Only the first dated card is still authoritative.
@@ -4514,7 +4542,8 @@ mod tests {
         assert!(last_scenario(&edited).is_none());
         assert!(last_spread_check(&edited).is_none());
         let original = check_before_edit(&edited).unwrap();
-        assert_eq!(original["spread_usd_per_mt"], "29");
+        assert_eq!(original["spread_usd_per_mt"], "37");
+        assert!(original.get("single_price_update").is_none());
         for field in [
             "entry_usd_per_mt",
             "exit_bid_usd_per_mt",
@@ -4548,12 +4577,9 @@ mod tests {
                 5 => other[0].content["guard"] = json!({"replaced":true}),
                 _ => other[2].content["reply_to"] = Value::Null,
             }
-            assert!(
-                last_scenario(&other)
-                    .unwrap()
-                    .get("preceding_voyage_check")
-                    .is_none()
-            );
+            let context = last_scenario(&other).unwrap();
+            assert!(context.get("preceding_voyage_check").is_none());
+            assert!(context.get("single_price_update").is_none());
         }
     }
 

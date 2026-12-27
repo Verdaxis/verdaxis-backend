@@ -2071,7 +2071,7 @@ async fn voyage_tools_are_unavailable_for_suppliers_or_when_disabled() {
 #[path = "support/desk_hedge_chat.rs"]
 mod desk_hedge_chat;
 
-const HEDGE_QUESTION: &str = "Matched long swap for 500 MT at 2000. Exit bid 2050, physical ask 2060, delivery 20, no other costs. Is my 35 USD/MT spread target met?";
+const HEDGE_QUESTION: &str = "Matched long swap for 500 MT at 2000. Exit bid 2050, physical ask 2060, delivery 18, other costs 2. Is my 35 USD/MT spread target met?";
 const HEDGE_REPLY: &str =
     "On your figures, the spread is 30 USD/MT and the hedged cost is 2030 USD/MT.";
 
@@ -2079,7 +2079,7 @@ fn hedge_arguments() -> Value {
     json!({
         "matched_long": true, "quantity_mt": "500", "entry_usd_per_mt": "2000",
         "exit_bid_usd_per_mt": "2050", "physical_ask_usd_per_mt": "2060",
-        "delivery_usd_per_mt": "20", "other_costs_usd_per_mt": "0", "target_usd_per_mt": "35",
+        "delivery_usd_per_mt": "18", "other_costs_usd_per_mt": "2", "target_usd_per_mt": "35",
     })
 }
 
@@ -2088,16 +2088,29 @@ fn assert_hedge_check(cards: &Value, checked: &Value) {
     let card = &cards[0];
     assert_eq!(card["artifact_type"], "hedge_check");
     assert_eq!(card["provenance"], "CALCULATED");
-    assert_eq!(card["delivered_usd_per_mt"], "2080");
+    assert_eq!(card["delivered_usd_per_mt"], "2078");
+    assert_eq!(card["other_costs_usd_per_mt"], "2");
+    assert!(card.get("calculation_usd_per_mt").is_none());
     assert_eq!(card["swap_gain_usd_per_mt"], "50");
     assert_eq!(card["spread_usd_per_mt"], "30");
     assert_eq!(card["effective_usd_per_mt"], "2030");
     assert_eq!(card["target_met"], true);
-    assert_eq!(&checked["current_cards"], cards);
+    let view = &checked["current_cards"][0];
+    assert_eq!(view["artifact_id"], card["artifact_id"]);
+    assert_eq!(
+        view["fuel_plus_delivery_before_other_costs_usd_per_mt"],
+        "2078"
+    );
+    assert_eq!(
+        view["total_cost_including_delivery_and_fees_usd_per_mt"],
+        "2080"
+    );
+    assert!(view.get("delivered_usd_per_mt").is_none());
+    assert_eq!(view["calculation_usd_per_mt"]["spread"], "2080 - 2050 = 30");
     assert_eq!(checked["evidence"], json!([]));
     let scenarios = checked["scenario_calculations"].as_array().unwrap();
     assert_eq!(scenarios.len(), 1);
-    assert_eq!(&scenarios[0]["hedge"], card);
+    assert_eq!(&scenarios[0]["hedge"], view);
     assert_eq!(scenarios[0]["executable"], false);
     assert_eq!(scenarios[0]["effective_total_usd"], "1015000");
 }
@@ -2119,7 +2132,10 @@ async fn a_buyer_hedge_check_survives_replay_without_becoming_market_evidence() 
     assert!(f.model.last_tools().contains(&"check_hedge".to_owned()));
     assert_eq!(turn["proposals"], json!([]));
     let cards = &turn["artifacts"];
-    assert_hedge_check(cards, &f.model.last_verifier_payload());
+    let verified = f.model.last_verifier_payload();
+    assert_hedge_check(cards, &verified);
+    let tool = voyage_tool_result(&f, "check_hedge");
+    assert_eq!(tool["hedge"], verified["current_cards"][0]);
     assert_eq!(
         turn["assistant_event"]["content"]["turn_evidence"],
         json!([])
@@ -2141,7 +2157,7 @@ async fn a_buyer_hedge_check_survives_replay_without_becoming_market_evidence() 
     let (status, followup) = f.turn(f.buyer, thread, question, vec![reply]).await;
     assert_eq!(status, StatusCode::OK, "{followup}");
     let history = f.model.last_verifier_payload();
-    assert_eq!(&history["shown_cards_in_history"], cards);
+    assert_eq!(history["shown_cards_in_history"], verified["current_cards"]);
     assert_eq!(history["evidence"], json!([]));
     assert_eq!(history["earlier_evidence"], json!([]));
     assert_eq!(
@@ -5330,10 +5346,11 @@ async fn a_buyer_voice_hedge_check_streams_and_persists_the_same_calculation() {
         .map(|frame| &frame["artifact"])
         .collect();
     let cards = json!(cards);
-    assert_hedge_check(&cards, &f.model.last_verifier_payload());
+    let verified = f.model.last_verifier_payload();
+    assert_hedge_check(&cards, &verified);
     let results = f.voice.tool_results();
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].response["hedge"], cards[0]);
+    assert_eq!(results[0].response["hedge"], verified["current_cards"][0]);
     let events = f.events(f.buyer, thread).await;
     assert_eq!(events.as_array().unwrap().len(), 2);
     assert_eq!(events[0]["content"]["text"], HEDGE_QUESTION);
@@ -5351,7 +5368,7 @@ async fn a_buyer_voice_hedge_check_streams_and_persists_the_same_calculation() {
         0
     );
     let (_, history) = restated_turn(&f, thread, HEDGE_REPLY).await;
-    assert_eq!(history["shown_cards_in_history"], cards);
+    assert_eq!(history["shown_cards_in_history"], verified["current_cards"]);
     assert_eq!(history["earlier_evidence"], json!([]));
     assert_eq!(history["scenario_calculations"], json!([]));
 }

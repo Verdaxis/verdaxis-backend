@@ -170,6 +170,10 @@ Vela handles a longer question as a whole. If the exit bid is the only figure in
 
 Even one amount immediately after a recent saved check can change the answer. A deadline, a different calculation or a failed lookup provides no evidence of the new spread. Without a new spread calculation the verifier can accept a supported answer as written or withhold it. It cannot rewrite an answer using an earlier price. A question about a missing charge, general advice or an explanation of the previous checks can still be useful. This distinction depends on the model. Measure both missed price checks and unnecessary interruptions in the pilot.
 
+A price can also be attributed to the wrong side. Take the second pair above. “They’re at $2,094” gives $9/MT if that is the new fuel ask, or $31/MT if it is the bid to close. The amount alone cannot identify the speaker. The next comparison can use the buyer’s clarification even when they give no new number. This requires a single change after a recent dated check and a verified comparison in the same conversation. The calculator accepts that number on the other side with the original fuel or bid restored, the same delivery and fees, and any repeated target unchanged. The assumption is available for that exchange only. Neither scenario refreshes the dated check.
+
+On a standalone matched hedge, the delivered subtotal is fuel plus delivery. With a separate fee, both models also see the full physical cost and how it contributes to the spread and hedged invoice. For example, $725.60 plus $14.30 delivery makes $739.90. Add $2.50 brokerage to reach $742.40. A $730.25 exit bid puts the spread at $12.15. With an entry of $702.25, the gain on the swap is $28, so the hedged cost is $714.40, or $428,640 for 600 MT. The original card and its replay preserve all three charge fields.
+
 ### Quoting in several messages
 
 > **Buyer**  500 MT of biomethanol in Rotterdam. I’m long a matched swap at $2,000/MT. Are we inside my $35 spread?

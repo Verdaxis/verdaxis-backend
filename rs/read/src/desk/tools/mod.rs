@@ -876,7 +876,9 @@ async fn run(
                 Err(_) if context.checked_voyage => return Err(hedge::position_error()),
                 result => result?,
             };
-            hedge::check_hedge(context, args).await
+            let mut output = hedge::check_hedge(context, args).await?;
+            hedge::model_view(&mut output.content["hedge"]);
+            Ok(output)
         }
         ToolName::ComparePortCosts => voyage::compare_port_costs(parse_arguments(arguments)?),
         ToolName::ComparePortOffers => {

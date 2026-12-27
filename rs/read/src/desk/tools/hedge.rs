@@ -264,6 +264,60 @@ pub(in crate::desk) fn reprice(card: &DeskArtifact, bid: &str) -> Option<ToolOut
     calculate(terms, None).ok()
 }
 
+/// The delivered subtotal excludes separate charges. Both models see
+/// how those charges enter the spread and invoice exactly once. Only
+/// private copies change, leaving saved cards replayable.
+pub(in crate::desk) fn model_view(card: &mut serde_json::Value) {
+    if card["artifact_type"] != "hedge_check" {
+        return;
+    }
+    let rate = |name: &str| card[name].as_str().and_then(amounts::parse_exact);
+    let (Some(subtotal), Some(fees), Some(bid), Some(gain), Some(spread), Some(net)) = (
+        rate("delivered_usd_per_mt"),
+        rate("other_costs_usd_per_mt"),
+        rate("exit_bid_usd_per_mt"),
+        rate("swap_gain_usd_per_mt"),
+        rate("spread_usd_per_mt"),
+        rate("effective_usd_per_mt"),
+    ) else {
+        return;
+    };
+    let Some(total) = subtotal.checked_add(fees) else {
+        return;
+    };
+    if fees.is_zero()
+        || total.checked_sub(bid) != Some(spread)
+        || total.checked_sub(gain) != Some(net)
+    {
+        return;
+    }
+    let total = plain_text(total);
+    let after_hedge = if gain.is_sign_negative() {
+        format!("{total} + {} = {net}", gain.abs())
+    } else {
+        format!("{total} - {gain} = {net}")
+    };
+    if let Some(fields) = card.as_object_mut() {
+        fields.shift_remove("delivered_usd_per_mt");
+        fields.insert(
+            "fuel_plus_delivery_before_other_costs_usd_per_mt".into(),
+            json!(plain_text(subtotal)),
+        );
+        fields.insert(
+            "total_cost_including_delivery_and_fees_usd_per_mt".into(),
+            json!(total),
+        );
+        fields.insert(
+            "calculation_usd_per_mt".into(),
+            json!({
+                "after_fees":format!("{subtotal} + {fees} = {total}"),
+                "spread":format!("{total} - {bid} = {spread}"),
+                "after_hedge":after_hedge
+            }),
+        );
+    }
+}
+
 fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput, ToolError> {
     if !args.matched_long {
         return Err(ToolError::invalid(
@@ -332,8 +386,7 @@ fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput,
         "hedge":artifact,
         "minimum_exit_bid_usd_per_mt":null,
         "effective_total_usd":plain_text(quantity*effective),
-        "distance_to_target_usd_per_mt":target.map(|t|plain_text((spread-t).abs())),
-        "note":"Quoted inputs only. Recheck both legs together. Broker handles the swap. No alert created."
+        "distance_to_target_usd_per_mt":target.map(|t|plain_text((spread-t).abs()))
     });
     if let Some(target) = target {
         let boundary = quotes.bid_boundary(target);
@@ -502,6 +555,74 @@ mod tests {
         assert!(any.content["minimum_exit_bid_usd_per_mt"].is_null());
         v.as_object_mut().unwrap().remove("target_usd_per_mt");
         assert!(run(v).is_err());
+    }
+
+    #[test]
+    fn the_hedge_cost_includes_fees_before_the_bid_or_swap_gain_is_deducted() {
+        for (ask, delivery, other, bid, entry, subtotal, all_in, spread, net) in [
+            (
+                "2100", "25", "2", "2147", "2000", "2125", "2127", "-20", "1980",
+            ),
+            ("865", "18", "3", "874", "910", "883", "886", "12", "922"),
+            (
+                "725.6", "14.3", "2.5", "730.25", "702.25", "739.9", "742.4", "12.15", "714.4",
+            ),
+            (
+                "700",
+                "2",
+                "0.004001",
+                "702",
+                "650",
+                "702",
+                "702.004001",
+                "0.004001",
+                "650.004001",
+            ),
+            (
+                "2060", "20", "0", "2052", "2000", "2080", "2080", "28", "2028",
+            ),
+        ] {
+            let out = run(json!({
+                "matched_long":true,"quantity_mt":"500","entry_usd_per_mt":entry,
+                "physical_ask_usd_per_mt":ask,"delivery_usd_per_mt":delivery,
+                "other_costs_usd_per_mt":other,"exit_bid_usd_per_mt":bid
+            }))
+            .unwrap();
+            let h = &out.content["hedge"];
+            assert_eq!(h["delivered_usd_per_mt"], subtotal);
+            assert_eq!(h["spread_usd_per_mt"], spread);
+            assert_eq!(h["effective_usd_per_mt"], net);
+            let mut view = h.clone();
+            model_view(&mut view);
+            assert_eq!(h, &serde_json::to_value(&out.artifacts[0]).unwrap());
+            if other == "0" {
+                assert_eq!(&view, h);
+                continue;
+            }
+            assert!(view.get("delivered_usd_per_mt").is_none());
+            assert_eq!(
+                view["fuel_plus_delivery_before_other_costs_usd_per_mt"],
+                subtotal
+            );
+            assert_eq!(
+                view["total_cost_including_delivery_and_fees_usd_per_mt"],
+                all_in
+            );
+            let steps = &view["calculation_usd_per_mt"];
+            assert_eq!(
+                steps["after_fees"],
+                format!("{subtotal} + {other} = {all_in}")
+            );
+            assert_eq!(steps["spread"], format!("{all_in} - {bid} = {spread}"));
+            if entry == "702.25" {
+                assert_eq!(steps["after_hedge"], "742.4 - 28 = 714.4");
+            } else if entry == "910" {
+                assert_eq!(steps["after_hedge"], "886 + 36 = 922");
+            }
+            let pristine = view.clone();
+            model_view(&mut view);
+            assert_eq!(view, pristine);
+        }
     }
 
     #[test]

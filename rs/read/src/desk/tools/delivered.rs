@@ -91,6 +91,49 @@ fn incompatible_rate(source: &str) -> bool {
     crate::desk::amounts::other_unit(source) || EXPLICIT.is_match(source)
 }
 
+/// Describe a single number used in a one-off comparison. Its role came
+/// from that calculation. Only the buyer can say which price they meant.
+pub(in crate::desk) fn single_price_update(
+    quote: &Value,
+    prior: &Value,
+    text: &str,
+) -> Option<Value> {
+    if incompatible_rate(text) {
+        return None;
+    }
+    let text = text.to_ascii_lowercase();
+    let mut mentioned = crate::desk::amounts::quoted_numbers(&text);
+    let amount = mentioned.next()?;
+    let fuel = decimal(&quote["physical_ask_usd_per_mt"])?;
+    let delivery = decimal(&quote["delivery_usd_per_mt"])?;
+    let bid = decimal(&quote["exit_bid_usd_per_mt"])?;
+    let costs = prior.get("earlier_costs").unwrap_or(prior);
+    if mentioned.next().is_some()
+        || amount == fuel
+        || amount == bid
+        || amount == fuel.checked_add(delivery)?
+        || decimal(&costs["other_costs_usd_per_mt"])? != decimal(&quote["other_costs_usd_per_mt"])?
+    {
+        return None;
+    }
+    let delivered = decimal(&costs["delivered_usd_per_mt"])?;
+    let used_bid = decimal(&prior["exit_bid_usd_per_mt"])?;
+    let used_as = if used_bid == bid && delivered == amount.checked_add(delivery)? {
+        "fuel_usd_per_mt"
+    } else if used_bid == bid && delivered == amount {
+        "delivered_usd_per_mt"
+    } else if used_bid == amount && delivered == fuel.checked_add(delivery)? {
+        "exit_bid_usd_per_mt"
+    } else {
+        return None;
+    };
+    Some(json!({
+        "amount_usd_per_mt":plain_text(amount), "used_as":used_as,
+        "before":{"fuel_usd_per_mt":plain_text(fuel),"delivery_usd_per_mt":plain_text(delivery),
+            "exit_bid_usd_per_mt":plain_text(bid)}
+    }))
+}
+
 impl FollowUp<'_> {
     // A one-off with a target keeps the checked costs separately.
     // Its historical reference never supplies prices or a position.
@@ -229,6 +272,31 @@ impl FollowUp<'_> {
         self.known_bid(bid).then_some(change)
     }
 
+    // A clarification can put the buyer's number on the other leg.
+    // Accept only that substitution, with all other terms explicit.
+    fn reassigns_price(self, facts: &Value) -> bool {
+        let update = &self.previous["single_price_update"];
+        let original = &update["before"];
+        let amount = &update["amount_usd_per_mt"];
+        let (fuel, bid) = match update["used_as"].as_str() {
+            Some("fuel_usd_per_mt" | "delivered_usd_per_mt") => {
+                (&original["fuel_usd_per_mt"], amount)
+            }
+            Some("exit_bid_usd_per_mt") => (amount, &original["exit_bid_usd_per_mt"]),
+            _ => return false,
+        };
+        decimal(&facts["fuel_usd_per_mt"]) == decimal(fuel)
+            && decimal(&facts["delivery_usd_per_mt"]) == decimal(&original["delivery_usd_per_mt"])
+            && decimal(&facts["exit_bid_usd_per_mt"]) == decimal(bid)
+            && decimal(&facts["other_costs_usd_per_mt"])
+                == decimal(&self.costs()["other_costs_usd_per_mt"])
+            && (facts["target_usd_per_mt"].is_null()
+                || (decimal(&facts["target_usd_per_mt"])
+                    == decimal(&self.previous["target_usd_per_mt"])
+                    && facts["target_comparator"] == self.previous["target_comparator"]))
+            && !incompatible_rate(self.source)
+    }
+
     /// Keep unsupported reconstructions out of verifier evidence. Free-form
     /// questions can include other changes, so never substitute terms there.
     fn contradicts(self, facts: &Value) -> bool {
@@ -243,6 +311,9 @@ impl FollowUp<'_> {
             && fees.unwrap_or_default()
                 != decimal(&costs["other_costs_usd_per_mt"]).unwrap_or_default();
         if self.quoted.is_empty() {
+            if self.reassigns_price(facts) {
+                return false;
+            }
             // A changed bid and a missing cost can cancel out in the spread.
             return delivery_changed
                 || fees_changed
@@ -457,6 +528,13 @@ pub(super) fn check(
     } else if quotes.target_comparator.is_some() {
         return Err(ToolError::invalid("Specify a target spread in USD/mt."));
     }
+    // Show the inputs separately from the delivered total. The model and
+    // the verifier can see where a new number went, even if it matched no
+    // price. Numeric equality alone cannot determine what the buyer meant.
+    if let (Some(fuel), Some(delivery)) = (&quotes.fuel_usd_per_mt, &quotes.delivery_usd_per_mt) {
+        facts["fuel_usd_per_mt"] = json!(fuel);
+        facts["delivery_usd_per_mt"] = json!(delivery);
+    }
     if let Some(prior) = follow_up
         && prior.contradicts(&facts)
     {
@@ -465,13 +543,6 @@ pub(super) fn check(
                 "Keep the checked costs for a new bid. Supply just the exit bid to include the checked delivery and fees. To remove a separate fee, also set other costs to zero and quote the waiver in cost_change_quote.",
             ))?;
         facts["cost_change_quote"] = json!(change);
-    }
-    // Show the inputs separately from the delivered total. The model and
-    // the verifier can see where a new number went, even if it matched no
-    // price. Numeric equality alone cannot determine what the buyer meant.
-    if let (Some(fuel), Some(delivery)) = (&quotes.fuel_usd_per_mt, &quotes.delivery_usd_per_mt) {
-        facts["fuel_usd_per_mt"] = json!(fuel);
-        facts["delivery_usd_per_mt"] = json!(delivery);
     }
     if let Some(FollowUp {
         quoted: [amount], ..
@@ -1421,6 +1492,124 @@ mod tests {
             // An incomplete retry must not silently reuse old costs and return $39.
             assert!(run(fresh, bid_only).is_err());
         }
+    }
+
+    #[test]
+    fn a_single_price_can_change_sides_but_cannot_replace_two_terms() {
+        let quote = json!({"physical_ask_usd_per_mt":"2100","delivery_usd_per_mt":"25",
+            "other_costs_usd_per_mt":"9","exit_bid_usd_per_mt":"2110"});
+        let mut prior = json!({"saved_as_voyage_check":false,"exit_bid_usd_per_mt":"2110",
+            "other_costs_usd_per_mt":"9","delivered_usd_per_mt":"2119","spread_usd_per_mt":"18"});
+        let amount = "They're at $2,094.";
+        for text in [
+            "Not sure",
+            "2094 or 2093",
+            "2094 EUR",
+            "2094 USD/bbl",
+            "2100",
+        ] {
+            assert!(
+                single_price_update(&quote, &prior, text).is_none(),
+                "{text}"
+            );
+        }
+        for (key, wrong) in [
+            ("delivered_usd_per_mt", "2095"),
+            ("exit_bid_usd_per_mt", "2094"),
+            ("other_costs_usd_per_mt", "0"),
+        ] {
+            let mut other = prior.clone();
+            other[key] = json!(wrong);
+            assert!(single_price_update(&quote, &other, amount).is_none());
+        }
+        let mut terms = json!({"fuel_usd_per_mt":"2100","delivery_usd_per_mt":"25",
+            "exit_bid_usd_per_mt":"2094","other_costs_usd_per_mt":"9"});
+        let checked = |prior: &Value, value: &Value, source: &str| {
+            check(
+                serde_json::from_value(value.clone()).unwrap(),
+                Some(FollowUp {
+                    previous: prior,
+                    historical: None,
+                    bid: None,
+                    quoted: &[],
+                    source,
+                }),
+            )
+            .map(|out| out.content)
+        };
+        let clarification = "I meant the bid to close.";
+        assert!(checked(&prior, &terms, clarification).is_err());
+        prior["single_price_update"] = single_price_update(&quote, &prior, amount).unwrap();
+        assert_eq!(prior["single_price_update"]["used_as"], "fuel_usd_per_mt");
+        let corrected = checked(&prior, &terms, clarification).unwrap();
+        assert_eq!(corrected["spread_usd_per_mt"], "40");
+        assert_eq!(corrected["executable"], false);
+        assert!(checked(&prior, &terms, "It was EUR").is_err());
+        // Even when the earlier interpretation included delivery,
+        // a corrected exit bid must restore the original split.
+        let mut bundled = prior.clone();
+        bundled["delivered_usd_per_mt"] = json!("2094");
+        bundled["spread_usd_per_mt"] = json!("-7");
+        bundled["single_price_update"] = single_price_update(&quote, &bundled, amount).unwrap();
+        assert_eq!(
+            bundled["single_price_update"]["used_as"],
+            "delivered_usd_per_mt"
+        );
+        assert_eq!(
+            checked(&bundled, &terms, clarification).unwrap()["spread_usd_per_mt"],
+            "40"
+        );
+        for (key, wrong) in [
+            ("fuel_usd_per_mt", "2101"),
+            ("delivery_usd_per_mt", "24"),
+            ("exit_bid_usd_per_mt", "2093"),
+            ("other_costs_usd_per_mt", "0"),
+            ("target_usd_per_mt", "41"),
+        ] {
+            let mut other = terms.clone();
+            other[key] = json!(wrong);
+            assert!(checked(&prior, &other, clarification).is_err(), "{key}");
+        }
+        terms["fuel_usd_per_mt"] = json!("2099");
+        terms["delivery_usd_per_mt"] = json!("26");
+        assert!(checked(&prior, &terms, clarification).is_err());
+        let bid = json!({"exit_bid_usd_per_mt":"2094"});
+        assert!(checked(&prior, &bid, clarification).is_err());
+    }
+
+    #[test]
+    fn changing_a_bid_assumption_keeps_the_original_barge_fee_and_limit() {
+        let quote = json!({"physical_ask_usd_per_mt":"2100","delivery_usd_per_mt":"25",
+            "other_costs_usd_per_mt":"9","exit_bid_usd_per_mt":"2110"});
+        let mut prior = json!({"saved_as_voyage_check":false,
+            "earlier_costs":{"delivered_usd_per_mt":"2125","other_costs_usd_per_mt":"9"},
+            "exit_bid_usd_per_mt":"2094","spread_usd_per_mt":"40",
+            "target_usd_per_mt":"18","target_comparator":"lt","target_met":false});
+        prior["single_price_update"] = single_price_update(&quote, &prior, "现在是2094").unwrap();
+        assert_eq!(
+            prior["single_price_update"]["used_as"],
+            "exit_bid_usd_per_mt"
+        );
+        let checked = |condition: &str| {
+            let terms = json!({"fuel_usd_per_mt":"2094.0","delivery_usd_per_mt":"25",
+                "exit_bid_usd_per_mt":"2110","other_costs_usd_per_mt":"9",
+                "target_usd_per_mt":"18","target_comparator":condition});
+            check(
+                serde_json::from_value(terms).unwrap(),
+                Some(FollowUp {
+                    previous: &prior,
+                    historical: None,
+                    bid: None,
+                    quoted: &[],
+                    source: "我说的是燃油。",
+                }),
+            )
+            .map(|out| out.content)
+        };
+        let result = checked("lt").unwrap();
+        assert_eq!(result["spread_usd_per_mt"], "18");
+        assert_eq!(result["target_met"], false);
+        assert!(checked("lte").is_err());
     }
 
     #[test]
