@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const CHECK: (&str, &str) = (
-    "Compare a delivered fuel price with a swap sale bid in USD/mt. At the last checked costs send only exit_bid_usd_per_mt. For a waiver quote the buyer in cost_change_quote and set other_costs_usd_per_mt to 0. For new prices specify delivery once, plus any extra costs. No lookup, watch change or trade.",
+    "One-off comparison of a delivered fuel price and a swap sale bid in USD/mt, including hypothetical or expired quotes. Use check_voyage for a fresh pair on a saved voyage. At the last checked costs send only exit_bid_usd_per_mt. For a waiver quote the buyer in cost_change_quote and set other_costs_usd_per_mt to 0. For new prices specify delivery once, plus any extra costs. No lookup, watch change or trade.",
     r#"{"type":"object","properties":{
         "delivered_usd_per_mt":{"type":"string","description":"Delivered fuel cost supplied by the buyer. Omit if supplying a fuel-only price."},
         "fuel_usd_per_mt":{"type":"string","description":"Fuel-only price. Requires separate delivery."},
@@ -90,10 +90,12 @@ fn incompatible_rate(source: &str) -> bool {
 }
 
 impl FollowUp<'_> {
-    // Only this conditional calculator can use a fully priced one-off
-    // pair. It has no saved volume, identity, entry or target.
+    // A one-off with a target keeps the checked costs separately.
+    // Its historical reference never supplies prices or a position.
     fn costs(&self) -> &Value {
-        if self.previous["saved_as_voyage_check"] == false {
+        if self.previous["saved_as_voyage_check"] == false
+            && self.previous["delivered_usd_per_mt"].is_string()
+        {
             self.previous
         } else {
             &self.previous["earlier_costs"]
@@ -288,8 +290,66 @@ pub(in crate::desk) fn compare_pair(prior: &Value, result: &Value, quote: &Value
         "delivered_change_usd_per_mt":delta(result,costs,"delivered_usd_per_mt")?,
         "exit_bid_change_usd_per_mt":delta(quote,prior,"exit_bid_usd_per_mt")?,
         "other_costs_change_usd_per_mt":delta(quote,costs,"other_costs_usd_per_mt")?,
-        "basis":"Conditional price comparison only. No prior saved check or matched volume implied."
+        "basis":"Against the immediately preceding calculation only. No matched volume implied."
     }))
+}
+
+/// One dated check followed by a fully priced what-if. A change against
+/// one can run in the opposite direction from a change against the other.
+/// Neither calculation confirms today's size or supplies a missing price.
+fn reference_changes(prior: &Value, item: &Value) -> Option<Value> {
+    let dated = prior.get("preceding_voyage_check")?;
+    let quantity = decimal(&dated["quantity_mt"])?;
+    let (result, quote) = if item["input_source"] == "scenario" {
+        (item, item)
+    } else {
+        // A different saved voyage has its own comparison.
+        let watch = &item["watch"];
+        if watch["vessel"] != dated["vessel"]
+            || watch["port"] != dated["port"]
+            || decimal(&watch["quantity_mt"])? != quantity
+            || item["previous_check"]["spread_usd_per_mt"] != dated["spread_usd_per_mt"]
+        {
+            return None;
+        }
+        (&item["result"], &item["quote"])
+    };
+    decimal(&quote["other_costs_usd_per_mt"])?;
+    let spread = decimal(&result["spread_usd_per_mt"])?;
+    let bid = decimal(&quote["exit_bid_usd_per_mt"])?;
+    let since_scenario = bid.checked_sub(decimal(&prior["exit_bid_usd_per_mt"])?)?;
+    let since_dated =
+        since_scenario.checked_add(decimal(&dated["bid_change_to_scenario_usd_per_mt"])?)?;
+    // Another conversation can check the same voyage at the same spread
+    // with a different bid. Both movements must identify the same pair.
+    if item["input_source"] != "scenario"
+        && decimal(&item["comparison"]["exit_bid_change_usd_per_mt"])? != since_dated
+    {
+        return None;
+    }
+    let changes = |point: &Value, bid_delta: Decimal| {
+        let earlier = decimal(&point["spread_usd_per_mt"])?;
+        let difference = spread.checked_sub(earlier)?;
+        Some(json!({
+            "from_spread_usd_per_mt":plain_text(earlier),
+            "spread_change_usd_per_mt":plain_text(difference),
+            "exit_bid_change_usd_per_mt":plain_text(bid_delta),
+            "delivered_plus_other_costs_change_usd_per_mt":plain_text(difference.checked_add(bid_delta)?),
+            "cost_change_if_same_size_usd":plain_text(difference.checked_mul(quantity)?)
+        }))
+    };
+    Some(json!({
+        "current_spread_usd_per_mt":plain_text(spread),
+        "historical_size_mt":plain_text(quantity),
+        "vs_earlier_voyage_check":changes(dated, since_dated)?,
+        "vs_intervening_scenario":changes(prior, since_scenario)?,
+    }))
+}
+
+pub(in crate::desk) fn add_reference_changes(prior: &Value, item: &mut Value) {
+    if let Some(changes) = reference_changes(prior, item) {
+        item["comparison_references"] = changes;
+    }
 }
 
 pub(super) fn check(
@@ -755,6 +815,52 @@ mod tests {
                 proptest::prop_assert!(check(serde_json::from_value(terms).unwrap(),Some(follow)).is_err());
             }
         }
+    }
+
+    #[test]
+    fn a_dated_check_and_an_intervening_example_can_move_in_opposite_directions() {
+        let prior = json!({"saved_as_voyage_check":false,"spread_usd_per_mt":"28",
+        "exit_bid_usd_per_mt":"2062.125","preceding_voyage_check":{
+            "vessel":"Aurora","port":"Singapore","quantity_mt":"250.5",
+            "spread_usd_per_mt":"29","bid_change_to_scenario_usd_per_mt":"9"
+        }});
+        let scenario = json!({"input_source":"scenario","spread_usd_per_mt":"28.5",
+            "exit_bid_usd_per_mt":"2061.625","other_costs_usd_per_mt":"2"});
+        let mut quote = json!({"quote":scenario,
+            "comparison":{"exit_bid_change_usd_per_mt":"8.5"}, "result":{"spread_usd_per_mt":"28.5"},
+            "previous_check":{"spread_usd_per_mt":"29"},
+            "watch":{"vessel":"Aurora","port":"Singapore","quantity_mt":"250.5"}});
+        let expected = json!({
+            "current_spread_usd_per_mt":"28.5","historical_size_mt":"250.5",
+            "vs_earlier_voyage_check":{"from_spread_usd_per_mt":"29","spread_change_usd_per_mt":"-0.5",
+                "exit_bid_change_usd_per_mt":"8.5","delivered_plus_other_costs_change_usd_per_mt":"8",
+                "cost_change_if_same_size_usd":"-125.25"},
+            "vs_intervening_scenario":{"from_spread_usd_per_mt":"28","spread_change_usd_per_mt":"0.5",
+                "exit_bid_change_usd_per_mt":"-0.5","delivered_plus_other_costs_change_usd_per_mt":"0",
+                "cost_change_if_same_size_usd":"125.25"}
+        });
+        for current in [&scenario, &quote] {
+            assert_eq!(reference_changes(&prior, current).unwrap(), expected);
+        }
+        for changed in [json!("-1.5"), Value::Null] {
+            let mut different = quote.clone();
+            different["comparison"]["exit_bid_change_usd_per_mt"] = changed;
+            assert!(reference_changes(&prior, &different).is_none());
+        }
+        for (field, value) in [
+            ("vessel", "Vega"),
+            ("port", "Rotterdam"),
+            ("quantity_mt", "500"),
+        ] {
+            let mut different = quote.clone();
+            different["watch"][field] = json!(value);
+            assert!(reference_changes(&prior, &different).is_none());
+        }
+        quote["previous_check"] = Value::Null;
+        assert!(reference_changes(&prior, &quote).is_none());
+        let mut unpriced = scenario;
+        unpriced["other_costs_usd_per_mt"] = Value::Null;
+        assert!(reference_changes(&prior, &unpriced).is_none());
     }
 
     #[test]

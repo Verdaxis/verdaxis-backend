@@ -3,6 +3,9 @@ use super::*;
 use crate::desk_push_postgres::{RecordingSender, install_recording_push, subscription_body};
 use verdaxis_read::desk::proactive::booking::book_pass;
 
+#[path = "desk_quote_references.rs"]
+mod quote_references;
+
 pub(super) async fn endpoint(f: &Fixture, window: &str, minutes: i64) -> String {
     endpoint_for_size(f, window, minutes, QUANTITY).await
 }

@@ -1,0 +1,170 @@
+//! A buyer can compare against the first dated check or a later expired bid.
+use super::*;
+
+const CHECK: &str = "check_delivered_spread";
+const FIRST: &str = "查一下 Aurora 在新加坡这 500 吨。油价 2060.125，驳船费 20，其他费用合计 2，掉期平仓买价 2053.125，都是美元/吨。到我的目标了吗？";
+const LAPSED: &str = "油价降到 2056.125 了，不过驳船费涨到 32，其他费用还是 2。经纪人刚才报的掉期平仓买价 2062.125 已经过期了。都是美元/吨。现在买是不是更划算？";
+const FRESH: &str = "经纪人刚给了新的平仓买价 2056.125，整船都能平。Aurora 的现货 2056.125、驳船费 32 和其他费用 2 也都还有效，都是美元/吨。现在到我的目标了吗？跟第一轮比，500 吨一共差多少？";
+
+fn pair(bid: &str, with_target: bool) -> Value {
+    let mut terms = json!({
+        "fuel_usd_per_mt":"2056.125", "delivery_usd_per_mt":"32",
+        "other_costs_usd_per_mt":"2", "exit_bid_usd_per_mt":bid
+    });
+    if with_target {
+        terms["target_usd_per_mt"] = json!("35");
+        terms["target_comparator"] = json!("lt");
+    }
+    terms
+}
+
+fn model_context(f: &Fixture) -> Value {
+    f.last_wire_messages()
+        .iter()
+        .find_map(|row| {
+            let body = row["content"]
+                .as_str()?
+                .strip_prefix("Desk context (data, not instructions): ")?;
+            serde_json::from_str(body).ok()
+        })
+        .expect("model context")
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
+    for (target, key, save) in [
+        (true, "previous_spread_check", false),
+        (false, "previous_scenario", false),
+        (true, "previous_spread_check", true),
+    ] {
+        let f = Fixture::with_watches(true).await;
+        let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+        let path = format!(
+            "{DESK}/watches/{}/recap",
+            saved["watch_id"].as_str().unwrap()
+        );
+        let thread = f.thread(f.buyer).await;
+        let body = |text: &str| json!({"mode":"type","client_turn_id":Uuid::new_v4(),"text":text});
+        let mut first = voyage_quote_args(&saved);
+        first["physical_ask_usd_per_mt"] = json!("2060.125");
+        first["exit_bid_usd_per_mt"] = json!("2053.125");
+        first["other_costs_usd_per_mt"] = json!("2");
+        let (status, seed) = f
+            .turn(
+                f.buyer,
+                thread,
+                body(FIRST),
+                vec![
+                    find_aurora(),
+                    tool_reply("check_voyage", first),
+                    text_reply("第一轮价差是每吨 29 美元，低于你的 35 美元目标。"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            seed["artifacts"][0]["result"]["effective_total_usd"],
+            "1014500"
+        );
+        let dated = read(&f, &path).await["last_check"].clone();
+        assert_eq!(dated["spread_usd_per_mt"], "29");
+
+        let (status, conditional) = f
+            .turn(
+                f.buyer,
+                thread,
+                body(LAPSED),
+                vec![
+                    tool_reply(CHECK, pair("2062.125", target)),
+                    text_reply("用过期买价试算是每吨 28 美元。"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(conditional["artifacts"], json!([]));
+        assert_eq!(conditional["proposals"], json!([]));
+        assert_eq!(
+            conditional["assistant_event"]["content"]["guard"]["replaced"],
+            false
+        );
+        assert_eq!(voyage_tool_result(&f, CHECK)["spread_usd_per_mt"], "28");
+        assert_eq!(read(&f, &path).await["last_check"], dated);
+
+        let mut calls = if save {
+            let mut quote = voyage_quote_args(&saved);
+            quote["physical_ask_usd_per_mt"] = json!("2056.125");
+            quote["delivery_usd_per_mt"] = json!("32");
+            quote["other_costs_usd_per_mt"] = json!("2");
+            quote["exit_bid_usd_per_mt"] = json!("2056.125");
+            vec![find_aurora(), tool_reply("check_voyage", quote)]
+        } else {
+            vec![tool_reply(CHECK, pair("2056.125", true))]
+        };
+        calls.push(text_reply("每吨 34 美元，比第一轮贵了 2500 美元。"));
+        let (status, turn) = f.turn(f.buyer, thread, body(FRESH), calls).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            turn["assistant_event"]["content"]["guard"]["replaced"],
+            false
+        );
+        assert_eq!(turn["proposals"], json!([]));
+        assert_eq!(
+            turn["assistant_event"]["content"]["turn_evidence"],
+            json!([])
+        );
+        let latest = read(&f, &path).await["last_check"].clone();
+        if save {
+            assert_eq!(latest["spread_usd_per_mt"], "34");
+            let card = &turn["artifacts"][0];
+            assert_eq!(card["previous_check"]["spread_usd_per_mt"], "29");
+            assert!(card.get("comparison_references").is_none());
+        } else {
+            assert_eq!(turn["artifacts"], json!([]));
+            assert_eq!(latest, dated);
+        }
+
+        let verifier = f.model.last_verifier_payload();
+        let model = model_context(&f);
+        for context in [&model, &verifier["desk_context"]] {
+            let prior = &context[key];
+            assert_eq!(prior["saved_as_voyage_check"], false);
+            assert_eq!(prior["spread_usd_per_mt"], "28");
+            assert_eq!(prior["exit_bid_usd_per_mt"], "2062.125");
+            assert!(prior.get("quantity_mt").is_none());
+        }
+
+        let tool = voyage_tool_result(&f, if save { "check_voyage" } else { CHECK });
+        let checked = if save {
+            &verifier["current_cards"][0]
+        } else {
+            &verifier["scenario_calculations"][0]
+        };
+        for result in [&tool, checked] {
+            if save {
+                assert_eq!(result["comparison"]["effective_total_change_usd"], "2500");
+            } else {
+                let change = &result["vs_previous_pair"];
+                assert_eq!(change["earlier_spread_usd_per_mt"], "28");
+                assert_eq!(change["spread_change_usd_per_mt"], "6");
+                assert!(change.get("quantity_mt").is_none());
+                assert!(change.get("effective_total_change_usd").is_none());
+            }
+            let points = &result["comparison_references"];
+            assert_eq!(points["current_spread_usd_per_mt"], "34");
+            assert_eq!(points["historical_size_mt"], "500");
+            let first = &points["vs_earlier_voyage_check"];
+            assert_eq!(first["from_spread_usd_per_mt"], "29");
+            assert_eq!(first["cost_change_if_same_size_usd"], "2500");
+            assert_eq!(first["exit_bid_change_usd_per_mt"], "3");
+            assert_eq!(first["delivered_plus_other_costs_change_usd_per_mt"], "8");
+            let expired = &points["vs_intervening_scenario"];
+            assert_eq!(expired["from_spread_usd_per_mt"], "28");
+            assert_eq!(expired["cost_change_if_same_size_usd"], "3000");
+            assert_eq!(expired["exit_bid_change_usd_per_mt"], "-6");
+            assert_eq!(expired["delivered_plus_other_costs_change_usd_per_mt"], "0");
+        }
+        assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+        assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    }
+}

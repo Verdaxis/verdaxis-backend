@@ -17,7 +17,13 @@ These tools are available to buyers only when the pilot is enabled. None can wri
 
 A buyer can change just the swap exit bid. For a previous $2,060/MT fuel price plus $20/MT delivery and $9/MT brokerage, a $2,054/MT exit bid gives a $35/MT spread. This misses a target of strictly below $35/MT. If the broker waives the fee, the spread becomes $26/MT. The delivery charge still applies.
 
-The calculator can use the previous checked costs for a hypothetical in the same conversation. For a verified single comparison with a target and explicit fees, the service keeps the calculation basis with the chat event. It is available only for the adjacent follow-up within 15 minutes. The public comparison summary contains the spread, target, comparison rule and result. A corrected reply or a mix of tools leaves no reusable comparison. Ask for a matching USD/MT rate if a quote uses a different unit. Changing a bid in chat does not update the voyage, replace an active monitor’s inputs or authorize a trade.
+The calculator can use the previous checked costs for a hypothetical in the same conversation. For a verified single comparison with a target and explicit fees, the service keeps the calculation basis with the chat event. It is available only for the adjacent follow-up within 15 minutes. The public comparison summary contains the spread, target, comparison rule and result. A voyage lookup can accompany one complete calculation. A corrected reply or competing calculations leave no reusable comparison. Ask for a matching USD/MT rate if a quote uses a different unit. Changing a bid in chat does not update the voyage, replace an active monitor’s inputs or authorize a trade.
+
+### A dated check and a what-if
+
+A buyer checks a $29/MT spread on 500 MT. Then they ask what an expired swap bid would have meant. A one-off calculation with check_delivered_spread at $28/MT leaves the dated check in place. A fresh $34/MT pair costs $2,500 more than the first quote and $3,000 more than the expired example.
+
+When a fully priced one-off immediately follows one recent trusted voyage check, the next calculation can show both differences. The assistant and checker receive the same signed changes. Totals use the historical size conditionally. Neither side supplies a current quote or confirms the remaining quantity. The buyer decides which comparison matters. These details stay out of the saved card and market evidence.
 
 ## A booking reminder without a swap
 

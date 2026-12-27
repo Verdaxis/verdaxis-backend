@@ -1238,6 +1238,9 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
         private["earlier_costs"] =
             json!({"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0"});
         private["exit_bid_usd_per_mt"] = json!("2045");
+        private["saved_as_voyage_check"] = json!(false);
+        private["preceding_voyage_check"] = json!({"vessel":"Aurora","port":"Singapore","quantity_mt":"500",
+             "spread_usd_per_mt":"28","bid_change_to_scenario_usd_per_mt":"-7"});
         assert_eq!(context["previous_spread_check"], private);
         let check = f.model.last_verifier_payload();
         assert_eq!(check["desk_context"]["previous_spread_check"], private);
