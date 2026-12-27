@@ -322,6 +322,10 @@ async fn a_call_after_a_typed_check_keeps_the_question_and_refreshes_the_receipt
     assert!(f.voice.tool_results().is_empty());
     let payload = f.model.last_verifier_payload();
     assert_eq!(payload["draft_reply"], question);
+    assert_eq!(
+        payload["user_turns"]["earlier_user_texts"],
+        json!(["Check Aurora's deadline. When we price it, include the HarborStone fee of $9/mt."])
+    );
     let item = &payload["desk_context"]["saved_settings"]["voyage_attention"]["items"][0];
     assert_eq!(item["reminder_skip_reason"], "daily alert limit reached");
     assert_eq!(item["vessel"], "Aurora");
@@ -564,4 +568,37 @@ async fn delivered_call_replaces_nonanswers_with_the_buyers_calculation_in_text(
     .await;
     assert_eq!(f.model.calls(), 0);
     assert_advisory(&f).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_call_does_not_import_the_terms_of_a_forwarded_message() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let (status, _) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"mode":"type","text":"What do you think about the Windfall quote?",
+               "attached_untrusted_text":"Windfall broker charges $9 per tonne."}),
+            vec![text_reply("Is that the price you want to compare?")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    script_call(
+        &f,
+        START,
+        CHECK,
+        json!({"delivered_usd_per_mt":"1150","exit_bid_usd_per_mt":"1120"}),
+        "Those two prices differ by 30 USD per tonne.",
+    );
+    let mut socket = begin_call(&f, f.buyer, thread).await;
+    voice_turn(&mut socket).await;
+    hang_up(socket).await;
+    let setup = f.voice.setups().pop().unwrap().instruction.unwrap();
+    assert!(!setup.contains("Windfall"));
+    let verified = f.model.last_verifier_payload();
+    assert_eq!(verified["user_turns"]["current_user_text"], START);
+    assert_eq!(verified["user_turns"]["earlier_user_texts"], json!([]));
+    assert!(!verified.to_string().contains("Windfall"));
 }

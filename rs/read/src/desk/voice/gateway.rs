@@ -1011,11 +1011,13 @@ pub(crate) struct CallWords {
 
 const RECENT_UTTERANCES: usize = 4;
 
-/// A call starts with metadata only. Earlier messages can make a quote
-/// incomplete, but are neither spoken prices nor authorization.
+/// Earlier terms can disprove a claim about what a price includes.
+/// Only the private checker gets those words. Never put them in the live
+/// setup, interpret them as spoken prices or use them to authorize a tool.
 #[derive(Default)]
 pub(crate) struct CallHistory {
     truncated: bool,
+    verifier_only: Vec<Option<String>>,
     recent: Vec<String>,
     /// While a deadline check remains in the recent turn window, the
     /// verifier can refresh the receipt without giving it to the live model.
@@ -1023,12 +1025,70 @@ pub(crate) struct CallHistory {
 }
 
 impl CallHistory {
+    async fn before_call(
+        conn: &mut PgConnection,
+        actor: &DeskActor,
+        thread_id: Uuid,
+        watches: bool,
+        untrusted: bool,
+    ) -> Result<Self, ApiError> {
+        if actor.role != DeskRole::Buyer || untrusted {
+            return Ok(Self {
+                truncated: untrusted,
+                ..Self::default()
+            });
+        }
+        // One bounded read. Reuse the buyer's completed turns in this thread,
+        // including a call's final transcript if it superseded a partial one.
+        let rows = sqlx::query_as::<_, (bool, bool, Option<String>)>(
+            r#"SELECT e.artifacts @> '[{"artifact_type":"voyage_attention"}]'::jsonb,
+                      coalesce(u.kind = 'user_voice', false),
+                      CASE WHEN u.id IS NOT NULL THEN coalesce(e.content->>'heard', u.content->>'text') END
+                 FROM (SELECT seq, content, artifacts FROM public.desk_events
+                        WHERE thread_id = $1 AND user_id = $2 AND organization_id = $3
+                          AND kind = 'assistant_turn' AND created_at > now() - interval '15 minutes'
+                        ORDER BY seq DESC LIMIT $4) e
+                 LEFT JOIN public.desk_events u ON u.thread_id = $1 AND u.user_id = $2
+                      AND u.organization_id = $3 AND u.id::text = e.content->>'reply_to'
+                      AND u.kind IN ('user_text','user_voice')
+                      AND NOT (u.content ?| ARRAY['clarification','review_plan_id'])
+                      AND e.content->>'stopped' IS NULL AND e.content->>'interrupted' IS DISTINCT FROM 'true'
+                      AND EXISTS (SELECT 1 FROM public.desk_turn_attempts a
+                                   WHERE a.user_event_id = u.id AND a.status = 'completed')
+                ORDER BY e.seq"#,
+        )
+        .bind(thread_id)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .bind(RECENT_UTTERANCES as i64)
+        .fetch_all(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+        let mut history = Self {
+            truncated: !rows.is_empty(),
+            ..Self::default()
+        };
+        for (deadline, voice, text) in rows {
+            history
+                .verifier_only
+                .push(text.filter(|line| !voice || !quotes::ambiguous(line)));
+            history.observe_deadlines(watches && deadline);
+        }
+        Ok(history)
+    }
+
     fn remember(&mut self, text: String, showed_deadlines: bool) {
         if self.recent.len() == RECENT_UTTERANCES {
             self.truncated = true;
             self.recent.remove(0);
+        } else if self.verifier_only.len() + self.recent.len() == RECENT_UTTERANCES {
+            self.verifier_only.remove(0);
         }
         self.recent.push(text);
+        self.observe_deadlines(showed_deadlines);
+    }
+
+    fn observe_deadlines(&mut self, showed_deadlines: bool) {
         self.deadline_turns_left = if showed_deadlines {
             RECENT_UTTERANCES
         } else {
@@ -1038,6 +1098,7 @@ impl CallHistory {
 
     fn interrupt(&mut self) {
         self.truncated = true;
+        self.verifier_only.clear();
         self.recent.clear();
         self.deadline_turns_left = 0;
     }
@@ -2667,11 +2728,15 @@ impl<C: ClientChannel> Session<'_, C> {
                     .insert("voyage_attention".into(), output.content);
             }
         }
+        let mut words = self.call_words();
+        words
+            .recent
+            .splice(..0, self.history.verifier_only.iter().flatten().cloned());
         let mut work = desk.verify_reply(
             self.turn.said.trim().to_owned(),
             std::mem::take(&mut self.turn.evidence),
             std::mem::take(&mut self.turn.settings),
-            self.call_words(),
+            words,
             self.turn.artifacts.clone(),
         );
         let answer = self.during(&mut work).await?;
@@ -3140,28 +3205,9 @@ impl VoiceDesk for PgVoiceDesk {
                             i32::MAX,
                         )
                         .await?;
-                        let mut previous = CallHistory::default();
-                        if actor.role == DeskRole::Buyer {
-                            let turns = sqlx::query_scalar::<_, bool>(
-                                r#"SELECT artifacts @> '[{"artifact_type":"voyage_attention"}]'::jsonb
-                                   FROM public.desk_events
-                                  WHERE thread_id = $1 AND user_id = $2 AND organization_id = $3
-                                    AND kind = 'assistant_turn' AND created_at > now() - interval '15 minutes'
-                                  ORDER BY seq DESC LIMIT $4"#,
-                            )
-                            .bind(thread_id)
-                            .bind(actor.user_id)
-                            .bind(actor.organization_id)
-                            .bind(RECENT_UTTERANCES as i64)
-                            .fetch_all(&mut *conn)
-                            .await
-                            .map_err(|_| ApiError::database())?;
-                            previous.truncated = !turns.is_empty();
-                            if watches && !untrusted {
-                                previous.deadline_turns_left = turns.iter().position(|shown| *shown)
-                                    .map_or(0, |age| RECENT_UTTERANCES - age);
-                            }
-                        }
+                        let previous =
+                            CallHistory::before_call(conn, &actor, thread_id, watches, untrusted)
+                                .await?;
                         Ok((profile, memory, untrusted, previous))
                     })
                 })
@@ -4264,6 +4310,18 @@ mod tests {
         assert!(history.truncated);
         assert_eq!(history.deadline_turns_left, 0);
         assert_eq!(history.recent.len(), RECENT_UTTERANCES);
+
+        let mut handoff = CallHistory {
+            verifier_only: vec![Some("First term".into()), None, Some("Last term".into())],
+            truncated: true,
+            ..CallHistory::default()
+        };
+        handoff.remember("One".into(), false);
+        handoff.remember("Two".into(), false);
+        assert_eq!(handoff.verifier_only, [None, Some("Last term".into())]);
+        assert_eq!(handoff.recent, ["One", "Two"]);
+        handoff.interrupt();
+        assert!(handoff.verifier_only.is_empty());
 
         let mut interrupted = CallHistory::default();
         interrupted.remember("Add the separate broker fee.".into(), true);
