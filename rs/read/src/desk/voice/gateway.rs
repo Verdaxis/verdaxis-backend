@@ -1615,6 +1615,12 @@ impl CallTurn {
         self.spoke || has_words(&self.said)
     }
 
+    fn showed_attention(&self) -> bool {
+        self.artifacts
+            .iter()
+            .any(|card| matches!(card, DeskArtifact::VoyageAttention { .. }))
+    }
+
     /// Drop the held words and speech, and keep the user's words and the
     /// tool results.
     fn drop_answer(&mut self) {
@@ -1897,7 +1903,8 @@ struct Session<'a, C> {
     /// The user's utterance on the client.
     input_line: Utterance,
     turn: CallTurn,
-    recent: Vec<String>,
+    /// Completed utterances and whether the buyer saw a deadline list.
+    recent: Vec<(String, bool)>,
     port_prompt: Option<port_chat::Prompt>,
     /// A misheard price is not a basis for the next charge or target.
     awaiting_prices: bool,
@@ -2377,7 +2384,7 @@ impl<C: ClientChannel> Session<'_, C> {
     fn call_words(&self) -> CallWords {
         CallWords {
             current: self.turn.heard_text(),
-            recent: self.recent.clone(),
+            recent: self.recent.iter().map(|(text, _)| text.clone()).collect(),
         }
     }
 
@@ -2603,6 +2610,29 @@ impl<C: ClientChannel> Session<'_, C> {
         // A provider timeout can outlast the server's shutdown grace period.
         // Keep hangup and access expiry responsive even if the model stalls.
         let desk = self.desk;
+        // A reminder may have posted since the last spoken check. Refresh
+        // only for the verifier, without showing or saving another card.
+        if !self.turn.showed_attention()
+            && !self.turn.settings.contains_key("watches")
+            && self.recent.iter().any(|(_, shown)| *shown)
+        {
+            let opened = self.open_turn().await?;
+            if !opened.untrusted {
+                let (_cancel, receiver) = watch::channel(false);
+                let mut read = desk.run_tool(
+                    opened,
+                    self.call_words(),
+                    ToolName::VoyageAttention,
+                    json!({}),
+                    self.tool_deadline(),
+                    receiver,
+                );
+                let output = self.during(&mut read).await?;
+                self.turn
+                    .settings
+                    .insert("voyage_attention".into(), output.content);
+            }
+        }
         let mut work = desk.verify_reply(
             self.turn.said.trim().to_owned(),
             std::mem::take(&mut self.turn.evidence),
@@ -2704,7 +2734,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 if self.recent.len() == 4 {
                     self.recent.remove(0);
                 }
-                self.recent.push(current);
+                self.recent.push((current, self.turn.showed_attention()));
             }
             match self.store_turn(answer.clone(), None).await? {
                 TurnFinishOutcome::Completed => {
@@ -3547,6 +3577,7 @@ mod tests {
         /// The evidence of each checked answer.
         evidence: Mutex<Vec<Vec<Value>>>,
         verifier_words: Mutex<Vec<CallWords>>,
+        verifier_settings: Mutex<Vec<serde_json::Map<String, Value>>>,
         /// Optional verifier override for tests expecting blocked output.
         verify_override: Option<GuardedReply>,
         verifier_delay: Duration,
@@ -3569,6 +3600,7 @@ mod tests {
                 finish_delay: Duration::ZERO,
                 evidence: Mutex::new(Vec::new()),
                 verifier_words: Mutex::new(Vec::new()),
+                verifier_settings: Mutex::default(),
                 verify_override: None,
                 verifier_delay: Duration::ZERO,
                 verifier_calls: Mutex::new(0),
@@ -3678,6 +3710,9 @@ mod tests {
             let content = json!({"ran": tool.as_str(), "best_price_usd_per_mt": TOOL_PRICE});
             let mut output = if tool == ToolName::CreateProposal {
                 ToolOutput::with_artifact(content, proposal_card())
+            } else if tool == ToolName::VoyageAttention {
+                let run = self.tools_run();
+                attention_read(run as u128, if run == 1 { "pending" } else { "sent" })
             } else {
                 ToolOutput::with_artifact(content, card(9))
             };
@@ -3726,12 +3761,13 @@ mod tests {
             &self,
             reply: String,
             evidence: Vec<Value>,
-            _settings: serde_json::Map<String, Value>,
+            settings: serde_json::Map<String, Value>,
             words: CallWords,
             _current_cards: Vec<DeskArtifact>,
         ) -> BoxFuture<'_, GuardedReply> {
             self.evidence.lock().unwrap().push(evidence);
             self.verifier_words.lock().unwrap().push(words);
+            self.verifier_settings.lock().unwrap().push(settings);
             *self.verifier_calls.lock().unwrap() += 1;
             let result = self.verify_override.clone().unwrap_or(GuardedReply {
                 reply,
@@ -4142,29 +4178,79 @@ mod tests {
         assert_eq!(parts[1], "z");
     }
 
+    fn attention_read(id: u128, reminder: &str) -> ToolOutput {
+        let summary = json!({"items":[{"vessel":"Aurora","reminder":reminder}]});
+        ToolOutput::with_artifact(
+            summary.clone(),
+            DeskArtifact::VoyageAttention {
+                artifact_id: Uuid::from_u128(id),
+                summary,
+            },
+        )
+    }
+
     #[test]
     fn a_voice_refresh_updates_the_same_live_and_saved_deadline_list() {
-        let read = |id: u128, reminder: &str| {
-            let summary = json!({"items":[{"vessel":"Aurora","reminder":reminder}]});
-            ToolOutput::with_artifact(
-                summary.clone(),
-                DeskArtifact::VoyageAttention {
-                    artifact_id: Uuid::from_u128(id),
-                    summary,
-                },
-            )
-        };
         let mut turn = CallTurn::default();
-        let mut first = read(1, "pending");
-        let mut refresh = read(2, "sent");
+        let mut first = attention_read(1, "pending");
+        let mut refresh = attention_read(2, "sent");
         turn.record(&mut first, ToolName::VoyageAttention, false);
         turn.record(&mut refresh, ToolName::VoyageAttention, false);
-        assert_eq!(refresh.artifacts, read(1, "sent").artifacts);
+        assert_eq!(refresh.artifacts, attention_read(1, "sent").artifacts);
         assert_eq!(turn.artifacts, refresh.artifacts);
 
-        let mut next = read(3, "sent");
+        let mut next = attention_read(3, "sent");
         CallTurn::default().record(&mut next, ToolName::VoyageAttention, false);
         assert_ne!(next.artifacts, refresh.artifacts);
+    }
+
+    #[tokio::test]
+    async fn a_spoken_follow_up_refreshes_reminders_only_for_the_verifier() {
+        let first = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Which bookings need attention?"),
+                calls(&["voyage_attention"]),
+                Step::AwaitToolResults,
+                output_end("Aurora's reminder is pending."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let follow_up = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input("Did we send her reminder?"),
+                output_end("It's still pending."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![first, follow_up], FakeDesk::new());
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.send_text(END_TURN);
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.send_text(END_TURN);
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert!(
+            !sent
+                .iter()
+                .any(|s| matches!(s, Sent::Frame(ServerFrame::Artifact { .. })))
+        );
+        harness.send_text(HANGUP);
+        let (_, summary, voice, desk) = harness.finish().await;
+        assert_eq!(summary.tool_calls, 1);
+        assert_eq!(voice.tool_results().len(), 1);
+        assert_eq!(
+            voice.tool_results()[0].response["items"][0]["reminder"],
+            "pending"
+        );
+        let stored = desk.finished();
+        assert!(stored[1].artifacts.is_empty() && stored[1].tool_names.is_empty());
+        let settings = desk.verifier_settings.lock().unwrap();
+        assert!(settings[0].is_empty());
+        assert_eq!(
+            settings[1]["voyage_attention"]["items"][0]["reminder"],
+            "sent"
+        );
     }
 
     #[test]

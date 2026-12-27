@@ -256,7 +256,7 @@ struct Deadline {
 
 const ATTENTION_LIMIT: usize = 10;
 const DAILY_LIMIT: &str = "daily alert limit reached";
-const RESERVED: &str = "remaining alerts reserved for closing reminders";
+const RESERVED: &str = "remaining alerts reserved for booking deadlines";
 
 struct RankedDeadline {
     rank: u8,

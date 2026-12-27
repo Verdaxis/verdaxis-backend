@@ -111,6 +111,7 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     assert_eq!(status, StatusCode::OK);
     let verified = f.model.last_verifier_payload();
     let lookup = &verified["desk_context"]["saved_settings"]["watches"][0];
+    assert!(verified["desk_context"]["saved_settings"]["voyage_attention"].is_null());
     assert_eq!(lookup["vessel"], "Aurora");
     assert_eq!(
         lookup["reminder_skip_reason"],
@@ -261,6 +262,40 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
         .await,
         1
     );
+    // The model recognizes the ship from context and asks for no tools.
+    // Both models still see the worker's outcome, separately from the old
+    // card. The refresh is neither a new card nor evidence of a price.
+    let (status, implicit) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"mode":"type","text":"Did hers go out?","client_turn_id":Uuid::new_v4()}),
+            vec![text_reply("It was skipped.")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{implicit}");
+    assert!(
+        f.model
+            .last_messages()
+            .contains("daily alert limit reached")
+    );
+    let checked = f.model.last_verifier_payload();
+    let latest = &checked["desk_context"]["saved_settings"]["voyage_attention"];
+    let mut observed = rows.clone();
+    observed[0]["check_in_reminder"] = json!("suppressed");
+    observed[0]["check_in_skip_reason"] = json!("daily alert limit reached");
+    assert_eq!(latest["items"], observed);
+    assert_eq!(
+        checked["shown_cards_in_history"][0]["summary"]["items"],
+        *rows
+    );
+    assert_eq!(checked["current_cards"], json!([]));
+    assert_eq!(checked["evidence"], json!([]));
+    assert_eq!(implicit["artifacts"], json!([]));
+    assert_eq!(
+        implicit["assistant_event"]["content"]["turn_evidence"],
+        json!([])
+    );
     let (status, turn) = f.turn(f.buyer, thread,
         json!({"mode":"type","text":"What happened to the early reminder?","client_turn_id":Uuid::new_v4()}),
         vec![tool_reply("voyage_attention",json!({})),text_reply("The daily alert limit was reached.")],
@@ -271,8 +306,11 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     expected[0]["check_in_reminder"] = json!("suppressed");
     expected[0]["check_in_skip_reason"] = json!("daily_limit");
     assert_eq!(turn["artifacts"][0]["summary"]["items"], expected);
-    expected[0]["check_in_skip_reason"] = json!("daily alert limit reached");
-    assert_eq!(updated["items"], expected);
+    assert_eq!(updated["items"], observed);
+    assert!(
+        f.model.last_verifier_payload()["desk_context"]["saved_settings"]["voyage_attention"]
+            .is_null()
+    );
     assert_eq!(
         f.model.last_verifier_payload()["current_cards"][0]["summary"],
         updated
