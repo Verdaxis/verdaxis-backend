@@ -132,6 +132,24 @@ For 500 MT fully matched to a long swap at $2,000/MT, submit the following quote
 
 The delivered ask is $2,080/MT. Subtracting the closing bid gives a $28/MT spread. Adding the swap entry gives $2,028/MT, or $1,014,000 after the hedge. A target **below $35** requires a bid above $2,045. A bid of exactly $2,045 works only for **at or below $35**. Enter charges once. A zero means the charge is known to be zero or included. The pilot assumes a matched long for the full physical volume and pricing period. It does not value partial hedges, basis mismatches or remaining exposure.
 
+### When the supplier asks for more
+
+Keep the saved 500 MT swap entry and target unchanged. Prices below are USD/MT. Both quotes need to cover the full stem at the same time for the saving to be available.
+
+| Check | Fuel | Delivery | Other fees | Exit bid | Spread | Hedged total | Below $35? |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| First pair | 2,060 | 20 | 0 | 2,052 | 28 | $1,014,000 | Yes |
+| Higher fuel price | 2,100 | 25 | 0 | 2,110 | 15 | $1,007,500 | Yes |
+| Lower exit bid | 2,100 | 25 | 0 | 2,090 | 35 | $1,017,500 | No |
+
+On the second pair, delivered cost rises by $45 but the exit bid improves by $58. That saves $13 per tonne, or $6,500. On the third pair, only the exit bid changes. The $20 fall adds $10,000. A $9 brokerage charge on the **first** pair would take its spread to $37 and add $4,500.
+
+A dated check uses the saved entry and revision. It needs the current fuel, delivery, bid and other charges together. Vela can also work through a conditional comparison over several messages. That comparison leaves the saved result in place. The buyer can ask for the earlier figures without starting a watch.
+
+For a new check on the same revision, the model and verifier receive changes in delivered cost including fees, the bid, the spread and the hedged total. The earlier summary alone cannot identify which component of the delivered cost changed. These comparison fields stay out of the public card and the alert worker.
+
+If a trusted chat follows a saved check with two or more numeric amounts and the first draft used no tools, Vela gets one read-only review within the original turn budget. She can look up the voyage, calculate or ask for missing information. The service enforces the allowed tools, records refused calls and checks an answer even if it states a verdict without a number. This extra call can also happen when the numbers refer to a past check. Monitor how often it adds latency or an unnecessary follow-up.
+
 ### Quoting in several messages
 
 > **Buyer**  500 MT of biomethanol in Rotterdam. I’m long a matched swap at $2,000/MT. Are we inside my $35 spread?

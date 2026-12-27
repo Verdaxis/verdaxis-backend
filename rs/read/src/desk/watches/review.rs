@@ -95,7 +95,12 @@ impl ReviewRequest {
         let affirmed = |phrase: &Regex| {
             phrase.find_iter(&text).any(|m| {
                 let before = text[..m.start()].trim_end();
-                !before.ends_with("not")
+                // An exception qualifies the waiver it follows. It must not
+                // silently turn a separately quoted cost into zero.
+                let after = text[m.end()..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+                EXCEPTION.find(after).is_none_or(|found| found.start() != 0)
+                    && !before.ends_with("not")
                     && !before.ends_with("n't")
                     && !before.ends_with("n’t")
                     && !before.ends_with(['不', '未', '非'])
@@ -270,6 +275,30 @@ mod tests {
         assert!(!request.supported_by("2060, 2052, delivery 20, no fees, other costs 20."));
         assert!(!request.supported_by("2060, 2052, 20"));
         assert!(request.supported_by("2060, 2052, 20, 20.00"));
+    }
+
+    #[test]
+    fn a_brokerage_exception_cannot_count_as_a_waiver() {
+        let mut with_fee = quote();
+        with_fee.other_costs_usd_per_mt = "9".into();
+        for waiver in [
+            "no other fees except $9 brokerage",
+            "zero fees, excluding $9 brokerage",
+            "no additional costs apart from $9 brokerage",
+            "other costs included other than $9 brokerage",
+        ] {
+            let text = format!("Aurora fuel 2060, delivery 20, exit bid 2052, {waiver}");
+            assert!(!quote().supported_by(&text), "{text}");
+            assert!(with_fee.supported_by(&text), "{text}");
+        }
+        assert!(
+            quote()
+                .supported_by("Fuel 2060 excluding delivery of 20, exit bid 2052, no other fees.")
+        );
+        let priced = calculate(&watch(), &with_fee).unwrap();
+        assert_eq!(priced.spread_usd_per_mt, "37");
+        assert_eq!(priced.effective_total_usd, "1018500");
+        assert!(!priced.target_met);
     }
 
     #[test]

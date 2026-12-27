@@ -1456,6 +1456,13 @@ async fn answer_turn(
         for (key, value) in std::mem::take(&mut outcome.settings) {
             desk_context["saved_settings"][key] = value;
         }
+        if outcome.quote_review && outcome.artifacts.is_empty() && outcome.evidence.is_empty() {
+            // A second no-tool answer might be a clarification or a verdict.
+            // The verifier needs to know which prices the old cards support.
+            desk_context["current_voyage_check"] = json!(
+                "No new pair was calculated. Earlier results apply only at the earlier prices."
+            );
+        }
         let (checked, verifier_usage) = verify_with_history(
             runtime.model.as_ref(),
             &model_id,
@@ -2632,6 +2639,7 @@ struct LoopOutcome {
     artifacts: Vec<DeskArtifact>,
     proposal_ids: Vec<Uuid>,
     tool_names: Vec<String>,
+    quote_review: bool,
     /// The tool content that the sanity guard accepts (see
     /// [`ToolName::verifies_prices`]).
     evidence: Vec<Value>,
@@ -2677,7 +2685,6 @@ async fn tool_loop(
         .to_owned();
         return Ok(outcome);
     }
-    let mut quote_review = false;
     for round in 0..MAX_MODEL_ROUNDS {
         let request = ChatRequest {
             model: model_id.to_owned(),
@@ -2702,12 +2709,12 @@ async fn tool_loop(
                 && context.checked_voyage
                 && !context.untrusted_input
                 && ToolName::CheckVoyage.available_for(context)
-                && amounts::quoted_numbers(&context.source_text)
+                && amounts::quoted_numbers(&context.source_text.to_ascii_lowercase())
                     .nth(1)
                     .is_some()
                 && let Some(ChatMessage::System(prompt)) = messages.first_mut()
             {
-                quote_review = true;
+                outcome.quote_review = true;
                 tools.retain(|tool| {
                     matches!(
                         ToolName::parse(tool.name),
@@ -2737,7 +2744,7 @@ async fn tool_loop(
         // A supported request already took the grounded, read-only path.
         // A model may suggest missing inputs but cannot fill in the buyer's
         // cost assumptions or create a bid alongside a route comparison.
-        if !quote_review
+        if !outcome.quote_review
             && calls
                 .iter()
                 .any(|call| call.name == ToolName::ComparePortOffers.as_str())
@@ -2755,22 +2762,16 @@ async fn tool_loop(
             && calls
                 .iter()
                 .any(|call| call.name == "evaluate_compliant_options");
+        let scope = if outcome.quote_review {
+            CallScope::QuoteReview(&tools)
+        } else if calls.len() == 1 {
+            CallScope::Single
+        } else {
+            CallScope::Batch
+        };
         for call in calls {
-            // Enforce the reduced set on dispatch as well as in the request.
-            // A lookup during review cannot open a watch draft either.
-            let content = if quote_review && !tools.iter().any(|tool| tool.name == call.name) {
-                json!({"error":{"code":"not_allowed","message":"Only quote checks are available during this review."}}).to_string()
-            } else {
-                run_call(
-                    context,
-                    &call,
-                    &mut outcome,
-                    !quote_review && reply.tool_calls.len() == 1,
-                    prior_plan,
-                    comparison,
-                )
-                .await
-            };
+            let content =
+                run_call(context, &call, &mut outcome, scope, prior_plan, comparison).await;
             messages.push(ChatMessage::Tool {
                 tool_call_id: call.id,
                 name: call.name,
@@ -2816,13 +2817,22 @@ async fn tool_loop(
     Ok(outcome)
 }
 
+/// A second look uses only the offered readers. Even a single lookup
+/// during that review cannot open a watch draft.
+#[derive(Clone, Copy)]
+enum CallScope<'a> {
+    Single,
+    Batch,
+    QuoteReview(&'a [super::llm::ToolSpec]),
+}
+
 /// Run one tool call and record its artifacts. Calls past the turn's limit
 /// are refused without running.
 async fn run_call(
     context: &ToolContext,
     call: &ToolCall,
     outcome: &mut LoopOutcome,
-    allow_watch_draft: bool,
+    scope: CallScope<'_>,
     prior_plan: bool,
     comparison: bool,
 ) -> String {
@@ -2830,6 +2840,11 @@ async fn run_call(
         return json!({"error": {"code": "tool_limit", "message": "No more tool calls in this turn."}}).to_string();
     }
     outcome.tool_names.push(call.name.clone());
+    if let CallScope::QuoteReview(allowed) = scope
+        && !allowed.iter().any(|tool| tool.name == call.name)
+    {
+        return json!({"error":{"code":"not_allowed","message":"Only quote checks are available during this review."}}).to_string();
+    }
     if matches!(
         call.name.as_str(),
         "create_proposal" | "create_ladder_proposal"
@@ -2874,7 +2889,7 @@ async fn run_call(
         return json!({"error":{"code":"draft_already_shown","message":"A draft is already displayed for review. No changes were made."}}).to_string();
     }
     let output = tools::dispatch(context, &call.name, &call.arguments).await;
-    if allow_watch_draft
+    if matches!(scope, CallScope::Single)
         && outcome.tool_names.len() == 1
         && call.name == "find_voyages"
         && let Some(card) =
@@ -3680,8 +3695,9 @@ async fn verify_with_history(
     };
     // “It went out” and “It was skipped” are operational claims even
     // without a number. Check the current record in any language.
-    let verify_reminders = !draft_reply.trim().is_empty()
-        && (input.desk_context["saved_settings"]["watches"].is_array()
+    let verify_status = !draft_reply.trim().is_empty()
+        && (input.desk_context["current_voyage_check"].is_string()
+            || input.desk_context["saved_settings"]["watches"].is_array()
             || input.desk_context["saved_settings"]["voyage_attention"].is_object()
             || input
                 .current_cards
@@ -3700,7 +3716,7 @@ async fn verify_with_history(
                     DeskArtifact::VoyageQuote { .. } | DeskArtifact::PortComparison { .. }
                 )
             }));
-    if !verify_reminders && !has_calculation && !needs_verification(&draft_reply) {
+    if !verify_status && !has_calculation && !needs_verification(&draft_reply) {
         return (unchanged, Usage::default());
     }
     let user_text = if input.untrusted_user_text {
@@ -3768,10 +3784,10 @@ async fn verify_with_history(
         tools: Vec::new(),
         max_tokens: MAX_OUTPUT_TOKENS,
     };
-    // Fall back to the dated record when we cannot verify its interpretation.
-    // Never save an unchecked delivery claim as the answer to replay later.
+    // Never replay an unchecked delivery claim or an unverified
+    // verdict about a changed pair as a confirmed result.
     let unchecked = |reason: &str| {
-        if verify_reminders {
+        if verify_status {
             guarded_fallback(vec![reason.to_owned()], input.shows_cards, input.prefer_zh)
         } else {
             unchecked_draft(unchanged, reason, input.prefer_zh)

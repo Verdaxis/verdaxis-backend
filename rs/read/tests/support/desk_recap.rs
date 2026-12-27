@@ -152,6 +152,8 @@ async fn recap_and_followup_share_the_last_verified_scenario_without_reusing_inp
     assert_eq!(
         history["comparison"],
         json!({
+            "delivered_plus_other_costs_change_usd_per_mt":"-9.999999",
+            "exit_bid_change_usd_per_mt":"0",
             "spread_change_usd_per_mt":"-9.999999",
             "effective_total_change_usd":"-4999.9995"
         })

@@ -724,7 +724,7 @@ async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft()
 
     pair["exit_bid_usd_per_mt"] = json!("2045");
     let body = json!({"mode":"type","client_turn_id":Uuid::new_v4(),
-        "text":"Same Aurora. Fuel 2060, delivery 20, no other fees, swap exit bid 2045. Still inside?"});
+        "text":"Same Aurora. Fuel USD2060, delivery USD20, no other fees, swap exit bid USD2045. Still inside?"});
     let draft = "Yes, still $28 a tonne.";
     let (status, next) = f
         .turn(
@@ -741,8 +741,21 @@ async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft()
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        next["assistant_event"]["content"]["tool_calls"],
+        json!(["create_proposal", "find_voyages", "check_voyage"])
+    );
     assert!(f.model.last_tools().contains(&"check_voyage".to_owned()));
     assert!(!f.model.last_tools().contains(&"create_proposal".to_owned()));
+    assert_eq!(
+        f.count(
+            r#"SELECT count(*) FROM desk_audit_events WHERE
+        payload->'tool_calls'='["create_proposal","find_voyages","check_voyage"]'::jsonb
+        AND payload->'proposal_ids'='[]'::jsonb"#
+        )
+        .await,
+        1
+    );
     assert_eq!(
         voyage_tool_result(&f, "create_proposal")["error"]["code"],
         "not_allowed"
@@ -777,6 +790,39 @@ async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft()
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
     assert_eq!(f.count("SELECT count(*) FROM desk_proposals").await, 0);
     f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_recheck_with_no_current_evidence_still_verifies_a_word_only_verdict() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let watch = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let (status, start) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"Aurora. Fuel 2060, delivery 20, no other costs, exit bid 2052."}),
+        vec![tool_reply("check_voyage",voyage_quote_args(&watch)),text_reply("That's $28 a tonne.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(start["artifacts"][0]["artifact_type"], "voyage_quote");
+    let before = f.model.calls();
+    f.model.push_verifier(Err(ModelError::Transport));
+    let (status,turn) = f.turn(f.buyer,thread,
+        json!({"mode":"type","text":"New pair. Fuel 2060, delivery 20, no other costs, bid 2045 to exit. Still below?"}),
+        vec![text_reply("Yes."),text_reply("Yes, still below.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let final_answer = &turn["assistant_event"]["content"];
+    assert_eq!(f.model.calls(), before + 2);
+    assert!(f.model.last_verifier_payload()["desk_context"]["current_voyage_check"].is_string());
+    assert_eq!(
+        final_answer["guard"]["unverified"],
+        json!(["verifier_unavailable"])
+    );
+    assert_eq!(final_answer["guard"]["replaced"], true);
+    assert_ne!(final_answer["reply"], "Yes, still below.");
+    assert_eq!(turn["artifacts"], json!([]));
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
 }
 
 #[tokio::test]

@@ -628,6 +628,18 @@ pub(in crate::desk) fn project_quote_evidence(item: &mut Value) {
             "spread_change_usd_per_mt": plain_text(change),
             "effective_total_change_usd": plain_text(total)
         });
+        // On the same revision, the bid boundary is delivered cost plus
+        // other fees minus a fixed target. Its change captures all costs
+        // together. The compact recap cannot isolate a fuel-only change.
+        if let Some(before) = amount(&item["previous_check"]["required_bid_usd_per_mt"])
+            && let Some(after) = amount(&item["result"]["required_bid_usd_per_mt"])
+            && let Some(cost_change) = after.checked_sub(before)
+            && let Some(bid_change) = cost_change.checked_sub(change)
+        {
+            item["comparison"]["delivered_plus_other_costs_change_usd_per_mt"] =
+                json!(plain_text(cost_change));
+            item["comparison"]["exit_bid_change_usd_per_mt"] = json!(plain_text(bid_change));
+        }
     }
     for key in ["result", "previous_check"] {
         let Some(row) = item.get_mut(key).and_then(Value::as_object_mut) else {
@@ -1107,11 +1119,12 @@ mod tests {
             "required_bid_usd_per_mt": result["required_bid_usd_per_mt"],
             "target_met": result["target_met"]
         });
-        for (ask, delivery, bid, fee, spread_change, total_change) in [
-            ("2100", "25", "2110", "0", "-13", "-6500"),
-            ("2100", "25", "2090", "0", "7", "3500"),
-            ("2100", "25", "2097", "0", "0", "0"),
-            ("2060", "20", "2052", "9", "9", "4500"),
+        for (ask, delivery, bid, fee, cost_change, bid_change, spread_change, total_change) in [
+            ("2100", "25", "2110", "0", "45", "58", "-13", "-6500"),
+            ("2100", "25", "2090", "0", "45", "38", "7", "3500"),
+            ("2100", "25", "2097", "0", "45", "45", "0", "0"),
+            ("2060", "20", "2052", "9", "9", "0", "9", "4500"),
+            ("2060", "20", "2032", "0", "0", "-20", "20", "10000"),
         ] {
             let mut next = quote.clone();
             next["physical_ask_usd_per_mt"] = json!(ask);
@@ -1123,6 +1136,8 @@ mod tests {
             assert_eq!(
                 revised.content["comparison"],
                 json!({
+                    "delivered_plus_other_costs_change_usd_per_mt": cost_change,
+                    "exit_bid_change_usd_per_mt": bid_change,
                     "spread_change_usd_per_mt": spread_change,
                     "effective_total_change_usd": total_change
                 })
