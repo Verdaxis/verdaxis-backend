@@ -958,6 +958,8 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
     let latest_question = "What should I allow for delivery?";
     for (route, verdict, accepted) in [
         ("skipped", r#"{"ok":true}"#, false),
+        ("single", r#"{"ok":true}"#, false),
+        ("deadlines", r#"{"ok":true}"#, false),
         (
             "lookup",
             r#"{"ok":false,"issues":["price"],"corrected_reply":"Yes. The spread is still $28/mt."}"#,
@@ -998,26 +1000,30 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
         f.model.push_verifier(Ok(text_reply(verdict)));
-        let draft = if accepted { latest_question } else { "No." };
+        let draft = if accepted {
+            latest_question
+        } else {
+            "Yes, still inside."
+        };
         let first_attempt = match route {
             "lookup" => tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+            "deadlines" => tool_reply("voyage_attention", json!({})),
             "failed" => tool_reply("check_voyage", json!({})),
             _ => text_reply("Yes, still $28 a tonne."),
         };
-        let text = if accepted {
-            "Aurora. Fuel 2060, bid 2045. Waiting on delivery."
-        } else {
-            new_prices
+        let text = match route {
+            "question" => "Aurora. Fuel 2060, bid 2045. Waiting on delivery.",
+            "single" => "If the bid slips to $2,045, same costs, still inside?",
+            "deadlines" => "2080 delivered and 2045 exit. Still inside? Also show my deadlines.",
+            _ => new_prices,
         };
+        let mut responses = Vec::new();
+        if route != "single" {
+            responses.push(first_attempt);
+        }
+        responses.push(text_reply(draft));
         let body = json!({"text":text, "mode":"type", "client_turn_id":Uuid::new_v4()});
-        let (status, turn) = f
-            .turn(
-                f.buyer,
-                thread,
-                body.clone(),
-                vec![first_attempt, text_reply(draft)],
-            )
-            .await;
+        let (status, turn) = f.turn(f.buyer, thread, body.clone(), responses).await;
         assert_eq!(status, StatusCode::OK);
         let answer = &turn["assistant_event"]["content"];
         assert_eq!(answer["guard"]["replaced"], !accepted, "{route} {verdict}");
@@ -1040,7 +1046,11 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
             assert!(!f.model.last_messages().contains("An earlier result"));
             assert!(f.model.last_messages().contains("exit bid 2052"));
         }
-        assert_eq!(turn["artifacts"], json!([]));
+        if route == "deadlines" {
+            assert_eq!(turn["artifacts"][0]["artifact_type"], "voyage_attention");
+        } else {
+            assert_eq!(turn["artifacts"], json!([]));
+        }
         assert_eq!(turn["proposals"], json!([]));
         let before = f.model.calls();
         let (status, replay) = f.post_turn(f.buyer, thread, body).await;
@@ -1051,6 +1061,57 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
     }
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM desk_proposals").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_changed_bid_after_a_saved_check_can_be_compared_without_creating_a_new_check() {
+    let f = Fixture::with_watches(true).await;
+    let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    for text in [
+        "Swap bid is now $2,045/MT.",
+        "掉期平仓买价改为每吨2045美元。",
+    ] {
+        let thread = f.thread(f.buyer).await;
+        let (status, first) = f.turn(f.buyer, thread,
+            json!({"mode":"type","text":"Check Aurora in USD/mt. Fuel 2060, delivery 20, no other charges, exit bid 2052."}),
+            vec![tool_reply("check_voyage", voyage_quote_args(&saved)), text_reply("That's $28 a tonne.")],
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
+        let comparison = json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2045",
+            "other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":"lt"});
+        let (status, next) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":text}),
+                vec![
+                    tool_reply(CHECK, comparison),
+                    text_reply("At the old delivered cost, $35 misses your target."),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(next["artifacts"], json!([]));
+        assert_eq!(next["proposals"], json!([]));
+        assert_eq!(
+            next["assistant_event"]["content"]["tool_calls"],
+            json!([CHECK])
+        );
+        assert_eq!(
+            next["assistant_event"]["content"]["guard"]["replaced"],
+            false
+        );
+        let payload = f.model.last_verifier_payload();
+        assert!(payload["desk_context"]["current_voyage_check"].is_null());
+        let facts = &payload["scenario_calculations"][0];
+        assert_eq!(facts["spread_usd_per_mt"], "35");
+        assert_eq!(facts["target_met"], false);
+    }
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
     f.assert_chain_valid().await;
 }

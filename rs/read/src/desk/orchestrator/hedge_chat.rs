@@ -49,6 +49,10 @@ pub(super) struct Update {
 }
 
 impl Update {
+    pub(super) fn has_bid(&self) -> bool {
+        self.bid.is_some()
+    }
+
     pub(super) fn from_input(role: DeskRole, input: &TurnInput) -> Option<Self> {
         if role != DeskRole::Buyer
             || input.review_plan_id.is_some()

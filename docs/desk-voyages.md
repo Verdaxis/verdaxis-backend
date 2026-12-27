@@ -150,7 +150,9 @@ For a new check on the same revision, the model and verifier receive changes in 
 
 When a buyer gives two or more amounts after a saved check and the first draft uses no tools, Vela gets one read-only look within the same turn budget. She sees the latest question and up to four earlier buyer messages. That second look omits her earlier replies. She can read the saved terms, calculate or ask for a missing input. A forwarded or attached message in the thread disables this automatic retry.
 
-A lookup or failed calculation cannot establish a new spread. If a potential new pair produces neither a card nor a scenario calculation, the verifier can accept a supported answer as written or withhold it. It cannot rewrite an answer using an earlier price. A question about a missing charge, general advice or an explanation of the previous checks can still be useful. This distinction depends on the model. Measure both missed price checks and unnecessary interruptions in the pilot.
+A buyer can change just the swap bid. After a saved check, Vela can explain what that bid would mean at the earlier costs without asking for the whole position again. The comparison does not refresh the saved prices.
+
+Even one amount immediately after a recent saved check can change the answer. A deadline, a different calculation or a failed lookup provides no evidence of the new spread. Without a new spread calculation the verifier can accept a supported answer as written or withhold it. It cannot rewrite an answer using an earlier price. A question about a missing charge, general advice or an explanation of the previous checks can still be useful. This distinction depends on the model. Measure both missed price checks and unnecessary interruptions in the pilot.
 
 ### Quoting in several messages
 
