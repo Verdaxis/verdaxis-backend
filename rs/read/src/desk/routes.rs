@@ -430,6 +430,9 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
                 {
                     value["book_monitoring"] = json!(true);
                 }
+                if value["spread_monitoring"] == true || value["book_monitoring"] == true {
+                    value["spread_alert_context"] = json!(true);
+                }
                 Ok(value)
             })
         },

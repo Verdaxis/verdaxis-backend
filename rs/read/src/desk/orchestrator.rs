@@ -250,6 +250,8 @@ pub struct TurnBody {
     #[serde(default, deserialize_with = "reference_id")]
     annual_brief_id: Option<Uuid>,
     annual_brief_language: Option<String>,
+    #[serde(default, deserialize_with = "reference_id")]
+    spread_alert_id: Option<Uuid>,
     #[serde(default, rename = "expected_seq", deserialize_with = "expected_zero")]
     pub expect_empty: bool,
     #[serde(default, deserialize_with = "clarification_guard")]
@@ -301,6 +303,20 @@ pub(super) fn expected_zero<'de, D: serde::Deserializer<'de>>(input: D) -> Resul
 
 impl TurnBody {
     pub fn validate(&self) -> Result<(), ApiError> {
+        if let Some(id) = self.spread_alert_id
+            && (id.is_nil()
+                || self.mode != TurnMode::Type
+                || self.client_turn_id.is_none()
+                || self.attached_untrusted_text.is_some()
+                || self.clarification.is_some()
+                || self.port_comparison_id.is_some()
+                || self.review_plan_id.is_some()
+                || self.annual_brief_id.is_some())
+        {
+            return Err(invalid_request(
+                "Ask about a spread alert in a typed message.",
+            ));
+        }
         if let Some(id) = self.port_comparison_id
             && (id.is_nil()
                 || self.mode != TurnMode::Type
@@ -381,6 +397,9 @@ impl TurnBody {
     /// The `content` of the stored user event.
     fn event_content(&self) -> Value {
         let mut content = json!({"text": self.text, "attached_untrusted_text": self.attachment()});
+        if let Some(id) = self.spread_alert_id {
+            content["spread_alert_id"] = json!(id);
+        }
         if let Some(id) = self.annual_brief_id {
             content["annual_brief_id"] = json!(id);
             if let Some(language) = &self.annual_brief_language {
@@ -575,6 +594,7 @@ struct TurnInput {
     port_comparison_id: Option<Uuid>,
     annual_brief_id: Option<Uuid>,
     annual_brief_language: Option<String>,
+    spread_alert_id: Option<Uuid>,
     clarification: Option<ClarificationGuard>,
     attached_untrusted_text: Option<String>,
 }
@@ -591,6 +611,10 @@ impl TurnInput {
             mode,
             annual_brief_language: content["annual_brief_language"].as_str().map(str::to_owned),
             port_comparison_id: match content.get("port_comparison_id") {
+                Some(id) => Some(Uuid::deserialize(id).ok()?),
+                None => None,
+            },
+            spread_alert_id: match content.get("spread_alert_id") {
                 Some(id) => Some(Uuid::deserialize(id).ok()?),
                 None => None,
             },
@@ -766,6 +790,11 @@ async fn start_turn(
                     // A retry may only review the same snapshot. A lost response
                     // must never make an unrelated message pick up a pending bid
                     // or resume a failed attempt against a different plan.
+                    if existing["content"].get("spread_alert_id") != content.get("spread_alert_id")
+                        || (content.get("spread_alert_id").is_some() && existing["content"]["text"] != content["text"])
+                    {
+                        return Err(conflict("DESK_ALERT_CHANGED", "This message was sent with different alert context."));
+                    }
                     if existing["content"].get("annual_brief_id") != content.get("annual_brief_id")
                         || existing["content"].get("annual_brief_language") != content.get("annual_brief_language")
                         || (annual_brief_id.is_some() && existing["content"]["text"] != content["text"])
@@ -1357,6 +1386,11 @@ async fn answer_turn(
     }
     let role = attempt.actor.role;
     let mut desk_context = desk_context(role, &context, tool_context.now);
+    if let Some(id) = input.spread_alert_id {
+        let (evidence, prompt) = spread_chat::alert_context(&tool_context, id).await?;
+        desk_context["spread_alert"] = evidence;
+        context.spread_prompt = prompt;
+    }
     // A worker can post or skip a reminder between “which ships?” and
     // “did hers go out?”. Refresh the facts behind a recent check, even
     // if the model can answer from memory. The dated card stays unchanged.
@@ -1707,12 +1741,13 @@ async fn read_context(
     input: &TurnInput,
 ) -> Result<TurnContext, ApiError> {
     let current_seq = input.seq;
-    let update = hedge_chat::Update::from_input(actor.role, input);
+    let from_alert = input.spread_alert_id.is_some();
+    let update = hedge_chat::Update::from_input(actor.role, input).filter(|_| !from_alert);
     let bid_text = update
         .as_ref()
         .filter(|u| u.revises_bid)
         .map(|_| input.text.clone());
-    let fragment = hedge_chat::Fragment::from_input(actor.role, input);
+    let fragment = hedge_chat::Fragment::from_input(actor.role, input).filter(|_| !from_alert);
     let choice = input
         .clarification
         .map(|reference| (reference, input.text.clone()));
@@ -1757,21 +1792,27 @@ async fn read_context(
             .fetch_all(&mut *conn)
             .await
             .map_err(|_| ApiError::database())?;
+            if from_alert && let Some(previous)=events.last_mut(){
+                previous.adjacent=false;
+            }
             let spread_prompt = events.last()
                 .filter(|event| event.adjacent && event.kind == "assistant_turn" && choice.is_none())
                 .and_then(|event| spread_chat::Prompt::from_cards(&event.evidence_cards));
             // A complete watch update belongs to its adjacent review. Without
             // that review it cannot borrow costs or an ask from a scenario.
             let update = update.filter(|u| u.watch_prices.is_none() || spread_prompt.is_none());
-            let previous_check = last_spread_check(&events);
+            // An alert can be from a different voyage than the last
+            // assistant turn. Keep the transcript but do not carry prices,
+            // targets or implicit responses across that feed event.
+            let previous_check = if from_alert { None } else { last_spread_check(&events) };
             let attempted = |tool: ToolName| events.last().is_some_and(|e|
                 e.recent && e.kind == "assistant_turn" && e.content["tool_calls"].as_array()
                     .is_some_and(|names| names.iter().any(|name| name == tool.as_str())));
             let checked_voyage = attempted(ToolName::CheckVoyage);
             // A second bid can follow a simple spread or a saved voyage.
             // The tool name can guide routing. It cannot supply terms.
-            let following_quote = checked_voyage || previous_check.is_some()
-                || attempted(ToolName::CheckDeliveredSpread);
+            let following_quote = !from_alert && (checked_voyage || previous_check.is_some()
+                || attempted(ToolName::CheckDeliveredSpread));
             let balance_prompt = events.last()
                 .filter(|event| choice.is_none() && event.adjacent && event.kind == "assistant_turn"
                     && event.content["guard"]["replaced"] == false && event.content["stopped"].is_null()
@@ -1835,7 +1876,7 @@ async fn read_context(
                 offer_prompt,
                 balance_prompt,
                 port_prompt,
-                quote_texts: standalone_quotes(&events),
+                quote_texts: if from_alert {None} else {standalone_quotes(&events)},
                 awaiting_prices,
                 earlier_user_texts,
                 earlier_attached_texts: history_attachments(&events),
@@ -2715,6 +2756,9 @@ fn initial_messages(
     let mut prompt = format!("{}\n\n{CONVERSATION_STYLE}", system_prompt(role));
     if role == DeskRole::Buyer {
         prompt.push_str(BUYER_SCENARIOS);
+        if desk_context["spread_alert"].is_object() {
+            prompt.push_str(spread_chat::ALERT_CONTEXT);
+        }
         prompt.push_str(voyage_guidance(role, manual_voyages));
         if manual_voyages && desk_context["physical_booking_tool_enabled"] == true {
             prompt.push_str(PHYSICAL_BOOKING);
@@ -3983,9 +4027,11 @@ pub(super) async fn verify_with_history(
     };
     // “It went out” and “It was skipped” are operational claims even
     // without a number. Check the current record in any language.
+    let from_alert = input.desk_context["spread_alert"].is_object();
     let unpriced = input.desk_context["current_voyage_check"].is_string();
     let verify_status = !draft_reply.trim().is_empty()
         && (unpriced
+            || from_alert
             || previous_indicative
             || input
                 .evidence
@@ -4087,14 +4133,13 @@ pub(super) async fn verify_with_history(
     let request = ChatRequest {
         model: model_id.to_owned(),
         messages: vec![
-            ChatMessage::System(
-                if unpriced {
-                    UNPRICED_PROMPT
-                } else {
-                    VERIFIER_PROMPT
-                }
-                .to_owned(),
-            ),
+            ChatMessage::System(if unpriced {
+                UNPRICED_PROMPT.to_owned()
+            } else if from_alert {
+                format!("{VERIFIER_PROMPT}{}", spread_chat::ALERT_CONTEXT)
+            } else {
+                VERIFIER_PROMPT.to_owned()
+            }),
             ChatMessage::User(payload.to_string()),
         ],
         tools: Vec::new(),
@@ -4628,6 +4673,7 @@ mod tests {
             port_comparison_id: None,
             annual_brief_id: None,
             annual_brief_language: None,
+            spread_alert_id: None,
             clarification: None,
             attached_untrusted_text: None,
         };
@@ -4729,6 +4775,7 @@ mod tests {
             port_comparison_id: None,
             annual_brief_id: None,
             annual_brief_language: None,
+            spread_alert_id: None,
             clarification: None,
             attached_untrusted_text: None,
         }
@@ -4782,6 +4829,7 @@ mod tests {
             port_comparison_id: None,
             annual_brief_id: None,
             annual_brief_language: None,
+            spread_alert_id: None,
             clarification: None,
         };
         assert_eq!(body(None).attachment(), None);
@@ -4986,6 +5034,7 @@ mod tests {
             port_comparison_id: None,
             annual_brief_id: None,
             annual_brief_language: None,
+            spread_alert_id: None,
             clarification: None,
         };
         assert!(body.validate().is_ok());
@@ -4997,6 +5046,35 @@ mod tests {
         };
         assert!(empty.validate().is_err());
         assert_eq!(TurnMode::Dictate.event_mode(), "dictate");
+    }
+
+    #[test]
+    fn spread_notice_context_belongs_to_one_unattached_typed_question() {
+        let id = Uuid::new_v4();
+        let example = json!({"text":"How close are we?","mode":"type","client_turn_id":Uuid::new_v4(),"spread_alert_id":id,"expected_seq":0});
+        let body = serde_json::from_value::<TurnBody>(example.clone()).unwrap();
+        assert!(body.validate().is_ok());
+        assert_eq!(body.event_content()["spread_alert_id"], json!(id));
+        for (key, value) in [
+            ("spread_alert_id", Value::Null),
+            ("spread_alert_id", json!(Uuid::nil())),
+            ("client_turn_id", Value::Null),
+            ("mode", json!("dictate")),
+            ("mode", json!("forwarded")),
+            ("attached_untrusted_text", json!("quoted")),
+            ("review_plan_id", json!(id)),
+            ("port_comparison_id", json!(id)),
+            ("annual_brief_id", json!(id)),
+            ("annual_brief_language", json!("zh")),
+        ] {
+            let mut invalid = example.clone();
+            invalid[key] = value;
+            assert!(
+                !serde_json::from_value::<TurnBody>(invalid)
+                    .is_ok_and(|body| body.validate().is_ok()),
+                "{key}"
+            );
+        }
     }
 
     #[test]

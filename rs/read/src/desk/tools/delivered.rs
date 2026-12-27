@@ -115,13 +115,20 @@ impl FollowUp<'_> {
             .all(|value| known.contains(&Some(*value)))
     }
 
+    // A second mention can be an equal delivered offer. A lone bid
+    // cannot settle which role that second amount plays.
+    fn bid_repeated(self, bid: Decimal) -> bool {
+        self.quoted.iter().filter(|n| **n == bid).nth(1).is_some()
+    }
+
     fn known_bid(self, bid: Decimal) -> bool {
         self.quoted.contains(&bid) || decimal(&self.previous["exit_bid_usd_per_mt"]) == Some(bid)
     }
 
     /// Do not lose delivery or fees if the model repeats only the fuel
     /// price for a bid change. Keep the buyer's exact condition at equality.
-    fn apply(self, terms: &mut Quotes) -> Result<(), ToolError> {
+    fn apply(self, terms: &mut Quotes) -> Result<Option<&'static str>, ToolError> {
+        let mut carried = None;
         let target = &self.previous["target_usd_per_mt"];
         let condition = &self.previous["target_comparator"];
         let costs = self.costs();
@@ -141,11 +148,17 @@ impl FollowUp<'_> {
         let bid_only = terms.delivered_usd_per_mt.is_none()
             && terms.fuel_usd_per_mt.is_none()
             && terms.delivery_usd_per_mt.is_none();
+        if bid_only && costs.is_object() && supplied_bid.is_some_and(|bid| self.bid_repeated(bid)) {
+            return Err(ToolError::invalid(
+                "That price appears twice. Supply the delivered price, exit bid and charges separately if this is a new pair.",
+            ));
+        }
         if let (Some(bid), Some(delivered), Some(fees)) = (
             self.bid,
             costs["delivered_usd_per_mt"].as_str(),
             costs["other_costs_usd_per_mt"].as_str(),
         ) {
+            carried = Some("delivered price and other costs");
             terms.exit_bid_usd_per_mt = bid.to_owned();
             terms.delivered_usd_per_mt = Some(delivered.to_owned());
             terms.fuel_usd_per_mt = None;
@@ -161,6 +174,11 @@ impl FollowUp<'_> {
             && same_physical
             && self.known_bid(bid)
         {
+            carried = Some(if terms.other_costs_usd_per_mt.is_none() {
+                "delivered price and other costs"
+            } else {
+                "delivered price"
+            });
             terms.delivered_usd_per_mt = costs["delivered_usd_per_mt"].as_str().map(str::to_owned);
             if terms.other_costs_usd_per_mt.is_none() {
                 terms.other_costs_usd_per_mt =
@@ -176,7 +194,7 @@ impl FollowUp<'_> {
         {
             terms.target_comparator = condition.as_str().map(str::to_owned);
         }
-        Ok(())
+        Ok(carried)
     }
 
     /// A buyer can waive a fee in words. Preserve their wording for the
@@ -226,6 +244,16 @@ impl FollowUp<'_> {
         // words needs the buyer's quote and is checked separately.
         costs.is_object()
             && decimal(&facts["exit_bid_usd_per_mt"]).is_some_and(|bid| {
+                // Two distinct price mentions support the explicit equal
+                // pair, never an arbitrary new cost or an implicit waiver.
+                if self.bid_repeated(bid)
+                    && decimal(&facts["delivered_usd_per_mt"]) == Some(bid)
+                    && fees.is_some_and(|fee| {
+                        !fees_changed || fee.is_zero() || self.quoted.contains(&fee)
+                    })
+                {
+                    return false;
+                }
                 self.same_physical(bid, fees)
                     && (delivery_changed
                         || !self.known_bid(bid)
@@ -268,9 +296,11 @@ pub(super) fn check(
     mut quotes: Quotes,
     follow_up: Option<FollowUp<'_>>,
 ) -> Result<ToolOutput, ToolError> {
-    if let Some(prior) = follow_up {
-        prior.apply(&mut quotes)?;
-    }
+    let carried = if let Some(prior) = follow_up {
+        prior.apply(&mut quotes)?
+    } else {
+        None
+    };
     // A quoted waiver cannot carry a nonzero fee into a chat or call.
     if quotes
         .cost_change_quote
@@ -302,6 +332,9 @@ pub(super) fn check(
             "Delivered price minus exit bid. Delivery is included. No other fees were included in this calculation."
         }
     });
+    if let Some(basis) = carried {
+        facts["assumed_unchanged_from_previous_pair"] = json!(basis);
+    }
     if let Some(raw) = quotes.target_usd_per_mt.as_deref() {
         let strict = match quotes.target_comparator.as_deref() {
             Some("lt") => true,
@@ -1006,6 +1039,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fresh["spread_usd_per_mt"], "6");
+    }
+
+    #[test]
+    fn equal_delivered_and_exit_prices_do_not_justify_an_unquoted_price() {
+        for previous in [
+            json!({"saved_as_voyage_check":false, "exit_bid_usd_per_mt":"2052",
+                "spread_usd_per_mt":"37", "delivered_usd_per_mt":"2080", "other_costs_usd_per_mt":"9"}),
+            json!({"exit_bid_usd_per_mt":"2052", "spread_usd_per_mt":"37",
+                "target_usd_per_mt":"35", "target_comparator":"lt", "target_met":false,
+                "earlier_costs":{"delivered_usd_per_mt":"2080", "other_costs_usd_per_mt":"9"}}),
+        ] {
+            let run = |source: &str, terms: Value| {
+                let quoted = crate::desk::amounts::quoted_numbers(&source.to_ascii_lowercase())
+                    .collect::<Vec<_>>();
+                check(
+                    serde_json::from_value(terms).unwrap(),
+                    Some(FollowUp {
+                        previous: &previous,
+                        bid: None,
+                        quoted: &quoted,
+                        source,
+                    }),
+                )
+                .map(|out| out.content)
+            };
+            let bid_only = json!({"exit_bid_usd_per_mt":"2050"});
+            let same = run("Exit $2,050, same costs.", bid_only.clone()).unwrap();
+            assert_eq!(same["spread_usd_per_mt"], "39");
+            assert_eq!(
+                same["assumed_unchanged_from_previous_pair"],
+                "delivered price and other costs"
+            );
+            let waiver = "the broker waived the fee";
+            let waived = run(
+                &format!("Exit $2,050 and {waiver}."),
+                json!({"exit_bid_usd_per_mt":"2050", "other_costs_usd_per_mt":"0",
+                    "cost_change_quote":waiver}),
+            )
+            .unwrap();
+            assert_eq!(waived["spread_usd_per_mt"], "30");
+            assert_eq!(
+                waived["assumed_unchanged_from_previous_pair"],
+                "delivered price"
+            );
+
+            // Two mentions of the bid cannot support an invented delivered price.
+            let repeated = "Bid $2,050. Yes, $2050.00 to exit. Same costs.";
+            let invented = json!({"delivered_usd_per_mt":"2060", "exit_bid_usd_per_mt":"2050",
+                "other_costs_usd_per_mt":"9"});
+            assert!(run(repeated, invented).is_err());
+
+            let fresh = "Separate quote, $2,050 delivered, $2050.00 exit, no other fees.";
+            let explicit = json!({"delivered_usd_per_mt":"2050", "exit_bid_usd_per_mt":"2050",
+                "other_costs_usd_per_mt":"0"});
+            let result = run(fresh, explicit).unwrap();
+            assert_eq!(result["spread_usd_per_mt"], "0");
+            // An incomplete retry must not silently reuse old costs and return $39.
+            assert!(run(fresh, bid_only).is_err());
+        }
     }
 
     #[test]

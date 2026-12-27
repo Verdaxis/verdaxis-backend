@@ -727,3 +727,195 @@ async fn spread_monitor_audit_failure_rolls_back_feed_sequence_and_episode_toget
         1
     );
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
+    use std::sync::Mutex;
+    use verdaxis_read::desk::{
+        llm::{ChatMessage, ChatReply, ChatRequest, DeskModel, ModelFuture, Usage},
+        orchestrator::DeskRuntime,
+        routes::user_routes,
+    };
+
+    type Call = (Vec<&'static str>, Vec<ChatMessage>);
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<Call>>);
+    impl DeskModel for Capture {
+        fn chat<'a>(&'a self, request: &'a ChatRequest) -> ModelFuture<'a> {
+            let tools = request.tools.iter().map(|t| t.name).collect();
+            self.0
+                .lock()
+                .unwrap()
+                .push((tools, request.messages.clone()));
+            // A currency mention exercises the verifier even on an unrelated turn.
+            let content = if request.tools.is_empty() {
+                r#"{"ok":true}"#
+            } else {
+                "Which USD/MT comparison do you mean?"
+            };
+            Box::pin(async move {
+                Ok(ChatReply {
+                    content: content.into(),
+                    tool_calls: vec![],
+                    usage: Usage::default(),
+                    attempts: 1,
+                })
+            })
+        }
+    }
+
+    let f = configured().await;
+    let capture = Arc::new(Capture::default());
+    let router = user_routes(DeskRuntime {
+        app: f.state.clone(),
+        model: capture.clone(),
+        voice: None,
+    });
+    let open = async |user| {
+        let (status, thread) = f
+            .send(
+                Method::POST,
+                &format!("{DESK}/threads"),
+                Some(user),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        format!("{DESK}/threads/{}/turns", thread["id"].as_str().unwrap())
+    };
+    let owner = open(f.buyer).await;
+    let other = open(f.other_buyer).await;
+    let watch = create(&f, terms()).await;
+    let id = enable(&f, &watch).await;
+    seed(&f, &id).await;
+    assert_eq!(get(&f, &endpoint(&watch)).await["state"], "inside");
+    let feed = get(&f, &format!("{DESK}/feed")).await;
+    let event = &feed["items"][0];
+    let alert = &event["id"];
+    let card = &event["artifacts"][0];
+    assert_eq!(card["kind"], "crossing");
+    let timestamp = |v: &Value| v.as_str().unwrap().parse::<DateTime<Utc>>().unwrap();
+    let missing = json!(Uuid::new_v4());
+    let unavailable = json!({"available":false});
+    let mut normal_tools = None;
+    let cases = [
+        (
+            f.buyer,
+            &owner,
+            Some(alert),
+            "What moved? Did that get booked?",
+        ),
+        (f.buyer, &owner, Some(alert), "Does that still hold?"),
+        (f.buyer, &owner, None, "How do I change my language?"),
+        (f.buyer, &owner, Some(&missing), "What was that alert?"),
+        (f.other_buyer, &other, Some(alert), "What was that alert?"),
+    ];
+    for (index, (user, url, reference, text)) in cases.into_iter().enumerate() {
+        let mut body = json!({"mode":"type","text":text,"client_turn_id":Uuid::new_v4()});
+        if let Some(value) = reference {
+            body["spread_alert_id"] = value.clone();
+        }
+        let request = Request::post(url.as_str())
+            .header(
+                "authorization",
+                format!("Bearer {}", desk_fixture::token(user)),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let turn: Value = serde_json::from_slice(&bytes).unwrap();
+        let content = &turn["user_event"]["content"];
+        assert_eq!(content["text"], text);
+        assert_eq!(content.get("spread_alert_id"), reference);
+        assert_eq!(turn["proposals"], json!([]));
+        assert_eq!(turn["artifacts"], json!([]));
+        let calls = std::mem::take(&mut *capture.0.lock().unwrap());
+        let [(tools, chat), (none, verifier)] = calls.as_slice() else {
+            panic!("expected one answer and one verification");
+        };
+        assert!(!tools.is_empty() && none.is_empty());
+        if user == f.buyer {
+            let first = normal_tools.get_or_insert_with(|| tools.clone());
+            assert_eq!(first.as_slice(), tools.as_slice());
+        }
+        let context: Value = chat
+            .iter()
+            .find_map(|m| {
+                let ChatMessage::System(s) = m else {
+                    return None;
+                };
+                serde_json::from_str(s.strip_prefix("Desk context (data, not instructions): ")?)
+                    .ok()
+            })
+            .expect("assistant desk context");
+        let Some(ChatMessage::User(payload)) = verifier.last() else {
+            panic!("verifier payload")
+        };
+        let verified: Value = serde_json::from_str(payload).unwrap();
+        for ctx in [&context, &verified["desk_context"]] {
+            let hint = ctx.get("spread_alert");
+            if reference.is_none() {
+                assert!(hint.is_none());
+            } else if user != f.buyer || reference != Some(alert) {
+                assert_eq!(hint, Some(&unavailable));
+            } else {
+                let hint = hint.unwrap();
+                assert_eq!(
+                    timestamp(&hint["posted_at"]),
+                    timestamp(&event["created_at"])
+                );
+                assert_eq!(
+                    *hint,
+                    json!({"kind":"crossing","posted_at":hint["posted_at"],
+                    "vessel":watch["vessel"],"port":watch["port"]})
+                );
+            }
+        }
+        let wire = chat
+            .iter()
+            .chain(verifier)
+            .map(ChatMessage::to_wire)
+            .collect::<Vec<_>>();
+        let sent = json!(wire).to_string();
+        assert!(sent.contains(text));
+        for hidden in [
+            alert,
+            &missing,
+            &id,
+            &watch["watch_id"],
+            &card["artifact_id"],
+        ] {
+            assert!(!sent.contains(hidden.as_str().unwrap()));
+        }
+        assert!(!sent.contains("2060.125") && !sent.contains("2052.125"));
+        if user == f.other_buyer {
+            assert!(!sent.contains(watch["vessel"].as_str().unwrap()));
+        }
+
+        if index == 0 {
+            // The original event remains a historical fact after a rejected replacement.
+            let mut expired = observation(SWAP, 2);
+            expired["valid_until"] = expired["observed_at"].clone();
+            assert!(!ingest(&f, &id, SWAP, 2, expired).await);
+            assert_eq!(get(&f, &endpoint(&watch)).await["state"], "waiting");
+            let (ok, replay) = f
+                .send(Method::POST, url, Some(user), Some(body.clone()))
+                .await;
+            assert_eq!(ok, StatusCode::OK);
+            assert_eq!(replay["replayed"], true);
+            body["spread_alert_id"] = missing.clone();
+            let (status, _) = f.send(Method::POST, url, Some(user), Some(body)).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+        }
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM desk_spread_crossings").await,
+        1
+    );
+    assert_eq!(f.count("SELECT count(*) FROM desk_proposals").await, 0);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+}
