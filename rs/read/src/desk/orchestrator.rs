@@ -4140,8 +4140,17 @@ pub(super) async fn verify_with_history(
     {
         fields.insert("supply_profile_names".into(), Value::Object(names));
     }
+    // Keep the buyer's question next to the draft, then show the current evidence
+    // before the wider context. serde_json preserves the field order here.
     let mut payload = json!({
+        "user_turns": {
+            "earlier_user_texts": input.earlier_user_texts,
+            "earlier_attached_texts": input.earlier_attached_texts,
+            "current_user_text": user_text,
+            "attached_untrusted_text": attached,
+        },
         "draft_reply": draft_reply,
+        "evidence": evidence,
         "desk_context": desk_context,
         "tool_constraints": {
             "reporting_year": [2025, 2050], "quantity_mt_max": 100000,
@@ -4151,15 +4160,8 @@ pub(super) async fn verify_with_history(
         "scenario_calculations": input.evidence.iter().filter(|item| item["input_source"] == "scenario").collect::<Vec<_>>(),
         "current_cards": input.current_cards,
         "shows_cards": input.shows_cards,
-        "user_turns": {
-            "earlier_user_texts": input.earlier_user_texts,
-            "earlier_attached_texts": input.earlier_attached_texts,
-            "current_user_text": user_text,
-            "attached_untrusted_text": attached,
-        },
-        "shown_cards_in_history": input.shown_cards_in_history,
-        "evidence": evidence,
         "earlier_evidence": earlier_evidence,
+        "shown_cards_in_history": input.shown_cards_in_history,
     });
     for key in [
         "current_cards",
@@ -4292,6 +4294,12 @@ mod tests {
     impl DeskModel for VerifierMock {
         fn chat<'a>(&'a self, request: &'a ChatRequest) -> ModelFuture<'a> {
             Box::pin(async move {
+                let Some(ChatMessage::User(raw)) = request.messages.last() else {
+                    panic!("expected verifier input");
+                };
+                let payload: Value = serde_json::from_str(raw).unwrap();
+                let keys = payload.as_object().unwrap().keys().map(String::as_str);
+                assert!(keys.take(3).eq(["user_turns", "draft_reply", "evidence"]));
                 self.tool_counts.lock().unwrap().push(request.tools.len());
                 self.replies
                     .lock()

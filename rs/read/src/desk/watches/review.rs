@@ -53,9 +53,9 @@ impl ReviewRequest {
             "The swap exit bid for a dated voyage check is unconfirmed in this message.";
         const MISSING_DELIVERY: &str =
             "The delivery charge for a dated voyage check is unconfirmed in this message.";
-        const FEES: &str = "Other charges are unclear for this dated check. With a delivered price and exit bid, check_delivered_spread can compare them before other charges.";
+        const FEES: &str = "The buyer hasn't confirmed other charges in this message. Only a dated check needs the prices and charges together. A one-off comparison can include previously supplied fees.";
         const CHARGES: &str =
-            "The delivery and other charges are unclear for this dated voyage check.";
+            "The buyer hasn't confirmed delivery and other charges in this message.";
         static INCLUDED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"\b(?:all[- ]in|nothing else|everything included|no extras|both zero|",
@@ -217,7 +217,10 @@ mod tests {
         let review = quote();
         let question = "Check Aurora. The supplier wants $2,060 a tonne plus $20 to bring it alongside. The broker is bidding $2,052 to close. That's everything.";
         let error = review.verify(&saved, question, &[]).unwrap_err();
-        assert!(error.contains("Other charges"), "{error}");
+        assert!(
+            error.to_ascii_lowercase().contains("other charges"),
+            "{error}"
+        );
         let explicit = "Check Aurora. The supplier wants $2,060 a tonne plus $20 to bring it alongside. The broker is bidding $2,052 to close. No other charges.";
         assert!(review.verify(&saved, explicit, &[]).is_ok());
         for (source, term) in [
