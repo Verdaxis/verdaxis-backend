@@ -165,6 +165,7 @@ async fn recap_and_followup_share_the_last_verified_scenario_without_reusing_inp
     assert_eq!(
         history["previous_check"],
         json!({"checked_at":prior["checked_at"], "spread_usd_per_mt":"38",
+            "delivered_plus_other_costs_usd_per_mt":"2090","exit_bid_usd_per_mt":"2052",
             "exit_bid_boundary_usd_per_mt":"2055","exit_bid_condition":"above","target_met":false})
     );
     assert_eq!(

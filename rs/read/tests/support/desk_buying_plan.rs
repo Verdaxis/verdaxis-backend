@@ -370,10 +370,7 @@ async fn buying_plan_prices_typed_fame_terms_but_never_prepares_an_ordinary_bid(
     f.assert_chain_valid().await;
 }
 
-#[tokio::test]
-#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn buying_plan_rechecks_exact_price_revision_and_expiry_before_proposing() {
-    let (mut f, ask) = market().await;
+pub(super) async fn add_demo_ask(f: &Fixture, ask: Uuid) {
     // Order provenance is immutable. Add a cheaper, full-volume DEMO ask
     // with matching declarations and a verified owner in a reserved seed org.
     let demo = Uuid::parse_str("4da7b285-34ee-5443-9406-f96b4ed1a251").unwrap();
@@ -408,6 +405,13 @@ async fn buying_plan_rechecks_exact_price_revision_and_expiry_before_proposing()
     .execute(&f.admin)
     .await
     .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn buying_plan_rechecks_exact_price_revision_and_expiry_before_proposing() {
+    let (mut f, ask) = market().await;
+    add_demo_ask(&f, ask).await;
     // Change one fact at a time, starting each case from a fresh comparison.
     for sql in [
         "UPDATE public.orderbook_orders SET price_per_mt_usd=price_per_mt_usd+0.01 WHERE id=$1",

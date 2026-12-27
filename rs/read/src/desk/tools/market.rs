@@ -203,6 +203,39 @@ impl SliceRead {
     }
 }
 
+pub(in crate::desk) fn is_book(item: &Value) -> bool {
+    item["market_product"].is_string()
+        && (item["slice"].is_object()
+            || item["a"]["slice"].is_object()
+            || item["b"]["slice"].is_object()
+            || item["offers"].is_array()
+            || item["bids"].is_array())
+}
+
+/// A word-only answer can mistake a displayed demo or benchmark for an
+/// executable price. Use only the source fields of a market read here.
+pub(in crate::desk) fn has_indicative_price(item: &Value) -> bool {
+    if !item["market_product"].is_string() {
+        return false;
+    }
+    let indicative = |slice: &Value| {
+        matches!(slice["demo_status"].as_str(), Some("MIXED" | "DEMO_ONLY"))
+            || slice["benchmark_usd_per_mt"].is_string()
+    };
+    matches!(
+        item["provenance"].as_str(),
+        Some("MIXED" | "DEMO" | "BENCHMARK")
+    ) || indicative(&item["slice"])
+        || indicative(&item["a"]["slice"])
+        || indicative(&item["b"]["slice"])
+        || ["offers", "bids"].iter().any(|key| {
+            item[*key].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["executable"] == false || row["provenance"] == "DEMO")
+            })
+        })
+}
+
 fn slice_source(status: DemoStatus, has_benchmark: bool) -> (&'static str, &'static str) {
     match status {
         DemoStatus::RealOnly => ("LIVE", "Live executable orders only."),
@@ -1218,6 +1251,33 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 3, 10, 30, 15).unwrap()
+    }
+
+    #[test]
+    fn distinguish_indicative_rows_from_live_or_unrelated_reads() {
+        let indicative = |mut value: Value| {
+            value["market_product"] = json!("bio-methanol");
+            has_indicative_price(&value)
+        };
+        for fields in [
+            json!({"provenance":"MIXED"}),
+            json!({"slice":{"demo_status":"DEMO_ONLY"}}),
+            json!({"a":{"slice":{"demo_status":"MIXED"}}}),
+            json!({"b":{"slice":{"benchmark_usd_per_mt":"915.75"}}}),
+            json!({"bids":[{"executable":true},{"executable":false}]}),
+            json!({"offers":[{"provenance":"DEMO"},{"provenance":"LIVE"}]}),
+        ] {
+            assert!(indicative(fields));
+        }
+        assert!(!indicative(
+            json!({"provenance":"LIVE","slice":{"demo_status":"REAL_ONLY"}})
+        ));
+        assert!(!indicative(
+            json!({"offers":[{"provenance":"LIVE","executable":true}]})
+        ));
+        assert!(!has_indicative_price(
+            &json!({"provenance":"DEMO","note":"check"})
+        ));
     }
 
     #[test]

@@ -10805,6 +10805,9 @@ mod desk_buying_plan;
 #[path = "support/desk_delivered.rs"]
 mod desk_delivered;
 
+#[path = "support/desk_market_source.rs"]
+mod desk_market_source;
+
 #[path = "support/desk_annual_brief.rs"]
 mod desk_annual_brief;
 

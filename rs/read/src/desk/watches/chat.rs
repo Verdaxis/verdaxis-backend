@@ -639,6 +639,16 @@ pub(in crate::desk) fn project_quote_evidence(item: &mut Value) {
             item["comparison"]["delivered_plus_other_costs_change_usd_per_mt"] =
                 json!(plain_text(cost_change));
             item["comparison"]["exit_bid_change_usd_per_mt"] = json!(plain_text(bid_change));
+            // Anchor the delta to its actual pair when the conversation
+            // includes more than two checks. Never use it as a new quote.
+            if let Some(target) = amount(&item["result"]["spread_target_usd_per_mt"])
+                && let Some(cost) = before.checked_add(target)
+                && let Some(exit) = cost.checked_sub(previous)
+            {
+                item["previous_check"]["delivered_plus_other_costs_usd_per_mt"] =
+                    json!(plain_text(cost));
+                item["previous_check"]["exit_bid_usd_per_mt"] = json!(plain_text(exit));
+            }
         }
     }
     for key in ["result", "previous_check"] {

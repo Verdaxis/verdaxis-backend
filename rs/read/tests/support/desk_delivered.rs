@@ -247,7 +247,7 @@ async fn a_price_pair_in_a_saved_quote_keeps_the_buyers_other_charges_in_context
     );
 }
 
-fn script_call(f: &Fixture, heard: &str, tool: &str, arguments: Value, said: &str) {
+pub(super) fn script_call(f: &Fixture, heard: &str, tool: &str, arguments: Value, said: &str) {
     f.script_turn(vec![
         Step::Event(UpstreamEvent::InputTranscript {
             text: heard.to_owned(),
@@ -268,14 +268,14 @@ fn script_call(f: &Fixture, heard: &str, tool: &str, arguments: Value, said: &st
     ]);
 }
 
-async fn begin_call(f: &Fixture, user: Uuid, thread: Uuid) -> Socket {
+pub(super) async fn begin_call(f: &Fixture, user: Uuid, thread: Uuid) -> Socket {
     let url = f.voice_url_for(f.serve().await, user, thread, "call").await;
     let mut socket = open_voice(url.as_str()).await;
     frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
     socket
 }
 
-async fn hang_up(mut socket: Socket) {
+pub(super) async fn hang_up(mut socket: Socket) {
     send_json(&mut socket, json!({"type":"hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
 }
@@ -1164,7 +1164,8 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
         let saved = save_voyage(&f, terms, &json!(Uuid::new_v4())).await;
         let thread = saved_check(&f, &saved).await;
         let target = json!({"vessel":"Aurora","port":"Singapore","target_usd_per_mt":"35","target_comparator":comparator,
-            "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0"},
+            "quantity_mt":"500", "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0",
+                "fuel_usd_per_mt":"2060","delivery_usd_per_mt":"20"},"exit_bid_usd_per_mt":"2052",
             "spread_usd_per_mt":"28","target_met":true});
         let (status,second) = f.turn(f.buyer,thread,
             json!({"mode":"type","text":"Swap bid is now $2,045/MT. Same costs."}),

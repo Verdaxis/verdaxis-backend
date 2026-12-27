@@ -198,8 +198,9 @@ Vela, an AI assistant, and never claim to be a person. Answer in the language of
 most recent complete question. Keep English calls in English and Mandarin calls in Mandarin. A port name \
 or a tool result does not change the caller’s language. Use \
 tools for every market \
-fact and every number. Say numbers exactly as a tool returned them, with their LIVE, DEMO, \
-BENCHMARK or CALCULATED tag; never compute, estimate or invent a price, spread, cost, quantity or \
+fact and every number. Say numbers exactly as a tool returned them, and explain the source in the trader's \
+language. Distinguish live offers, demo prices, benchmarks and calculations from their inputs. \
+Never compute, estimate or invent a price, spread, cost, quantity or \
 total. Demo and benchmark prices are not executable; never suggest trading on DEMO-only prices as \
 executable. Do not add market_product or delivery_point filters that the user did not ask for, \
 and name any filter you applied. Compare prices accurately by numeric sign. Never claim an \
@@ -215,8 +216,9 @@ const SUPPLIER_VOICE_PROMPT: &str = "You are Vela, the AI assistant of the Verda
 desk, on a live voice call with one signed-in supplier of marine fuels. If asked who you are, say \
 that you are Vela, an AI assistant, and never claim to be a person. Speak in the user's \
 language. Use tools for every \
-market fact and every number. Say numbers exactly as a tool returned them, with their LIVE, DEMO, \
-BENCHMARK or CALCULATED tag; never compute, estimate or invent a price, spread, cost, quantity or \
+market fact and every number. Say numbers exactly as a tool returned them, and explain the source in the trader's \
+language. Distinguish live offers, demo prices, benchmarks and calculations from their inputs. \
+Never compute, estimate or invent a price, spread, cost, quantity or \
 total. Demo and benchmark prices are not executable; never suggest trading on DEMO-only prices as \
 executable. Do not add market_product or delivery_point filters that the user did not ask for, \
 and name any filter you applied. Compare prices accurately by numeric sign. Never claim an \
@@ -1008,6 +1010,8 @@ pub(crate) struct CallWords {
     /// A short suffix or a new call can omit a previously stated charge.
     complete: bool,
     checked_voyage: bool,
+    /// Supplied only to the checker, never to the speaker or a tool.
+    previous_market: Vec<Value>,
 }
 
 const RECENT_UTTERANCES: usize = 4;
@@ -1019,6 +1023,7 @@ const RECENT_UTTERANCES: usize = 4;
 pub(crate) struct CallHistory {
     truncated: bool,
     verifier_only: Vec<Option<String>>,
+    previous_market: Vec<Value>,
     checked_voyage: bool,
     recent: Vec<String>,
     /// While a deadline check remains in the recent turn window, the
@@ -1042,11 +1047,14 @@ impl CallHistory {
         }
         // One bounded read. Reuse the buyer's completed turns in this thread,
         // including a call's final transcript if it superseded a partial one.
-        let rows = sqlx::query_as::<_, (bool, bool, bool, Option<String>)>(
+        let rows = sqlx::query_as::<_, (bool, bool, bool, Option<String>, Value)>(
             r#"SELECT e.artifacts @> '[{"artifact_type":"voyage_attention"}]'::jsonb,
                       coalesce(e.content->'tool_calls' ? 'check_voyage', false),
                       coalesce(u.kind = 'user_voice', false),
-                      CASE WHEN u.id IS NOT NULL THEN coalesce(e.content->>'heard', u.content->>'text') END
+                      CASE WHEN u.id IS NOT NULL THEN coalesce(e.content->>'heard', u.content->>'text') END,
+                      CASE WHEN u.id IS NOT NULL AND e.seq=(SELECT max(seq) FROM public.desk_events
+                            WHERE thread_id=$1 AND user_id=$2 AND organization_id=$3)
+                          THEN coalesce(e.content->'turn_evidence','[]'::jsonb) ELSE '[]'::jsonb END
                  FROM (SELECT seq, content, artifacts FROM public.desk_events
                         WHERE thread_id = $1 AND user_id = $2 AND organization_id = $3
                           AND kind = 'assistant_turn' AND created_at > now() - interval '15 minutes'
@@ -1071,7 +1079,10 @@ impl CallHistory {
             truncated: !rows.is_empty(),
             ..Self::default()
         };
-        for (deadline, checked_voyage, voice, text) in rows {
+        for (deadline, checked_voyage, voice, text, evidence) in rows {
+            history.previous_market = orchestrator::market_history(
+                evidence.as_array().map(Vec::as_slice).unwrap_or_default(),
+            );
             history.checked_voyage = checked_voyage;
             history
                 .verifier_only
@@ -1104,6 +1115,7 @@ impl CallHistory {
         self.truncated = true;
         // Do not use interrupted context to fill in tool arguments.
         // The verifier can still reconcile earlier completed buyer terms.
+        self.previous_market.clear();
         self.verifier_only.extend(self.recent.drain(..).map(Some));
     }
 }
@@ -1129,6 +1141,8 @@ pub(crate) struct FinishedTurn {
     pub artifacts: Vec<DeskArtifact>,
     pub proposal_ids: Vec<Uuid>,
     pub tool_names: Vec<String>,
+    /// Bounded market reads from this completed exchange only.
+    market: Vec<Value>,
     /// True when the turn ended before the model finished its answer.
     pub interrupted: bool,
     /// Why a partial turn stopped.
@@ -1185,6 +1199,7 @@ impl FinishedTurn {
             unverified: self.answer.unverified,
         };
         self.proposal_ids.clear();
+        self.market.clear();
         self.stopped = Some(TURN_EXPIRED.to_owned());
         (self, TurnFinishOutcome::AttemptExpired { withdrawn, reply })
     }
@@ -1858,6 +1873,7 @@ impl CallTurn {
         opened: OpenedTurn,
         answer: GuardedReply,
         stopped: Option<String>,
+        market: Vec<Value>,
     ) -> FinishedTurn {
         let heard = self.heard_text();
         FinishedTurn {
@@ -1867,6 +1883,7 @@ impl CallTurn {
             artifacts: self.artifacts,
             proposal_ids: self.proposal_ids,
             tool_names: self.tool_names,
+            market,
             interrupted: self.interrupted,
             stopped,
         }
@@ -2488,6 +2505,7 @@ impl<C: ClientChannel> Session<'_, C> {
             recent: self.history.recent.clone(),
             complete: !self.history.truncated,
             checked_voyage: self.history.checked_voyage,
+            previous_market: Vec::new(),
         }
     }
 
@@ -2676,9 +2694,10 @@ impl<C: ClientChannel> Session<'_, C> {
         &mut self,
         answer: GuardedReply,
         stopped: Option<String>,
+        market: Vec<Value>,
     ) -> Result<TurnFinishOutcome, Ending> {
         let opened = self.open_turn().await?;
-        let turn = std::mem::take(&mut self.turn).finished(opened, answer, stopped);
+        let turn = std::mem::take(&mut self.turn).finished(opened, answer, stopped, market);
         self.turns = self.turns.saturating_add(1);
         self.desk
             .finish_turn(turn)
@@ -2737,6 +2756,7 @@ impl<C: ClientChannel> Session<'_, C> {
             }
         }
         let mut words = self.call_words();
+        words.previous_market = std::mem::take(&mut self.history.previous_market);
         words
             .recent
             .splice(..0, self.history.verifier_only.iter().flatten().cloned());
@@ -2785,7 +2805,7 @@ impl<C: ClientChannel> Session<'_, C> {
             replaced: true,
             unverified: Vec::new(),
         };
-        match self.store_turn(answer, stopped).await? {
+        match self.store_turn(answer, stopped, Vec::new()).await? {
             TurnFinishOutcome::Completed => Ok((Vec::new(), marker)),
             TurnFinishOutcome::AttemptExpired { withdrawn, reply } => Ok((withdrawn, reply)),
         }
@@ -2813,6 +2833,15 @@ impl<C: ClientChannel> Session<'_, C> {
     async fn complete_turn(&mut self) -> Result<(), Ending> {
         self.finish_input().await?;
         if !self.turn.is_empty() {
+            // Never promote this history to a live read or tool input.
+            let market = if self.turn.interrupted
+                || self.turn.heard_cut
+                || self.turn.heard.trim().is_empty()
+            {
+                Vec::new()
+            } else {
+                orchestrator::market_history(&self.turn.evidence)
+            };
             let (answer, port_card) = match self.complete_ports().await? {
                 Some(verified) => verified,
                 None => (self.verify_turn().await?, None),
@@ -2839,8 +2868,12 @@ impl<C: ClientChannel> Session<'_, C> {
                 .iter()
                 .any(|n| n == ToolName::CheckVoyage.as_str());
             let attention = self.turn.showed_attention();
-            match self.store_turn(answer.clone(), None).await? {
+            match self
+                .store_turn(answer.clone(), None, market.clone())
+                .await?
+            {
                 TurnFinishOutcome::Completed => {
+                    self.history.previous_market = market;
                     if incomplete {
                         self.history.interrupt();
                     } else if !self.awaiting_prices {
@@ -3433,7 +3466,7 @@ impl VoiceDesk for PgVoiceDesk {
                     // `orchestrator::history_messages` and
                     // `routes::FEED_EVENT_JSON`).
                     let answer = turn.answer;
-                    let content = json!({
+                    let mut content = json!({
                         "reply": answer.reply,
                         "reply_to": opened.user_event_id,
                         "heard": turn.heard,
@@ -3444,6 +3477,9 @@ impl VoiceDesk for PgVoiceDesk {
                         "interrupted": turn.interrupted,
                         "usage": null,
                     });
+                    if !turn.market.is_empty() {
+                        content["turn_evidence"] = Value::Array(turn.market);
+                    }
                     let event = NewEvent {
                         kind: "assistant_turn",
                         mode: "call",
@@ -3536,7 +3572,7 @@ impl VoiceDesk for PgVoiceDesk {
             if !settings.is_empty() {
                 desk_context["saved_settings"] = Value::Object(settings);
             }
-            let (checked, _) = orchestrator::verify_reply(
+            let (checked, _) = orchestrator::verify_with_history(
                 model.as_ref(),
                 &model_id,
                 VerifierInput {
@@ -3553,6 +3589,8 @@ impl VoiceDesk for PgVoiceDesk {
                     shows_cards: !current_cards.is_empty(),
                     prefer_zh,
                 },
+                words.previous_market.as_slice(),
+                !words.previous_market.is_empty(),
             )
             .await;
             if let Some(answer) = calculation
