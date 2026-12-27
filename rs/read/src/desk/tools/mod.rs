@@ -772,6 +772,32 @@ fn parse_arguments<T: DeserializeOwned>(arguments: Value) -> Result<T, ToolError
         .map_err(|_| ToolError::invalid("The arguments do not match the tool schema."))
 }
 
+/// Give the model the fields it can keep after a schema error. A
+/// quote can contain assumptions we must not silently drop. Only use
+/// names from the published schema, never caller-supplied keys or values.
+fn quote_arguments<T: DeserializeOwned>(tool: ToolName, arguments: Value) -> Result<T, ToolError> {
+    T::deserialize(&arguments).map_err(|_| {
+        const INVALID: &str = "The arguments do not match the tool schema.";
+        let Some(keys) = arguments.as_object() else {
+            return ToolError::invalid(INVALID);
+        };
+        let spec = tool.spec();
+        let fields = &spec.parameters["properties"];
+        let names: Vec<_> = keys.keys()
+            .filter(|key| fields.get(key.as_str()).is_some())
+            .map(String::as_str)
+            .collect();
+        if names.len() == keys.len() || names.is_empty() {
+            return ToolError::invalid(INVALID);
+        }
+        let names = names.join(", ");
+        let name = spec.name;
+        ToolError::invalid(format!(
+            "Unsupported fields. Of the supplied keys, only [{names}] belong to {name}. Preserve quoted charges using supported fields or clarify."
+        ))
+    })
+}
+
 /// Run one tool call. Every failure becomes content that the model can read.
 pub async fn dispatch(context: &ToolContext, name: &str, arguments: &str) -> ToolOutput {
     dispatch_with_comparison(context, name, arguments, None).await
@@ -836,9 +862,13 @@ async fn run(
         ToolName::DraftAlert => alert::draft_alert(context, parse_arguments(arguments)?).await,
         ToolName::DraftVoyage => chat::draft_voyage(context, parse_arguments(arguments)?).await,
         ToolName::FindVoyages => chat::find_voyages(context, parse_arguments(arguments)?).await,
-        ToolName::CheckVoyage => chat::check_voyage(context, parse_arguments(arguments)?).await,
+        ToolName::CheckVoyage => {
+            chat::check_voyage(context, quote_arguments(tool, arguments)?).await
+        }
         ToolName::SpreadMonitor => spread::chat::review(context, parse_arguments(arguments)?).await,
-        ToolName::CheckDeliveredSpread => delivered::check(parse_arguments(arguments)?, follow_up),
+        ToolName::CheckDeliveredSpread => {
+            delivered::check(quote_arguments(tool, arguments)?, follow_up)
+        }
         ToolName::CheckHedge => {
             // A saved quote has no standalone entry or size. A bare schema
             // error here led to the same failed call on every model round.
@@ -928,6 +958,29 @@ fn bounded(mut output: ToolOutput) -> ToolOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_feedback_identifies_supported_fields_without_accepting_an_extra_assumption() {
+        let tool = ToolName::CheckDeliveredSpread;
+        let parse = |args| quote_arguments::<delivered::Quotes>(tool, args);
+        let invalid = json!({"exit_bid_usd_per_mt":"2054","other_costs_usd_per_mt":"0","invented_setting":"unknown value"});
+        let error = parse(invalid).err().unwrap();
+        assert_eq!(error.code, "invalid_arguments");
+        for field in ["exit_bid_usd_per_mt", "other_costs_usd_per_mt"] {
+            assert!(error.message.contains(field));
+        }
+        for unsupported in [
+            "invented_setting",
+            "unknown value",
+            "2054",
+            "delivered_usd_per_mt",
+        ] {
+            assert!(!error.message.contains(unsupported));
+        }
+        assert!(parse(json!({"exit_bid_usd_per_mt":"2054"})).is_ok());
+        assert!(parse(json!({"exit_bid_usd_per_mt":2054})).is_err());
+        assert!(parse(json!({"only_unknown":true})).is_err());
+    }
 
     #[test]
     fn oversized_digests_keep_exact_totals_and_whole_recent_rows() {

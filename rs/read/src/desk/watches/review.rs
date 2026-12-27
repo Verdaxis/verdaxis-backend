@@ -42,29 +42,21 @@ impl ReviewRequest {
             source,
             recent,
         )?;
-        self.supported_by(&prices).then_some(()).ok_or(
-            "A dated voyage check needs fresh fuel, delivery, exit bid and other charges in the same message. For a comparison across messages, check_delivered_spread can calculate the difference with the buyer's charges without recording a new voyage check.",
-        )
+        self.evidence(&prices)
     }
 
-    /// The model assigns the roles. Require separate evidence for each
-    /// amount in this message, even when two of the figures coincide.
-    fn supported_by(&self, text: &str) -> bool {
-        Self::evidence(
-            text,
-            Some(&self.physical_ask_usd_per_mt),
-            &self.exit_bid_usd_per_mt,
-            &self.delivery_usd_per_mt,
-            &self.other_costs_usd_per_mt,
-        )
-    }
-    pub(super) fn evidence(
-        text: &str,
-        ask: Option<&str>,
-        bid: &str,
-        delivery: &str,
-        other: &str,
-    ) -> bool {
+    /// Each amount needs its own evidence, even when prices coincide.
+    /// Name the gap so a one-off comparison can keep the supported inputs.
+    fn evidence(&self, text: &str) -> Result<(), &'static str> {
+        const FUEL: &str =
+            "The fuel price for a dated voyage check is unconfirmed in this message.";
+        const BID: &str =
+            "The swap exit bid for a dated voyage check is unconfirmed in this message.";
+        const MISSING_DELIVERY: &str =
+            "The delivery charge for a dated voyage check is unconfirmed in this message.";
+        const FEES: &str = "Other charges are unclear for this dated check. With a delivered price and exit bid, check_delivered_spread can compare them before other charges.";
+        const CHARGES: &str =
+            "The delivery and other charges are unclear for this dated voyage check.";
         static INCLUDED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"\b(?:all[- ]in|nothing else|everything included|no extras|both zero|",
@@ -110,36 +102,45 @@ impl ReviewRequest {
         // A bare fee waiver covers only other costs. Delivery still needs its
         // own evidence, and an exception or unexplained amount needs review.
         let no_fees = affirmed(&NO_FEES);
+        let included = affirmed(&INCLUDED);
         let mut zeros = 0;
-        for (field, covered) in ask.into_iter().map(|value| (value, None)).chain([
-            (bid, None),
-            (delivery, Some(affirmed(&DELIVERY))),
-            (other, Some(no_fees || affirmed(&OTHER))),
-        ]) {
-            let Some(value) = parse_exact(field) else {
-                return false;
-            };
+        let mut missing = CHARGES;
+        for (field, covered, gap) in [
+            (&self.physical_ask_usd_per_mt, None, FUEL),
+            (&self.exit_bid_usd_per_mt, None, BID),
+            (
+                &self.delivery_usd_per_mt,
+                Some(affirmed(&DELIVERY)),
+                MISSING_DELIVERY,
+            ),
+            (
+                &self.other_costs_usd_per_mt,
+                Some(no_fees || affirmed(&OTHER)),
+                FEES,
+            ),
+        ] {
+            let value = parse_exact(field).ok_or(gap)?;
             if value.is_zero() {
-                let Some(covered) = covered else {
-                    return false;
-                };
-                if !covered && !affirmed(&INCLUDED) {
+                if !covered.ok_or(gap)? && !included {
                     zeros += 1;
+                    missing = if zeros == 1 { gap } else { CHARGES };
                 }
             } else if let Some(index) = amounts.iter().position(|n| *n == value) {
                 amounts.swap_remove(index);
             } else {
-                return false;
+                return Err(gap);
             }
         }
         if no_fees
-            && (parse_exact(other) != Some(rust_decimal::Decimal::ZERO)
+            && (parse_exact(&self.other_costs_usd_per_mt) != Some(rust_decimal::Decimal::ZERO)
                 || EXCEPTION.is_match(&text)
                 || amounts.iter().any(|n| !n.is_zero()))
         {
-            return false;
+            return Err(FEES);
         }
-        amounts.iter().filter(|n| n.is_zero()).count() >= zeros
+        (amounts.iter().filter(|n| n.is_zero()).count() >= zeros)
+            .then_some(())
+            .ok_or(missing)
     }
 }
 
@@ -214,6 +215,24 @@ mod tests {
     use crate::desk::watches::tests::watch;
     use serde_json::json;
 
+    #[test]
+    fn a_dated_check_can_identify_a_missing_charge_without_dropping_the_prices() {
+        let saved = watch();
+        let review = quote();
+        let question = "Check Aurora. The supplier wants $2,060 a tonne plus $20 to bring it alongside. The broker is bidding $2,052 to close. That's everything.";
+        let error = review.verify(&saved, question, &[]).unwrap_err();
+        assert!(error.contains("Other charges"), "{error}");
+        let explicit = "Check Aurora. The supplier wants $2,060 a tonne plus $20 to bring it alongside. The broker is bidding $2,052 to close. No other charges.";
+        assert!(review.verify(&saved, explicit, &[]).is_ok());
+        for (source, term) in [
+            ("2060, 2052, no other fees.", "delivery"),
+            ("2060, 20, no other fees.", "exit bid"),
+            ("2052, 20, no other fees.", "fuel price"),
+        ] {
+            assert!(review.evidence(source).unwrap_err().contains(term));
+        }
+    }
+
     fn quote() -> ReviewRequest {
         ReviewRequest {
             expected_revision: 1,
@@ -235,7 +254,7 @@ mod tests {
             "2060, 2052, 20, 0.00",
             "$2060 + 20, bid 2052. Nothing else.",
         ] {
-            assert!(quote().supported_by(text), "{text}");
+            assert!(quote().evidence(text).is_ok(), "{text}");
         }
         let next = ReviewRequest {
             physical_ask_usd_per_mt: "2100".into(),
@@ -268,13 +287,17 @@ mod tests {
             "2060, 2052, delivery 20 at 15:00",
             "2060, 2052, delivery 20e2, 0",
         ] {
-            assert!(!quote().supported_by(text), "{text}");
+            assert!(quote().evidence(text).is_err(), "{text}");
         }
         let mut request = quote();
         request.other_costs_usd_per_mt = "20".into();
-        assert!(!request.supported_by("2060, 2052, delivery 20, no fees, other costs 20."));
-        assert!(!request.supported_by("2060, 2052, 20"));
-        assert!(request.supported_by("2060, 2052, 20, 20.00"));
+        assert!(
+            request
+                .evidence("2060, 2052, delivery 20, no fees, other costs 20.")
+                .is_err()
+        );
+        assert!(request.evidence("2060, 2052, 20").is_err());
+        assert!(request.evidence("2060, 2052, 20, 20.00").is_ok());
     }
 
     #[test]
@@ -288,12 +311,13 @@ mod tests {
             "other costs included other than $9 brokerage",
         ] {
             let text = format!("Aurora fuel 2060, delivery 20, exit bid 2052, {waiver}");
-            assert!(!quote().supported_by(&text), "{text}");
-            assert!(with_fee.supported_by(&text), "{text}");
+            assert!(quote().evidence(&text).is_err(), "{text}");
+            assert!(with_fee.evidence(&text).is_ok(), "{text}");
         }
         assert!(
             quote()
-                .supported_by("Fuel 2060 excluding delivery of 20, exit bid 2052, no other fees.")
+                .evidence("Fuel 2060 excluding delivery of 20, exit bid 2052, no other fees.")
+                .is_ok()
         );
         let priced = calculate(&watch(), &with_fee).unwrap();
         assert_eq!(priced.spread_usd_per_mt, "37");
@@ -315,7 +339,7 @@ mod tests {
             "0, 0",
         ] {
             assert!(
-                request.supported_by(&format!("2060, 2052, {suffix}")),
+                request.evidence(&format!("2060, 2052, {suffix}")).is_ok(),
                 "{suffix}"
             );
         }
@@ -332,7 +356,7 @@ mod tests {
             "不全包",
         ] {
             assert!(
-                !request.supported_by(&format!("2060, 2052, {suffix}")),
+                request.evidence(&format!("2060, 2052, {suffix}")).is_err(),
                 "{suffix}"
             );
         }

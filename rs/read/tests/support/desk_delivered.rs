@@ -1496,3 +1496,91 @@ async fn consecutive_bids_keep_the_checked_delivery_and_the_latest_fee_privately
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
     f.assert_chain_valid().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_conditional_pair_can_explain_a_new_price_without_becoming_a_voyage_check() {
+    let source = "Can you check Aurora in Singapore for me? Supplier wants $2,060 a tonne plus $20 to bring it alongside. Broker's bidding $2,052 to close the swap. That's everything.";
+    for (bid, spread, movement, direction) in [
+        ("2110", "15", "-13", "better"),
+        ("2097", "28", "0", "unchanged"),
+        ("2090", "35", "7", "worse"),
+    ] {
+        let f = Fixture::with_watches(true).await;
+        let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+        let thread = f.thread(f.buyer).await;
+        let first_pair = json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2052","other_costs_usd_per_mt":"0"});
+        let (status, first) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"text":source,"mode":"type"}),
+                vec![
+                    tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+                    tool_reply("check_voyage", voyage_quote_args(&saved)),
+                    tool_reply(CHECK, first_pair.clone()),
+                    text_reply("That’s $28/mt before any further charges."),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let content = &first["assistant_event"]["content"];
+        assert!(content.get("comparison_basis").is_none());
+        assert!(content.get("spread_comparison").is_none());
+        assert_eq!(content["turn_evidence"], json!([]));
+        assert_eq!(first["artifacts"], json!([]));
+        assert_eq!(first["proposals"], json!([]));
+
+        let mut prices = voyage_quote_args(&saved);
+        prices["physical_ask_usd_per_mt"] = json!("2100");
+        prices["delivery_usd_per_mt"] = json!("25");
+        prices["exit_bid_usd_per_mt"] = json!(bid);
+        let question = format!(
+            "Now $2,100 for the fuel and $25 for the barge. I can get out at {bid}, no extras. Am I worse off?"
+        );
+        let (status, second) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"text":question,"mode":"type"}),
+                vec![
+                    tool_reply("check_voyage", prices),
+                    text_reply(&format!(
+                        "Against that earlier pair, the spread is {spread} USD/mt."
+                    )),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = f.model.last_verifier_payload();
+        let card = &payload["current_cards"][0];
+        let change = &card["vs_previous_scenario"];
+        assert_eq!(card["artifact_type"], "voyage_quote");
+        assert!(card["previous_check"].is_null());
+        assert!(card["comparison"].is_null());
+        assert!(payload["desk_context"]["previous_spread_check"].is_null());
+        assert!(payload["earlier_evidence"].as_array().unwrap().is_empty());
+        let mut expected = first_pair;
+        expected["spread_usd_per_mt"] = json!("28");
+        assert_eq!(payload["desk_context"]["previous_scenario"], expected);
+        assert_eq!(change["spread_change_usd_per_mt"], movement);
+        assert_eq!(change["for_buyer_at_same_terms"], direction);
+        assert_eq!(change["delivered_change_usd_per_mt"], "45");
+        assert_eq!(change["other_costs_change_usd_per_mt"], "0");
+        assert_eq!(
+            change["exit_bid_change_usd_per_mt"],
+            json!((bid.parse::<i32>().unwrap() - 2052).to_string())
+        );
+        assert!(change.get("effective_total_change_usd").is_none());
+        assert_eq!(
+            second["artifacts"][0]["result"]["spread_usd_per_mt"],
+            spread
+        );
+        assert!(second["artifacts"][0].get("vs_previous_scenario").is_none());
+        assert!(second["artifacts"][0]["previous_check"].is_null());
+        assert_eq!(second["proposals"], json!([]));
+        assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+        assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+        f.assert_chain_valid().await;
+    }
+}

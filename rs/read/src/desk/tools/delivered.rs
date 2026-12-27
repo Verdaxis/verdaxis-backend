@@ -9,12 +9,12 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const CHECK: (&str, &str) = (
-    "Calculate a buyer's one-off spread in USD/mt from a delivered physical price and the bid to sell a swap. Delivery is included in the delivered price. Supply any excluded costs separately. With previous_spread_check.earlier_costs, a new exit bid alone compares at those checked costs and target. An entry, index, mid or physical bid is not an exit bid. No market lookup, watch or order.",
+    "Compare a delivered fuel price with a swap sale bid in USD/mt. At the last checked costs send only exit_bid_usd_per_mt. For a waiver quote the buyer in cost_change_quote and set other_costs_usd_per_mt to 0. For new prices specify delivery once, plus any extra costs. No lookup, watch change or trade.",
     r#"{"type":"object","properties":{
         "delivered_usd_per_mt":{"type":"string","description":"Delivered fuel cost supplied by the buyer. Omit if supplying a fuel-only price."},
         "fuel_usd_per_mt":{"type":"string","description":"Fuel-only price. Requires separate delivery."},
         "delivery_usd_per_mt":{"type":"string","description":"Delivery excluded from the fuel-only quote."},
-        "other_costs_usd_per_mt":{"type":"string","description":"Additional fees per tonne if specified."},
+        "other_costs_usd_per_mt":{"type":"string","description":"Additional charges. For a quoted waiver supply 0 explicitly."},
         "exit_bid_usd_per_mt":{"type":"string","description":"External swap sale bid for comparison."},
         "cost_change_quote":{"type":"string","description":"To waive separate fees, set other_costs_usd_per_mt to zero and quote the buyer's exact words waiving them. Delivery stays included."},
         "target_usd_per_mt":{"type":"string","description":"Maximum signed spread requested by the buyer."},
@@ -230,6 +230,21 @@ pub(super) fn check(
 ) -> Result<ToolOutput, ToolError> {
     if let Some(prior) = follow_up {
         prior.apply(&mut quotes)?;
+    }
+    // A quoted waiver cannot carry a nonzero fee into a chat or call.
+    if quotes
+        .cost_change_quote
+        .as_deref()
+        .is_some_and(|q| !q.trim().is_empty())
+        && quotes
+            .other_costs_usd_per_mt
+            .as_deref()
+            .and_then(parse_exact)
+            != Some(Decimal::ZERO)
+    {
+        return Err(ToolError::invalid(
+            "Set other_costs_usd_per_mt to '0' with the quoted waiver. For unchanged charges omit cost_change_quote.",
+        ));
     }
     let prices = quotes.prices()?;
     let mut facts = json!({
@@ -868,6 +883,27 @@ mod tests {
         };
         let request =
             "Use the same physical and $2,054 exit bid, but the broker waives the $9 fee.";
+        for charges in [None, Some("9")] {
+            let source = "The bid is $2054 and the broker waives the $9 fee.";
+            let quoted = crate::desk::amounts::quoted_numbers(source).collect::<Vec<_>>();
+            let follow = FollowUp {
+                previous: &previous,
+                bid: None,
+                quoted: &quoted,
+                source,
+            };
+            for prior in [None, Some(follow)] {
+                let terms = json!({
+                    "exit_bid_usd_per_mt":"2054", "other_costs_usd_per_mt":charges,
+                    "delivered_usd_per_mt":prior.is_none().then_some("2080"),
+                    "cost_change_quote":waiver,
+                });
+                let error = check(serde_json::from_value(terms).unwrap(), prior)
+                    .err()
+                    .unwrap();
+                assert!(error.message.contains("other_costs_usd_per_mt"));
+            }
+        }
         for (source, bid, fee, quote, expected) in [
             (request, "2054", "0", Some(waiver), "26"),
             (waiver, "2052", "0", Some(waiver), "28"),

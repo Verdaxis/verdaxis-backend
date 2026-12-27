@@ -585,6 +585,43 @@ fn quote_result(
     Ok(ToolOutput::with_artifact(content, artifact))
 }
 
+/// A one-off calculation can explain why the economics moved. It has
+/// no confirmed size or hedge and never displaces a same-voyage check.
+pub(in crate::desk) fn compare_scenario(card: &Value, prior: &Value) -> Option<Value> {
+    if !prior.is_object()
+        || card["artifact_type"] != "voyage_quote"
+        || !card["previous_check"].is_null()
+    {
+        return None;
+    }
+    let price = |value: &Value| value.as_str().and_then(parse_exact);
+    let delta = |value: &Value, key: &str| {
+        price(&value[key])?
+            .checked_sub(price(&prior[key])?)
+            .map(plain_text)
+    };
+    let result = &card["result"];
+    let quote = &card["quote"];
+    let before = price(&prior["spread_usd_per_mt"])?;
+    let after = price(&result["spread_usd_per_mt"])?;
+    let change = after.checked_sub(before)?;
+    let direction = match after.cmp(&before) {
+        std::cmp::Ordering::Less => "better",
+        std::cmp::Ordering::Greater => "worse",
+        std::cmp::Ordering::Equal => "unchanged",
+    };
+    Some(json!({
+        "earlier_spread_usd_per_mt":plain_text(before),
+        "current_spread_usd_per_mt":plain_text(after),
+        "spread_change_usd_per_mt":plain_text(change),
+        "for_buyer_at_same_terms":direction,
+        "delivered_change_usd_per_mt":delta(result,"delivered_usd_per_mt")?,
+        "exit_bid_change_usd_per_mt":delta(quote,"exit_bid_usd_per_mt")?,
+        "other_costs_change_usd_per_mt":delta(quote,"other_costs_usd_per_mt")?,
+        "basis":"Conditional price comparison only. No prior saved check or matched volume implied."
+    }))
+}
+
 /// Model copies only. The stored comparator applies to the spread, while
 /// the bid boundary faces the other way on both checks of the same revision.
 pub(in crate::desk) fn project_quote_evidence(item: &mut Value) {
@@ -669,6 +706,26 @@ pub(in crate::desk) fn project_quote_evidence(item: &mut Value) {
 mod tests {
     use super::*;
     use crate::desk::watches::tests::watch;
+
+    #[test]
+    fn per_tonne_comparisons_count_fees_and_never_replace_a_saved_pair() {
+        let prior = json!({"spread_usd_per_mt":"-7","delivered_usd_per_mt":"2080",
+            "exit_bid_usd_per_mt":"2096","other_costs_usd_per_mt":"9"});
+        let mut card = json!({"artifact_type":"voyage_quote",
+            "result":{"spread_usd_per_mt":"-10","delivered_usd_per_mt":"2085"},
+            "quote":{"exit_bid_usd_per_mt":"2095","other_costs_usd_per_mt":"0"}});
+        let change = compare_scenario(&card, &prior).unwrap();
+        assert_eq!(change["spread_change_usd_per_mt"], "-3");
+        assert_eq!(change["for_buyer_at_same_terms"], "better");
+        assert_eq!(change["other_costs_change_usd_per_mt"], "-9");
+        assert_eq!(change["delivered_change_usd_per_mt"], "5");
+        assert_eq!(change["exit_bid_change_usd_per_mt"], "-1");
+        card["previous_check"] = json!({"spread_usd_per_mt":"15"});
+        assert!(compare_scenario(&card, &prior).is_none());
+        card["previous_check"] = Value::Null;
+        card["quote"]["other_costs_usd_per_mt"] = Value::Null;
+        assert!(compare_scenario(&card, &prior).is_none());
+    }
 
     fn proposal(cutoff: &str) -> Value {
         let mut terms = json!(watch().terms);
