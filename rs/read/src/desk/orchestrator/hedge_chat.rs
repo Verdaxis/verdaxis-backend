@@ -27,13 +27,17 @@ static RATE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?ix)^
     (?:每公?吨\s*)?(?P<usd>\$|usd\s+)?\s*
     (?P<price>(?:[0-9]{1,3},[0-9]{3}|[0-9]{1,6})(?:\.[0-9]{1,6})?)
-    \s*(?P<suffix>美元|usd)?\s*(?:/\s*(?:mt|公?吨|tonne)|per\s+(?:mt|tonne))?[.。]?$",
+    \s*(?P<suffix>美元|usd)?\s*(?:/\s*(?:mt|公?吨|tonne)|per\s+(?:mt|tonne))?
+    (?:[.。]?$|(?P<more>[\s,，。.;；:：、]+[^\d\s,，./](?s:.*)))",
     )
     .unwrap()
 });
 
 fn rate(text: &str, asked_in_usd: bool) -> Option<String> {
     let c = RATE.captures(text.trim())?;
+    if c.name("more").is_some() {
+        return None;
+    }
     (asked_in_usd || c.name("usd").is_some() || c.name("suffix").is_some())
         .then(|| c["price"].replace(',', ""))
 }
@@ -68,13 +72,23 @@ impl Update {
         // “My bid” could be a price the buyer is offering for fuel. Only
         // a qualified swap/exit bid or the neutral shorthand can reprice.
         let own = change.name("own").is_some() || change.name("own_zh").is_some();
-        let bid = if own {
-            None
-        } else {
-            rate(&text[change.get(0)?.end()..], false)
-        };
+        let tail = &text[change.get(0)?.end()..];
+        let bid = if own { None } else { rate(tail, false) };
+        let watch_prices = !own && bid.is_none() && super::spread_chat::price_reply(text);
+        // A second price makes this a new question, even if the bid comes
+        // first. Leave the whole message to the agent and its calculators.
+        if !own
+            && !watch_prices
+            && bid.is_none()
+            && let Some(more) = RATE.captures(tail).and_then(|c| c.name("more"))
+            && amounts::quoted_numbers(&more.as_str().to_ascii_lowercase())
+                .next()
+                .is_some()
+        {
+            return None;
+        }
         Some(Self {
-            watch_prices: !own && bid.is_none() && super::spread_chat::price_reply(text),
+            watch_prices,
             bid,
             zh: contains_cjk(text),
         })

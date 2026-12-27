@@ -148,7 +148,9 @@ A dated check uses the saved entry and revision. It needs the current fuel, deli
 
 For a new check on the same revision, the model and verifier receive changes in delivered cost including fees, the bid, the spread and the hedged total. The earlier summary alone cannot identify which component of the delivered cost changed. These comparison fields stay out of the public card and the alert worker.
 
-If a trusted chat follows a saved check with two or more numeric amounts and the first draft used no tools, Vela gets one read-only review within the original turn budget. She can look up the voyage, calculate or ask for missing information. The service enforces the allowed tools, records refused calls and checks an answer even if it states a verdict without a number. This extra call can also happen when the numbers refer to a past check. Monitor how often it adds latency or an unnecessary follow-up.
+When a buyer gives two or more amounts after a saved check and the first draft uses no tools, Vela gets one read-only look within the same turn budget. She sees the latest question and up to four earlier buyer messages. That second look omits her earlier replies. She can read the saved terms, calculate or ask for a missing input. A forwarded or attached message in the thread disables this automatic retry.
+
+A lookup or failed calculation cannot establish a new spread. If a potential new pair produces neither a card nor a scenario calculation, the verifier can accept a supported answer as written or withhold it. It cannot rewrite an answer using an earlier price. A question about a missing charge, general advice or an explanation of the previous checks can still be useful. This distinction depends on the model. Measure both missed price checks and unnecessary interruptions in the pilot.
 
 ### Quoting in several messages
 
@@ -165,6 +167,8 @@ If a trusted chat follows a saved check with two or more numeric amounts and the
 The net spread is $30/MT, $5/MT inside the target. Vela asks for a per-tonne rate when barging might be a flat amount for the whole stem. It also checks fees given before the two prices, or unqualified charges as large as the fuel price. “Delivery included?” leaves delivery open. A time like “delivery at 0930” cannot supply a rate. If Vela asks for just one amount in USD/MT, the buyer can answer “1.50” and Vela keeps the unit and language of the question. “My bid” alone could be a fuel order price, so Vela needs the swap exit bid identified before using it. The calculation uses the original typed amounts, with no market lookup, alert or order.
 
 ### A quick correction to a standalone quote
+
+“Swap bid is now $1,120/MT and delivered is $1,150/MT. What's my spread?” is a question about two prices. The agent can check the $30/MT difference without asking for a quantity or swap entry. A separate broker fee still matters. A bid on its own can update a recent matched scenario only if its terms are intact.
 
 A fresh standalone pair can go straight to the calculator. In a conversation the same pair may answer a question about a saved voyage. For example, the buyer mentions a separate $9/MT broker fee before quoting $1,150/MT delivered and a $1,120/MT exit bid. The fee moves the spread from $30/MT to $39/MT. If the buyer corrects the first quote to fuel only and confirms $8/MT delivery as well, the spread is $47/MT. All four amounts must be supported together for the saved voyage check. A bare pair cannot replace the saved terms or remove the fee.
 
