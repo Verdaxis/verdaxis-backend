@@ -237,10 +237,7 @@ save_memory only for a fact that the user stated.";
 const SPOKEN_QUOTES: &str = " In a call, trader shorthand can be mistranscribed. If a physical \
 or swap quote in a pair sounds like a price in the tens with cents, ask for both prices in dollars per \
 tonne before calculating. If a tool requests clarification, ask its question verbatim. Do not guess \
-a multiplier. Use only the buyer's clarified amounts. For their delivered price and swap exit bid, call check_delivered_spread. \
-Reuse their quoted pair when they give a change. An extra barge charge raises delivered cost. If \
-they give a target, say the exit bid needed and whether their quote meets it. These are their \
-quotes, so no exchange feed or hedge entry is needed.";
+a multiplier. Use only the buyer's clarified amounts.";
 
 const SPOKEN_PORTS: &str = " For detours at current prices, call compare_port_offers with no \
 arguments before speaking on every turn, even if costs are missing. This includes each cost, \
@@ -1008,7 +1005,11 @@ impl ClientChannel for SocketClient {
 pub(crate) struct CallWords {
     current: String,
     recent: Vec<String>,
+    /// A short suffix can omit a charge from the start of the call.
+    complete: bool,
 }
+
+const RECENT_UTTERANCES: usize = 4;
 
 /// The user event and the attempt of a call turn. The attempt holds the
 /// turn's share of the daily budget.
@@ -2385,6 +2386,7 @@ impl<C: ClientChannel> Session<'_, C> {
         CallWords {
             current: self.turn.heard_text(),
             recent: self.recent.iter().map(|(text, _)| text.clone()).collect(),
+            complete: self.turns as usize <= RECENT_UTTERANCES,
         }
     }
 
@@ -2721,17 +2723,14 @@ impl<C: ClientChannel> Session<'_, C> {
                 .filter(|_| !answer.replaced && !self.turn.view_requested)
                 .cloned();
             // Include only the buyer's own completed utterances, within this call.
-            // An interruption, an expired attempt or uncertain numbers break continuity.
+            // Asking for a clearer price adds no usable words. It also
+            // doesn't erase a fee the caller had already supplied.
             let current = self.turn.heard.trim().to_owned();
             self.awaiting_prices = self.needs_prices();
-            if current.is_empty()
-                || self.turn.heard_cut
-                || self.awaiting_prices
-                || self.turn.interrupted
-            {
+            if current.is_empty() || self.turn.heard_cut || self.turn.interrupted {
                 self.recent.clear();
-            } else {
-                if self.recent.len() == 4 {
+            } else if !self.awaiting_prices {
+                if self.recent.len() == RECENT_UTTERANCES {
                     self.recent.remove(0);
                 }
                 self.recent.push((current, self.turn.showed_attention()));
@@ -3243,6 +3242,7 @@ impl VoiceDesk for PgVoiceDesk {
             // When the quote and the correction are explicit, ground the
             // tool in the transcript. No stale arguments from a previous try.
             if tool == ToolName::CheckDeliveredSpread
+                && words.complete
                 && tool.available_for(&context)
                 && let Some(answer) =
                     tools::delivered::answer(&context.recent_buyer_texts, &context.source_text)
@@ -3388,11 +3388,12 @@ impl VoiceDesk for PgVoiceDesk {
             let prefer_zh =
                 orchestrator::contains_cjk(&words.current) || orchestrator::contains_cjk(&reply);
             let mut evidence = evidence;
-            let calculation = if self.role == DeskRole::Buyer && current_cards.is_empty() {
-                tools::delivered::answer(&words.recent, &words.current)
-            } else {
-                None
-            };
+            let calculation =
+                if words.complete && self.role == DeskRole::Buyer && current_cards.is_empty() {
+                    tools::delivered::answer(&words.recent, &words.current)
+                } else {
+                    None
+                };
             if let Some(ref answer) = calculation {
                 // A model may omit the answer ("I don't have a verified base")
                 // or call the tool before the full correction is transcribed.

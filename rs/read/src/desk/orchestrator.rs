@@ -1176,7 +1176,10 @@ async fn answer_turn(
     if quick && input.mode == TurnMode::Dictate && super::voice::ambiguous_quotes(&input.text) {
         return ask_for_full_prices(runtime, attempt, input, user_event).await;
     }
-    if quick && let Some(answer) = tools::delivered::answer(&[], &input.text) {
+    if quick
+        && input.seq == 1
+        && let Some(answer) = tools::delivered::answer(&[], &input.text)
+    {
         return finish_calculation(runtime, attempt, input, user_event, answer).await;
     }
     let mut context = read_context(&runtime.app, attempt.actor, attempt.thread_id, input).await?;
@@ -1184,8 +1187,8 @@ async fn answer_turn(
         return ask_for_full_prices(runtime, attempt, input, user_event).await;
     }
     if quick
-        && !context.quote_texts.is_empty()
-        && let Some(answer) = tools::delivered::answer(&context.quote_texts, &input.text)
+        && let Some(prices) = &context.quote_texts
+        && let Some(answer) = tools::delivered::answer(prices, &input.text)
     {
         return finish_calculation(runtime, attempt, input, user_event, answer).await;
     }
@@ -1546,7 +1549,9 @@ struct TurnContext {
     booking_prompt: Option<booking_chat::Prompt>,
     offer_prompt: Option<offer_chat::Prompt>,
     balance_prompt: Option<super::watches::balance::Prompt>,
-    quote_texts: Vec<String>,
+    /// None leaves the active conversation to Vela. An empty list can
+    /// start a standalone calculation, otherwise only continue that one.
+    quote_texts: Option<Vec<String>>,
     awaiting_prices: bool,
     /// The user's own text of the typed and dictated events in the history
     /// window (`HISTORY_EVENTS`), oldest first.
@@ -1669,6 +1674,7 @@ async fn read_context(
                 .any(|card| card["artifact_type"] == "voyage_attention");
             let untrusted_history =
                 untrusted_text_before(&mut *conn, &actor, thread_id, current_seq).await?;
+            let awaiting_prices = events.last().is_some_and(|e| e.adjacent && asks_for_prices(e));
             Ok(TurnContext {
                 profile,
                 memory: memory.into_iter().take(MEMORY_FACTS).collect(),
@@ -1685,12 +1691,8 @@ async fn read_context(
                 offer_prompt,
                 balance_prompt,
                 port_prompt,
-                quote_texts: recent_quote_texts(&events),
-                awaiting_prices: events.last().is_some_and(|response| {
-                    response.adjacent && response.recent && response.kind == "assistant_turn"
-                      && matches!(response.content["reply"].as_str(),
-                          Some(super::voice::REPEAT_QUOTES | super::voice::REPEAT_QUOTES_ZH))
-                }),
+                quote_texts: standalone_quotes(&events),
+                awaiting_prices,
                 earlier_user_texts,
                 earlier_attached_texts: history_attachments(&events),
             })
@@ -2359,12 +2361,36 @@ fn trusted_text<'a>(event: &'a HistoryEvent, speech: &HashMap<Uuid, &'a str>) ->
         .filter(|text| event.kind != "user_voice" || !super::voice::ambiguous_quotes(text))
 }
 
+fn asks_for_prices(event: &HistoryEvent) -> bool {
+    event.kind == "assistant_turn"
+        && matches!(
+            event.content["reply"].as_str(),
+            Some(super::voice::REPEAT_QUOTES | super::voice::REPEAT_QUOTES_ZH)
+        )
+}
+
+// A price pair can be the answer to a question about a saved voyage.
+// A truncated suffix can also hide an earlier charge. Every recent
+// exchange must be accounted for, including across price clarifications.
+fn standalone_quotes(events: &[HistoryEvent]) -> Option<Vec<String>> {
+    let quotes = recent_quote_texts(events);
+    let turns = events
+        .iter()
+        .filter(|event| event.recent && event.kind == "assistant_turn" && !asks_for_prices(event))
+        .count();
+    (turns == quotes.len()).then_some(quotes)
+}
+
 // A price correction can follow a typed calculation or a completed call.
 // Stop at unrelated, stale, interrupted, forwarded or unreviewed material.
 // Never treat assistant prose, prices on cards or a partial transcript as input.
 fn recent_quote_texts(events: &[HistoryEvent]) -> Vec<String> {
     let mut newest_first = Vec::new();
-    if events.last().is_none_or(|event| !event.adjacent) {
+    if events.last().is_none_or(|event| {
+        !event.adjacent
+            || (event.content["heard"].is_null()
+                && event.content["tool_calls"] != json!([ToolName::CheckDeliveredSpread.as_str()]))
+    }) {
         return Vec::new();
     }
     let final_speech = final_speech(events);
@@ -2432,9 +2458,9 @@ they affect the answer. If every quote is a \
 demo, say there is no live offer. Preserve required trade readbacks and on-screen approvals. \
 Attribute actions to the person or rule that authorized them.";
 
-pub(super) const BUYER_SCENARIOS: &str = " For a quick physical versus swap comparison use check_delivered_spread. \
-A delivered price and a swap exit bid are enough for that spread. Do not ask for tonnage, entry, port, \
-market window or confirmation of a hedge for this calculation. \
+pub(super) const BUYER_SCENARIOS: &str = " For a standalone spread use check_delivered_spread with the \
+delivered price, swap exit bid and any extra charges. Keep separately quoted fees through corrections. \
+No tonnage, entry, port, window or hedge confirmation is needed for this calculation. \
 For the bid needed to reach a target use the same tool with target_usd_per_mt. Say whether the \
 bid must exceed the boundary or may equal it. Do not call a quote live. If delivery is extra and missing, ask how much to add. \
 If the buyer corrects a quote to exclude a fee, carry over the same base and exit bid from the \
@@ -3880,6 +3906,9 @@ mod tests {
         response.adjacent = true;
         let pair = [user, response];
         assert_eq!(recent_quote_texts(&pair).len(), 1);
+        assert_eq!(standalone_quotes(&pair), Some(recent_quote_texts(&pair)));
+        let long: Vec<_> = pair.iter().cycle().take(10).cloned().collect();
+        assert!(standalone_quotes(&long).is_none());
         assert_ne!(recent_quote_texts(&pair)[0], "Early partial");
         let mut calculated = pair.clone();
         calculated[1].content["guard"] = json!({"replaced":true,"unverified":[]});
@@ -3920,7 +3949,7 @@ mod tests {
             booking_prompt: None,
             offer_prompt: None,
             balance_prompt: None,
-            quote_texts: Vec::new(),
+            quote_texts: None,
             awaiting_prices: false,
             earlier_user_texts: Vec::new(),
             earlier_attached_texts: Vec::new(),

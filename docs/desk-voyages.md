@@ -84,6 +84,8 @@ The private `GET /api/desk/watches?view=attention` returns `as_of`, `total` and 
 
 A read in chat or a call shares the current booking evidence with the reply checker. The saved voyage lookup omits navigation identifiers from that check. A dated handover retains the reasons recorded at lookup time. Reading the same deadline list twice in one turn leaves the latest snapshot on screen. If a reply cannot be verified, the dated list remains visible when available.
 
+The worker can post a reminder between “Which bookings close today?” and “Did hers go out?” On a trusted follow-up, Vela can see a new observation alongside the earlier one. The service checks for a deadline list in the last four responses within 15 minutes. In a call it uses the last four completed utterances and refreshes the evidence for the checker before releasing speech. This can add one read and a verification request even for a short answer. The observation neither changes the earlier list nor creates another card. A posted reminder says nothing about whether the buyer booked.
+
 Roll out clients and readers that understand these reasons before enabling the updated reminder worker. The notice table already stores text. The worker continues to use the same unique notice key and daily allowance.
 
 ## When only one side changes
@@ -145,6 +147,8 @@ The delivered ask is $2,080/MT. Subtracting the closing bid gives a $28/MT sprea
 The net spread is $30/MT, $5/MT inside the target. Vela asks for a per-tonne rate when barging might be a flat amount for the whole stem. It also checks fees given before the two prices, or unqualified charges as large as the fuel price. “Delivery included?” leaves delivery open. A time like “delivery at 0930” cannot supply a rate. If Vela asks for just one amount in USD/MT, the buyer can answer “1.50” and Vela keeps the unit and language of the question. “My bid” alone could be a fuel order price, so Vela needs the swap exit bid identified before using it. The calculation uses the original typed amounts, with no market lookup, alert or order.
 
 ### A quick correction to a standalone quote
+
+A fresh standalone pair can go straight to the calculator. In a conversation the same pair may answer a question about a saved voyage. For example, the buyer mentions a separate $9/MT broker fee before quoting $1,150/MT delivered and a $1,120/MT exit bid. The fee moves the spread from $30/MT to $39/MT. If the buyer corrects the first quote to fuel only and confirms $8/MT delivery as well, the spread is $47/MT. All four amounts must be supported together for the saved voyage check. A bare pair cannot replace the saved terms or remove the fee.
 
 A buyer can type “Long 500 MT at $2,000. Physical $2,060, delivery $20, no other costs. Swap bid $2,050. Am I inside $35/MT?” The spread is $30/MT. The buyer can then say “Bid’s now $2,040”. The cost rises by $5,000 across 500 MT, the spread is $40/MT and a $2,045/MT swap bid would reach the $35/MT target. A subsequent $2,045 bid lowers the cost by $2,500 from the immediately preceding check.
 

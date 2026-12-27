@@ -368,19 +368,16 @@ pub(in crate::desk) fn followup(text: &str) -> bool {
 
 pub(in crate::desk) fn answer(earlier: &[String], text: &str) -> Option<Answer> {
     let text = text.trim();
-    if let Some(scenario) = Scenario::initial(text) {
-        return scenario.answer();
-    }
+    // A price pair can be the next detail of a broader request. Only
+    // short-circuit a conversation we can reproduce from its beginning.
+    let Some((first, changes)) = earlier.split_first() else {
+        return Scenario::initial(text)?.answer();
+    };
     if !followup(text) {
         return None;
     }
-    let (index, mut scenario) = earlier
-        .iter()
-        .enumerate()
-        .rev()
-        .take(4)
-        .find_map(|(i, t)| Scenario::initial(t).map(|s| (i, s)))?;
-    for follow in &earlier[index + 1..] {
+    let mut scenario = Scenario::initial(first)?;
+    for follow in changes {
         scenario.update(follow.trim())?;
     }
     scenario.update(text)?;
@@ -485,6 +482,9 @@ mod tests {
         );
         assert!(answer(&prior, fee).is_none());
         assert!(answer(&[start.into(), "What about B30?".into()], fee).is_none());
+        let context = "Check Aurora with a separate $9/mt fee.";
+        assert!(answer(&[context.into()], start).is_none());
+        assert!(answer(&[context.into(), start.into()], fee).is_none());
         assert!(answer(&[start.into()], "The barge is already included.").is_none());
         assert!(answer(&[start.into()], "The barge is another $8 for the stem.").is_none());
         assert!(

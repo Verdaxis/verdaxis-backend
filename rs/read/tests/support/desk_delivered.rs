@@ -129,6 +129,17 @@ async fn delivered_requires_recent_related_quotes_from_this_buyer_in_this_thread
         json!([])
     );
     expect_conversation(&f, f.buyer, thread, fee.clone()).await;
+    // Asking the buyer to repeat the prices must not erase the extra
+    // charge already mentioned in the second thread.
+    let (status, _) = f
+        .post_turn(f.buyer, other, json!({"text":UNCERTAIN,"mode":"dictate"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    expect_conversation(&f, f.buyer, other, direct.clone()).await;
+
+    // A clarification at the start of a one-off calculation still works
+    // without a model or a separate exchange lookup.
+    let other = f.thread(f.buyer).await;
     let calls = f.model.calls();
     let (status, uncertain) = f
         .post_turn(f.buyer, other, json!({"text":UNCERTAIN,"mode":"dictate"}))
@@ -168,6 +179,70 @@ async fn delivered_requires_recent_related_quotes_from_this_buyer_in_this_thread
     assert_advisory(&f).await;
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_price_pair_in_a_saved_quote_keeps_the_buyers_other_charges_in_context() {
+    let f = Fixture::with_watches(true).await;
+    let thread = f.thread(f.buyer).await;
+    let watch = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let find = || tool_reply("find_voyages", json!({"vessel":"Aurora"}));
+    let (status, _) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"Check my saved Aurora voyage. Broker fee is $9/mt extra. I'll give you both quotes next."}),
+        vec![find(), text_reply("What are the quotes?")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    // A bare pair alone gives 30, below the buyer's 35 target. The fee
+    // changes that verdict. Leave both the pair and correction in chat.
+    for (mode, text) in [
+        ("type", "Delivered $1,150/mt, swap bid $1,120/mt."),
+        ("dictate", BARGE),
+    ] {
+        let (status, turn) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":mode,"text":text}),
+                vec![text_reply(
+                    "Could you confirm the quotes with both charges together?",
+                )],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            turn["assistant_event"]["content"]["tool_calls"],
+            json!([]),
+            "{turn}"
+        );
+        assert!(
+            f.model
+                .last_messages()
+                .contains("Broker fee is $9/mt extra")
+        );
+        assert!(f.model.last_messages().contains(text));
+        assert_eq!(turn["artifacts"], json!([]));
+    }
+    let quote = json!({
+        "watch_id":watch["watch_id"],"expected_revision":watch["revision"],
+        "physical_ask_usd_per_mt":"1150","delivery_usd_per_mt":"8",
+        "exit_bid_usd_per_mt":"1120","other_costs_usd_per_mt":"9"
+    });
+    let (status, turn) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"Confirming Aurora quotes in USD/mt. Fuel 1150, delivery 8, exit bid 1120, broker fee 9."}),
+        vec![find(), tool_reply("check_voyage",quote), text_reply("The spread is $47/mt.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &turn["artifacts"][0]["result"];
+    assert_eq!(result["watch_id"], watch["watch_id"], "{turn}");
+    assert_eq!(result["spread_usd_per_mt"], "47");
+    assert_eq!(result["target_met"], false);
+    assert_eq!(turn["proposals"], json!([]));
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.orderbook_orders")
+            .await,
+        0
+    );
+}
+
 fn script_call(f: &Fixture, heard: &str, tool: &str, arguments: Value, said: &str) {
     f.script_turn(vec![
         Step::Event(UpstreamEvent::InputTranscript {
@@ -199,6 +274,59 @@ async fn begin_call(f: &Fixture, user: Uuid, thread: Uuid) -> Socket {
 async fn hang_up(mut socket: Socket) {
     send_json(&mut socket, json!({"type":"hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_spoken_pair_does_not_overwrite_a_fee_from_the_previous_utterance() {
+    for repeat in [false, true] {
+        let f = Fixture::new().await;
+        let thread = f.thread(f.buyer).await;
+        f.script_turn(vec![
+            Step::Event(UpstreamEvent::InputTranscript {
+                text: "For this comparison add my separate $9 per tonne broker fee.".into(),
+                finished: true,
+            }),
+            Step::Event(UpstreamEvent::OutputTranscript {
+                text: "What are the two quotes?".into(),
+                finished: true,
+            }),
+            Step::Event(UpstreamEvent::TurnComplete),
+        ]);
+        if repeat {
+            script_call(
+                &f,
+                UNCERTAIN,
+                CHECK,
+                json!({}),
+                "Your spread is thirty cents.",
+            );
+        }
+        let answer = "With the broker fee your spread is 39 USD/mt.";
+        script_call(
+            &f,
+            START,
+            CHECK,
+            json!({
+                "delivered_usd_per_mt":"1150","exit_bid_usd_per_mt":"1120","other_costs_usd_per_mt":"9"
+            }),
+            answer,
+        );
+        let mut socket = begin_call(&f, f.buyer, thread).await;
+        voice_turn(&mut socket).await;
+        if repeat {
+            let (_, audio) = voice_turn(&mut socket).await;
+            assert_eq!(audio, 0);
+        }
+        let (frames, audio) = voice_turn(&mut socket).await;
+        hang_up(socket).await;
+        let result = &f.voice.tool_results()[usize::from(repeat)].response;
+        assert_eq!(result["spread_usd_per_mt"], "39");
+        assert_eq!(result["other_costs_usd_per_mt"], "9");
+        assert_eq!(spoken_reply(&frames), [answer]);
+        assert_eq!(audio, 1);
+        assert_advisory(&f).await;
+    }
 }
 
 #[tokio::test]
