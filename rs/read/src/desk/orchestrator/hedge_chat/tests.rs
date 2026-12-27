@@ -260,17 +260,24 @@ fn bind_each_amount_to_its_original_role_before_reusing_any_prices() {
 fn complete_watch_terms_stay_separate_from_manual_corrections() {
     for text in [
         "Swap bid is now $2,045/MT. Same costs.",
+        "Swap bid is now $2,045/MT. Same costs. Am I still inside?",
+        "掉期买价改成每吨 905 美元，其他不变，这样还行吗？",
         "掉期买价改成每吨 905 美元，费用不变",
     ] {
-        assert!(Update::parse(text).unwrap().has_bid(), "{text}");
+        let update = Update::parse(text).unwrap();
+        assert!(update.revises_bid, "{text}");
+        assert!(update.bid.is_none(), "{text}");
     }
     for text in [
         "Swap bid is now $0, delivery $18 and other costs $2",
         "Swap bid is now $905, delivery $18 and other costs $2",
         "Swap bid is now €905, same costs",
+        "Swap bid is now $0/MT. Am I still inside?",
+        "Swap bid is now $100001/MT. Same costs. Any good?",
+        "Swap bid is now $905/bbl. Still inside?",
         "My bid is now $905, same costs",
     ] {
-        assert!(!Update::parse(text).unwrap().has_bid(), "{text}");
+        assert!(!Update::parse(text).unwrap().revises_bid, "{text}");
     }
     for text in [
         "My swap bid is now $905/MT, same costs",

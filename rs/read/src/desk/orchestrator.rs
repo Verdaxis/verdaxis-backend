@@ -1394,12 +1394,11 @@ async fn answer_turn(
         });
     }
     let can_compare = quick && ToolName::CheckVoyage.available_for(&tool_context);
-    let following_quote = context.checked_voyage || context.previous_check.is_some();
     if can_compare
         && !tool_context.untrusted_input
-        && let Some(target) = context.previous_check.take()
+        && let Some(prior) = context.previous_check.take()
     {
-        desk_context["previous_spread_check"] = target;
+        desk_context["previous_spread_check"] = prior;
     }
     let messages = initial_messages(
         role,
@@ -1413,7 +1412,7 @@ async fn answer_turn(
     let model_id = runtime.app.config.phase2.desk.model.clone();
     // A buyer can change just one leg. Reserve the extra tool round for
     // possible pairs, but require evidence for a verdict in either case.
-    let quote_mentions = if can_compare && following_quote {
+    let quote_mentions = if can_compare && context.following_quote {
         amounts::quoted_numbers(&input.text.to_ascii_lowercase())
             .take(2)
             .count()
@@ -1509,9 +1508,10 @@ async fn answer_turn(
             .saturating_add(verifier_usage.completion_tokens);
         checked
     };
-    if following_quote
+    if context.following_quote
         && can_compare
         && !tool_context.untrusted_input
+        && !checked.replaced
         && checked.unverified.is_empty()
     {
         outcome.spread_comparison = outcome.comparison_summary();
@@ -1574,6 +1574,7 @@ struct TurnContext {
     shown_cards_history: Vec<Value>,
     recent_attention: bool,
     checked_voyage: bool,
+    following_quote: bool,
     previous_check: Option<Value>,
     /// Only the preceding trusted review can ask for an unqualified price reply.
     spread_prompt: Option<spread_chat::Prompt>,
@@ -1623,15 +1624,29 @@ fn last_spread_check(events: &[HistoryEvent]) -> Option<Value> {
         .as_array()?
         .iter()
         .filter(|card| card["artifact_type"] == "voyage_quote");
-    let watch = &quotes.next()?["watch"];
+    let quote = quotes.next()?;
+    let watch = &quote["watch"];
     if quotes.next().is_some() {
         return None;
     }
-    Some(json!({
+    let mut prior = json!({
         "vessel":watch["vessel"], "port":watch["port"],
         "target_usd_per_mt":watch["target_usd_per_mt"],
         "target_comparator":watch["comparator"]
-    }))
+    });
+    // Delivery is already in the checked amount. Keep the buyer's other
+    // fees separate. These assumptions cannot refresh either quote.
+    let result = &quote["result"];
+    if let (Some(delivered), Some(fees)) = (
+        result["delivered_usd_per_mt"].as_str(),
+        quote["quote"]["other_costs_usd_per_mt"].as_str(),
+    ) {
+        prior["earlier_costs"] =
+            json!({"delivered_usd_per_mt":delivered,"other_costs_usd_per_mt":fees});
+        prior["spread_usd_per_mt"] = result["spread_usd_per_mt"].clone();
+        prior["target_met"] = result["target_met"].clone();
+    }
+    Some(prior)
 }
 
 /// True when the turn or an earlier event of its thread carries untrusted
@@ -1704,9 +1719,14 @@ async fn read_context(
             // that review it cannot borrow costs or an ask from a scenario.
             let update = update.filter(|u| u.watch_prices.is_none() || spread_prompt.is_none());
             let previous_check = last_spread_check(&events);
-            let checked_voyage = events.last().is_some_and(|e|
+            let attempted = |tool: ToolName| events.last().is_some_and(|e|
                 e.recent && e.kind == "assistant_turn" && e.content["tool_calls"].as_array()
-                    .is_some_and(|names| names.iter().any(|name| name == ToolName::CheckVoyage.as_str())));
+                    .is_some_and(|names| names.iter().any(|name| name == tool.as_str())));
+            let checked_voyage = attempted(ToolName::CheckVoyage);
+            // A second bid can follow a simple spread or a saved voyage.
+            // The tool name can guide routing. It cannot supply terms.
+            let following_quote = checked_voyage || previous_check.is_some()
+                || attempted(ToolName::CheckDeliveredSpread);
             let balance_prompt = events.last()
                 .filter(|event| choice.is_none() && event.adjacent && event.kind == "assistant_turn"
                     && event.content["guard"]["replaced"] == false && event.content["stopped"].is_null()
@@ -1737,10 +1757,7 @@ async fn read_context(
                 .any(|card| card["artifact_type"] == "voyage_attention");
             let untrusted_history =
                 untrusted_text_before(&mut *conn, &actor, thread_id, current_seq).await?;
-            // Leave a precise bid following a saved check with the agent.
-            // The standalone shortcut would ask for the entire hedge again.
-            let following_quote = checked_voyage || previous_check.is_some();
-            let update = update.filter(|u| untrusted_history || !following_quote || !u.has_bid());
+            let update = update.filter(|u| untrusted_history || !following_quote || !u.revises_bid);
             let awaiting_prices = events.last().is_some_and(|e| e.adjacent && asks_for_prices(e));
             Ok(TurnContext {
                 profile,
@@ -1752,6 +1769,7 @@ async fn read_context(
                 shown_cards_history,
                 recent_attention,
                 checked_voyage,
+                following_quote,
                 previous_check,
                 spread_prompt,
                 hedge_reply: update.map(|update| update.answer(&events, untrusted_history))
@@ -4161,6 +4179,19 @@ mod tests {
             Some(json!({"vessel":"Aurora","port":"Singapore",
             "target_usd_per_mt":"35","target_comparator":"lt"}))
         );
+        event.evidence_cards[0]["result"] = json!({"delivered_usd_per_mt":"2080",
+            "spread_usd_per_mt":"37","target_met":false,"watch_id":"hidden"});
+        assert!(read(&event).unwrap().get("earlier_costs").is_none());
+        event.evidence_cards[0]["quote"] = json!({"physical_ask_usd_per_mt":"2060",
+            "delivery_usd_per_mt":"20","other_costs_usd_per_mt":"9","exit_bid_usd_per_mt":"2052"});
+        assert_eq!(
+            read(&event),
+            Some(json!({
+                "vessel":"Aurora", "port":"Singapore","target_usd_per_mt":"35","target_comparator":"lt",
+                "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"9"},
+                "spread_usd_per_mt":"37","target_met":false
+            }))
+        );
         let mut outcome = LoopOutcome {
             tool_names: vec!["check_delivered_spread".into()],
             ..LoopOutcome::default()
@@ -4245,6 +4276,7 @@ mod tests {
             shown_cards_history: Vec::new(),
             recent_attention: false,
             checked_voyage: false,
+            following_quote: false,
             previous_check: None,
             spread_prompt: None,
             hedge_reply: None,

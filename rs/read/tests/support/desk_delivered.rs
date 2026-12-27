@@ -1065,6 +1065,17 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
     f.assert_chain_valid().await;
 }
 
+async fn saved_check(f: &Fixture, saved: &Value) -> Uuid {
+    let thread = f.thread(f.buyer).await;
+    let (status, first) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"Check Aurora in USD/mt. Fuel 2060, delivery 20, no other charges, exit bid 2052."}),
+        vec![tool_reply("check_voyage", voyage_quote_args(saved)), text_reply("That's $28 a tonne.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
+    thread
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_changed_bid_after_a_saved_check_can_be_compared_without_creating_a_new_check() {
@@ -1072,15 +1083,11 @@ async fn a_changed_bid_after_a_saved_check_can_be_compared_without_creating_a_ne
     let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
     for text in [
         "Swap bid is now $2,045/MT.",
+        "Swap bid is now $2,045/MT. Same costs. Am I still inside?",
         "掉期平仓买价改为每吨2045美元。",
+        "掉期平仓买价改为每吨2045美元，其他不变，这样还行吗？",
     ] {
-        let thread = f.thread(f.buyer).await;
-        let (status, first) = f.turn(f.buyer, thread,
-            json!({"mode":"type","text":"Check Aurora in USD/mt. Fuel 2060, delivery 20, no other charges, exit bid 2052."}),
-            vec![tool_reply("check_voyage", voyage_quote_args(&saved)), text_reply("That's $28 a tonne.")],
-        ).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
+        let thread = saved_check(&f, &saved).await;
         let comparison = json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2045",
             "other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":"lt"});
         let (status, next) = f
@@ -1155,13 +1162,10 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
         let mut terms = voyage_arguments();
         terms["comparator"] = json!(comparator);
         let saved = save_voyage(&f, terms, &json!(Uuid::new_v4())).await;
-        let thread = f.thread(f.buyer).await;
-        let (status, first) = f.turn(f.buyer, thread,
-            json!({"mode":"type","text":"Check Aurora, USD/mt. Fuel 2060, delivery 20, exit bid 2052, no other charges."}),
-            vec![tool_reply("check_voyage", voyage_quote_args(&saved)),text_reply("That's $28 a tonne.")]).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "28");
-        let target = json!({"vessel":"Aurora","port":"Singapore","target_usd_per_mt":"35","target_comparator":comparator});
+        let thread = saved_check(&f, &saved).await;
+        let target = json!({"vessel":"Aurora","port":"Singapore","target_usd_per_mt":"35","target_comparator":comparator,
+            "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0"},
+            "spread_usd_per_mt":"28","target_met":true});
         let (status,second) = f.turn(f.buyer,thread,
             json!({"mode":"type","text":"Swap bid is now $2,045/MT. Same costs."}),
             vec![tool_reply(CHECK,json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2045",
@@ -1230,4 +1234,95 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
         assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
         f.assert_chain_valid().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_revised_bid_can_continue_without_inheriting_an_unconfirmed_verdict() {
+    let f = Fixture::with_watches(true).await;
+    let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    for case in ["corrected", "no target", "multiple tools", "no calculation"] {
+        let thread = saved_check(&f, &saved).await;
+        let mut price = json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2045","other_costs_usd_per_mt":"0"});
+        let mut replies = Vec::new();
+        let corrected = case == "corrected";
+        if corrected {
+            // A correction need not include an issues list.
+            price["target_usd_per_mt"] = json!("35");
+            price["target_comparator"] = json!("lte");
+            f.model.push_verifier(Ok(text_reply(
+                r#"{"ok":false,"corrected_reply":"No, your target is below $35."}"#,
+            )));
+        } else if case == "multiple tools" {
+            price["target_usd_per_mt"] = json!("35");
+            price["target_comparator"] = json!("lt");
+            replies.push(tool_reply("find_voyages", json!({"vessel":"Aurora"})));
+        }
+        replies.push(tool_reply(CHECK, price));
+        replies.push(text_reply(if corrected {
+            "Yes, that $35 qualifies."
+        } else {
+            "At those costs, it's $35/mt."
+        }));
+        let (status, second) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":"Swap bid is now $2,045/MT."}),
+                replies,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let content = &second["assistant_event"]["content"];
+        assert_eq!(content["guard"]["replaced"], corrected);
+        assert_eq!(content["guard"]["unverified"], json!([]));
+        assert_eq!(content["turn_evidence"], json!([]));
+        assert!(content["spread_comparison"].is_null(), "{case}");
+
+        let missing = case == "no calculation";
+        let next = if missing {
+            f.model.push_verifier(Ok(text_reply(r#"{"ok":true}"#)));
+            vec![text_reply("Yes, you're inside.")]
+        } else {
+            vec![
+                tool_reply(
+                    CHECK,
+                    json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":"2046",
+                "other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":"lt"}),
+                ),
+                text_reply("At the earlier costs, it's $34/mt."),
+            ]
+        };
+        let (status, third) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":"Swap bid is now $2,046/MT."}),
+                next,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(third["proposals"], json!([]));
+        assert_eq!(third["artifacts"], json!([]));
+        let verified = f.model.last_verifier_payload();
+        assert!(verified["desk_context"]["previous_spread_check"].is_null());
+        if missing {
+            assert_eq!(
+                third["assistant_event"]["content"]["guard"]["unverified"],
+                json!(["missing_calculation"])
+            );
+        } else {
+            assert_eq!(
+                third["assistant_event"]["content"]["tool_calls"],
+                json!([CHECK])
+            );
+            assert_eq!(
+                verified["scenario_calculations"][0]["spread_usd_per_mt"],
+                "34"
+            );
+        }
+    }
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    f.assert_chain_valid().await;
 }

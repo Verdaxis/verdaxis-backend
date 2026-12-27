@@ -38,25 +38,24 @@ fn rate(text: &str, asked_in_usd: bool) -> Option<String> {
     if c.name("more").is_some() {
         return None;
     }
+    usd_price(&c, asked_in_usd)
+}
+
+fn usd_price(c: &regex::Captures<'_>, asked_in_usd: bool) -> Option<String> {
     (asked_in_usd || c.name("usd").is_some() || c.name("suffix").is_some())
         .then(|| c["price"].replace(',', ""))
 }
 
 pub(super) struct Update {
     pub(super) watch_prices: Option<super::spread_chat::PriceReply>,
+    // A bid with additional text can continue a conversation. Only
+    // a bare bid can directly reprice a standalone hedge.
+    pub(super) revises_bid: bool,
     bid: Option<String>,
     zh: bool,
 }
 
 impl Update {
-    pub(super) fn has_bid(&self) -> bool {
-        self.bid.is_some()
-            || matches!(
-                self.watch_prices,
-                Some(super::spread_chat::PriceReply::SameCharges)
-            )
-    }
-
     pub(super) fn from_input(role: DeskRole, input: &TurnInput) -> Option<Self> {
         if role != DeskRole::Buyer
             || input.review_plan_id.is_some()
@@ -69,6 +68,7 @@ impl Update {
         let mut update = Self::parse(&input.text)?;
         if input.mode != TurnMode::Type || input.is_untrusted() {
             update.bid = None;
+            update.revises_bid = false;
             update.watch_prices = None;
         }
         Some(update)
@@ -81,8 +81,17 @@ impl Update {
         // a qualified swap/exit bid or the neutral shorthand can reprice.
         let own = change.name("own").is_some() || change.name("own_zh").is_some();
         let tail = &text[change.get(0)?.end()..];
-        let bid = if own { None } else { rate(tail, false) };
-        let watch_prices = if !own && bid.is_none() {
+        let quote = RATE.captures(tail);
+        let more = quote.as_ref().and_then(|c| c.name("more"));
+        let price = quote
+            .as_ref()
+            .filter(|_| !own)
+            .and_then(|c| usd_price(c, false))
+            .filter(|value| {
+                amounts::parse_bounded(value, rust_decimal::Decimal::ZERO, amounts::MAX_PRICE_USD)
+                    .is_some()
+            });
+        let watch_prices = if !own && (more.is_some() || price.is_none()) {
             super::spread_chat::price_reply(text)
         } else {
             None
@@ -91,17 +100,22 @@ impl Update {
         // first. Leave the whole message to the agent and its calculators.
         if !own
             && watch_prices.is_none()
-            && bid.is_none()
-            && let Some(more) = RATE.captures(tail).and_then(|c| c.name("more"))
-            && amounts::quoted_numbers(&more.as_str().to_ascii_lowercase())
+            && let Some(extra) = more
+            && amounts::quoted_numbers(&extra.as_str().to_ascii_lowercase())
                 .next()
                 .is_some()
         {
             return None;
         }
+        let revises_bid = match watch_prices {
+            Some(super::spread_chat::PriceReply::AllCharges) => false,
+            Some(super::spread_chat::PriceReply::SameCharges) => true,
+            None => price.is_some(),
+        };
         Some(Self {
             watch_prices,
-            bid,
+            revises_bid,
+            bid: price.filter(|_| more.is_none()),
             zh: contains_cjk(text),
         })
     }
