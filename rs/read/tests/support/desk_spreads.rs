@@ -920,6 +920,16 @@ async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
                 );
             }
         }
+        if user == f.buyer && reference == Some(alert) {
+            let Some(ChatMessage::User(payload)) = chat.last() else {
+                panic!("missing typed reply")
+            };
+            let reply: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(
+                reply,
+                json!({"text":text, "in_reply_to":{"spread_alert":context["spread_alert"]}})
+            );
+        }
         let wire = chat
             .iter()
             .chain(verifier)
@@ -942,6 +952,36 @@ async fn a_spread_alert_is_owner_scoped_history_for_one_explicit_turn() {
         }
 
         if index == 0 {
+            // A visible spread calculation is rendered from the new private
+            // quote. No model has to invent a reply to a screen label.
+            let follow = json!({
+                "text":"What changed?", "mode":"type",
+                "client_turn_id":Uuid::new_v4(), "spread_alert_id":alert
+            });
+            let request = Request::post(url.as_str())
+                .header(
+                    "authorization",
+                    format!("Bearer {}", desk_fixture::token(user)),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(follow.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            let display: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(display["artifacts"][0]["question"]["kind"], "movement");
+            assert_eq!(display["artifacts"][0]["watch_id"], watch["watch_id"]);
+            assert!(
+                capture.0.lock().unwrap().is_empty(),
+                "a private calculation sent its caption to the model"
+            );
+            assert_eq!(display["proposals"], json!([]));
+            assert_eq!(
+                display["assistant_event"]["content"]["guard"]["replaced"],
+                false
+            );
+
             // The original event remains a historical fact after a rejected replacement.
             let mut expired = observation(SWAP, 2);
             expired["valid_until"] = expired["observed_at"].clone();

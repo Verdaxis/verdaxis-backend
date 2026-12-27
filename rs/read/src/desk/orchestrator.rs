@@ -1475,89 +1475,89 @@ async fn answer_turn(
         ),
     )
     .await;
-    let outcome = match looped {
+    let (reply, mut outcome) = match looped {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => return Err(TurnFailure::Model(error)),
         Err(_) => return Err(TurnFailure::Model(ModelError::Timeout)),
     };
-    let mut outcome = outcome;
-    let checked = if outcome.stopped.is_some() {
-        GuardedReply {
-            reply: outcome.reply.clone(),
+    let checked = match reply {
+        LoopReply::Caption(label) => GuardedReply {
+            reply: label.to_owned(),
             replaced: false,
             unverified: Vec::new(),
+        },
+        LoopReply::Draft(draft) => {
+            let prefer_zh = contains_cjk(&input.text) || contains_cjk(&draft);
+            // This context goes only to the verifier. A profile label can
+            // contain numbers without supplying a price or new trading terms.
+            let user_text = if context.selections.current.is_some() {
+                ""
+            } else {
+                &input.text
+            };
+            context.selections.add_to_verifier(&mut desk_context);
+            // A later tool read supersedes the turn-opening observation.
+            // Keep these facts out of persisted cards and market evidence.
+            if let Some(fields) = desk_context.as_object_mut()
+                && (outcome.settings.contains_key("watches")
+                    || outcome
+                        .artifacts
+                        .iter()
+                        .any(|card| matches!(card, DeskArtifact::VoyageAttention { .. })))
+            {
+                fields.remove("saved_settings");
+            }
+            for (key, value) in std::mem::take(&mut outcome.settings) {
+                desk_context["saved_settings"][key] = value;
+            }
+            if !quote_mentions.is_empty() && !outcome.calculated_spread() {
+                desk_context["current_voyage_check"] = json!(
+                    "No new pair was calculated. Earlier results apply only at the earlier prices."
+                );
+            }
+            let (checked, verifier_usage) = verify_with_history(
+                runtime.model.as_ref(),
+                &model_id,
+                VerifierInput {
+                    draft_reply: &draft,
+                    user_text,
+                    untrusted_user_text: input.mode == TurnMode::Forwarded,
+                    attached_untrusted_text: input.attached_untrusted_text.as_deref(),
+                    desk_context,
+                    earlier_attached_texts: &context.earlier_attached_texts,
+                    current_cards: &outcome.artifacts,
+                    earlier_user_texts: &context.earlier_user_texts,
+                    shown_cards_in_history: &context.shown_cards_history,
+                    evidence: &outcome.evidence,
+                    shows_cards: !outcome.artifacts.is_empty(),
+                    prefer_zh,
+                },
+                &context.earlier_evidence,
+                context.previous_indicative,
+            )
+            .await;
+            outcome.usage.prompt_tokens = outcome
+                .usage
+                .prompt_tokens
+                .saturating_add(verifier_usage.prompt_tokens);
+            outcome.usage.completion_tokens = outcome
+                .usage
+                .completion_tokens
+                .saturating_add(verifier_usage.completion_tokens);
+            if can_compare
+                && !tool_context.untrusted_input
+                && !checked.reply.trim().is_empty()
+                && !checked.replaced
+                && checked.unverified.is_empty()
+            {
+                if context.following_quote {
+                    outcome.spread_comparison = outcome.comparison_summary();
+                }
+                outcome.comparison_basis = outcome.checked_basis();
+            }
+            checked
         }
-    } else {
-        let prefer_zh = contains_cjk(&input.text) || contains_cjk(&outcome.reply);
-        // This context goes only to the verifier. A profile label can
-        // contain numbers without supplying a price or new trading terms.
-        let user_text = if context.selections.current.is_some() {
-            ""
-        } else {
-            &input.text
-        };
-        context.selections.add_to_verifier(&mut desk_context);
-        // A later tool read supersedes the turn-opening observation.
-        // Keep these facts out of persisted cards and market evidence.
-        if let Some(fields) = desk_context.as_object_mut()
-            && (outcome.settings.contains_key("watches")
-                || outcome
-                    .artifacts
-                    .iter()
-                    .any(|card| matches!(card, DeskArtifact::VoyageAttention { .. })))
-        {
-            fields.remove("saved_settings");
-        }
-        for (key, value) in std::mem::take(&mut outcome.settings) {
-            desk_context["saved_settings"][key] = value;
-        }
-        if !quote_mentions.is_empty() && !outcome.calculated_spread() {
-            desk_context["current_voyage_check"] = json!(
-                "No new pair was calculated. Earlier results apply only at the earlier prices."
-            );
-        }
-        let (checked, verifier_usage) = verify_with_history(
-            runtime.model.as_ref(),
-            &model_id,
-            VerifierInput {
-                draft_reply: &outcome.reply,
-                user_text,
-                untrusted_user_text: input.mode == TurnMode::Forwarded,
-                attached_untrusted_text: input.attached_untrusted_text.as_deref(),
-                desk_context,
-                earlier_attached_texts: &context.earlier_attached_texts,
-                current_cards: &outcome.artifacts,
-                earlier_user_texts: &context.earlier_user_texts,
-                shown_cards_in_history: &context.shown_cards_history,
-                evidence: &outcome.evidence,
-                shows_cards: !outcome.artifacts.is_empty(),
-                prefer_zh,
-            },
-            &context.earlier_evidence,
-            context.previous_indicative,
-        )
-        .await;
-        outcome.usage.prompt_tokens = outcome
-            .usage
-            .prompt_tokens
-            .saturating_add(verifier_usage.prompt_tokens);
-        outcome.usage.completion_tokens = outcome
-            .usage
-            .completion_tokens
-            .saturating_add(verifier_usage.completion_tokens);
-        checked
     };
-    if can_compare
-        && !tool_context.untrusted_input
-        && !checked.reply.trim().is_empty()
-        && !checked.replaced
-        && checked.unverified.is_empty()
-    {
-        if context.following_quote {
-            outcome.spread_comparison = outcome.comparison_summary();
-        }
-        outcome.comparison_basis = outcome.checked_basis();
-    }
     if quick && input.mode == TurnMode::Type && !context.untrusted_history {
         outcome.hedge_source = hedge_chat::initial(input, &outcome, &checked);
     }
@@ -2756,8 +2756,11 @@ fn initial_messages(
     let mut prompt = format!("{}\n\n{CONVERSATION_STYLE}", system_prompt(role));
     if role == DeskRole::Buyer {
         prompt.push_str(BUYER_SCENARIOS);
-        if desk_context["spread_alert"].is_object() {
+        if desk_context["spread_alert"]["kind"].is_string() {
             prompt.push_str(spread_chat::ALERT_CONTEXT);
+            if desk_context["spread_source"].is_string() {
+                prompt.push_str(spread_chat::ALERT_CHECK);
+            }
         }
         prompt.push_str(voyage_guidance(role, manual_voyages));
         if manual_voyages && desk_context["physical_booking_tool_enabled"] == true {
@@ -2816,6 +2819,13 @@ fn initial_messages(
     messages.extend(context.history.iter().cloned());
     if let Some(selection) = &context.selections.current {
         messages.push(ChatMessage::User(selection.to_string()));
+    } else if desk_context["spread_alert"]["kind"].is_string() {
+        // Keep "that" attached to the notice the buyer saw. The original
+        // message stays intact in history. No private price or ID enters chat.
+        messages.push(ChatMessage::User(
+            json!({"text":input.text,"in_reply_to":{"spread_alert":desk_context["spread_alert"]}})
+                .to_string(),
+        ));
     } else {
         let attached = input.attached_untrusted_text.as_deref();
         messages.extend(user_turn_messages(input.mode, &input.text, attached));
@@ -2823,11 +2833,18 @@ fn initial_messages(
     messages
 }
 
+/// Only a model draft can make a new factual claim. A fixed label
+/// introduces a private view or a review and has no market data to check.
+/// Keep it out of the verifier so a label cannot become a trading verdict.
+enum LoopReply {
+    Draft(String),
+    Caption(&'static str),
+}
+
 /// The result of the tool loop.
 #[derive(Default)]
 struct LoopOutcome {
     coverage: Option<super::watches::coverage_hold::Pending>,
-    reply: String,
     hedge_source: Option<hedge_chat::Origin>,
     artifacts: Vec<DeskArtifact>,
     proposal_ids: Vec<Uuid>,
@@ -2920,7 +2937,7 @@ async fn tool_loop(
     spread_prompt: Option<spread_chat::Prompt>,
     follow_up: tools::delivered::FollowUp<'_>,
     prior_plan: bool,
-) -> Result<LoopOutcome, ModelError> {
+) -> Result<(LoopReply, LoopOutcome), ModelError> {
     let mut tools = tools::tool_specs_for(context);
     let mut outcome = LoopOutcome::default();
     if let Some(prompt) = spread_prompt
@@ -2942,13 +2959,12 @@ async fn tool_loop(
         outcome
             .tool_names
             .push(ToolName::SpreadMonitor.as_str().to_owned());
-        outcome.reply = if contains_cjk(&context.source_text) {
+        let label = if contains_cjk(&context.source_text) {
             zh
         } else {
             en
-        }
-        .to_owned();
-        return Ok(outcome);
+        };
+        return Ok((LoopReply::Caption(label), outcome));
     }
     for round in 0..MAX_MODEL_ROUNDS {
         let request = ChatRequest {
@@ -3003,8 +3019,7 @@ async fn tool_loop(
                 ));
                 continue;
             }
-            outcome.reply = reply.content;
-            return Ok(outcome);
+            return Ok((LoopReply::Draft(reply.content), outcome));
         }
         let calls = reply.tool_calls.clone();
         context.checked_voyage |= calls
@@ -3019,8 +3034,10 @@ async fn tool_loop(
                 .any(|call| call.name == ToolName::ComparePortOffers.as_str())
             && ToolName::ComparePortOffers.available_for(context)
         {
-            outcome.reply = port_chat::clarify(&context.source_text).to_owned();
-            return Ok(outcome);
+            return Ok((
+                LoopReply::Caption(port_chat::clarify(&context.source_text)),
+                outcome,
+            ));
         }
         messages.push(ChatMessage::Assistant {
             content: reply.content,
@@ -3080,18 +3097,17 @@ async fn tool_loop(
             }
             _ => None,
         }) {
-            outcome.reply = if contains_cjk(&context.source_text) {
+            let label = if contains_cjk(&context.source_text) {
                 zh
             } else {
                 en
-            }
-            .to_owned();
-            return Ok(outcome);
+            };
+            return Ok((LoopReply::Caption(label), outcome));
         }
     }
-    outcome.reply = incomplete_reply(&context.source_text, &outcome.artifacts).to_owned();
+    let label = incomplete_reply(&context.source_text, &outcome.artifacts);
     outcome.stopped = Some("tool_limit");
-    Ok(outcome)
+    Ok((LoopReply::Caption(label), outcome))
 }
 
 /// A second look uses only the offered readers. Even a single lookup
@@ -4028,6 +4044,7 @@ pub(super) async fn verify_with_history(
     // “It went out” and “It was skipped” are operational claims even
     // without a number. Check the current record in any language.
     let from_alert = input.desk_context["spread_alert"].is_object();
+    let known_alert = input.desk_context["spread_alert"]["kind"].is_string();
     let unpriced = input.desk_context["current_voyage_check"].is_string();
     let verify_status = !draft_reply.trim().is_empty()
         && (unpriced
@@ -4135,7 +4152,7 @@ pub(super) async fn verify_with_history(
         messages: vec![
             ChatMessage::System(if unpriced {
                 UNPRICED_PROMPT.to_owned()
-            } else if from_alert {
+            } else if known_alert {
                 format!("{VERIFIER_PROMPT}{}", spread_chat::ALERT_CONTEXT)
             } else {
                 VERIFIER_PROMPT.to_owned()

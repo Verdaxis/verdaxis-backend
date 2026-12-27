@@ -27,8 +27,7 @@ pub const GET_MY_ORDERS: (&str, &str) = (
 );
 
 pub const GET_MY_TRADES: (&str, &str) = (
-    "Read your own confirmed, delivered and paid trades, newest first. The count, quantity and USD value cover all matching \
-     trades. The limit only changes the number of rows shown.",
+    "This user's Verdaxis trades by confirmation date (confirmed, delivered and paid), newest first. Totals cover all matches. The limit only changes rows shown. This record cannot establish current orders, physical deliveries, payments or purchases made elsewhere.",
     r#"{"type":"object","properties":{
         "period":{"type":"string","enum":["last_7_days","last_30_days"]},
         "limit":{"type":"integer","minimum":1,"maximum":50}
