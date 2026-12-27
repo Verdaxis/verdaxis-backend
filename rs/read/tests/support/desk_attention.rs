@@ -3,6 +3,37 @@ use super::*;
 
 const TODAY: &str = "/api/desk/watches?view=attention";
 
+// Local times are current model evidence only. Compare every field with
+// the UTC card and check that converting the clock never moves an instant.
+fn check_clocks(items: &Value) -> Value {
+    let mut plain = items.clone();
+    for row in plain.as_array_mut().unwrap() {
+        let times = row
+            .as_object_mut()
+            .unwrap()
+            .remove("booking_local")
+            .unwrap();
+        let zone: chrono_tz::Tz = row["timezone"].as_str().unwrap().parse().unwrap();
+        let local = |at: &Value| {
+            at.as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<Utc>>()
+                .unwrap()
+                .with_timezone(&zone)
+        };
+        let cutoff = local(&row["cutoff_at"]);
+        let mut expected = json!({"booking_closes":cutoff});
+        if row["reminder"] == "pending" {
+            expected["standard_reminder"] = json!(cutoff - chrono::Duration::minutes(30));
+        }
+        if let Some(at) = row.get("check_in_at") {
+            expected["early_check_in"] = json!(local(at));
+        }
+        assert_eq!(times, expected);
+    }
+    plain
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn voyage_attention_is_private_replayable_and_read_only() {
@@ -70,7 +101,7 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     let mut evidence = summary["items"].clone();
     assert!(evidence[0].get("reminder_skip_reason").is_none());
     evidence[0]["reminder_skip_reason"] = json!("daily alert limit reached");
-    assert_eq!(content["items"], evidence);
+    assert_eq!(check_clocks(&content["items"]), evidence);
     // This turn has no digits. The same dated facts should still reach the
     // verifier, with no private keys or change to stored history.
     let checked = f.model.last_verifier_payload();
@@ -113,6 +144,12 @@ async fn voyage_attention_is_private_replayable_and_read_only() {
     let lookup = &verified["desk_context"]["saved_settings"]["watches"][0];
     assert!(verified["desk_context"]["saved_settings"]["voyage_attention"].is_null());
     assert_eq!(lookup["vessel"], "Aurora");
+    assert_eq!(
+        lookup["booking_local"]["booking_closes"],
+        content["items"][0]["booking_local"]["booking_closes"]
+    );
+    assert!(lookup["booking_local"]["scheduled_reminder"].is_string());
+    assert!(lookup["booking_local"].get("posted_in_chat").is_none());
     assert_eq!(
         lookup["reminder_skip_reason"],
         evidence[0]["reminder_skip_reason"]
@@ -228,7 +265,7 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     let rows = &summary["items"];
     // Pending and sent notices have no skip reason, even in the tool output.
     let content = voyage_tool_result(&f, "voyage_attention");
-    assert_eq!(&content["items"], rows);
+    assert_eq!(&check_clocks(&content["items"]), rows);
     assert_eq!(
         f.model.last_verifier_payload()["current_cards"][0]["summary"],
         content
@@ -284,7 +321,7 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     let mut observed = rows.clone();
     observed[0]["check_in_reminder"] = json!("suppressed");
     observed[0]["check_in_skip_reason"] = json!("daily alert limit reached");
-    assert_eq!(latest["items"], observed);
+    assert_eq!(check_clocks(&latest["items"]), observed);
     assert_eq!(
         checked["shown_cards_in_history"][0]["summary"]["items"],
         *rows
@@ -306,7 +343,7 @@ async fn attention_shows_todays_early_check_in_separately_from_the_later_booking
     expected[0]["check_in_reminder"] = json!("suppressed");
     expected[0]["check_in_skip_reason"] = json!("daily_limit");
     assert_eq!(turn["artifacts"][0]["summary"]["items"], expected);
-    assert_eq!(updated["items"], observed);
+    assert_eq!(check_clocks(&updated["items"]), observed);
     assert!(
         f.model.last_verifier_payload()["desk_context"]["saved_settings"]["voyage_attention"]
             .is_null()
