@@ -1371,15 +1371,36 @@ async fn a_bid_only_comparison_keeps_delivery_and_fees_even_if_the_model_omits_t
         assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "37");
         // The same proposed inputs are wrong for a changed bid, right
         // for a new all-in offer. The buyer decides what changed.
-        let supplied = if expected == "26" { "2080" } else { "2060" };
-        let (status,second)=f.turn(f.buyer,thread,json!({"mode":"type","text":request}),
-           vec![tool_reply("check_delivered_spread",json!({"delivered_usd_per_mt":supplied,
-             "exit_bid_usd_per_mt":"2054","other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":"lt"})),
-             text_reply(&format!("At those costs, it's {expected} USD/mt."))]).await;
+        let mut proposed = json!({"delivered_usd_per_mt":"2060","exit_bid_usd_per_mt":"2054",
+            "other_costs_usd_per_mt":"0","target_usd_per_mt":"35","target_comparator":"lt"});
+        let mut replies = Vec::new();
+        if expected == "26" {
+            proposed["cost_change_quote"] = json!("the broker waives the $9 fee");
+            // Waiving brokerage must not also waive delivery.
+            replies.push(tool_reply(CHECK, proposed.clone()));
+            proposed["delivered_usd_per_mt"] = json!("2080");
+        }
+        replies.push(tool_reply(CHECK, proposed));
+        replies.push(text_reply(&format!(
+            "At those costs, it's {expected} USD/mt."
+        )));
+        let (status, second) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":request}),
+                replies,
+            )
+            .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(second["artifacts"], json!([]));
         assert_eq!(second["proposals"], json!([]));
         let payload = f.model.last_verifier_payload();
+        assert_eq!(
+            payload["scenario_calculations"].as_array().unwrap().len(),
+            1,
+            "{request}"
+        );
         let checked = &payload["scenario_calculations"][0];
         assert_eq!(checked["delivered_usd_per_mt"], delivered, "{request}");
         assert_eq!(checked["other_costs_usd_per_mt"], fees, "{request}");
