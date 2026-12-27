@@ -1005,11 +1005,43 @@ impl ClientChannel for SocketClient {
 pub(crate) struct CallWords {
     current: String,
     recent: Vec<String>,
-    /// A short suffix can omit a charge from the start of the call.
+    /// A short suffix or a new call can omit a previously stated charge.
     complete: bool,
 }
 
 const RECENT_UTTERANCES: usize = 4;
+
+/// A call starts with metadata only. Earlier messages can make a quote
+/// incomplete, but are neither spoken prices nor authorization.
+#[derive(Default)]
+pub(crate) struct CallHistory {
+    truncated: bool,
+    recent: Vec<String>,
+    /// While a deadline check remains in the recent turn window, the
+    /// verifier can refresh the receipt without giving it to the live model.
+    deadline_turns_left: usize,
+}
+
+impl CallHistory {
+    fn remember(&mut self, text: String, showed_deadlines: bool) {
+        if self.recent.len() == RECENT_UTTERANCES {
+            self.truncated = true;
+            self.recent.remove(0);
+        }
+        self.recent.push(text);
+        self.deadline_turns_left = if showed_deadlines {
+            RECENT_UTTERANCES
+        } else {
+            self.deadline_turns_left.saturating_sub(1)
+        };
+    }
+
+    fn interrupt(&mut self) {
+        self.truncated = true;
+        self.recent.clear();
+        self.deadline_turns_left = 0;
+    }
+}
 
 /// The user event and the attempt of a call turn. The attempt holds the
 /// turn's share of the daily budget.
@@ -1124,7 +1156,7 @@ pub(crate) trait VoiceDesk: Send + Sync {
     }
     /// The setup of a call: the role's instruction with the desk context, and
     /// the voice-safe tools of the role.
-    fn call_setup(&self) -> BoxFuture<'_, Result<VoiceSetup, ApiError>>;
+    fn call_setup(&self) -> BoxFuture<'_, Result<(VoiceSetup, CallHistory), ApiError>>;
     /// Store the user's speech and claim a turn attempt, which holds one
     /// share of the daily budget. A spent budget is a 429 refusal. The
     /// first claim includes a partial saved when the call ends.
@@ -1795,15 +1827,16 @@ async fn open_upstream(
     factory: &dyn VoiceSessionFactory,
     desk: &dyn VoiceDesk,
     mode: VoiceMode,
-) -> Result<Box<dyn LiveVoiceSession>, Ending> {
-    let setup = match mode {
-        VoiceMode::Dictate => VoiceSetup::dictation(),
+) -> Result<(Box<dyn LiveVoiceSession>, CallHistory), Ending> {
+    let (setup, previous) = match mode {
+        VoiceMode::Dictate => (VoiceSetup::dictation(), CallHistory::default()),
         VoiceMode::Call => desk
             .call_setup()
             .await
             .map_err(|_| Ending::failed("VOICE_UNAVAILABLE", "The desk is unavailable."))?,
     };
-    factory.connect(setup).await.map_err(Ending::upstream)
+    let upstream = factory.connect(setup).await.map_err(Ending::upstream)?;
+    Ok((upstream, previous))
 }
 
 /// Run one session to its end: connect the model, relay both sides, store
@@ -1829,7 +1862,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
             tool_calls: 0,
         };
     }
-    let upstream = match open_upstream(factory, desk, mode).await {
+    let (upstream, previous) = match open_upstream(factory, desk, mode).await {
         Ok(upstream) => upstream,
         Err(ending) => {
             if let Ending::Failed { code, message } = &ending {
@@ -1859,7 +1892,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
         state: Some(VoiceState::Connecting),
         input_line: Utterance::default(),
         turn: CallTurn::default(),
-        recent: Vec::new(),
+        history: previous,
         port_prompt: None,
         awaiting_prices: false,
         generation_ended: false,
@@ -1904,8 +1937,7 @@ struct Session<'a, C> {
     /// The user's utterance on the client.
     input_line: Utterance,
     turn: CallTurn,
-    /// Completed utterances and whether the buyer saw a deadline list.
-    recent: Vec<(String, bool)>,
+    history: CallHistory,
     port_prompt: Option<port_chat::Prompt>,
     /// A misheard price is not a basis for the next charge or target.
     awaiting_prices: bool,
@@ -2255,7 +2287,7 @@ impl<C: ClientChannel> Session<'_, C> {
                 // stored, and these words belong to the next answer.
                 if self.turn.answering {
                     self.finish_input().await?;
-                    self.recent.clear();
+                    self.history.interrupt();
                     self.port_prompt = None;
                     let (withdrawn, marker) = self.store_partial_turn(None).await?;
                     self.show_withdrawn(withdrawn).await?;
@@ -2385,8 +2417,8 @@ impl<C: ClientChannel> Session<'_, C> {
     fn call_words(&self) -> CallWords {
         CallWords {
             current: self.turn.heard_text(),
-            recent: self.recent.iter().map(|(text, _)| text.clone()).collect(),
-            complete: self.turns as usize <= RECENT_UTTERANCES,
+            recent: self.history.recent.clone(),
+            complete: !self.history.truncated,
         }
     }
 
@@ -2612,11 +2644,11 @@ impl<C: ClientChannel> Session<'_, C> {
         // A provider timeout can outlast the server's shutdown grace period.
         // Keep hangup and access expiry responsive even if the model stalls.
         let desk = self.desk;
-        // A reminder may have posted since the last spoken check. Refresh
+        // A reminder may have posted since the last chat or call check. Refresh
         // only for the verifier, without showing or saving another card.
         if !self.turn.showed_attention()
             && !self.turn.settings.contains_key("watches")
-            && self.recent.iter().any(|(_, shown)| *shown)
+            && self.history.deadline_turns_left > 0
         {
             let opened = self.open_turn().await?;
             if !opened.untrusted {
@@ -2728,12 +2760,9 @@ impl<C: ClientChannel> Session<'_, C> {
             let current = self.turn.heard.trim().to_owned();
             self.awaiting_prices = self.needs_prices();
             if current.is_empty() || self.turn.heard_cut || self.turn.interrupted {
-                self.recent.clear();
+                self.history.interrupt();
             } else if !self.awaiting_prices {
-                if self.recent.len() == RECENT_UTTERANCES {
-                    self.recent.remove(0);
-                }
-                self.recent.push((current, self.turn.showed_attention()));
+                self.history.remember(current, self.turn.showed_attention());
             }
             match self.store_turn(answer.clone(), None).await? {
                 TurnFinishOutcome::Completed => {
@@ -2751,7 +2780,7 @@ impl<C: ClientChannel> Session<'_, C> {
                     self.release(&answer.reply, speech).await?;
                 }
                 TurnFinishOutcome::AttemptExpired { withdrawn, reply } => {
-                    self.recent.clear();
+                    self.history.interrupt();
                     self.port_prompt = None;
                     self.show_withdrawn(withdrawn).await?;
                     self.release(reply, Vec::new()).await?;
@@ -2841,14 +2870,14 @@ impl<C: ClientChannel> Session<'_, C> {
             self.show_withdrawn(withdrawn).await?;
         }
         self.mode = mode;
-        self.recent.clear();
+        self.awaiting_prices = false;
         self.port_prompt = None;
         self.generation_ended = false;
         self.audio_closed = false;
         self.flush_at = None;
         self.dictation = Dictation::Idle;
         self.set_state(VoiceState::Connecting).await?;
-        self.upstream = open_upstream(self.factory, self.desk, mode).await?;
+        (self.upstream, self.history) = open_upstream(self.factory, self.desk, mode).await?;
         self.set_state(VoiceState::Listening).await
     }
 
@@ -3094,11 +3123,12 @@ impl VoiceDesk for PgVoiceDesk {
         tools::port_comparison::eligible(&self.runtime.app.config.phase2.desk, self.actor)
             .then_some(&self.runtime.app.policy)
     }
-    fn call_setup(&self) -> BoxFuture<'_, Result<VoiceSetup, ApiError>> {
+    fn call_setup(&self) -> BoxFuture<'_, Result<(VoiceSetup, CallHistory), ApiError>> {
         Box::pin(async move {
             let actor = self.actor;
             let thread_id = self.thread_id;
-            let (profile, memory, untrusted) =
+            let watches = self.runtime.app.config.phase2.desk.watches_enabled;
+            let (profile, memory, untrusted, previous) =
                 crate::run_admitted(&self.runtime.app, move |conn| {
                     Box::pin(async move {
                         let profile = profile::read_profile(&mut *conn, &actor).await?;
@@ -3110,7 +3140,29 @@ impl VoiceDesk for PgVoiceDesk {
                             i32::MAX,
                         )
                         .await?;
-                        Ok((profile, memory, untrusted))
+                        let mut previous = CallHistory::default();
+                        if actor.role == DeskRole::Buyer {
+                            let turns = sqlx::query_scalar::<_, bool>(
+                                r#"SELECT artifacts @> '[{"artifact_type":"voyage_attention"}]'::jsonb
+                                   FROM public.desk_events
+                                  WHERE thread_id = $1 AND user_id = $2 AND organization_id = $3
+                                    AND kind = 'assistant_turn' AND created_at > now() - interval '15 minutes'
+                                  ORDER BY seq DESC LIMIT $4"#,
+                            )
+                            .bind(thread_id)
+                            .bind(actor.user_id)
+                            .bind(actor.organization_id)
+                            .bind(RECENT_UTTERANCES as i64)
+                            .fetch_all(&mut *conn)
+                            .await
+                            .map_err(|_| ApiError::database())?;
+                            previous.truncated = !turns.is_empty();
+                            if watches && !untrusted {
+                                previous.deadline_turns_left = turns.iter().position(|shown| *shown)
+                                    .map_or(0, |age| RECENT_UTTERANCES - age);
+                            }
+                        }
+                        Ok((profile, memory, untrusted, previous))
                     })
                 })
                 .await?;
@@ -3121,7 +3173,7 @@ impl VoiceDesk for PgVoiceDesk {
                     json!({"category": fact["category"], "key": fact["fact_key"], "value": fact["fact_value"]})
                 })
                 .collect();
-            let desk_context = json!({
+            let mut desk_context = json!({
                 "today_utc": Utc::now().date_naive().to_string(),
                 "role": actor.role.as_str(),
                 "preferred_hubs": profile["preferred_hubs"],
@@ -3130,8 +3182,11 @@ impl VoiceDesk for PgVoiceDesk {
                 "compliance_posture": profile["compliance_posture"],
                 "remembered_facts": facts,
             });
+            if previous.truncated {
+                desk_context["recent_chat"] =
+                    json!("Earlier messages and their terms are not included in this call.");
+            }
             let screen_prompt = if self.screen { SCREEN_PROMPT } else { "" };
-            let watches = self.runtime.app.config.phase2.desk.watches_enabled;
             let ports = !untrusted
                 && tools::port_comparison::eligible(&self.runtime.app.config.phase2.desk, actor);
             let physical = watches
@@ -3161,11 +3216,14 @@ impl VoiceDesk for PgVoiceDesk {
                 if ports { SPOKEN_PORTS } else { "" },
             );
             let tools = tools::call_tool_specs(actor.role, watches, untrusted, self.screen, ports);
-            Ok(VoiceSetup {
-                mode: VoiceMode::Call,
-                instruction: Some(instruction),
-                tools: tools::with_physical_bookings(tools, physical),
-            })
+            Ok((
+                VoiceSetup {
+                    mode: VoiceMode::Call,
+                    instruction: Some(instruction),
+                    tools: tools::with_physical_bookings(tools, physical),
+                },
+                previous,
+            ))
         })
     }
 
@@ -3663,13 +3721,16 @@ mod tests {
     }
 
     impl VoiceDesk for FakeDesk {
-        fn call_setup(&self) -> BoxFuture<'_, Result<VoiceSetup, ApiError>> {
+        fn call_setup(&self) -> BoxFuture<'_, Result<(VoiceSetup, CallHistory), ApiError>> {
             Box::pin(async {
-                Ok(VoiceSetup {
-                    mode: VoiceMode::Call,
-                    instruction: Some("Speak briefly.".to_owned()),
-                    tools: tools::tool_specs(DeskRole::Buyer, true),
-                })
+                Ok((
+                    VoiceSetup {
+                        mode: VoiceMode::Call,
+                        instruction: Some("Speak briefly.".to_owned()),
+                        tools: tools::tool_specs(DeskRole::Buyer, true),
+                    },
+                    CallHistory::default(),
+                ))
             })
         }
 
@@ -4188,6 +4249,28 @@ mod tests {
                 summary,
             },
         )
+    }
+
+    #[test]
+    fn a_shortened_call_cannot_supply_a_standalone_price_pair() {
+        let mut history = CallHistory::default();
+        history.remember("Add the separate broker fee.".into(), true);
+        for index in 1..RECENT_UTTERANCES {
+            history.remember(index.to_string(), false);
+        }
+        assert!(!history.truncated);
+        assert_eq!(history.deadline_turns_left, 1);
+        history.remember("Now the quotes.".into(), false);
+        assert!(history.truncated);
+        assert_eq!(history.deadline_turns_left, 0);
+        assert_eq!(history.recent.len(), RECENT_UTTERANCES);
+
+        let mut interrupted = CallHistory::default();
+        interrupted.remember("Add the separate broker fee.".into(), true);
+        interrupted.interrupt();
+        assert!(interrupted.truncated);
+        assert!(interrupted.recent.is_empty());
+        assert_eq!(interrupted.deadline_turns_left, 0);
     }
 
     #[test]

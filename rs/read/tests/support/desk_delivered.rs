@@ -278,6 +278,63 @@ async fn hang_up(mut socket: Socket) {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_call_after_a_typed_check_keeps_the_question_and_refreshes_the_receipt_privately() {
+    use verdaxis_read::desk::proactive::booking::reminder_pass;
+    let f = Fixture::with_watches(true).await;
+    buyer_control(&f, json!({"max_daily_proactive_wakes":0})).await;
+    let mut terms = voyage_arguments();
+    terms["cutoff_at"] = json!(
+        (Utc::now() + chrono::Duration::minutes(15))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    let watch = save_voyage(&f, terms, &json!(Uuid::new_v4())).await;
+    let thread = f.thread(f.buyer).await;
+    let (status, turn) = f.turn(f.buyer, thread,
+        json!({"mode":"type","text":"Check Aurora's deadline. When we price it, include the HarborStone fee of $9/mt."}),
+        vec![tool_reply("voyage_attention", json!({})), text_reply("The reminder is pending.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        turn["artifacts"][0]["summary"]["items"][0]["reminder"],
+        "pending"
+    );
+    assert_eq!(reminder_pass(&f.state, Utc::now()).await.unwrap(), 0);
+    let question = "Does that include all your other charges?";
+    f.script_turn(vec![
+        Step::Event(UpstreamEvent::InputTranscript {
+            text: START.into(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::Audio(Bytes::from_static(&[1, 0, 2, 0]))),
+        Step::Event(UpstreamEvent::OutputTranscript {
+            text: question.into(),
+            finished: true,
+        }),
+        Step::Event(UpstreamEvent::TurnComplete),
+    ]);
+    let mut socket = begin_call(&f, f.buyer, thread).await;
+    let (frames, audio) = voice_turn(&mut socket).await;
+    hang_up(socket).await;
+    let setup = f.voice.setups().pop().unwrap().instruction.unwrap();
+    assert!(!setup.contains("HarborStone") && !setup.contains("Aurora"));
+    assert_eq!(spoken_reply(&frames), [question]);
+    assert_eq!(audio, 1);
+    assert!(f.voice.tool_results().is_empty());
+    let payload = f.model.last_verifier_payload();
+    assert_eq!(payload["draft_reply"], question);
+    let item = &payload["desk_context"]["saved_settings"]["voyage_attention"]["items"][0];
+    assert_eq!(item["reminder_skip_reason"], "daily alert limit reached");
+    assert_eq!(item["vessel"], "Aurora");
+    assert!(
+        !payload
+            .to_string()
+            .contains(watch["watch_id"].as_str().unwrap())
+    );
+    assert_eq!(payload["current_cards"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_spoken_pair_does_not_overwrite_a_fee_from_the_previous_utterance() {
     for repeat in [false, true] {
         let f = Fixture::new().await;
