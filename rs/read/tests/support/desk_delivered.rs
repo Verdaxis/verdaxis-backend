@@ -1229,9 +1229,18 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
                 serde_json::from_str::<Value>(body).ok()
             })
             .unwrap();
-        assert_eq!(context["previous_spread_check"], latest);
+        assert!(
+            second["assistant_event"]["content"]
+                .get("comparison_basis")
+                .is_none()
+        );
+        let mut private = latest;
+        private["earlier_costs"] =
+            json!({"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0"});
+        private["exit_bid_usd_per_mt"] = json!("2045");
+        assert_eq!(context["previous_spread_check"], private);
         let check = f.model.last_verifier_payload();
-        assert_eq!(check["desk_context"]["previous_spread_check"], latest);
+        assert_eq!(check["desk_context"]["previous_spread_check"], private);
         assert_eq!(check["scenario_calculations"], json!([]));
         assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
         assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
@@ -1380,6 +1389,87 @@ async fn a_bid_only_comparison_keeps_delivery_and_fees_even_if_the_model_omits_t
             second["assistant_event"]["content"]["turn_evidence"],
             json!([])
         );
+    }
+    assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
+    assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn consecutive_bids_keep_the_checked_delivery_and_the_latest_fee_privately() {
+    let f = Fixture::with_watches(true).await;
+    let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let mut initial = voyage_quote_args(&saved);
+    initial["other_costs_usd_per_mt"] = json!("9");
+    for (question, bid, fee, spread) in [
+        ("Swap bid is now $2054/mt. Same costs.", "2054", "9", "35"),
+        (
+            "Use $2080 delivered, bid $2052, brokerage now waived and no other charges.",
+            "2052",
+            "0",
+            "28",
+        ),
+    ] {
+        let thread = f.thread(f.buyer).await;
+        let (status,first)=f.turn(f.buyer,thread,
+            json!({"mode":"type","text":"Check Aurora. Fuel 2060, delivery 20, exit bid 2052, fees 9 in USD/mt."}),
+            vec![tool_reply("check_voyage",initial.clone()),text_reply("That is $37/mt.")]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["artifacts"][0]["result"]["spread_usd_per_mt"], "37");
+        let body = json!({"mode":"type","client_turn_id":Uuid::new_v4(),"text":question});
+        let (status, second) = f
+            .turn(
+                f.buyer,
+                thread,
+                body.clone(),
+                vec![
+                    tool_reply(
+                        CHECK,
+                        json!({"delivered_usd_per_mt":"2080","exit_bid_usd_per_mt":bid,
+                "other_costs_usd_per_mt":fee,"target_usd_per_mt":"35","target_comparator":"lt"}),
+                    ),
+                    text_reply(&format!("That's {spread} USD/mt.")),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, replay) = f.post_turn(f.buyer, thread, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay["replayed"], true);
+        let events = f.events(f.buyer, thread).await;
+        for event in [
+            &second["assistant_event"],
+            &replay["assistant_event"],
+            &events[3],
+        ] {
+            let content = &event["content"];
+            assert!(content.get("comparison_basis").is_none());
+            assert_eq!(content["turn_evidence"], json!([]));
+            assert_eq!(content["spread_comparison"]["spread_usd_per_mt"], spread);
+            assert_eq!(content["spread_comparison"].as_object().unwrap().len(), 4);
+        }
+        // A model that has lost delivery must not provide an incorrect
+        // first result to the verifier. Retry with just the actual bid.
+        let (status,third)=f.turn(f.buyer,thread,
+            json!({"mode":"type","text":"另一个掉期平仓买价是每吨2051美元，其他费用都不变。还符合我设的目标吗？"}),
+            vec![tool_reply(CHECK,json!({"delivered_usd_per_mt":"2060","exit_bid_usd_per_mt":"2051",
+                "other_costs_usd_per_mt":fee,"target_usd_per_mt":"35"})),
+                tool_reply(CHECK,json!({"exit_bid_usd_per_mt":"2051"})),
+                text_reply(if fee=="9" {"价差为每吨38美元。"} else {"价差为每吨29美元。"})]).await;
+        assert_eq!(status, StatusCode::OK);
+        let verified = f.model.last_verifier_payload();
+        let values = verified["scenario_calculations"].as_array().unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0]["delivered_usd_per_mt"], "2080");
+        assert_eq!(values[0]["other_costs_usd_per_mt"], fee);
+        assert_eq!(
+            values[0]["spread_usd_per_mt"],
+            if fee == "9" { "38" } else { "29" }
+        );
+        assert_eq!(values[0]["target_met"], fee == "0");
+        assert_eq!(third["artifacts"], json!([]));
+        assert_eq!(third["proposals"], json!([]));
     }
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);

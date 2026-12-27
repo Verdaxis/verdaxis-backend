@@ -43,16 +43,13 @@ static AFTER: LazyLock<Regex> = LazyLock::new(|| {
 static NOT_PRICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:%|％|percent\b|mt\b|tonnes?\b|tons?\b|hours?\b|minutes?\b|[ap]\.?m\.?\b|points?\b|吨|点钟)").unwrap()
 });
-static OTHER_UNIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:gallons?|lit(?:er|re)s?|barrels?|bbl|gal|kg)\b|每[升桶]|/[升桶]").unwrap()
-});
 
 pub(in crate::desk) fn ambiguous(text: &str) -> bool {
     if !PAIR.0.is_match(text) || !PAIR.1.is_match(text) {
         return false;
     }
     // Exclude units where these levels can be ordinary prices.
-    if OTHER_UNIT.is_match(text) {
+    if crate::desk::amounts::other_unit(text) {
         return false;
     }
 

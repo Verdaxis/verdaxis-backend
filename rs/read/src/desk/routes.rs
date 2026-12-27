@@ -995,7 +995,7 @@ const FEED_EVENT_JSON: &str = "jsonb_build_object('id', e.id, 'thread_id', e.thr
      'seq', e.seq, 'kind', e.kind, 'mode', e.mode, 'client_turn_id', e.client_turn_id, \
      'content', CASE \
          WHEN e.kind = 'assistant_turn' AND jsonb_typeof(e.content->'reply') = 'string' \
-             THEN e.content || jsonb_build_object('text', e.content->'reply') \
+             THEN (e.content - 'comparison_basis') || jsonb_build_object('text', e.content->'reply') \
          WHEN e.kind = 'user_voice' AND final_speech.heard IS NOT NULL \
              THEN e.content || jsonb_build_object('text', final_speech.heard) \
          ELSE e.content END, \

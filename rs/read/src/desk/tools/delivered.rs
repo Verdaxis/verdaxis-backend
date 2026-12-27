@@ -59,7 +59,7 @@ impl Quotes {
     }
 }
 
-/// The last trusted result and up to two numeric mentions in the
+/// The last trusted result and all numeric mentions in the
 /// current message. Applies only to this hypothetical comparison.
 #[derive(Clone, Copy)]
 pub(in crate::desk) struct FollowUp<'a> {
@@ -73,13 +73,56 @@ fn decimal(value: &Value) -> Option<Decimal> {
     value.as_str().and_then(parse_exact)
 }
 
+// Keep the buyer's quoted currency and unit. A price quoted as a total
+// cannot be deducted from a per-tonne cost. A question about the total
+// after comparing two rates is still fine.
+fn incompatible_rate(source: &str) -> bool {
+    static EXPLICIT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?ix)[€£¥￥]|人民币|欧元|英镑|日元|新币|美分|总价|整船价|包干价|",
+            r"\b(?:eur|gbp|cny|sgd|cad|aud|jpy|hkd|krw|idr|myr|chf|inr|rmb|cents?)\b|",
+            r"\d\s*(?:usd|dollars?)?\s*(?:total|flat|lump[\s-]*sum)\b|",
+            r"\b(?:total|flat|lump[\s-]*sum)\s+(?:of\s+)?(?:usd\s*|\$)?\d"
+        ))
+        .unwrap()
+    });
+    crate::desk::amounts::other_unit(source) || EXPLICIT.is_match(source)
+}
+
 impl FollowUp<'_> {
+    // Repeating a tonnage, target or unchanged fee does not change the fuel price.
+    // Look at the full message so later, genuinely new costs still count.
+    fn only_bid(self, bid: Decimal, fees: Option<Decimal>) -> bool {
+        let quantity = decimal(&self.previous["quantity_mt"]);
+        let target = decimal(&self.previous["target_usd_per_mt"]);
+        let repeated_fee = decimal(&self.previous["earlier_costs"]["other_costs_usd_per_mt"])
+            .filter(|old| fees.is_none_or(|current| current == *old));
+        self.quoted.contains(&bid)
+            && self.quoted.iter().all(|&value| {
+                value == bid
+                    || Some(value) == quantity
+                    || Some(value) == target
+                    || Some(value) == repeated_fee
+            })
+    }
+
     /// Do not lose delivery or fees if the model repeats only the fuel
     /// price for a bid change. Keep the buyer's exact condition at equality.
-    fn apply(self, terms: &mut Quotes) {
+    fn apply(self, terms: &mut Quotes) -> Result<(), ToolError> {
         let target = &self.previous["target_usd_per_mt"];
         let condition = &self.previous["target_comparator"];
         let costs = &self.previous["earlier_costs"];
+        let supplied_bid = parse_exact(&terms.exit_bid_usd_per_mt);
+        let supplied_fees = terms
+            .other_costs_usd_per_mt
+            .as_deref()
+            .and_then(parse_exact);
+        let revised_bid = supplied_bid.is_some_and(|value| self.only_bid(value, supplied_fees));
+        if costs.is_object() && revised_bid && incompatible_rate(self.source) {
+            return Err(ToolError::invalid(
+                "The earlier costs are in USD per metric tonne. Confirm a matching exit bid before comparing.",
+            ));
+        }
         // With only an exit bid the caller can use the checked basis
         // directly. Never fill a partially supplied fuel price or delivery.
         let bid_only = terms.delivered_usd_per_mt.is_none()
@@ -101,8 +144,8 @@ impl FollowUp<'_> {
             }
         } else if bid_only
             && costs.is_object()
-            && let Some(bid) = parse_exact(&terms.exit_bid_usd_per_mt)
-            && (self.quoted == [bid]
+            && let Some(bid) = supplied_bid
+            && (revised_bid
                 || (self.quoted.is_empty()
                     && decimal(&self.previous["exit_bid_usd_per_mt"]) == Some(bid)))
         {
@@ -121,6 +164,7 @@ impl FollowUp<'_> {
         {
             terms.target_comparator = condition.as_str().map(str::to_owned);
         }
+        Ok(())
     }
 
     /// A buyer can waive a fee in words. Preserve their wording for the
@@ -142,12 +186,9 @@ impl FollowUp<'_> {
             return None;
         }
         let spread = decimal(&self.previous["spread_usd_per_mt"])?;
-        let bid = self
-            .quoted
-            .first()
-            .copied()
-            .unwrap_or(delivered + fees - spread);
-        (decimal(&facts["exit_bid_usd_per_mt"]) == Some(bid)).then_some(change)
+        let bid = decimal(&facts["exit_bid_usd_per_mt"])?;
+        (self.quoted.contains(&bid) || (self.quoted.is_empty() && bid == delivered + fees - spread))
+            .then_some(change)
     }
 
     /// Keep unsupported reconstructions out of verifier evidence. Free-form
@@ -169,8 +210,12 @@ impl FollowUp<'_> {
                     || (facts["target_met"].is_boolean()
                         && facts["target_met"] != self.previous["target_met"])
             }
-            [amount] if decimal(&facts["exit_bid_usd_per_mt"]) == Some(*amount) => changed_costs,
-            _ => false,
+            _ => {
+                changed_costs
+                    && decimal(&facts["exit_bid_usd_per_mt"]).is_some_and(|bid| {
+                        self.only_bid(bid, decimal(&facts["other_costs_usd_per_mt"]))
+                    })
+            }
         }
     }
 }
@@ -180,7 +225,7 @@ pub(super) fn check(
     follow_up: Option<FollowUp<'_>>,
 ) -> Result<ToolOutput, ToolError> {
     if let Some(prior) = follow_up {
-        prior.apply(&mut quotes);
+        prior.apply(&mut quotes)?;
     }
     let prices = quotes.prices()?;
     let mut facts = json!({
@@ -720,6 +765,63 @@ mod tests {
         let waived = run("2080", Some("0"), &[bid, Decimal::ZERO]).unwrap();
         assert_eq!(waived["spread_usd_per_mt"], "26");
         assert_eq!(waived["target_met"], true);
+    }
+
+    #[test]
+    fn a_repeated_target_or_quantity_is_not_a_second_quote() {
+        let previous = json!({"quantity_mt":"500","earlier_costs":{"fuel_usd_per_mt":"2060",
+            "delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"9"},"exit_bid_usd_per_mt":"2052",
+            "spread_usd_per_mt":"37","target_usd_per_mt":"35","target_comparator":"lt","target_met":false});
+        let run = |text: &str, bid: &str, price: Option<&str>| {
+            let quoted = crate::desk::amounts::quoted_numbers(text).collect::<Vec<_>>();
+            let terms = json!({"delivered_usd_per_mt":price,"other_costs_usd_per_mt":"9",
+                "exit_bid_usd_per_mt":bid,"target_usd_per_mt":"35"});
+            check(
+                serde_json::from_value(terms).unwrap(),
+                Some(FollowUp {
+                    previous: &previous,
+                    bid: None,
+                    quoted: &quoted,
+                    source: text,
+                }),
+            )
+            .map(|out| out.content)
+        };
+        for request in [
+            "At $2,054, same costs, am I below $35?",
+            "For 500 MT, bid $2,054, same fees.",
+            "Exit bid $2,054, same $9 brokerage. Am I inside?",
+        ] {
+            assert!(run(request, "2054", Some("2060")).is_err());
+            let result = run(request, "2054", None).unwrap();
+            assert_eq!(result["spread_usd_per_mt"], "35");
+            assert_eq!(result["target_met"], false);
+        }
+        for (text, bid) in [
+            ("Exit bid is $78/bbl", "78"),
+            ("At $78/bbl, same $9 brokerage?", "78"),
+            ("按每桶78美元呢？", "78"),
+            ("Exit €2054/mt", "2054"),
+            ("Exit bid $2,054 total", "2054"),
+            ("Now $4.25 per gallon", "4.25"),
+        ] {
+            for price in [None, Some("2080")] {
+                assert!(run(text, bid, price).is_err(), "{text}");
+            }
+        }
+        for request in ["At $2054, what is the total?", "每公吨2054美元，其他不变。"] {
+            assert_eq!(
+                run(request, "2054", None).unwrap()["spread_usd_per_mt"],
+                "35"
+            );
+        }
+        let fresh = run(
+            "500 MT, exit $2054 and only $2060 delivered now.",
+            "2054",
+            Some("2060"),
+        )
+        .unwrap();
+        assert_eq!(fresh["spread_usd_per_mt"], "15");
     }
 
     #[test]

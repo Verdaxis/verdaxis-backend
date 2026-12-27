@@ -52,6 +52,15 @@ pub(super) fn quoted_numbers(text: &str) -> impl Iterator<Item = Decimal> + '_ {
         .filter_map(|m| parse_exact(&m.as_str().replace(',', "")))
 }
 
+/// A price on a different physical basis is neither a low USD/mt
+/// observation nor an invitation to guess a conversion factor.
+pub(super) fn other_unit(text: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:gallons?|lit(?:er|re)s?|barrels?|bbls?|gal|kgs?|kilograms?|(?:short|long|imperial)\s+tons?)\b|(?:每|/)\s*(?:升|桶|公斤|千克)").unwrap()
+    });
+    RE.is_match(text)
+}
+
 /// True when `value` has at most two decimal places after trailing zeros
 /// are removed: `748.120` has cent scale and `748.125` has not.
 pub fn has_cent_scale(value: Decimal) -> bool {

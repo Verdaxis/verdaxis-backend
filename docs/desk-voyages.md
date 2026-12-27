@@ -13,6 +13,12 @@ A buyer can start with “Remind me to book 500 MT of biomethanol for Aurora in 
 
 These tools are available to buyers only when the pilot is enabled. None can write a watch or place an order. Chat questions, their quote inputs and the calculated replies are part of normal chat history. They do not refresh the saved terms or become live market data. Manual entry remains available from the saved voyage list.
 
+### A second bid on the same terms
+
+A buyer can change just the swap exit bid. For a previous $2,060/MT fuel price plus $20/MT delivery and $9/MT brokerage, a $2,054/MT exit bid gives a $35/MT spread. This misses a target of strictly below $35/MT. If the broker waives the fee, the spread becomes $26/MT. The delivery charge still applies.
+
+The calculator can use the previous checked costs for a hypothetical in the same conversation. For a verified single comparison with a target and explicit fees, the service keeps the calculation basis with the chat event. It is available only for the adjacent follow-up within 15 minutes. The public comparison summary contains the spread, target, comparison rule and result. A corrected reply or a mix of tools leaves no reusable comparison. Ask for a matching USD/MT rate if a quote uses a different unit. Changing a bid in chat does not update the voyage, replace an active monitor’s inputs or authorize a trade.
+
 ## A booking reminder without a swap
 
 > Remind me to book 500 MT of Bio Methanol for Aurora in Rotterdam for 12 January 2027. Give me a day’s notice.
