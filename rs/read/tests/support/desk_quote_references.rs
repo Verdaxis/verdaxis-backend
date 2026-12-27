@@ -33,11 +33,13 @@ fn model_context(f: &Fixture) -> Value {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
-    for (target, key, save) in [
-        (true, "previous_spread_check", false),
-        (false, "previous_scenario", false),
-        (true, "previous_spread_check", true),
+    for (target, prior_key, save) in [
+        (true, Some("previous_spread_check"), false),
+        (false, Some("previous_scenario"), false),
+        (true, Some("previous_spread_check"), true),
+        (true, None, false),
     ] {
+        let edited = prior_key.is_none();
         let f = Fixture::with_watches(true).await;
         let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
         let path = format!(
@@ -70,6 +72,12 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
         let dated = read(&f, &path).await["last_check"].clone();
         assert_eq!(dated["spread_usd_per_mt"], "29");
 
+        if edited {
+            // Even a wording correction excludes this pair from future calculations.
+            f.model.push_verifier(Ok(text_reply(
+                r#"{"ok":false,"issues":["wording"],"edits":[{"find":"用过期买价","replace":"按过期买价"}]}"#,
+            )));
+        }
         let (status, conditional) = f
             .turn(
                 f.buyer,
@@ -84,10 +92,11 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(conditional["artifacts"], json!([]));
         assert_eq!(conditional["proposals"], json!([]));
-        assert_eq!(
-            conditional["assistant_event"]["content"]["guard"]["replaced"],
-            false
-        );
+        let answer = &conditional["assistant_event"]["content"];
+        assert_eq!(answer["guard"]["replaced"], edited);
+        if edited {
+            assert_eq!(answer["reply"], "按过期买价试算是每吨 28 美元。");
+        }
         assert_eq!(voyage_tool_result(&f, CHECK)["spread_usd_per_mt"], "28");
         assert_eq!(read(&f, &path).await["last_check"], dated);
 
@@ -99,7 +108,7 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
             quote["exit_bid_usd_per_mt"] = json!("2056.125");
             vec![find_aurora(), tool_reply("check_voyage", quote)]
         } else {
-            vec![tool_reply(CHECK, pair("2056.125", true))]
+            vec![tool_reply(CHECK, pair("2056.125", !edited))]
         };
         calls.push(text_reply("每吨 34 美元，比第一轮贵了 2500 美元。"));
         let (status, turn) = f.turn(f.buyer, thread, body(FRESH), calls).await;
@@ -127,6 +136,11 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
         let verifier = f.model.last_verifier_payload();
         let model = model_context(&f);
         for context in [&model, &verifier["desk_context"]] {
+            let Some(key) = prior_key else {
+                assert!(context["previous_spread_check"].is_null());
+                assert!(context["previous_scenario"].is_null());
+                continue;
+            };
             let prior = &context[key];
             assert_eq!(prior["saved_as_voyage_check"], false);
             assert_eq!(prior["spread_usd_per_mt"], "28");
@@ -143,6 +157,10 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
         for result in [&tool, checked] {
             if save {
                 assert_eq!(result["comparison"]["effective_total_change_usd"], "2500");
+            } else if edited {
+                assert!(result["vs_previous_pair"].is_null());
+                assert!(result["assumed_unchanged_from_previous_pair"].is_null());
+                assert!(result["target_met"].is_null());
             } else {
                 let change = &result["vs_previous_pair"];
                 assert_eq!(change["earlier_spread_usd_per_mt"], "28");
@@ -155,7 +173,19 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
             assert_eq!(points["historical_size_mt"], "500");
             let first = &points["vs_earlier_voyage_check"];
             assert_eq!(first["from_spread_usd_per_mt"], "29");
+            assert_eq!(first["spread_change_usd_per_mt"], "5");
             assert_eq!(first["cost_change_if_same_size_usd"], "2500");
+            if edited {
+                assert_eq!(first["for_buyer_at_same_terms"], "worse");
+                assert!(first.get("exit_bid_change_usd_per_mt").is_none());
+                assert!(
+                    first
+                        .get("delivered_plus_other_costs_change_usd_per_mt")
+                        .is_none()
+                );
+                assert!(points.get("vs_intervening_scenario").is_none());
+                continue;
+            }
             assert_eq!(first["exit_bid_change_usd_per_mt"], "3");
             assert_eq!(first["delivered_plus_other_costs_change_usd_per_mt"], "8");
             let expired = &points["vs_intervening_scenario"];

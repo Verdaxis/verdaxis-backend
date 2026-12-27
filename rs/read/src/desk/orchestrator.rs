@@ -1424,6 +1424,8 @@ async fn answer_turn(
             desk_context["previous_spread_check"] = prior;
         } else if let Some(prior) = context.previous_scenario.take() {
             desk_context["previous_scenario"] = prior;
+        } else if let Some(reference) = context.historical_check.take() {
+            desk_context["historical_voyage_check"] = reference;
         }
     }
     if context.previous_indicative {
@@ -1461,6 +1463,7 @@ async fn answer_turn(
                 previous: desk_context
                     .get("previous_spread_check")
                     .unwrap_or(&desk_context["previous_scenario"]),
+                historical: desk_context.get("historical_voyage_check"),
                 bid: context.revised_bid.as_deref(),
                 quoted: &quote_mentions,
                 source: &input.text,
@@ -1631,6 +1634,7 @@ struct TurnContext {
     revised_bid: Option<String>,
     previous_check: Option<Value>,
     previous_scenario: Option<Value>,
+    historical_check: Option<Value>,
     /// Only the preceding trusted review can ask for an unqualified price reply.
     spread_prompt: Option<spread_chat::Prompt>,
     hedge_reply: Option<(String, LoopOutcome)>,
@@ -1664,16 +1668,12 @@ struct HistoryEvent {
     evidence_tools: Value,
 }
 
-// The buyer can ask about either side of a what-if. Preserve the dated
-// reference for this exchange without making it an input to the calculator.
-// No IDs, target, entry price or quote history are stored on the scenario.
-fn mark_scenario(prior: &mut Value, events: &[HistoryEvent]) {
-    prior["saved_as_voyage_check"] = json!(false);
+// One recent trusted card in this thread, directly before this exchange.
+fn preceding_voyage_card(events: &[HistoryEvent]) -> Option<&Value> {
     let [.., dated, question, scenario] = events else {
-        return;
+        return None;
     };
     if !scenario.adjacent
-        || !scenario.content["comparison_basis"].is_object()
         || scenario.content["reply_to"] != json!(question.id)
         || !matches!(question.kind.as_str(), "user_text" | "user_voice")
         || question.content.get("spread_alert_id").is_some()
@@ -1682,9 +1682,45 @@ fn mark_scenario(prior: &mut Value, events: &[HistoryEvent]) {
         || dated.content["interrupted"] == true
         || dated.content["guard"]["replaced"] == true
     {
+        return None;
+    }
+    let [card] = dated.evidence_cards.as_array()?.as_slice() else {
+        return None;
+    };
+    (card["artifact_type"] == "voyage_quote").then_some(card)
+}
+
+// A correction to the intervening answer invalidates its terms, not the
+// dated receipt. Keep only the historical comparison, never either price.
+fn check_before_edit(events: &[HistoryEvent]) -> Option<Value> {
+    let last = events.last()?;
+    if last.kind != "assistant_turn"
+        || last.content["guard"]["replaced"] != true
+        || last.content["interrupted"] == true
+        || !last.content["stopped"].is_null()
+        || last.content["tool_calls"] != json!([ToolName::CheckDeliveredSpread.as_str()])
+    {
+        return None;
+    }
+    let card = preceding_voyage_card(events)?;
+    let watch = &card["watch"];
+    Some(json!({
+        "vessel":watch["vessel"], "port":watch["port"], "quantity_mt":watch["quantity_mt"],
+        "spread_usd_per_mt":card["result"]["spread_usd_per_mt"],
+        "target_usd_per_mt":watch["target_usd_per_mt"], "target_comparator":watch["comparator"]
+    }))
+}
+
+// No IDs, target, entry price or quote history are stored on the scenario.
+fn mark_scenario(prior: &mut Value, events: &[HistoryEvent]) {
+    prior["saved_as_voyage_check"] = json!(false);
+    if !events
+        .last()
+        .is_some_and(|s| s.content["comparison_basis"].is_object())
+    {
         return;
     }
-    let Some([card]) = dated.evidence_cards.as_array().map(Vec::as_slice) else {
+    let Some(card) = preceding_voyage_card(events) else {
         return;
     };
     let bid = |row: &Value| {
@@ -1692,8 +1728,7 @@ fn mark_scenario(prior: &mut Value, events: &[HistoryEvent]) {
             .as_str()
             .and_then(amounts::parse_exact)
     };
-    if card["artifact_type"] == "voyage_quote"
-        && let (Some(old), Some(new)) = (bid(&card["quote"]), bid(prior))
+    if let (Some(old), Some(new)) = (bid(&card["quote"]), bid(prior))
         && let Some(change) = new.checked_sub(old)
     {
         prior["preceding_voyage_check"] = json!({
@@ -1923,6 +1958,7 @@ async fn read_context(
                 revised_bid,
                 previous_check,
                 previous_scenario: last_scenario(&events),
+                historical_check: check_before_edit(&events),
                 spread_prompt,
                 hedge_reply: update.map(|update| update.answer(&events, untrusted_history))
                     .or_else(|| fragment.filter(|_| !untrusted_history).and_then(|f| f.answer(&events))),
@@ -4096,6 +4132,7 @@ pub(super) async fn verify_with_history(
                 .any(tools::market::has_indicative_price)
             || input.desk_context["previous_spread_check"].is_object()
             || input.desk_context["previous_scenario"].is_object()
+            || input.desk_context["historical_voyage_check"].is_object()
             || input.desk_context["saved_settings"]["watches"].is_array()
             || input.desk_context["saved_settings"]["voyage_attention"].is_object()
             || input
@@ -4469,6 +4506,37 @@ mod tests {
         assert_eq!(context["preceding_voyage_check"], expected);
         assert!(context.get("quantity_mt").is_none());
 
+        // A verifier edit can include issues. The edited prices must not
+        // become inputs. Only the first dated card is still authoritative.
+        let mut edited = history.clone();
+        edited[2].content = json!({"reply_to":edited[1].id,"tool_calls":["check_delivered_spread"],
+            "guard":{"replaced":true, "unverified":["price"]}});
+        assert!(last_scenario(&edited).is_none());
+        assert!(last_spread_check(&edited).is_none());
+        let original = check_before_edit(&edited).unwrap();
+        assert_eq!(original["spread_usd_per_mt"], "29");
+        for field in [
+            "entry_usd_per_mt",
+            "exit_bid_usd_per_mt",
+            "watch_id",
+            "earlier_costs",
+        ] {
+            assert!(original.get(field).is_none());
+        }
+        for condition in 0..7 {
+            let mut other = edited.clone();
+            match condition {
+                0 => other[0].recent = false,
+                1 => other[1].kind = "user_forwarded".into(),
+                2 => other[2].content["interrupted"] = json!(true),
+                3 => other[2].adjacent = false,
+                4 => other[2].content["stopped"] = json!("tool_limit"),
+                5 => other[2].content["tool_calls"] = json!(["find_voyages"]),
+                _ => other[2].content["guard"]["replaced"] = json!(false),
+            }
+            assert!(check_before_edit(&other).is_none());
+        }
+
         for condition in 0..7 {
             let mut other = history.clone();
             match condition {
@@ -4632,6 +4700,7 @@ mod tests {
             revised_bid: None,
             previous_check: None,
             previous_scenario: None,
+            historical_check: None,
             spread_prompt: None,
             hedge_reply: None,
             port_prompt: None,

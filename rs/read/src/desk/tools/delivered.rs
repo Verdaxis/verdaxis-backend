@@ -64,6 +64,8 @@ impl Quotes {
 #[derive(Clone, Copy)]
 pub(in crate::desk) struct FollowUp<'a> {
     pub previous: &'a Value,
+    // Historical comparison only. This cannot supply a price or position.
+    pub historical: Option<&'a Value>,
     pub bid: Option<&'a str>,
     pub quoted: &'a [Decimal],
     pub source: &'a str,
@@ -192,9 +194,15 @@ impl FollowUp<'_> {
             terms.target_comparator = condition.as_str().map(str::to_owned);
         } else if terms.target_comparator.is_none()
             && let Some(requested) = terms.target_usd_per_mt.as_deref().and_then(parse_exact)
-            && Some(requested) == decimal(target)
         {
-            terms.target_comparator = condition.as_str().map(str::to_owned);
+            // Match only a requested threshold. An edit cannot change the
+            // earlier voyage's strict limit or supply a missing target.
+            let basis = std::iter::once(self.previous)
+                .chain(self.historical)
+                .find(|v| decimal(&v["target_usd_per_mt"]) == Some(requested));
+            terms.target_comparator = basis
+                .and_then(|v| v["target_comparator"].as_str())
+                .map(str::to_owned);
         }
         Ok(carried)
     }
@@ -264,6 +272,14 @@ impl FollowUp<'_> {
     }
 }
 
+fn direction(before: Decimal, after: Decimal) -> &'static str {
+    match after.cmp(&before) {
+        std::cmp::Ordering::Less => "better",
+        std::cmp::Ordering::Greater => "worse",
+        std::cmp::Ordering::Equal => "unchanged",
+    }
+}
+
 /// Current minus previous at the same terms. Without a fully specified
 /// pair on both sides there is no like-for-like per-tonne comparison.
 pub(in crate::desk) fn compare_pair(prior: &Value, result: &Value, quote: &Value) -> Option<Value> {
@@ -276,21 +292,57 @@ pub(in crate::desk) fn compare_pair(prior: &Value, result: &Value, quote: &Value
     let before = decimal(&prior["spread_usd_per_mt"])?;
     let after = decimal(&result["spread_usd_per_mt"])?;
     let change = after.checked_sub(before)?;
-    let direction = match after.cmp(&before) {
-        std::cmp::Ordering::Less => "better",
-        std::cmp::Ordering::Greater => "worse",
-        std::cmp::Ordering::Equal => "unchanged",
-    };
     Some(json!({
         "earlier_exit_bid_usd_per_mt":prior["exit_bid_usd_per_mt"],
         "earlier_spread_usd_per_mt":plain_text(before),
         "current_spread_usd_per_mt":plain_text(after),
         "spread_change_usd_per_mt":plain_text(change),
-        "for_buyer_at_same_terms":direction,
+        "for_buyer_at_same_terms":direction(before,after),
         "delivered_change_usd_per_mt":delta(result,costs,"delivered_usd_per_mt")?,
         "exit_bid_change_usd_per_mt":delta(quote,prior,"exit_bid_usd_per_mt")?,
         "other_costs_change_usd_per_mt":delta(quote,costs,"other_costs_usd_per_mt")?,
         "basis":"Against the immediately preceding calculation only. No matched volume implied."
+    }))
+}
+
+// The buyer can ask about the original receipt after an intermediate
+// answer was corrected. Compare fully quoted figures only. Even equal
+// prices need separate mentions. Neither the correction nor its figures
+// enter this calculation.
+fn compare_receipt(input: FollowUp<'_>, facts: &Value) -> Option<Value> {
+    let earlier = input.historical?;
+    if incompatible_rate(input.source) {
+        return None;
+    }
+    let mut quoted = input.quoted.to_vec();
+    let mut require = |amount: Decimal| {
+        if !amount.is_zero() {
+            let i = quoted.iter().position(|n| *n == amount)?;
+            quoted.swap_remove(i);
+        }
+        Some(())
+    };
+    if let Some(fuel) = facts.get("fuel_usd_per_mt") {
+        require(decimal(fuel)?)?;
+        require(decimal(&facts["delivery_usd_per_mt"])?)?;
+    } else {
+        require(decimal(&facts["delivered_usd_per_mt"])?)?;
+    }
+    require(decimal(&facts["exit_bid_usd_per_mt"])?)?;
+    require(decimal(&facts["other_costs_usd_per_mt"])?)?;
+    let quantity = decimal(&earlier["quantity_mt"])?;
+    let before = decimal(&earlier["spread_usd_per_mt"])?;
+    let after = decimal(&facts["spread_usd_per_mt"])?;
+    let difference = after.checked_sub(before)?;
+    Some(json!({
+        "current_spread_usd_per_mt":plain_text(after),
+        "historical_size_mt":plain_text(quantity),
+        "vs_earlier_voyage_check":{
+            "from_spread_usd_per_mt":plain_text(before),
+            "spread_change_usd_per_mt":plain_text(difference),
+            "cost_change_if_same_size_usd":plain_text(difference.checked_mul(quantity)?),
+            "for_buyer_at_same_terms":direction(before,after)
+        }
     }))
 }
 
@@ -446,6 +498,8 @@ pub(super) fn check(
         && let Some(change) = compare_pair(prior.previous, &facts, &facts)
     {
         facts["vs_previous_pair"] = change;
+    } else if let Some(comparison) = follow_up.and_then(|input| compare_receipt(input, &facts)) {
+        facts["comparison_references"] = comparison;
     }
     Ok(ToolOutput::content(facts))
 }
@@ -825,7 +879,7 @@ mod tests {
                 "exit_bid_usd_per_mt":bid, "target_usd_per_mt":"0", "target_comparator":"lte"});
             let quoted = [parse_exact(&bid).unwrap()];
             let result = check(serde_json::from_value(original).unwrap(),
-                Some(FollowUp{previous:&previous, bid:Some(&bid), quoted:&quoted,source:""})).unwrap().content;
+                Some(FollowUp{previous:&previous,historical:None, bid:Some(&bid), quoted:&quoted,source:""})).unwrap().content;
             proptest::prop_assert_eq!(&result["spread_usd_per_mt"], &json!(price(spread)));
             proptest::prop_assert_eq!(&result["target_met"], &json!(if strict {spread < target} else {spread <= target}));
             proptest::prop_assert_eq!(&result["executable"], &json!(false));
@@ -834,7 +888,7 @@ mod tests {
                 let waiver = format!("waive the {} brokerage",price(fees));
                 let question = format!("Exit bid {bid}. Please {waiver}.");
                 let amounts = crate::desk::amounts::quoted_numbers(&question).collect::<Vec<_>>();
-                let follow = FollowUp{previous:&previous,bid:None,quoted:&amounts,source:&question};
+                let follow = FollowUp{previous:&previous,historical:None,bid:None,quoted:&amounts,source:&question};
                 let mut terms = json!({"exit_bid_usd_per_mt":bid, "other_costs_usd_per_mt":"0",
                     "cost_change_quote":waiver});
                 let waived = check(serde_json::from_value(terms.clone()).unwrap(),Some(follow)).unwrap().content;
@@ -852,6 +906,7 @@ mod tests {
             let numbers = crate::desk::amounts::quoted_numbers(text).collect::<Vec<_>>();
             let prior = FollowUp {
                 previous: &previous,
+                historical: None,
                 bid: None,
                 quoted: &numbers,
                 source: text,
@@ -959,6 +1014,65 @@ mod tests {
     }
 
     #[test]
+    fn after_an_edit_only_fresh_figures_can_be_compared_with_the_dated_receipt() {
+        let receipt = json!({"quantity_mt":"500","spread_usd_per_mt":"29",
+            "target_usd_per_mt":"35","target_comparator":"lt"});
+        let input = |quoted| FollowUp {
+            previous: &Value::Null,
+            historical: Some(&receipt),
+            bid: None,
+            quoted,
+            source: "USD/MT",
+        };
+        let prices = json!({"fuel_usd_per_mt":"2056.125","delivery_usd_per_mt":"32",
+            "other_costs_usd_per_mt":"2","exit_bid_usd_per_mt":"2056.125"});
+        let rate = parse_exact("2056.125").unwrap();
+        let mentions = [rate, rate, Decimal::from(32), Decimal::from(2)];
+        let run = |data: Value, prior| check(serde_json::from_value(data).unwrap(), Some(prior));
+        let result = run(prices.clone(), input(&mentions)).unwrap().content;
+        let refs = &result["comparison_references"];
+        let change = &refs["vs_earlier_voyage_check"];
+        assert_eq!(change["for_buyer_at_same_terms"], "worse");
+        assert_eq!(change["cost_change_if_same_size_usd"], "2500");
+        assert!(refs.get("vs_intervening_scenario").is_none());
+        assert!(result.get("target_met").is_none());
+        assert!(
+            run(
+                json!({"exit_bid_usd_per_mt":"2056.125"}),
+                input(&mentions[..1])
+            )
+            .is_err()
+        );
+        for quoted in [&mentions[..1], &mentions[1..], &mentions[..3]] {
+            let facts = run(prices.clone(), input(quoted)).unwrap().content;
+            assert!(facts.get("comparison_references").is_none());
+        }
+        let mut boundary = prices.clone();
+        boundary["other_costs_usd_per_mt"] = json!("3");
+        boundary["target_usd_per_mt"] = json!("35");
+        let updated = [rate, rate, Decimal::from(32), Decimal::from(3)];
+        let strict = run(boundary.clone(), input(&updated)).unwrap().content;
+        assert_eq!(strict["spread_usd_per_mt"], "35");
+        assert_eq!(strict["target_met"], false);
+        boundary["target_comparator"] = json!("lte");
+        assert_eq!(
+            run(boundary, input(&updated)).unwrap().content["target_met"],
+            true
+        );
+        let wrong_unit = FollowUp {
+            source: "EUR per MT",
+            ..input(&mentions)
+        };
+        assert!(
+            run(prices, wrong_unit)
+                .unwrap()
+                .content
+                .get("comparison_references")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_waiver_can_be_given_in_words_but_cannot_change_the_bid() {
         let previous = json!({
             "earlier_costs":{"delivered_usd_per_mt":"2080", "other_costs_usd_per_mt":"9"},
@@ -975,6 +1089,7 @@ mod tests {
                 serde_json::from_value(terms).unwrap(),
                 Some(FollowUp {
                     previous: &previous,
+                    historical: None,
                     bid: None,
                     quoted: &quoted,
                     source,
@@ -1017,6 +1132,7 @@ mod tests {
                     serde_json::from_value(terms).unwrap(),
                     Some(FollowUp {
                         previous: &previous,
+                        historical: None,
                         bid: None,
                         quoted: &quoted,
                         source
@@ -1028,6 +1144,7 @@ mod tests {
         let quoted = [Decimal::from(2054)];
         let prior = FollowUp {
             previous: &previous,
+            historical: None,
             bid: None,
             quoted: &quoted,
             source: "Bid $2054. Same costs.",
@@ -1056,6 +1173,7 @@ mod tests {
                 serde_json::from_value(terms).unwrap(),
                 Some(FollowUp {
                     previous: &previous,
+                    historical: None,
                     bid: None,
                     quoted,
                     source: "",
@@ -1093,6 +1211,7 @@ mod tests {
                 serde_json::from_value(terms).unwrap(),
                 Some(FollowUp {
                     previous: &previous,
+                    historical: None,
                     bid: None,
                     quoted: &quoted,
                     source: text,
@@ -1154,6 +1273,7 @@ mod tests {
                 serde_json::from_value(terms).unwrap(),
                 Some(FollowUp {
                     previous: &previous,
+                    historical: None,
                     bid: None,
                     quoted: &quoted,
                     source,
@@ -1168,6 +1288,7 @@ mod tests {
             let quoted = crate::desk::amounts::quoted_numbers(source).collect::<Vec<_>>();
             let follow = FollowUp {
                 previous: &previous,
+                historical: None,
                 bid: None,
                 quoted: &quoted,
                 source,
@@ -1258,6 +1379,7 @@ mod tests {
                     serde_json::from_value(terms).unwrap(),
                     Some(FollowUp {
                         previous: &previous,
+                        historical: None,
                         bid: None,
                         quoted: &quoted,
                         source,

@@ -53,9 +53,9 @@ impl ReviewRequest {
             "The swap exit bid for a dated voyage check is unconfirmed in this message.";
         const MISSING_DELIVERY: &str =
             "The delivery charge for a dated voyage check is unconfirmed in this message.";
-        const FEES: &str = "The buyer hasn't confirmed other charges in this message. Only a dated check needs the prices and charges together. A one-off comparison can include previously supplied fees.";
+        const FEES: &str = "A dated check needs the fuel price, delivery, other charges and exit bid together in one message. For a one-off comparison, check_delivered_spread can include earlier fees.";
         const CHARGES: &str =
-            "The buyer hasn't confirmed delivery and other charges in this message.";
+            "A dated check also needs delivery and other charges in this message.";
         static INCLUDED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"\b(?:all[- ]in|nothing else|everything included|no extras|both zero|",
