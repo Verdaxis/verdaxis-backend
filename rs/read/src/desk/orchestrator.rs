@@ -1668,6 +1668,28 @@ struct HistoryEvent {
     evidence_tools: Value,
 }
 
+impl HistoryEvent {
+    fn attempted(&self, tool: ToolName) -> bool {
+        self.kind == "assistant_turn"
+            && self.content["tool_calls"]
+                .as_array()
+                .is_some_and(|names| names.iter().any(|name| name == tool.as_str()))
+    }
+
+    // The displayed transcript can outlive a voyage revision. Only a
+    // trusted, completed check can explain what this receipt recorded.
+    fn recorded_quote(&self, card: &Value) -> bool {
+        card["artifact_type"] == "voyage_quote"
+            && self.attempted(ToolName::CheckVoyage)
+            && self.content["interrupted"] != true
+            && self.content["stopped"].is_null()
+            && self
+                .evidence_cards
+                .as_array()
+                .is_some_and(|cards| cards.contains(card))
+    }
+}
+
 // One recent trusted card in this thread, directly before this exchange.
 fn preceding_voyage_card(events: &[HistoryEvent]) -> Option<&Value> {
     let [.., dated, question, scenario] = events else {
@@ -1784,9 +1806,8 @@ fn last_spread_check(events: &[HistoryEvent]) -> Option<Value> {
         mark_scenario(&mut prior, events);
         return Some(prior);
     }
-    let mut quotes = last
-        .evidence_cards
-        .as_array()?
+    let cards = last.evidence_cards.as_array()?;
+    let mut quotes = cards
         .iter()
         .filter(|card| card["artifact_type"] == "voyage_quote");
     let quote = quotes.next()?;
@@ -1815,6 +1836,19 @@ fn last_spread_check(events: &[HistoryEvent]) -> Option<Value> {
         prior["exit_bid_usd_per_mt"] = terms["exit_bid_usd_per_mt"].clone();
         if watch["quantity_mt"].is_string() {
             prior["quantity_mt"] = watch["quantity_mt"].clone();
+            // Only the directly preceding, verified receipt can price a
+            // one-off comparison at that voyage's original hedge and size.
+            if last.adjacent
+                && cards.len() == 1
+                && last.recorded_quote(quote)
+                && last.content["guard"]["replaced"] == false
+                && last.content["guard"]["unverified"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                && result["effective_usd_per_mt"].is_string()
+            {
+                prior["effective_usd_per_mt"] = result["effective_usd_per_mt"].clone();
+            }
         }
         prior["spread_usd_per_mt"] = result["spread_usd_per_mt"].clone();
         prior["target_met"] = result["target_met"].clone();
@@ -1904,8 +1938,7 @@ async fn read_context(
             // targets or implicit responses across that feed event.
             let previous_check = if from_alert { None } else { last_spread_check(&events) };
             let attempted = |tool: ToolName| events.last().is_some_and(|e|
-                e.recent && e.kind == "assistant_turn" && e.content["tool_calls"].as_array()
-                    .is_some_and(|names| names.iter().any(|name| name == tool.as_str())));
+                e.recent && e.attempted(tool));
             let checked_voyage = attempted(ToolName::CheckVoyage);
             // A second bid can follow a simple spread or a saved voyage.
             // The tool name can guide routing. It cannot supply terms.
@@ -2227,15 +2260,27 @@ fn history_evidence(events: &[HistoryEvent]) -> Vec<Value> {
 fn history_shown_cards(events: &[HistoryEvent]) -> Vec<Value> {
     events
         .iter()
-        .filter_map(|event| event.shown_cards.as_array())
-        .flatten()
-        .map(|card| {
+        .flat_map(|event| {
+            event
+                .shown_cards
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |card| (event, card))
+        })
+        .map(|(event, card)| {
             // A private review was shown. Its identifiers and old terms
             // cannot establish today's spread or the buyer's approval.
             if card["artifact_type"] == "spread_monitor" {
                 return json!({"artifact_type":"spread_monitor","kind":card["kind"]});
             }
             let mut card = card.clone();
+            if event.recorded_quote(&card) {
+                card["record"] = json!(
+                    "Dated check in this chat against the terms saved at the time. \
+                     The check did not change those terms or start monitoring."
+                );
+            }
             // A handover can refer back to a dated check. Preserve its
             // recorded cause for both models without repeating the tool note.
             if card["artifact_type"] == "voyage_attention" {
@@ -2548,6 +2593,11 @@ fn summarize_card(card: &Value) -> String {
         "voyage_draft" => format!(
             "voyage_draft(proposed terms, may since have been saved on screen. Look up with find_voyages before a quote check, {})",
             card["terms"]
+        ),
+        "voyage_quote" if card["record"].is_string() => format!(
+            "voyage_quote({})",
+            json!({"record":card["record"],"vessel":card["watch"]["vessel"],
+                "port":card["watch"]["port"],"spread_usd_per_mt":card["result"]["spread_usd_per_mt"]})
         ),
         "voyage_quote" => {
             "voyage_quote(historical only, a fresh check needs current terms and prices)".into()
@@ -4581,6 +4631,48 @@ mod tests {
             assert!(context.get("preceding_voyage_check").is_none());
             assert!(context.get("single_price_update").is_none());
         }
+    }
+
+    #[test]
+    fn a_dated_receipt_can_be_recalled_without_reusing_its_prices() {
+        let mut event = history_event(
+            1,
+            "assistant_turn",
+            json!({
+                "tool_calls":["check_voyage"],"guard":{"replaced":false,"unverified":[]}
+            }),
+        );
+        let card = json!({"artifact_type":"voyage_quote",
+            "watch":{"vessel":"Aurora","port":"Singapore","quantity_mt":"500","watch_id":"private"},
+            "quote":{"exit_bid_usd_per_mt":"2052","other_costs_usd_per_mt":"0"},
+            "result":{"spread_usd_per_mt":"28","delivered_usd_per_mt":"2080","effective_usd_per_mt":"2028"}});
+        let history = |e: &HistoryEvent| history_shown_cards(std::slice::from_ref(e));
+        let terms = |e: &HistoryEvent| last_spread_check(std::slice::from_ref(e)).unwrap();
+        event.shown_cards = json!([card]);
+        assert!(!summarize_card(&history(&event)[0]).contains("Aurora"));
+        event.evidence_cards = json!([card]);
+        let summary = summarize_card(&history(&event)[0]);
+        for evidence in ["Dated check", "Aurora", "Singapore", "28"] {
+            assert!(summary.contains(evidence));
+        }
+        for price in ["2052", "2080", "2028", "private"] {
+            assert!(!summary.contains(price));
+        }
+        assert_eq!(event.shown_cards, json!([card]));
+        let key = "effective_usd_per_mt";
+        assert!(terms(&event).get(key).is_none());
+        event.adjacent = true;
+        event.content["tool_calls"] = json!([]);
+        assert!(terms(&event).get(key).is_none());
+        assert!(history(&event)[0]["record"].is_null());
+        event.content["tool_calls"] = json!(["check_voyage"]);
+        assert_eq!(terms(&event)[key], "2028");
+        event.content["guard"]["replaced"] = json!(true);
+        assert!(terms(&event).get(key).is_none());
+        event.content["guard"] = json!({"replaced":false,"unverified":["timeout"]});
+        assert!(terms(&event).get(key).is_none());
+        event.content["stopped"] = json!("interrupted");
+        assert!(history(&event)[0]["record"].is_null());
     }
 
     #[test]

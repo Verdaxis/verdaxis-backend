@@ -376,6 +376,22 @@ pub(in crate::desk) fn compare_pair(prior: &Value, result: &Value, quote: &Value
     }))
 }
 
+// A one-off pair has no position. If it directly follows a checked
+// voyage, the change in spread also changes that hedge's effective cost
+// one for one. Leave the reference conditional and out of the saved pair.
+fn same_hedge(prior: &Value, change: &Value) -> Option<Value> {
+    let price = decimal(&prior["effective_usd_per_mt"])?;
+    let quantity = decimal(&prior["quantity_mt"])?;
+    let delta = decimal(&change["spread_change_usd_per_mt"])?;
+    let net = price.checked_add(delta)?;
+    Some(json!({
+        "vessel":prior["vessel"],"port":prior["port"],"historical_size_mt":plain_text(quantity),
+        "effective_usd_per_mt":plain_text(net),
+        "effective_total_usd":plain_text(net.checked_mul(quantity)?),
+        "cost_change_if_same_size_usd":plain_text(delta.checked_mul(quantity)?)
+    }))
+}
+
 // The buyer can ask about the original receipt after an intermediate
 // answer was corrected. Compare fully quoted figures only. Even equal
 // prices need separate mentions. Neither the correction nor its figures
@@ -568,6 +584,11 @@ pub(super) fn check(
     if let Some(prior) = follow_up
         && let Some(change) = compare_pair(prior.previous, &facts, &facts)
     {
+        if !incompatible_rate(prior.source)
+            && let Some(totals) = same_hedge(prior.previous, &change)
+        {
+            facts["if_same_hedge_as_last_dated_check"] = totals;
+        }
         facts["vs_previous_pair"] = change;
     } else if let Some(comparison) = follow_up.and_then(|input| compare_receipt(input, &facts)) {
         facts["comparison_references"] = comparison;
@@ -1082,6 +1103,58 @@ mod tests {
         let mut unpriced = scenario;
         unpriced["other_costs_usd_per_mt"] = Value::Null;
         assert!(reference_changes(&prior, &unpriced).is_none());
+    }
+
+    #[test]
+    fn the_exit_bid_is_not_the_cost_after_a_hedge() {
+        let earlier = json!({
+            "vessel":"Aurora","port":"Singapore","quantity_mt":"500",
+            "effective_usd_per_mt":"2028","spread_usd_per_mt":"28",
+            "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0"},
+            "exit_bid_usd_per_mt":"2052"
+        });
+        let pair = json!({
+            "fuel_usd_per_mt":"2100","delivery_usd_per_mt":"25",
+            "other_costs_usd_per_mt":"0","exit_bid_usd_per_mt":"2110"
+        });
+        let text = "2100 plus 25 for delivery, no extras. I can close at 2110.";
+        let numbers: Vec<_> = crate::desk::amounts::quoted_numbers(text).collect();
+        let run = |previous: &Value, input: &Value| {
+            let prior = FollowUp {
+                previous,
+                historical: None,
+                bid: None,
+                quoted: &numbers,
+                source: text,
+            };
+            check(serde_json::from_value(input.clone()).unwrap(), Some(prior))
+                .unwrap()
+                .content
+        };
+        let r = run(&earlier, &pair);
+        assert_eq!(r["spread_usd_per_mt"], "15");
+        let key = "if_same_hedge_as_last_dated_check";
+        assert_eq!(
+            r[key],
+            json!({
+                "vessel":"Aurora","port":"Singapore","historical_size_mt":"500",
+                "effective_usd_per_mt":"2015","effective_total_usd":"1007500",
+                "cost_change_if_same_size_usd":"-6500"
+            })
+        );
+        for field in ["effective_usd_per_mt", "quantity_mt"] {
+            let mut prior = earlier.clone();
+            prior.as_object_mut().unwrap().remove(field);
+            let r = run(&prior, &pair);
+            assert!(r.get(key).is_none());
+            assert_eq!(r["vs_previous_pair"]["spread_change_usd_per_mt"], "-13");
+        }
+        let mut incomplete = pair;
+        incomplete
+            .as_object_mut()
+            .unwrap()
+            .remove("other_costs_usd_per_mt");
+        assert!(run(&earlier, &incomplete).get(key).is_none());
     }
 
     #[test]

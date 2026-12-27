@@ -1148,7 +1148,46 @@ async fn a_changed_bid_after_a_saved_check_can_be_compared_without_creating_a_ne
             "34"
         );
         assert_eq!(payload["scenario_calculations"][0]["target_met"], true);
+        assert!(
+            payload["scenario_calculations"][0]
+                .get("if_same_hedge_as_last_dated_check")
+                .is_none()
+        );
     }
+
+    let thread = saved_check(&f, &saved).await;
+    let question = "The supplier wants 2100 plus 25 delivery. Bid is 2110. No extras. What would I save on the whole lot?";
+    let pair = json!({
+        "fuel_usd_per_mt":"2100", "delivery_usd_per_mt":"25",
+        "other_costs_usd_per_mt":"0", "exit_bid_usd_per_mt":"2110"
+    });
+    let (status, change) = f
+        .turn(
+            f.buyer,
+            thread,
+            json!({"mode":"type","text":question}),
+            vec![
+                tool_reply(CHECK, pair),
+                text_reply("At the same entry and size, $2,015/MT saves $6,500."),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let checked = f.model.last_verifier_payload();
+    let key = "if_same_hedge_as_last_dated_check";
+    let net = json!({"vessel":"Aurora","port":"Singapore","historical_size_mt":"500",
+        "effective_usd_per_mt":"2015","effective_total_usd":"1007500","cost_change_if_same_size_usd":"-6500"});
+    assert_eq!(voyage_tool_result(&f, CHECK)[key], net);
+    assert_eq!(checked["scenario_calculations"][0][key], net);
+    assert!(checked["shown_cards_in_history"][0]["record"].is_string());
+    assert!(checked["desk_context"]["previous_spread_check"]["entry_usd_per_mt"].is_null());
+    assert_eq!(change["artifacts"], json!([]));
+    assert_eq!(change["proposals"], json!([]));
+    assert!(
+        !change["assistant_event"]["content"]
+            .to_string()
+            .contains(key)
+    );
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_commands").await, 1);
     assert_eq!(f.count("SELECT count(*) FROM orderbook_orders").await, 0);
     f.assert_chain_valid().await;
@@ -1164,7 +1203,8 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
         let saved = save_voyage(&f, terms, &json!(Uuid::new_v4())).await;
         let thread = saved_check(&f, &saved).await;
         let target = json!({"vessel":"Aurora","port":"Singapore","target_usd_per_mt":"35","target_comparator":comparator,
-            "quantity_mt":"500", "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0",
+            "quantity_mt":"500","effective_usd_per_mt":"2028",
+            "earlier_costs":{"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0",
                 "fuel_usd_per_mt":"2060","delivery_usd_per_mt":"20"},"exit_bid_usd_per_mt":"2052",
             "spread_usd_per_mt":"28","target_met":true});
         let (status,second) = f.turn(f.buyer,thread,
@@ -1239,6 +1279,11 @@ async fn the_same_follow_up_observes_the_buyers_exact_spread_condition() {
             json!({"delivered_usd_per_mt":"2080","other_costs_usd_per_mt":"0"});
         private["exit_bid_usd_per_mt"] = json!("2045");
         private["saved_as_voyage_check"] = json!(false);
+        private["single_price_update"] = json!({
+            "amount_usd_per_mt":"2045",
+            "used_as":"exit_bid_usd_per_mt",
+            "before":{"fuel_usd_per_mt":"2060","delivery_usd_per_mt":"20","exit_bid_usd_per_mt":"2052"}
+        });
         private["preceding_voyage_check"] = json!({"vessel":"Aurora","port":"Singapore","quantity_mt":"500",
              "spread_usd_per_mt":"28","bid_change_to_scenario_usd_per_mt":"-7"});
         assert_eq!(context["previous_spread_check"], private);

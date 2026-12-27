@@ -97,7 +97,17 @@ async fn a_conditional_pair_does_not_replace_the_first_dated_quote() {
         if edited {
             assert_eq!(answer["reply"], "按过期买价试算是每吨 28 美元。");
         }
-        assert_eq!(voyage_tool_result(&f, CHECK)["spread_usd_per_mt"], "28");
+        let conditional_facts = voyage_tool_result(&f, CHECK);
+        assert_eq!(conditional_facts["spread_usd_per_mt"], "28");
+        let key = "if_same_hedge_as_last_dated_check";
+        let net = &conditional_facts[key];
+        assert_eq!(net["effective_usd_per_mt"], "2028");
+        assert_eq!(net["effective_total_usd"], "1014000");
+        assert_eq!(net["cost_change_if_same_size_usd"], "-500");
+        assert_eq!(
+            &f.model.last_verifier_payload()["scenario_calculations"][0][key],
+            net
+        );
         assert_eq!(read(&f, &path).await["last_check"], dated);
 
         let mut calls = if save {
