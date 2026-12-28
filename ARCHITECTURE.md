@@ -559,7 +559,7 @@ and capabilities report `voice_enabled: true`, only while the desk is mounted,
 `DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
 (`runtime/desk.rs::voice_mounts`). The server holds the live model
 connection (`DESK_VOICE_MODEL`, default `gemini-3.8-live`) in one voice for every
-user (`DESK_VOICE_NAME`, default `Kore`). Dictation uses `gemini-3.5-transcribe-live` when the call model is the default. The key travels only
+user (`DESK_VOICE_NAME`, default `Kore`). Dictation uses `gemini-3.5-transcribe-live` with either the default or the optional `gemini-live-1` override. The key travels only
 in the `x-goog-api-key` handshake header. The HTTP/1.1 upgrade uses the
 same system proxy and trust settings as chat, refuses redirects and checks
 the WebSocket accept key before any setup or audio. A browser gets a ticket with its
@@ -606,15 +606,23 @@ that turn returns its earlier response without repeating the action. Different
 parameters under the same ID are refused. All requests count against the
 twelve-call limit. A call holds
 the model's words and speech of a turn (at most 4 MiB of speech) until the
-answer is generated; then the price guard checks the whole answer against the
-turn's tool results and the user's words. Gemini Live marks that end with
-`generationComplete`, and the session waits 250 ms after it for late transcript
-text (`gemini.rs`). `turnComplete` comes only after the time that the speech
-takes to play, so it does not release an answer. A tool request ends its own
-generation and turn on the wire; the call keeps one turn, so the tool results
-check the answer that follows. The model must generate speech faster than it
-plays: `gemini-4-live` and `gemini-live-1` generate it at playing speed, which
-adds the length of each answer as silence. Only an answer whose transcript is
+answer is generated. Verification can run during generation. When a draft
+that warrants checking ends in sentence punctuation, the gateway can start
+one early review against the current evidence. Further input, output text,
+tool calls or an interruption discard that review. A changed answer requires
+a fresh check and can cost an extra verifier request. Deadline refreshes,
+ambiguous prices and port comparisons retain their normal final checks.
+The review belongs to the session and is polled alongside the model, so the
+caller can interrupt during verification.
+
+Gemini 3.8 Live generates speech ahead of playback, reducing the wait for a checked answer. A first audio packet is not
+permission to play it. The provider does not guarantee a mapping from
+transcript fragments to PCM. The final structural, evidence, access and
+storage checks therefore still gate playback. The gateway uses
+`generationComplete` with up to 250 ms for late transcription, ending the
+wait early on `turnComplete`. A tool request can end a generation without
+ending the application turn. Duplex demos run separately on the Interactions API. The desk gateway never routes calls to Duplex automatically.
+Only an answer whose transcript is
 finished and that the guard accepts unchanged is released with its speech. Speech that comes after the
 last end mark clears it until a new end mark covers it, so an unverified
 figure, speech without a finished transcript, speech after the last end mark
