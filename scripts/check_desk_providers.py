@@ -23,7 +23,7 @@ VOICE_URL = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 CHAT_MODEL = "deepseek-v4-1-flash-1017"
-VOICE_MODEL = "gemini-3.8-live"
+VOICE_MODEL = "gemini-live-1"
 VOICE_NAME = "Kore"
 DICTATION_MODEL = "gemini-3.5-transcribe-live"
 KEYS = {

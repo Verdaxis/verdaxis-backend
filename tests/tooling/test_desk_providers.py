@@ -108,7 +108,7 @@ class DeskProviders(unittest.TestCase):
         self.assertNotIn("sentinel", payload)
         message = json.loads(payload)
         self.assertEqual(list(message), ["setup"])
-        self.assertEqual(message["setup"]["model"], "models/gemini-3.8-live")
+        self.assertEqual(message["setup"]["model"], "models/gemini-live-1")
         self.assertEqual(
             message["setup"]["generationConfig"]["responseModalities"], ["AUDIO"]
         )

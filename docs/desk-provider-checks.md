@@ -30,7 +30,7 @@ matches the keys available. Keep provider keys server-side and out of `VITE_*` s
 | Target | Secret | What a live run checks |
 | --- | --- | --- |
 | `text` | `MISTRAL_API_KEY` | One Mistral chat completion with `deepseek-v4-1-flash-1017` must return a native call to a synthetic function. |
-| `voice` | `GEMINI_API_KEY` | Gemini Live must accept `gemini-3.8-live` with the Kore voice, transcription and a synthetic tool declaration. The socket closes after setup. |
+| `voice` | `GEMINI_API_KEY` | Gemini Live must accept `gemini-live-1` with the Kore voice, transcription and a synthetic tool declaration. The socket closes after setup. |
 | `dictate` | `GEMINI_API_KEY` | Gemini must accept the transcription-only model `gemini-3.5-transcribe-live` without tools or a reply. |
 | `both` | Both keys | Text and voice call checks, after validating both credentials locally. Check dictation separately. |
 

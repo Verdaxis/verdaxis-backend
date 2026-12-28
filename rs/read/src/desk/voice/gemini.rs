@@ -269,7 +269,10 @@ impl VoiceSessionFactory for GeminiLiveFactory {
         // spoken answer even with only inputAudioTranscription configured.
         // Keep custom deployments on their selected model for both modes.
         if mode == VoiceMode::Dictate
-            && self.model == crate::runtime::desk_config::DEFAULT_VOICE_MODEL
+            && matches!(
+                self.model.as_str(),
+                crate::runtime::desk_config::DEFAULT_VOICE_MODEL | "gemini-3.8-live"
+            )
         {
             crate::agent::voice::TRANSCRIPTION_MODEL
         } else {
@@ -924,9 +927,8 @@ mod tests {
     #[test]
     fn default_dictation_uses_replacement_phrases_and_custom_models_are_respected() {
         let factory =
-            GeminiLiveFactory::new(FIXTURE_KEY.into(), "gemini-3.8-live", "Kore", ENDPOINT)
-                .unwrap();
-        assert_eq!(factory.model_for(VoiceMode::Call), "gemini-3.8-live");
+            GeminiLiveFactory::new(FIXTURE_KEY.into(), "gemini-live-1", "Kore", ENDPOINT).unwrap();
+        assert_eq!(factory.model_for(VoiceMode::Call), "gemini-live-1");
         assert_eq!(
             factory.model_for(VoiceMode::Dictate),
             crate::agent::voice::TRANSCRIPTION_MODEL
