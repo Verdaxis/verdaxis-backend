@@ -212,16 +212,50 @@ async fn list(State(state): State<WatchlistState>, headers: HeaderMap) -> Respon
     }
 }
 
+/// The summary of one of the actor's watchlists, read without the user-row lock.
+///
+/// The market read behind a summary can take seconds. Sign-in, the trade reads
+/// and the desk wait on the same user row, so the lock of the authenticated
+/// transaction must be gone before this starts.
+pub(super) async fn summary_response(
+    state: &WatchlistState,
+    now: DateTime<Utc>,
+    actor: Uuid,
+    watchlist: Uuid,
+) -> Response {
+    let app = state.app.clone();
+    let admission = state.settings.admission();
+    let summary = crate::run_admitted(&state.app, move |connection| {
+        Box::pin(async move {
+            let visible = capture_visible(
+                &mut *connection,
+                &app.policy,
+                &crate::market::visibility::VisibilityClock::at(now),
+                &app.config,
+            )
+            .await
+            .map_err(|_| ApiError::database())?;
+            visible
+                .detail(connection, actor, watchlist, admission)
+                .await
+                .map_err(|_| ApiError::database())
+        })
+    })
+    .await;
+    match summary {
+        Ok(Some(value)) => Json(value).into_response(),
+        Ok(None) => not_found("Watchlist not found").into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 async fn detail(
     State(state): State<WatchlistState>,
     headers: HeaderMap,
     Path(raw): Path<String>,
 ) -> Response {
     let now = Utc::now();
-    let policy = state.app.policy.clone();
-    let config = state.app.config.clone();
-    let admission = state.settings.admission();
-    let result = run(
+    let authenticated = run(
         &state,
         &headers,
         "GET",
@@ -231,26 +265,13 @@ async fn detail(
                 // User state precedes path validation, as in the FastAPI dependency chain.
                 let id =
                     path_uuid("watchlist_id", &raw).map_err(|item| unprocessable(vec![item]))?;
-                let actor = transaction.actor().id;
-                let visible = capture_visible(
-                    transaction.connection(),
-                    &policy,
-                    &crate::market::visibility::VisibilityClock::at(now),
-                    &config,
-                )
-                .await
-                .map_err(|_| ApiError::database())?;
-                visible
-                    .detail(transaction.connection(), actor, id, admission)
-                    .await
-                    .map_err(|_| ApiError::database())?
-                    .ok_or_else(|| not_found("Watchlist not found"))
+                Ok((transaction.actor().id, id))
             })
         },
     )
     .await;
-    match result {
-        Ok(value) => Json(value).into_response(),
+    match authenticated {
+        Ok((actor, id)) => summary_response(&state, now, actor, id).await,
         Err(response) => response,
     }
 }

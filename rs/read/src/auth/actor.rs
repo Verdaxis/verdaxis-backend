@@ -45,9 +45,9 @@ impl AuthenticatedRequest {
     }
 
     pub fn lock_mode(&self) -> UserLockMode {
-        // Every sign-in posts the default watchlist beside the trade reads. The
-        // summary is slow, so an exclusive lock would make those reads time out.
-        // A unique index keeps one default per user, so a shared lock is enough.
+        // Every sign-in posts the default watchlist beside the trade reads, which
+        // wait only briefly for this row. A unique index keeps one default per
+        // user, so a shared lock is enough.
         let ensures_default_watchlist =
             self.method == "POST" && self.route_template == "/api/watchlists/me";
         if ensures_default_watchlist && !self.support_context_present {

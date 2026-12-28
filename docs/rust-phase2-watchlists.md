@@ -91,13 +91,15 @@ ended with exit 255 when the SSH connection to the host dropped; it was rerun.
 `containers.rs` holds the three handlers. W03 and W11 take the user-row lock
 exclusively at authentication, so the container cap needs no further locking. W02
 takes a shared lock, because the app sends it at every sign-in beside the trade
-reads and its summary is slow. The unique index `uq_watchlists_user_default_radar`
+reads. The unique index `uq_watchlists_user_default_radar`
 keeps one radar per user when two W02 requests overlap.
 
 - W02 selects the user's default radar and inserts one only when none exists. The
-  summary is read inside a savepoint after the insert, so a failed read returns the
-  database error response and the radar still commits (source contract: Python
-  commits before it builds the summary).
+  summary is read after the commit, so a failed read returns the database error
+  response and the radar stays.
+- The summary reads (W02 and the container detail) and the event feed (W07) start
+  after the authenticated transaction ends. Their market read can take seconds,
+  and sign-in, the trade reads and the desk wait on the same user row.
 - W03 counts every container of the user, of any kind, and refuses the eleventh
   with 400. Name length counts code points and whitespace-only names pass.
 - W11 deletes events, targets and entries explicitly before the container, in one

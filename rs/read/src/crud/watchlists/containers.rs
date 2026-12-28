@@ -1,12 +1,12 @@
 //! W02, W03 and W11: the default radar and custom container writes.
 //!
-//! Every handler holds the actor's user-row lock from authentication to commit.
+//! Every write holds the actor's user-row lock from authentication to commit.
 //! The custom container writes hold it exclusively, so the container cap needs no
 //! further locking. The radar shares it with other reads, and the unique index
-//! `uq_watchlists_user_default_radar` keeps one radar per user.
-use super::http::{WatchlistState, WriteControls, not_found, refusal, run};
+//! `uq_watchlists_user_default_radar` keeps one radar per user. Its summary is
+//! read after the commit, without the lock.
+use super::http::{WatchlistState, WriteControls, not_found, refusal, run, summary_response};
 use super::validation::{parse_body, path_uuid, unprocessable, validate_create};
-use super::{Summary, capture_visible};
 use crate::ApiError;
 use axum::{
     Json,
@@ -22,14 +22,6 @@ use uuid::Uuid;
 
 const MAX_WATCHLISTS_PER_USER: i64 = 10;
 const DEFAULT_RADAR_NAME: &str = "Market Radar";
-
-/// The radar write has committed by the time the summary is read. A failed or
-/// empty summary is therefore a response, never a reason to undo the radar.
-enum RadarOutcome {
-    Summary(Summary),
-    Missing,
-    SummaryFailed,
-}
 
 /// The actor's one default radar. Python selects first and inserts only when
 /// none exists; a concurrent insert resolves to the winner's row.
@@ -67,62 +59,13 @@ async fn ensure_radar(
     }
 }
 
-/// Read the radar summary inside a savepoint so a failed read leaves the
-/// transaction (and the radar insert) intact.
-async fn read_summary(
-    connection: &mut PgConnection,
-    state: &WatchlistState,
-    now: DateTime<Utc>,
-    actor: Uuid,
-    radar: Uuid,
-    fail: bool,
-) -> RadarOutcome {
-    if sqlx::query("SAVEPOINT watchlist_summary")
-        .execute(&mut *connection)
-        .await
-        .is_err()
-    {
-        return RadarOutcome::SummaryFailed;
-    }
-    let read = async {
-        if fail {
-            return Err(sqlx::Error::PoolClosed);
-        }
-        let clock = crate::market::visibility::VisibilityClock::at(now);
-        let visible = capture_visible(
-            &mut *connection,
-            &state.app.policy,
-            &clock,
-            &state.app.config,
-        )
-        .await?;
-        visible
-            .detail(&mut *connection, actor, radar, state.settings.admission())
-            .await
-    }
-    .await;
-    match read {
-        Ok(found) => {
-            let _ = sqlx::query("RELEASE SAVEPOINT watchlist_summary")
-                .execute(&mut *connection)
-                .await;
-            found.map_or(RadarOutcome::Missing, RadarOutcome::Summary)
-        }
-        Err(_) => {
-            let _ = sqlx::query("ROLLBACK TO SAVEPOINT watchlist_summary")
-                .execute(&mut *connection)
-                .await;
-            RadarOutcome::SummaryFailed
-        }
-    }
-}
-
-/// W02: ensure the default radar, commit it, then return its summary.
+/// W02: ensure the default radar, commit it, then return its summary. A failed
+/// summary is a response, never a reason to undo the radar.
 pub(super) async fn radar(State(state): State<WatchlistState>, headers: HeaderMap) -> Response {
     let mut controls = state.settings.controls_for(&headers);
     let now = Utc::now();
-    let worker = state.clone();
-    let result = run(
+    let fail_summary = controls.fail_summary;
+    let ensured = run(
         &state,
         &headers,
         "POST",
@@ -133,23 +76,14 @@ pub(super) async fn radar(State(state): State<WatchlistState>, headers: HeaderMa
                 let radar = ensure_radar(transaction.connection(), actor, &mut controls)
                     .await
                     .map_err(|_| ApiError::database())?;
-                Ok(read_summary(
-                    transaction.connection(),
-                    &worker,
-                    now,
-                    actor,
-                    radar,
-                    controls.fail_summary,
-                )
-                .await)
+                Ok((actor, radar))
             })
         },
     )
     .await;
-    match result {
-        Ok(RadarOutcome::Summary(summary)) => Json(summary).into_response(),
-        Ok(RadarOutcome::Missing) => not_found("Watchlist not found").into_response(),
-        Ok(RadarOutcome::SummaryFailed) => ApiError::database().into_response(),
+    match ensured {
+        Ok(_) if fail_summary => ApiError::database().into_response(),
+        Ok((actor, radar)) => summary_response(&state, now, actor, radar).await,
         Err(response) => response,
     }
 }
