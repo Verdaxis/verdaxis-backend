@@ -367,6 +367,18 @@ fn compliance_timeouts_select_only_exact_method_and_template_pairs() {
     assert!(!AuthenticatedRequest::new("GET", "/api/notifications", false).scoped_read_timeouts());
 }
 
+/// Sign-in sends this request beside the trade reads, which wait at most 500 ms
+/// for a shared lock on the same user row.
+#[test]
+fn the_default_watchlist_shares_the_user_lock_with_the_trade_reads() {
+    let default_watchlist = |method, support_present| {
+        AuthenticatedRequest::new(method, "/api/watchlists/me", support_present).lock_mode()
+    };
+    assert_eq!(default_watchlist("POST", false), UserLockMode::Share);
+    assert_eq!(default_watchlist("POST", true), UserLockMode::Update);
+    assert_eq!(default_watchlist("DELETE", false), UserLockMode::Update);
+}
+
 #[test]
 fn only_audited_get_templates_share_the_user_lock() {
     for path in [
