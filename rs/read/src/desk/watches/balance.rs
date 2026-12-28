@@ -8,6 +8,7 @@ use super::*;
 use crate::desk::{
     artifacts::DeskArtifact,
     audit::ActorMode,
+    fuel_names,
     orchestrator::{contains_cjk, lock_open_thread},
     tools::ToolContext,
 };
@@ -110,7 +111,7 @@ fn names_watch(w: &Watch, input: &pair::Named) -> bool {
     let vessel = normalized(&w.terms.vessel);
     let grade = normalized(&w.terms.product);
     if let Some(product) = &input.product {
-        return input.name == vessel && book::same_grade(product, &grade);
+        return input.name == vessel && fuel_names::same_grade(product, &grade);
     }
     let Some(rest) = input.name.strip_prefix(&vessel) else {
         return false;
@@ -119,10 +120,10 @@ fn names_watch(w: &Watch, input: &pair::Named) -> bool {
         return false;
     }
     let product = rest.trim_start();
-    book::same_grade(product, &grade)
+    fuel_names::same_grade(product, &grade)
         || product
             .strip_prefix('的')
-            .is_some_and(|p| book::same_grade(p.trim_start(), &grade))
+            .is_some_and(|p| fuel_names::same_grade(p.trim_start(), &grade))
 }
 
 /// Outside a signed reply, require both saved labels and one unique

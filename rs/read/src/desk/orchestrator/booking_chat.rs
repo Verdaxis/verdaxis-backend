@@ -5,7 +5,7 @@ use super::{HistoryEvent, LoopOutcome, contains_cjk, port_voyage};
 use crate::{
     ApiError, MarketPolicy,
     desk::{
-        amounts, is_bounded_text,
+        amounts, fuel_names, is_bounded_text,
         tools::{ToolContext, ToolName},
         watches::chat,
     },
@@ -189,7 +189,7 @@ fn opening(policy: &MarketPolicy, text: &str) -> Option<Plan> {
     let grade = m["product"].to_lowercase().replace([' ', '_', '-'], "");
     let product = policy.products.iter().find(|p| {
         p.name.to_lowercase().replace([' ', '-'], "") == grade
-            || port_voyage::fuel_zh(&p.code).is_some_and(|cn| cn == &m["product"])
+            || fuel_names::chinese(&p.code).is_some_and(|cn| cn == &m["product"])
     })?;
     let window = m["delivery"].trim().to_owned();
     let delivery_window = if let Some(date) = day(&window) {

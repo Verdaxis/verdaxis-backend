@@ -1034,8 +1034,9 @@ pub(crate) async fn owner_read(
     Ok(json!({"items":items,"total":row.get::<i64,_>("total"),"skip":page.skip,"limit":page.limit}))
 }
 
-/// Personal confirmations in [start, end). An authenticated Desk actor must
-/// still belong to the captured organization and own the same side of a trade.
+/// Personal confirmations in [start, end). A missing bound leaves that side
+/// open. An authenticated Desk actor must still belong to the captured
+/// organization and own the same side of a trade.
 /// Completed trades have no pending actions, so the execution and assistance
 /// flags used by the general trade queue are unnecessary here.
 pub(crate) async fn owner_digest(
@@ -1043,7 +1044,7 @@ pub(crate) async fn owner_digest(
     user_id: Uuid,
     organization_id: Uuid,
     start: Option<DateTime<Utc>>,
-    end: DateTime<Utc>,
+    end: Option<DateTime<Utc>>,
     limit: i64,
 ) -> Result<Value, MarketWriteError> {
     // Compute totals and select the page from the same snapshot. Round only
@@ -1057,7 +1058,8 @@ pub(crate) async fn owner_digest(
                AND ((t.buyer_user_id=$1 AND t.buyer_id=$2) OR (t.seller_user_id=$1 AND t.seller_id=$2))
                AND t.status IN ('CONFIRMED','DELIVERED','PAID')
                AND ($3::timestamptz IS NULL OR t.confirmed_at >= $3)
-               AND t.confirmed_at < $4
+               AND t.confirmed_at IS NOT NULL
+               AND ($4::timestamptz IS NULL OR t.confirmed_at < $4)
            )
            SELECT count(*) AS total,
                   coalesce(sum(quantity_mt),0)::text AS total_quantity,

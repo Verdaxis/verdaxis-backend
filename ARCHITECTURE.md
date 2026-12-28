@@ -298,6 +298,7 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `watches.rs` and `watches/` | [Voyages, reminders and private quote reviews](docs/desk-voyages.md) |
 | `watches/spread/` | Consent, indicative book comparisons, paired firm quotes, crossing receipts and expiry |
 | `watches/coverage_hold.rs` and `watches/balance.rs` | [Hold pricing and review open fuel and swap quantities](docs/desk-voyages.md#when-only-one-side-changes) without moving the booking deadline |
+| `fuel_names.rs` and `fuel_names.json` | Chinese names and common spellings of catalog fuels, kept as data |
 | `orchestrator/hedge_chat.rs` | Reprice a buyer-supplied matched long against a corrected swap bid, preserving the original 15-minute deadline |
 | `tools/hedge.rs` | Matched long swap spread, effective cost and optional earlier quote comparison |
 | `tools/voyage.rs` | Port cost comparison, annual volume screen and shared decimal validation |

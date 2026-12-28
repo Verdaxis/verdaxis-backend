@@ -205,7 +205,8 @@ pub async fn get_my_trades(
                 actor.user_id,
                 actor.organization_id,
                 start,
-                end,
+                // All trades include one confirmed in the current second.
+                start.map(|_| end),
                 i64::from(limit),
             )
             .await

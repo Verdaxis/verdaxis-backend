@@ -1,0 +1,26 @@
+[
+  {
+    "code": "BIO_METHANOL",
+    "name": "Bio Methanol",
+    "name_zh": "生物甲醇",
+    "spellings": ["biomethanol", "bio-methanol", "生物甲醇"]
+  },
+  {
+    "code": "BIO_ETHANOL",
+    "name": "Bio Ethanol",
+    "name_zh": "生物乙醇",
+    "spellings": ["bioethanol", "bio-ethanol", "生物乙醇"]
+  },
+  {
+    "code": "E_METHANOL",
+    "name": "e-Methanol",
+    "name_zh": "e-甲醇",
+    "spellings": []
+  },
+  {
+    "code": "SYNTHETIC_ETHANOL",
+    "name": "Synthetic Ethanol",
+    "name_zh": "合成乙醇",
+    "spellings": []
+  }
+]

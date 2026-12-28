@@ -388,6 +388,31 @@ fn collect_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Inline test modules are not in a release build. Remove each one up to its
+/// closing brace at the line start; code after the module stays in the scan.
+fn without_test_modules(text: &str) -> String {
+    const OPEN: &str = "\n#[cfg(test)]\nmod tests {\n";
+    const CLOSE: &str = "\n}\n";
+    let mut kept = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        kept.push_str(&rest[..start]);
+        let body = &rest[start + OPEN.len()..];
+        let end = body.find(CLOSE).expect("a test module has a closing brace");
+        rest = &body[end + CLOSE.len() - 1..];
+    }
+    kept.push_str(rest);
+    kept
+}
+
+#[test]
+fn the_identity_scan_skips_only_test_modules() {
+    let source = "fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\nfn c() {}\n";
+    let kept = without_test_modules(source);
+    assert!(kept.contains("fn a()") && kept.contains("fn c()"));
+    assert!(!kept.contains("fn b()"));
+}
+
 /// Report `file:needle` for every needle that occurs in a labelled text source.
 fn scan(needles: &[String], sources: &[(String, String)]) -> Vec<String> {
     let mut found = Vec::new();
@@ -427,13 +452,15 @@ fn executable_sources_hold_no_product_names_codes_or_uuids() {
     assert!(!files.is_empty(), "no executable source was scanned");
     let sources: Vec<(String, String)> = files
         .iter()
+        // A `tests.rs` file is the body of a `#[cfg(test)] mod tests;`.
+        .filter(|path| path.file_name().is_none_or(|name| name != "tests.rs"))
         .map(|path| {
             (
                 path.strip_prefix(ROOT)
                     .unwrap_or(path)
                     .display()
                     .to_string(),
-                std::fs::read_to_string(path).unwrap(),
+                without_test_modules(&std::fs::read_to_string(path).unwrap()),
             )
         })
         .collect();

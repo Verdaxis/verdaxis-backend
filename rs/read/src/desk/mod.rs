@@ -28,6 +28,7 @@ pub mod artifacts;
 pub mod audit;
 pub mod confirm;
 pub mod feed;
+mod fuel_names;
 pub mod llm;
 pub mod mandates;
 pub mod orchestrator;

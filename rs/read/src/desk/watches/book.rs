@@ -3,38 +3,12 @@
 use super::{VoyageTerms, Watch};
 use crate::desk::{
     amounts::{MAX_PRICE_USD, parse_exact, plain_text},
+    fuel_names,
     tools::market,
 };
 use chrono::{SecondsFormat, Utc};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-
-// Shared spellings for the two known one-word grades. A free-form
-// product stays distinct and the saved label is never rewritten.
-const SPELLINGS: [(&str, &str, &[&str]); 2] = [
-    (
-        "BIO_METHANOL",
-        "Bio Methanol",
-        &["biomethanol", "bio-methanol", "生物甲醇"],
-    ),
-    (
-        "BIO_ETHANOL",
-        "Bio Ethanol",
-        &["bioethanol", "bio-ethanol", "生物乙醇"],
-    ),
-];
-
-pub(super) fn same_grade(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
-        || SPELLINGS.iter().any(|(code, name, aliases)| {
-            let matches = |s: &str| {
-                s.eq_ignore_ascii_case(code)
-                    || s.eq_ignore_ascii_case(name)
-                    || aliases.iter().any(|a| s.eq_ignore_ascii_case(a))
-            };
-            matches(left) && matches(right)
-        })
-}
 
 /// Drafts from chat and voice use the same catalog names as the book.
 /// A free-form reminder for another product keeps the buyer's label.
@@ -45,9 +19,7 @@ pub(super) fn catalog_grade<'a>(
     let mut products = policy.products.iter().filter(|p| {
         p.code.eq_ignore_ascii_case(label)
             || p.name.eq_ignore_ascii_case(label)
-            || SPELLINGS.iter().any(|(code, _, aliases)| {
-                p.code == *code && aliases.iter().any(|s| s.eq_ignore_ascii_case(label))
-            })
+            || fuel_names::is_spelling(&p.code, label)
     });
     let p = products.next()?;
     products.next().is_none().then_some(p)

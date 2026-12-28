@@ -4,7 +4,7 @@ use super::{HistoryEvent, LoopOutcome, annual::grouped, contains_cjk, port_voyag
 use crate::{
     ApiError, MarketPolicy,
     desk::{
-        amounts,
+        amounts, fuel_names,
         tools::{
             ToolContext, ToolName,
             port_comparison::{self, DetourChange, Evidence, Terms, Voyage},
@@ -247,7 +247,7 @@ pub(in crate::desk) fn clarify(text: &str) -> &'static str {
 }
 
 // Mark catalog names before reading figures, including grades like B100.
-// Match whole labels, longest first, so UCOME B100 != B100.
+// Match whole labels, longest first, so a longer grade is not read as B100.
 fn mark(text: &mut String, label: &str, marker: &str) -> bool {
     let mut offset = 0;
     let mut found = false;
@@ -278,7 +278,7 @@ fn product(text: &mut String, policy: &MarketPolicy) -> Result<Option<String>, (
                 name.replace(' ', "-"),
                 name,
                 prod.code.to_lowercase(),
-                port_voyage::fuel_zh(&prod.code)
+                fuel_names::chinese(&prod.code)
                     .unwrap_or_default()
                     .to_owned(),
             ]

@@ -4,7 +4,7 @@ use super::annual::grouped;
 use crate::{
     ApiError, AppState, MarketPolicy,
     desk::{
-        DeskActor, amounts, profile,
+        DeskActor, amounts, fuel_names, profile,
         tools::{
             ToolContext, ToolName,
             port_comparison::{Terms, Voyage},
@@ -43,16 +43,6 @@ fn port<'a>(policy: &'a MarketPolicy, name: &str) -> Option<&'a str> {
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(name) || aliases(&p.name).contains(&name))
         .map(|p| p.name.as_str())
-}
-
-pub(super) fn fuel_zh(code: &str) -> Option<&'static str> {
-    match code {
-        "BIO_METHANOL" => Some("生物甲醇"),
-        "BIO_ETHANOL" => Some("生物乙醇"),
-        "E_METHANOL" => Some("e-甲醇"),
-        "SYNTHETIC_ETHANOL" => Some("合成乙醇"),
-        _ => None,
-    }
 }
 
 // Only a complete, direct question can select a watch. Never search for a
@@ -120,7 +110,7 @@ impl Seed {
         let alternate = &self.fields["alternate_port"];
         let grade = &self.product_name;
         if self.zh {
-            let grade = fuel_zh(&self.fields["market_product"]).unwrap_or(grade);
+            let grade = fuel_names::chinese(&self.fields["market_product"]).unwrap_or(grade);
             let planned = label(planned).unwrap_or(planned);
             let alternate = label(alternate).unwrap_or(alternate);
             if self.source.unhedged {
@@ -171,11 +161,8 @@ fn physical(
         let s = &stem.product;
         s.eq_ignore_ascii_case(&p.code)
             || s.eq_ignore_ascii_case(&p.name)
-            || fuel_zh(&p.code).is_some_and(|v| v.eq_ignore_ascii_case(s))
-            || (matches!(p.code.as_str(), "BIO_METHANOL" | "BIO_ETHANOL")
-                && [p.name.replace(' ', ""), p.name.replace(' ', "-")]
-                    .iter()
-                    .any(|v| v.eq_ignore_ascii_case(s)))
+            || fuel_names::chinese(&p.code).is_some_and(|v| v.eq_ignore_ascii_case(s))
+            || fuel_names::is_spelling(&p.code, s)
     });
     let p = products.next()?;
     if products.next().is_some()

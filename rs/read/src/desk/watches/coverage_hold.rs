@@ -8,7 +8,7 @@ use super::*;
 use crate::desk::{
     artifacts::DeskArtifact,
     audit::{ActorMode, AuditEvent},
-    profile,
+    fuel_names, profile,
     tools::ToolContext,
 };
 
@@ -73,7 +73,7 @@ fn unique(watches: Vec<Watch>, text: &str) -> Option<Watch> {
         || watches.iter().any(|w| {
             w.id != id
                 && normalized(&w.terms.vessel) == normalized(&found.terms.vessel)
-                && book::same_grade(
+                && fuel_names::same_grade(
                     &normalized(&w.terms.product),
                     &normalized(&found.terms.product),
                 )

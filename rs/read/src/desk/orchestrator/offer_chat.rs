@@ -4,7 +4,7 @@ use super::{DeskArtifact, HistoryEvent, LoopOutcome, annual::grouped, contains_c
 use crate::{
     ApiError, MarketPolicy,
     desk::{
-        amounts, is_bounded_text, profile,
+        amounts, fuel_names, is_bounded_text, profile,
         tools::ToolContext,
         triggers::physical_offer::{self, Candidate, Terms},
     },
@@ -426,7 +426,7 @@ fn same_port(policy: &MarketPolicy, value: &str, candidate: &str) -> bool {
 }
 
 fn label(policy: &MarketPolicy, code: &str, zh: bool) -> String {
-    if zh && let Some(name) = port_voyage::fuel_zh(code) {
+    if zh && let Some(name) = fuel_names::chinese(code) {
         return name.into();
     }
     policy
