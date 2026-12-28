@@ -1005,6 +1005,8 @@ pub(crate) struct CallWords {
     recent: Vec<String>,
     /// A short suffix or a new call can omit a previously stated charge.
     complete: bool,
+    /// Index of the first utterance from this call, after verifier-only history.
+    call_start: usize,
     checked_voyage: bool,
     /// Supplied only to the checker, never to the speaker or a tool.
     previous_market: Vec<Value>,
@@ -2500,6 +2502,7 @@ impl<C: ClientChannel> Session<'_, C> {
             current: self.turn.heard_text(),
             recent: self.history.recent.clone(),
             complete: !self.history.truncated,
+            call_start: 0,
             checked_voyage: self.history.checked_voyage,
             previous_market: Vec::new(),
         }
@@ -2753,6 +2756,7 @@ impl<C: ClientChannel> Session<'_, C> {
         }
         let mut words = self.call_words();
         words.previous_market = std::mem::take(&mut self.history.previous_market);
+        words.call_start = self.history.verifier_only.iter().flatten().count();
         words
             .recent
             .splice(..0, self.history.verifier_only.iter().flatten().cloned());
@@ -3560,6 +3564,20 @@ impl VoiceDesk for PgVoiceDesk {
                 }
                 evidence.retain(|item| item["input_source"] != "scenario");
                 evidence.push(answer.facts.clone());
+            } else if self.role == DeskRole::Buyer
+                && current_cards.is_empty()
+                // Supply extra arithmetic only when there is an amount to
+                // check. Otherwise it can displace a useful clarification.
+                && (reply.contains(char::is_numeric)
+                    || orchestrator::mentions_spoken_amount(&reply.to_lowercase()))
+                && let Some(reference) = tools::delivered::target_reference(
+                    &words.recent[words.call_start..],
+                    &words.current,
+                )
+            {
+                // Only the verifier sees this comparison. It cannot replace
+                // the caller's question, a clarification or a tool result.
+                evidence.push(reference);
             }
             let mut desk_context = json!({
                 "today_utc": Utc::now().date_naive().to_string(),

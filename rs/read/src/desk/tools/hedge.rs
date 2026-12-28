@@ -194,6 +194,28 @@ impl MatchedQuotes {
     pub(in crate::desk) fn bid_boundary(&self, target: Decimal) -> Decimal {
         self.delivered() + self.other - target
     }
+
+    /// Solve the same spread for each leg, keeping the opposite leg and
+    /// separate fees fixed. Delivery is already in the physical subtotal.
+    pub(super) fn add_target_boundaries(
+        &self,
+        facts: &mut serde_json::Value,
+        target: Decimal,
+        strict: bool,
+    ) {
+        let bid = self.bid_boundary(target);
+        let delivered = self.bid + target - self.other;
+        facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(bid));
+        facts["exit_bid_condition"] = json!(super::delivered::exit_bid_condition(bid, strict));
+        facts["delivered_cost_boundary_usd_per_mt"] = json!(plain_text(delivered));
+        facts["delivered_cost_condition"] = json!(if delivered <= Decimal::ZERO {
+            "no_positive_price"
+        } else if strict {
+            "below"
+        } else {
+            "at_most"
+        });
+    }
 }
 
 /// The delivered subtotal excludes separate charges. Both models see
@@ -321,11 +343,8 @@ fn calculate(args: Hedge, book: Option<HedgeBookSnapshot>) -> Result<ToolOutput,
         "distance_to_target_usd_per_mt":target.map(|t|plain_text((spread-t).abs()))
     });
     if let Some(target) = target {
-        let boundary = quotes.bid_boundary(target);
-        let condition = super::delivered::exit_bid_condition(boundary, strict);
-        content["exit_bid_boundary_usd_per_mt"] = json!(plain_text(boundary));
-        content["exit_bid_condition"] = json!(condition);
-        if condition == "at_least" {
+        quotes.add_target_boundaries(&mut content, target, strict);
+        if content["exit_bid_condition"] == "at_least" {
             content["minimum_exit_bid_usd_per_mt"] =
                 content["exit_bid_boundary_usd_per_mt"].clone();
         }
@@ -443,6 +462,19 @@ mod tests {
         assert!(run(v).is_err());
     }
     #[test]
+    fn delivered_ceiling_excludes_separate_fees_and_can_be_unreachable() {
+        let mut v = inputs();
+        v["other_costs_usd_per_mt"] = json!("3.25");
+        let result = run(v.clone()).unwrap().content;
+        assert_eq!(result["delivered_cost_boundary_usd_per_mt"], "2081.75");
+        assert_eq!(result["exit_bid_boundary_usd_per_mt"], "2048.25");
+        v["exit_bid_usd_per_mt"] = json!("3.25");
+        v["target_usd_per_mt"] = json!("0");
+        let result = run(v).unwrap().content;
+        assert_eq!(result["delivered_cost_condition"], "no_positive_price");
+    }
+
+    #[test]
     fn parallel_moves_leave_a_matched_stem_unchanged_even_at_a_loss() {
         for shift in -100..=100 {
             let mut v = inputs();
@@ -470,6 +502,11 @@ mod tests {
             assert_eq!(facts["hedge"]["target_met"], met);
             assert_eq!(facts["exit_bid_condition"], condition);
             assert_eq!(facts["exit_bid_boundary_usd_per_mt"], "2045");
+            assert_eq!(facts["delivered_cost_boundary_usd_per_mt"], "2080");
+            assert_eq!(
+                facts["delivered_cost_condition"],
+                if met { "at_most" } else { "below" }
+            );
             assert_eq!(facts["minimum_exit_bid_usd_per_mt"].is_string(), met);
             for (bid, inside) in [("2044.999999", false), ("2045", met), ("2045.000001", true)] {
                 let mut next = v.clone();

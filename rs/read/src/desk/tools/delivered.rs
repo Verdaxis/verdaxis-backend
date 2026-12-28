@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 pub const CHECK: (&str, &str) = (
-    "One-off comparison of a delivered fuel price and a swap sale bid in USD/mt, including hypothetical or expired quotes. Use check_voyage for a fresh pair on a saved voyage. At the last checked costs send only exit_bid_usd_per_mt. For a waiver quote the buyer in cost_change_quote and set other_costs_usd_per_mt to 0. For new prices specify delivery once, plus any extra costs. No lookup, watch change or trade.",
+    "One-off comparison of a delivered fuel price and a swap sale bid in USD/mt, including hypothetical or expired quotes. A target returns both the swap exit threshold at fixed delivered cost and the delivered ceiling at fixed swap bid. Use check_voyage for a fresh pair on a saved voyage. At the last checked costs send only exit_bid_usd_per_mt. For a waiver quote the buyer in cost_change_quote and set other_costs_usd_per_mt to 0. For new prices specify delivery once, plus any extra costs. No lookup, watch change or trade.",
     r#"{"type":"object","properties":{
         "delivered_usd_per_mt":{"type":"string","description":"Delivered fuel cost supplied by the buyer. Omit if supplying a fuel-only price."},
         "fuel_usd_per_mt":{"type":"string","description":"Fuel-only price. Requires separate delivery."},
@@ -899,6 +899,43 @@ pub(in crate::desk) fn answer(earlier: &[String], text: &str) -> Option<Answer> 
     scenario.answer()
 }
 
+/// Conditional arithmetic for the private call reviewer. The buyer may
+/// state a clear target and then ask an ambiguous question. Keep both
+/// sides of the spread separate without deciding which one they meant.
+pub(in crate::desk) fn target_reference(earlier: &[String], text: &str) -> Option<Value> {
+    let text = text.trim();
+    let target = if TARGET.is_match(text) {
+        text
+    } else {
+        let (statement, question) = text.split_once(". ").or_else(|| text.split_once('。'))?;
+        if question.contains(char::is_numeric)
+            || !question.trim_end().ends_with(['?', '？'])
+            || !TARGET.is_match(statement)
+        {
+            return None;
+        }
+        statement
+    };
+    let facts = answer(earlier, target)?.facts;
+    // Present independent counterfactuals, not two simultaneous requirements.
+    Some(json!({
+        "input_source":"scenario", "executable":false,
+        "scope":"Independent alternatives. Either one suffices. Neither identifies the intended market or a live quote. A conditional answer about one side alone is complete.",
+        "target_usd_per_mt":facts["target_usd_per_mt"],
+        "target_comparator":facts["target_comparator"],
+        "if_swap_exit_bid_unchanged":{
+            "fixed_swap_exit_bid_usd_per_mt":facts["exit_bid_usd_per_mt"],
+            "delivered_cost_including_delivery_usd_per_mt":facts["delivered_cost_boundary_usd_per_mt"],
+            "condition":facts["delivered_cost_condition"]
+        },
+        "if_delivered_cost_unchanged":{
+            "fixed_delivered_including_delivery_usd_per_mt":facts["delivered_usd_per_mt"],
+            "swap_exit_bid_usd_per_mt":facts["exit_bid_boundary_usd_per_mt"],
+            "condition":facts["exit_bid_condition"]
+        }
+    }))
+}
+
 fn parse_target(raw: &str) -> Result<Decimal, ToolError> {
     super::super::amounts::parse_exact(raw)
         .map(|v| v.normalize())
@@ -929,8 +966,7 @@ fn add_target(
     facts["target_comparator"] = json!(if strict { "lt" } else { "lte" });
     let boundary = prices.bid_boundary(target);
     facts["delivered_plus_other_costs_usd_per_mt"] = json!(plain_text(boundary + target));
-    facts["exit_bid_boundary_usd_per_mt"] = json!(plain_text(boundary));
-    facts["exit_bid_condition"] = json!(exit_bid_condition(boundary, strict));
+    prices.add_target_boundaries(facts, target, strict);
     facts["target_met"] = json!(prices.meets_target(target, strict));
     facts["spread_minus_target_usd_per_mt"] = json!(plain_text(prices.spread() - target));
 }
@@ -961,6 +997,7 @@ mod tests {
             let target = spread + offset;
             proptest::prop_assume!(target.abs() <= 100_000_000_000);
             let price = |n| plain_text(Decimal::new(n, 6));
+            let expected_exit = price(bid - offset);
             let bid = price(bid);
             let previous = json!({"exit_bid_usd_per_mt":bid,"spread_usd_per_mt":price(spread),
                 "target_usd_per_mt":price(target),
@@ -974,6 +1011,8 @@ mod tests {
                 Some(FollowUp{previous:&previous,historical:None, bid:Some(&bid), quoted:&quoted,source:""})).unwrap().content;
             proptest::prop_assert_eq!(&result["spread_usd_per_mt"], &json!(price(spread)));
             proptest::prop_assert_eq!(&result["target_met"], &json!(if strict {spread < target} else {spread <= target}));
+            proptest::prop_assert_eq!(&result["exit_bid_boundary_usd_per_mt"], &json!(expected_exit));
+            proptest::prop_assert_eq!(&result["delivered_cost_boundary_usd_per_mt"], &json!(price(physical + delivery + offset)));
             proptest::prop_assert_eq!(&result["executable"], &json!(false));
 
             if delivery > 0 && fees > 0 {
@@ -1683,6 +1722,59 @@ mod tests {
         assert_eq!(result["spread_usd_per_mt"], "18");
         assert_eq!(result["target_met"], false);
         assert!(checked("lte").is_err());
+    }
+
+    #[test]
+    fn a_target_does_not_identify_which_price_the_caller_meant() {
+        let history = [
+            "My delivered price is $1,150 per ton. My swap exit bid is 1,120. What's my spread?"
+                .to_owned(),
+            "Actually, the barge is another $8 per ton on top. Where does that put me?".to_owned(),
+        ];
+        let heard = "My target is $35 a ton or less. What spot bid would get me there?";
+        assert!(answer(&history, heard).is_none());
+        let reference = target_reference(&history, heard).unwrap();
+        assert_eq!(
+            reference["if_delivered_cost_unchanged"]["fixed_delivered_including_delivery_usd_per_mt"],
+            "1158"
+        );
+        assert_eq!(
+            reference["if_delivered_cost_unchanged"]["swap_exit_bid_usd_per_mt"],
+            "1123"
+        );
+        assert_eq!(
+            reference["if_delivered_cost_unchanged"]["condition"],
+            "at_least"
+        );
+        assert_eq!(
+            reference["if_swap_exit_bid_unchanged"]["delivered_cost_including_delivery_usd_per_mt"],
+            "1155"
+        );
+        assert_eq!(
+            reference["if_swap_exit_bid_unchanged"]["condition"],
+            "at_most"
+        );
+        assert_eq!(reference["executable"], false);
+        assert!(target_reference(&history, "Target $35/mt. What if the bid is $1140?").is_none());
+        assert_eq!(
+            target_reference(&history, &heard.replace("spot", "swap")).unwrap(),
+            reference
+        );
+        let strict =
+            target_reference(&history, "Target below $35.25/mt. How close are we?").unwrap();
+        assert_eq!(
+            strict["if_delivered_cost_unchanged"]["swap_exit_bid_usd_per_mt"],
+            "1122.75"
+        );
+        assert_eq!(
+            strict["if_swap_exit_bid_unchanged"]["delivered_cost_including_delivery_usd_per_mt"],
+            "1155.25"
+        );
+        assert_eq!(strict["if_delivered_cost_unchanged"]["condition"], "above");
+        assert_eq!(strict["if_swap_exit_bid_unchanged"]["condition"], "below");
+        assert!(target_reference(&history[1..], heard).is_none());
+        assert!(target_reference(&history, "Which bid was that?").is_none());
+        assert!(target_reference(&history, "Target $35/bbl. Are we there?").is_none());
     }
 
     #[test]
