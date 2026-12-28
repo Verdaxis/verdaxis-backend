@@ -558,8 +558,8 @@ Plain conversation can skip the verifier.
 and capabilities report `voice_enabled: true`, only while the desk is mounted,
 `DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
 (`runtime/desk.rs::voice_mounts`). The server holds the live model
-connection (`DESK_VOICE_MODEL`, default `gemini-live-1`) in one voice for every
-user (`DESK_VOICE_NAME`, default `Kore`). Dictation uses `gemini-3.5-transcribe-live` with either the default or the legacy `gemini-3.8-live` override. The key travels only
+connection (`DESK_VOICE_MODEL`, default `gemini-3.8-live`) in one voice for every
+user (`DESK_VOICE_NAME`, default `Kore`). Dictation uses `gemini-3.5-transcribe-live` with either the default or the optional `gemini-live-1` override. The key travels only
 in the `x-goog-api-key` handshake header. The HTTP/1.1 upgrade uses the
 same system proxy and trust settings as chat, refuses redirects and checks
 the WebSocket accept key before any setup or audio. A browser gets a ticket with its
@@ -615,14 +615,13 @@ ambiguous prices and port comparisons retain their normal final checks.
 The review belongs to the session and is polled alongside the model, so the
 caller can interrupt during verification.
 
-Live 1 can produce audio at playback speed. A first audio packet is not
+Gemini 3.8 Live generates speech ahead of playback, reducing the wait for a checked answer. A first audio packet is not
 permission to play it. The provider does not guarantee a mapping from
 transcript fragments to PCM. The final structural, evidence, access and
 storage checks therefore still gate playback. The gateway uses
 `generationComplete` with up to 250 ms for late transcription, ending the
 wait early on `turnComplete`. A tool request can end a generation without
-ending the application turn. For faster whole-answer generation, set
-`DESK_VOICE_MODEL=gemini-3.8-live` before starting the backend.
+ending the application turn. Duplex demos run separately on the Interactions API. The desk gateway never routes calls to Duplex automatically.
 Only an answer whose transcript is
 finished and that the guard accepts unchanged is released with its speech. Speech that comes after the
 last end mark clears it until a new end mark covers it, so an unverified

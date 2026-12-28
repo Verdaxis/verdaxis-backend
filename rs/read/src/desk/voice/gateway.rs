@@ -2721,7 +2721,7 @@ impl<'a, C: ClientChannel> Session<'a, C> {
             .map_err(|_| Ending::turn_not_saved())
     }
 
-    /// Live 1 often finishes a sentence in text well before its audio ends.
+    /// The transcript can finish a sentence before its audio ends.
     /// Use that time for the evidence check. Punctuation is only a scheduling
     /// hint: it never authorizes a word of audio or commits a turn.
     fn preview_review(&mut self) {

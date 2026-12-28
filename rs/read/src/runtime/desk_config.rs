@@ -42,8 +42,8 @@ pub const WEBAUTHN_RP_ID: &str = "DESK_WEBAUTHN_RP_ID";
 pub const WEBAUTHN_ORIGIN: &str = "DESK_WEBAUTHN_ORIGIN";
 
 pub const DEFAULT_MODEL: &str = "deepseek-v4-1-flash-1017";
-/// Vela calls use Live 1. Dictation keeps its transcription-only model.
-pub const DEFAULT_VOICE_MODEL: &str = "gemini-live-1";
+/// 3.8 generates speech ahead of playback, shortening the wait for a checked answer.
+pub const DEFAULT_VOICE_MODEL: &str = "gemini-3.8-live";
 /// Vela has one voice for every user. This is a Gemini prebuilt voice name.
 pub const DEFAULT_VOICE_NAME: &str = "Kore";
 

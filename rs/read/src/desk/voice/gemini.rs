@@ -271,7 +271,7 @@ impl VoiceSessionFactory for GeminiLiveFactory {
         if mode == VoiceMode::Dictate
             && matches!(
                 self.model.as_str(),
-                crate::runtime::desk_config::DEFAULT_VOICE_MODEL | "gemini-3.8-live"
+                crate::runtime::desk_config::DEFAULT_VOICE_MODEL | "gemini-live-1"
             )
         {
             crate::agent::voice::TRANSCRIPTION_MODEL
@@ -926,13 +926,19 @@ mod tests {
 
     #[test]
     fn default_dictation_uses_replacement_phrases_and_custom_models_are_respected() {
-        let factory =
-            GeminiLiveFactory::new(FIXTURE_KEY.into(), "gemini-live-1", "Kore", ENDPOINT).unwrap();
-        assert_eq!(factory.model_for(VoiceMode::Call), "gemini-live-1");
         assert_eq!(
-            factory.model_for(VoiceMode::Dictate),
-            crate::agent::voice::TRANSCRIPTION_MODEL
+            crate::runtime::desk_config::DEFAULT_VOICE_MODEL,
+            "gemini-3.8-live"
         );
+        for model in ["gemini-3.8-live", "gemini-live-1"] {
+            let factory =
+                GeminiLiveFactory::new(FIXTURE_KEY.into(), model, "Kore", ENDPOINT).unwrap();
+            assert_eq!(factory.model_for(VoiceMode::Call), model);
+            assert_eq!(
+                factory.model_for(VoiceMode::Dictate),
+                crate::agent::voice::TRANSCRIPTION_MODEL
+            );
+        }
         let custom =
             GeminiLiveFactory::new(FIXTURE_KEY.into(), "custom", "Kore", ENDPOINT).unwrap();
         assert_eq!(custom.model_for(VoiceMode::Dictate), "custom");
