@@ -5,34 +5,36 @@
 //! of the user's own side. No counterparty identity leaves this module.
 use chrono::{DateTime, Duration, SecondsFormat, SubsecRound, Utc};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{ToolContext, ToolError, ToolOutput};
 use crate::desk::amounts;
-use crate::desk::artifacts::{DeskArtifact, TradeRow};
+use crate::desk::artifacts::{DeskArtifact, Provenance, TradeRow};
 use crate::{ApiError, MarketPolicy};
 
-/// The most orders or trades that one call reads.
+/// The most orders returned in a single call.
 const MAX_ROWS: i64 = 50;
 
 pub const GET_MY_ORDERS: (&str, &str) = (
-    "Read your own orders, newest first. OPEN includes partly filled orders.",
+    "Read your own orders, newest first. OPEN includes partly filled orders. The count covers \
+     all matching orders. The open value sums only their open and partly filled balances, \
+     including orders beyond the newest rows shown (up to 50).",
     r#"{"type":"object","properties":{
         "status":{"type":"string","enum":["OPEN","FILLED","CANCELLED","EXPIRED"]}
     },"additionalProperties":false}"#,
 );
 
 pub const GET_MY_TRADES: (&str, &str) = (
-    "Read your own trades, newest first, with exact values.",
+    "This user's Verdaxis trades by confirmation date (confirmed, delivered and paid), newest first. Totals cover all matches. The limit only changes rows shown. This record cannot establish current orders, physical deliveries, payments or purchases made elsewhere.",
     r#"{"type":"object","properties":{
         "period":{"type":"string","enum":["last_7_days","last_30_days"]},
         "limit":{"type":"integer","minimum":1,"maximum":50}
     },"additionalProperties":false}"#,
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum OrderStatusFilter {
     Open,
@@ -64,54 +66,42 @@ pub async fn get_my_orders(
     context: &ToolContext,
     args: MyOrdersArguments,
 ) -> Result<ToolOutput, ToolError> {
-    let app = context.app.clone();
+    let policy = context.app.policy.clone();
     let actor = context.actor;
     let now = context.now;
     let statuses = args.status.map(OrderStatusFilter::statuses);
-    let items = crate::run_admitted(&context.app, move |conn| {
+    let digest = crate::run_admitted(&context.app, move |conn| {
         Box::pin(async move {
-            let read = crate::order_write::orders::OwnerOrderRead {
-                skip: 0,
-                limit: MAX_ROWS,
-                template: false,
-                user_id: Some(actor.user_id),
-                statuses,
-            };
-            crate::order_write::orders::owner_read(
+            crate::order_write::orders::owner_digest(
                 conn,
                 actor.organization_id,
-                &read,
+                actor.user_id,
+                statuses,
+                MAX_ROWS,
                 now,
-                &app.policy,
-                &app.config,
+                &policy,
             )
             .await
             .map_err(|_| ApiError::database())
         })
     })
     .await?;
-    let items = items.as_array().ok_or_else(ToolError::unavailable)?;
-    let mut orders = Vec::with_capacity(items.len());
-    let mut open_value = Decimal::ZERO;
-    for item in items {
-        let (order, value) = own_order(&context.app.policy, item)?;
-        let is_open = matches!(item["status"].as_str(), Some("OPEN" | "PARTIALLY_FILLED"));
-        if is_open && let Some(value) = value {
-            open_value = open_value
-                .checked_add(value)
-                .ok_or_else(ToolError::unavailable)?;
-        }
-        orders.push(order);
-    }
+    let orders = digest
+        .orders
+        .iter()
+        .map(|item| own_order(&context.app.policy, item))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ToolOutput::content(json!({
-        "order_count": orders.len(),
-        "total_open_value_usd": amounts::money_text(open_value),
+        "applied_filters": {"status": args.status},
+        "order_count": digest.count,
+        "shown_orders": orders.len(),
+        "total_open_value_usd": amounts::money_text(digest.open_value),
         "orders": orders,
     })))
 }
 
 /// One of the user's orders with its remaining value, without owner fields.
-fn own_order(policy: &MarketPolicy, item: &Value) -> Result<(Value, Option<Decimal>), ToolError> {
+fn own_order(policy: &MarketPolicy, item: &Value) -> Result<Value, ToolError> {
     let remaining = decimal_field(item, "remaining_quantity_mt")?;
     let price = match item["price_per_mt_usd"].as_str() {
         Some(text) => Some(amounts::parse_exact(text).ok_or_else(ToolError::unavailable)?),
@@ -121,7 +111,7 @@ fn own_order(policy: &MarketPolicy, item: &Value) -> Result<(Value, Option<Decim
         Some(price) => Some(amounts::product(remaining, price).ok_or_else(ToolError::unavailable)?),
         None => None,
     };
-    let order = json!({
+    Ok(json!({
         "id": item["id"],
         "side": item["side"],
         "market_product": product_code(policy, &item["product_id"]),
@@ -134,8 +124,7 @@ fn own_order(policy: &MarketPolicy, item: &Value) -> Result<(Value, Option<Decim
         "status": item["status"],
         "expires_at": item["expires_at"],
         "created_at": item["created_at"],
-    });
-    Ok((order, value))
+    }))
 }
 
 fn decimal_field(item: &Value, key: &str) -> Result<Decimal, ToolError> {
@@ -208,51 +197,62 @@ pub async fn get_my_trades(
     let start = args
         .period
         .map(|period| end - Duration::days(period.days()));
-    let app = context.app.clone();
     let actor = context.actor;
-    let now = context.now;
     let page = crate::run_admitted(&context.app, move |conn| {
         Box::pin(async move {
-            let scope = crate::order_write::trades::OwnerTradeScope {
-                user_id: actor.user_id,
-                organization_id: Some(actor.organization_id),
-                admin: false,
-                supported: None,
-                owner_only: true,
-            };
-            let page = crate::order_write::trades::TradePage {
-                limit: i64::from(limit),
-                confirmed_from: start,
-                confirmed_before: start.map(|_| end),
-                ..Default::default()
-            };
-            crate::order_write::trades::owner_read(conn, scope, &page, false, &app.config, now)
-                .await
-                .map_err(|_| ApiError::database())
+            crate::order_write::trades::owner_digest(
+                conn,
+                actor.user_id,
+                actor.organization_id,
+                start,
+                // All trades include one confirmed in the current second.
+                // The query itself excludes a confirmation dated in the future.
+                start.map(|_| end),
+                i64::from(limit),
+            )
+            .await
+            .map_err(|_| ApiError::database())
         })
     })
     .await?;
+    trade_digest(
+        &page,
+        args.period.map_or("all", MyTradePeriod::as_str),
+        start,
+        end,
+    )
+}
+
+fn trade_digest(
+    page: &Value,
+    period: &str,
+    start: Option<DateTime<Utc>>,
+    end: DateTime<Utc>,
+) -> Result<ToolOutput, ToolError> {
     let items = page["items"]
         .as_array()
         .ok_or_else(ToolError::unavailable)?;
-    let rows = items.iter().map(own_trade).collect::<Result<Vec<_>, _>>()?;
-    let total_quantity =
-        amounts::sum(rows.iter().map(|row| row.quantity)).ok_or_else(ToolError::unavailable)?;
-    let total_value =
-        amounts::sum(rows.iter().map(|row| row.value)).ok_or_else(ToolError::unavailable)?;
-    let total_value_text = amounts::money_text(total_value);
-    let trades: Vec<TradeRow> = rows.into_iter().map(|row| row.trade).collect();
+    let trades = items.iter().map(own_trade).collect::<Result<Vec<_>, _>>()?;
+    let trade_count = page["total"]
+        .as_u64()
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or_else(ToolError::unavailable)?;
+    let total_quantity = amounts::plain_text(decimal_field(page, "total_quantity_mt")?);
+    let total_value = amounts::money_text(decimal_field(page, "total_value_usd")?);
+    let any_demo = page["includes_demo_trades"]
+        .as_bool()
+        .ok_or_else(ToolError::unavailable)?;
     let timestamp = |time: DateTime<Utc>| time.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let period = args.period.map_or("all", MyTradePeriod::as_str);
     let period_start = start.map(timestamp).unwrap_or_default();
-    let trade_count = u32::try_from(trades.len()).map_err(|_| ToolError::unavailable())?;
     let content = json!({
         "period": period,
         "period_start": period_start,
         "period_end": timestamp(end),
         "trade_count": trade_count,
-        "total_quantity_mt": amounts::plain_text(total_quantity),
-        "total_value_usd": total_value_text,
+        "total_quantity_mt": total_quantity,
+        "total_value_usd": total_value,
+        "shown_trades": trades.len(),
+        "includes_demo_trades": any_demo,
         "trades": trades,
     });
     let artifact = DeskArtifact::TradeDigest {
@@ -261,22 +261,16 @@ pub async fn get_my_trades(
         period_start,
         period_end: timestamp(end),
         trade_count,
-        total_quantity_mt: amounts::plain_text(total_quantity),
-        total_value_usd: Some(total_value_text),
+        total_quantity_mt: total_quantity,
+        total_value_usd: Some(total_value),
+        includes_demo_trades: Some(any_demo),
         trades,
     };
     Ok(ToolOutput::with_artifact(content, artifact))
 }
 
-struct OwnTrade {
-    trade: TradeRow,
-    quantity: Decimal,
-    value: Decimal,
-}
-
-/// One of the user's trades: product, place, window, price, quantity and
-/// time only. The parties of the trade are not copied.
-fn own_trade(item: &Value) -> Result<OwnTrade, ToolError> {
+/// Copy trade terms, time and provenance without the parties' identities.
+fn own_trade(item: &Value) -> Result<TradeRow, ToolError> {
     let quantity = decimal_field(item, "quantity_mt")?;
     let price = decimal_field(item, "price_per_mt_usd")?;
     let value = amounts::product(quantity, price).ok_or_else(ToolError::unavailable)?;
@@ -286,7 +280,7 @@ fn own_trade(item: &Value) -> Result<OwnTrade, ToolError> {
         .or_else(|| item["created_at"].as_str())
         .unwrap_or_default()
         .to_owned();
-    let trade = TradeRow {
+    Ok(TradeRow {
         market_product: text("market_product"),
         delivery_point: text("delivery_point_name"),
         availability_window: text("availability_window"),
@@ -295,11 +289,11 @@ fn own_trade(item: &Value) -> Result<OwnTrade, ToolError> {
         value_usd: amounts::money_text(value),
         traded_at,
         is_yours: true,
-    };
-    Ok(OwnTrade {
-        trade,
-        quantity,
-        value,
+        provenance: match item["demo_status"].as_str() {
+            Some("REAL_ONLY") => Some(Provenance::Live),
+            Some("DEMO_ONLY") => Some(Provenance::Demo),
+            _ => None,
+        },
     })
 }
 
@@ -319,15 +313,52 @@ mod tests {
             "buyer": {"name": "Counterparty"},
         });
         let trade = own_trade(&item).unwrap();
-        assert_eq!(trade.trade.value_usd, "226765.13");
-        assert_eq!(amounts::money_text(trade.value), "226765.13");
-        assert_eq!(trade.trade.quantity_mt, "250.5");
-        let text = serde_json::to_string(&trade.trade).unwrap();
+        assert_eq!(trade.value_usd, "226765.13");
+        assert_eq!(trade.quantity_mt, "250.5");
+        let text = serde_json::to_string(&trade).unwrap();
         assert!(!text.contains("Counterparty"));
+        assert!(!text.contains("provenance"));
+    }
+
+    #[test]
+    fn digest_keeps_full_period_totals_and_rounds_only_the_sum() {
+        // Two trades at $0.125 each, only one on the page.
+        let page = json!({
+            "items": [{"quantity_mt":"0.5","price_per_mt_usd":"0.25","demo_status":"REAL_ONLY"}],
+            "total": 2,
+            "total_quantity_mt":"1.00",
+            "total_value_usd":"0.2500",
+            "includes_demo_trades":true,
+        });
+        let output = trade_digest(&page, "all", None, Utc::now()).unwrap();
+        assert_eq!(output.content["shown_trades"], 1);
+        let card = serde_json::to_value(&output.artifacts[0]).unwrap();
+        for digest in [&output.content, &card] {
+            assert_eq!(digest["trade_count"], 2);
+            assert_eq!(digest["total_quantity_mt"], "1");
+            assert_eq!(digest["total_value_usd"], "0.25");
+            assert_eq!(digest["includes_demo_trades"], true);
+            assert_eq!(digest["trades"][0]["value_usd"], "0.13");
+            assert_eq!(digest["trades"][0]["provenance"], "LIVE");
+        }
+
+        // Stored cards predate the demo flag and row provenance.
+        let mut legacy = card;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("includes_demo_trades");
+        legacy["trades"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("provenance");
+        let restored: DeskArtifact = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
     }
 
     #[test]
     fn open_status_reads_partly_filled_orders_too() {
+        assert_eq!(json!(OrderStatusFilter::Open), "OPEN");
         assert_eq!(
             OrderStatusFilter::Open.statuses(),
             ["OPEN".to_owned(), "PARTIALLY_FILLED".to_owned()]

@@ -276,7 +276,10 @@ drafts are USER_DATA. The catalog schemas are generated from argument types.
 
 `rs/read/src/desk/` is a separate desk for buyers and suppliers. It does not
 import `rs/read/src/agent/`. `runtime/desk_config.rs` reads `DESK_V2_ENABLED`,
-`DESK_V2_VOICE_ENABLED`, `DESK_V2_PROACTIVE_ENABLED`, `DESK_MODEL`,
+`DESK_V2_VOICE_ENABLED`, `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
+`DESK_V2_COVERAGE_HOLDS_ENABLED`, `DESK_V2_VOYAGE_BALANCES_ENABLED`,
+`DESK_V2_PHYSICAL_VOYAGES_ENABLED`, `DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED`,
+`DESK_V2_BOOK_WATCHES_ENABLED`, `DESK_V2_SPREADS_ENABLED`, `DESK_SPREAD_CONNECTORS`, `DESK_MODEL`,
 `DESK_VOICE_MODEL`, `DESK_VOICE_NAME`, `DESK_VAPID_*` and `DESK_WEBAUTHN_*`; every switch is off by
 default. `runtime/desk.rs` mounts the desk routers only when the switch is on,
 `MISTRAL_API_KEY` is accepted and the Phase 2 token settings exist. The deploy
@@ -291,17 +294,27 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `amounts.rs` | Exact decimal parsing and money text |
 | `audit.rs` | Append-only SHA-256 chain over `desk_audit_events` |
 | `profile.rs` | Desk profiles, supply compliance profiles, memory, controls, daily budget |
-| `tools/` | Market, account, advisor and proposal tools; no tool places an order |
+| `tools/` | Market, account, advisor and proposal tools. No tool places an order or activates a mandate. |
+| `watches.rs` and `watches/` | [Voyages, reminders and private quote reviews](docs/desk-voyages.md) |
+| `watches/spread/` | Consent, indicative book comparisons, paired firm quotes, crossing receipts and expiry |
+| `watches/coverage_hold.rs` and `watches/balance.rs` | [Hold pricing and review open fuel and swap quantities](docs/desk-voyages.md#when-only-one-side-changes) without moving the booking deadline |
+| `fuel_names.rs` and `fuel_names.json` | Chinese names and common spellings of catalog fuels, kept as data |
+| `orchestrator/revised_bid.rs` | Recognize a message that changes only the swap bid, so the calculator can keep the earlier costs |
+| `tools/hedge.rs` | Matched long swap spread, effective cost and optional earlier quote comparison |
+| `tools/voyage.rs` | Port cost comparison, annual volume screen and shared decimal validation |
+| `tools/mandate.rs` | Read-only mandate drafts with validated limits for review |
+| `orchestrator/mandate_statuses.rs` | Batch lookup of matching activations and effective status on immutable cards |
 | `policy.rs` | Execution gate, the proposal terms digest and the deterministic mandate engine |
 | `confirm.rs` | Row-locked confirm, ladder confirm-all, discard and mandate order execution |
 | `webauthn.rs` | ES256 passkey registration and step-up: single-use challenges bound to purpose and target |
 | `mandates.rs` | Buyer mandates and supplier quote rules: terms, idempotent create, pause, resume, revoke |
-| `triggers.rs` | The user's proactive triggers and their config shapes |
+| `triggers.rs` and `triggers/one_shot.rs` | Proactive triggers, owner decisions, expiry and one-time claims |
+| `triggers/physical_offer.rs` and `triggers/port_savings.rs` | Whole-stem SPOT alerts and two-port savings, each tied to the buyer’s approved terms |
+| `alert_price.rs` | Check the current best price and total remaining quantity at that price for a saved price alert |
 | `feed.rs` | The proactive feed (`proactive_card` and receipt events), its pages, its SSE stream and the hub per user and organization |
 | `proactive/` | The proactive reactor, its round-robin scan positions (`scan.rs`) and Web Push (VAPID, RFC 8291 `aes128gcm`) |
 | `llm/` | DeepSeek through Mistral with native tool calls, control-text removal and one retry |
 | `orchestrator.rs` | Role-scoped prompts, turn attempts, tool loop, price guard, event persistence |
-| `number_words.rs` | English number words in speech transcripts, read as exact amounts for the price guard |
 | `routes.rs` | `/api/desk/*` and `/api/auth/admin/desk/*` |
 | `voice/` | Voice tickets, voice socket gateway, Gemini Live upstream and a scripted upstream for tests |
 
@@ -319,38 +332,41 @@ sequence number. Forwarded text is quoted as untrusted data in the prompt and
 in history. A turn cannot save memory when it, or an earlier event of its
 thread, is forwarded or carries non-blank attached text; a blank attachment is
 stored as `null`. Blank means only Unicode whitespace, as `str::trim` removes
-it, also for attachments that an earlier release stored as text. The price guard compares typed figures: amount, currency
-(USD, EUR, CNY or untagged) and kind (unit price, total or either). A euro
-figure never verifies a dollar figure, an untagged figure (`@ 760`) verifies
-only a dollar or untagged figure, and a total (`$760`, `total_value_usd`)
-never verifies a unit price (`760 USD/MT`, `@ 760`). Reply amounts keep a
-minus sign written before the currency (`−$760`) or between a currency code
-and the number (`USD-760`, also with spaces: `USD - 760`). An untagged range
-end takes the currency and kind of its start (`740 USD-900`, `$740/mt-900`)
-unless a quantity unit follows it. Reply amounts apply a scale word
-(`$1.2 million`, `1.2亿元`). Exchange-rate fields such as `eur_to_usd` and
-`fx_rate` are never figures. User
-figures count only when the user wrote them as a price, never from forwarded
-text. Amounts in English words count as figures on both sides ("seven
-hundred dollars per tonne" is `700 USD/MT`, "minus seven hundred" and "minus
-700" are `-700`, and "a tonne" is a per-tonne unit like "per tonne"). An
-amount, typed or spoken, after a price word (`price`, `bid`, `offer`, `ask`,
-`quote`) linked by one or two link words or a link sign (`the best ask is
-700`, `the price is ninety-nine`, `best ask: 700`) is a price per tonne of any
-size, as `@ 700`, also with a currency (`the best ask is $700` is `@ $700`)
-unless `total` comes before the price word or modifies the amount (`$700 in
-total`, `$700 total`); `total volume` later in the clause does not. A price
-word right before an amount is a verb with a count (`offer two alternatives`)
-and names no price, also with an approximation word between them (`offer about
-two alternatives`). A spoken sign before a currency code keeps its sign
-(`minus USD 700` is `-700 USD`). The other endpoint of a named range (`the bid
-is 700 to 900`, `between 700 and 900`, `between seven hundred and nine
-hundred`, `from $700 to $900`, `700-900`) is a price too; a currency named at
-either endpoint applies to both (`700 to 900 EUR`), so both endpoints need
-evidence of that currency.
-An amount followed by `of`, `%` or `percent` stays prose. A spoken amount after
-`at` alone is a price only from 100 up (`at one point` stays prose). Tool figures count only from structured money fields; prose fields such
-as `source_text` never count. Proposals belong to the attempt that
+it, also for attachments that an earlier release stored as text.
+
+The reply classifier selects numerical, spoken price and trade execution
+claims for a separate model check. The verifier reads structured evidence,
+prior cards with current state, and user-provided terms. An attached quote
+can substantiate a statement about what the sender wrote. A quote alone
+provides no evidence of a live market level. The classifier does not compute
+amounts or provide a guarantee that the verifier catches every error.
+Financial calculations and authorization checks run in the trading code.
+
+The local Desk exposes three read-only procurement tools to buyers in text
+and voice. Values use exact decimal strings with up to six decimal places
+for amount inputs. The eligible call count is an integer.
+
+- `check_hedge` calculates the signed spread as physical ask plus excluded
+  delivery and other charges minus the buyer’s swap exit bid. Entry plus
+  spread gives effective cost per tonne. A spread at or below the target
+  qualifies. Optional `earlier_quotes` includes both prices and both charges
+  for the same matched long. Changes are current minus earlier.
+- `compare_port_costs` compares equal volumes at two delivered prices and
+  adds incremental fuel, port fees and hours at the supplied hourly rate
+  to the alternate port.
+- `check_annual_volume` caps a potential contract at eligible calls times
+  tonnes per call less existing commitments, with a floor of zero.
+
+The physical source for `check_hedge` is exactly one of a supplied ask or
+`physical_book`. The latter reads the product, delivery point and window
+at invocation and requires enough size at the best real ask for the entire
+stem. The `hedge_check` card records the UTC observation time and available
+tonnes for a book lookup. The buyer supplies the external swap bid in both
+cases. The verifier receives scenario results under `scenario_calculations`.
+These `CALCULATED` results and historical hedge cards cannot establish a
+market price. None of the tools registers a watch or sends a spread alert.
+
+Proposals belong to the attempt that
 stores them and are unique per attempt and proposal key. An attempt stores a
 proposal and completes only under the thread lock while its lease is live;
 otherwise the tool gets `turn_expired` and the turn gets 409 `TURN_EXPIRED`.
@@ -369,6 +385,172 @@ Capabilities answer 200 with the pause reason while every other user route
 returns 423 `DESK_PAUSED`. `GET /api/desk/proposals` also takes
 `ladder_group_id`, so a client can read a ladder older than the newest page.
 
+### Desk history and verification
+
+`GET /api/desk/capabilities` advertises `idempotent_thread_creation`. When
+true, a client can supply a fresh UUIDv4 as `client_thread_id` to
+`POST /api/desk/threads` and reuse it if the response is lost. The first
+request returns 201. A retry for the same user, organization, open thread
+and trimmed title returns the stored thread with 200 and leaves its
+timestamps unchanged. All other uses of an existing ID return 409
+`THREAD_REQUEST_CONFLICT`. A missing title defaults to `Desk session`.
+Omitting the ID creates a new thread each time. A null or invalid ID
+returns 422, including the version 8 IDs reserved for alerts. A client
+must keep the original ID on retry even if an older server rejects the
+field during rollout.
+
+With `first_thread_guard` enabled, first use can add `only_if_empty: true`
+to a keyed creation request. The authenticated transaction holds the user's
+row lock. A new ID rolls back with 409 `DESK_ALREADY_STARTED` if there
+is another open conversation for that user and organization. This uses the
+same feed exclusion as the conversation list. Exact key replay still wins.
+Omit the field for an intentional fresh start.
+
+A client that saw an empty conversation can add `expected_seq: 0` to a
+turn or a call ticket. Only integer zero is accepted. The server checks
+for intervening events under the thread lock before appending a new turn.
+An existing turn ID still resolves to the saved request. For calls, the
+ticket signs the guard as `call_if_empty`. Before reserving a session,
+the gateway checks again under the thread lock. A stale ticket receives
+an error frame without consuming a session or opening an upstream call.
+The first append also checks, including a partial turn at hangup. A conflict returns `DESK_CONVERSATION_CHANGED`. Read the
+conversation again and wait for an explicit send or call. This precondition
+only covers the transition from empty to started.
+
+Text and voice share `CONVERSATION_STYLE` for the assistant's name and tone.
+The trading permissions, verifier and source checks are independent of it.
+
+The conversation list omits the dedicated feed unless an older client posted
+a chat there. Mixed threads sort by the last conversation event. Only a plain
+typed opening message without an attachment supplies a short picker preview.
+An alert can be retrieved with `GET /api/desk/feed?event_id=<uuid>`. The same
+account, organization and event filters apply to pagination and direct lookup.
+A page scans the existing unique (thread_id, seq) index backwards. The
+exclusive positive cursor becomes an inclusive bound one lower, or the
+maximum integer for the newest page. Keep both ownership checks together
+as a filter before LIMIT. Splitting them into independent index conditions
+can give a prepared statement a bitmap scan and sort of the entire feed.
+Targeted reads can use the primary key with the same ownership checks.
+
+`GET /api/desk/threads/{id}/events` returns `has_more` and
+`max_event_page_size`. The first forward read asks for 200 events. When
+advertised, subsequent reads can request up to 1,000. The server uses batches
+of 200 plus one lookahead and caps larger responses at 2 MiB of encoded JSON.
+If a single event exceeds this budget, the client can fetch it with a standard
+page. The cursor advances by the sequence of the last returned event.
+
+When a listed thread advertises `recent_history`, a client can ask for
+`recent=true&limit=100`. Responses are chronological. If `has_earlier` is true,
+read the preceding page with `before_seq` set to the first returned sequence.
+These reads accept 1–100 events and budget 2 MiB, keeping one oversized event
+when required to advance. The server checks older rows for proposals,
+clarifications, running attempts, legacy calls and the last retryable question.
+If skipping older rows could hide an action, or a new event arrived during the
+check, it returns the first forward page with `has_more` instead. A notification
+link, an active turn or a restored retry also uses the full forward path.
+
+A typed answer with a single order proposal may stay on an earlier page once
+the exact proposal has been rejected. The database checks the event, thread,
+user and organization, excludes ladders, mandate executions and linked orders,
+and checks for an order under the proposal key with the same owner and creator.
+By default a pending card, another action or an ambiguous match forces
+forward replay. A 65th candidate also forces replay. The database can
+still examine all older events. Paging back projects the current rejection
+even when the original artifact says pending.
+
+An initial recent read can include `X-Desk-Earlier-Order: 1` to accept a
+single earlier question and pending answer. Adding
+`X-Desk-Earlier-Order-Limit: 4` accepts up to four such pairs. Each header
+must appear once with the exact value to enable its respective capability.
+With both present, `X-Desk-Keep-Recent: 1` also accepts a full recent page
+alongside earlier pairs. Responses vary on all three headers. Opted-in
+responses use `no-store`.
+
+When present, `earlier_order` is a flat chronological array of complete
+pairs. Normally each pair uses two rows of the requested limit and counts toward
+the 2 MiB budget. With four earlier orders and a limit of 100, `events`
+contains the 92 latest rows. Page backward from the first sequence in
+`events`. Keep each earlier pair visible until ordinary history reaches it.
+Reconcile overlaps by event ID and sequence. A malformed opening requires
+a fresh forward read.
+
+If reserving those rows would drop a clarification from a full page of 100,
+the third header permits a response with `kept_recent: true`, all 100 events
+and up to four earlier pairs. The server verifies the prefix up to the
+first of those 100 rows and checks all 100 for aliases. The same 2 MiB limit
+applies to the combined response. Backward reads never return either extra
+field. Missing or repeated headers cannot enable the extension.
+
+The server reserves space for any orders displaced by the cut. The entire
+omitted prefix must consist of completed typed exchanges. One query checks
+the original questions, answers, attempts and pending proposals, retrieves
+the reviewed terms and excludes existing orders under the same keys.
+All card-bearing turns must qualify and each card must match its proposal
+and digest. Extra artifacts, retries, invalid ownership, insufficient space
+or a boundary above sequence 32,768 keep the forward path. No new index or
+stored snapshot is required.
+
+When capabilities advertise `clarification_guard`, a new typed answer may
+include `clarification` with `event_id`, `artifact_id` and zero-based
+`option_index`. It requires a client turn ID and no attachment or empty
+thread precondition. After locking the open thread and checking for a
+repeat, a separate statement reads the 24 latest conversational events
+for this user and organization. The named assistant event, its earlier
+user event, a unique card and the exact selected label must all match.
+Otherwise the server returns 409 `DESK_CLARIFICATION_STALE` before inserting
+anything. A repeated ID uses its original event and original history.
+Clients without this field retain the existing typed-turn contract.
+
+The user event retains the validated reference. During a retry the saved
+event supplies both the label and reference. In the chat model's messages,
+`orchestrator/selection.rs` marks the original request and links the selected
+option by a number local to the history window. Missing sources stay unlinked.
+The verifier has a different history layout. Its selection carries eligible
+source text directly. Keep option labels separate from user price evidence,
+forwarded text and approvals. Clarification cards are excluded from the
+verifier's history of price evidence.
+
+Different choices generate different client turn IDs. For a guarded answer,
+inspect the first 24 conversational events following the question under the
+same lock as turn admission and completion. Every accepted answer must have
+been in this range. A live or completed attempt for a different user event
+on the same card prevents a second claim. A repeat uses the stored reference
+even when the current chat has moved on. In model history, include a past
+selection only if its assistant reply has been saved by the history cutoff.
+When replacing a different attempt whose lease has expired, recheck expiry
+against the database clock under the same lock. Retire the attempt, withdraw
+its unpublished proposals and record the withdrawal before accepting a replacement.
+
+Before applying the shared evidence budget, remove supply profile labels,
+proposal source text and snapshot labels from price evidence. This projection
+also applies to saved legacy data. Preserve carbon intensities and financial
+fields. It never edits the cards, signed terms or original tool responses.
+For comparisons, keep a separate bounded map of profile IDs to names from
+the retained lookup rows. Drop conflicting names. Save this map with the
+assistant reply so an archived profile can still be identified in a follow-up.
+The verifier receives the names as metadata in desk_context.supply_profile_names.
+Numbers in a name cannot establish a price.
+
+User events with an attempt include its latest `turn_state`. A live lease is
+`running`, a finished attempt is `completed`, and a failed or lapsed attempt
+is `interrupted`. A client can poll unfinished replies by sequence and pair
+them by `reply_to`. An explicit retry reuses the original `client_turn_id`.
+Reads project current order and mandate statuses onto the stored terms.
+The projection also applies to replay and the next model turn.
+
+`get_market_slice` accepts an optional limit for a read-only price comparison.
+Only live levels supply the distances. Personal trade digests compute exact
+period totals and the newest confirmed rows from the same actor-scoped SQL
+relation in `order_write/trades.rs`. The result includes demo presence even
+when those rows fall outside the visible page.
+
+The verifier applies disjoint edits against the original draft. An ambiguous
+correction to a rejected draft uses a localized fallback. A transport or
+verdict failure leaves a diagnostic in the guard, which keeps ordinary
+typed replies available. Detected claims of execution by chat switch to
+confirmation guidance. Voice withholds unverified audio for checked claims.
+Plain conversation can skip the verifier.
+
 ### Desk voice
 
 `POST /api/desk/voice/ticket` and
@@ -377,8 +559,10 @@ and capabilities report `voice_enabled: true`, only while the desk is mounted,
 `DESK_V2_VOICE_ENABLED` is true and `GEMINI_API_KEY` is accepted
 (`runtime/desk.rs::voice_mounts`). The server holds the live model
 connection (`DESK_VOICE_MODEL`, default `gemini-3.8-live`) in one voice for every
-user (`DESK_VOICE_NAME`, default `Kore`); the key travels only
-in the `x-goog-api-key` handshake header. A browser gets a ticket with its
+user (`DESK_VOICE_NAME`, default `Kore`). Dictation uses `gemini-3.5-transcribe-live` when the call model is the default. The key travels only
+in the `x-goog-api-key` handshake header. The HTTP/1.1 upgrade uses the
+same system proxy and trust settings as chat, refuses redirects and checks
+the WebSocket accept key before any setup or audio. A browser gets a ticket with its
 bearer token (`{thread_id, mode}`, an open thread of the caller, the buyer or
 supplier role, no pause): an HS256 token of its own type `desk.voice` with the
 JWT secret, bound to the user, organization, thread, mode and a random `jti`,
@@ -417,7 +601,10 @@ in a call (other model audio formats are refused), `state`, `transcript_in`,
 `transcript_out`, `artifact`, `barge_in` and `error` frames
 (`voiceProtocol.ts`). A call runs the model's tool calls in process through
 `tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or order
-action), and sends each card at once, after the turn records it. A call holds
+action), and sends each card at once, after the turn records it. Repeating the same function call ID and arguments during
+that turn returns its earlier response without repeating the action. Different
+parameters under the same ID are refused. All requests count against the
+twelve-call limit. A call holds
 the model's words and speech of a turn (at most 4 MiB of speech) until the
 answer is generated; then the price guard checks the whole answer against the
 turn's tool results and the user's words. Gemini Live marks that end with
@@ -472,10 +659,13 @@ limit, the bearer expiry and the minute check while the kept write waits, also
 while that check waits for the database, and withdraws it when one of them
 ends access. A hangup, timeout,
 error or shutdown stores the partial turn with every proposal that its tools
-stored. A dictation stores no turn
-and no audio: it returns transcript frames, sends a final transcript,
-`state: ended` and close code 1000 after `end_turn`, and the audit chain
-records `voice_session_started` and `voice_session_ended`. The deploy
+stored. A dictation stores no turn or audio. Transcribe Live reports
+replaceable previews and confirmed phrases. A preview is never promoted on
+timeout. After `end_turn`, a generation boundary allows a 500 ms drain
+for late phrases, bounded by the original three-second deadline. An outstanding
+preview keeps the full deadline. Normal completion sends `state: ended` and
+close code 1000. The audit chain records `voice_session_started` and
+`voice_session_ended`. The deploy
 projection copies `GEMINI_API_KEY` into the serve file only while
 `AGENT_VOICE_ENABLED` is true, or while `DESK_V2_ENABLED` and
 `DESK_V2_VOICE_ENABLED` are both true.
@@ -488,7 +678,30 @@ through `market_create::dispatch_with_permit` with the key
 `desk-proposal-<id>` by a 40 s deadline. An ASK copies its supplier terms from
 the proposal's immutable compliance snapshot. The model has no order tool.
 `GET /api/desk/proposals/{id}` returns one proposal of the caller with the
-current `executable_market` and `accepts_orders` of its slice.
+current `executable_market` and `accepts_orders` of its slice. The list
+omits both fields. In Orders, selecting a pending single order with its
+original event starts one detail read. The review checks identity, event,
+digest, profile and exact terms before offering placement. Opening the list
+does not query every market.
+
+An order can commit before the Desk confirmation transaction records its
+receipt. History, list and detail reads flag a visible unlinked single order
+with `order_recovery_required: true` when the proposal's creation key belongs
+to the same organization, owner and creator. This is a read-time warning.
+It cannot supply an order ID, confirm the terms or modify any row. A fresh
+detail read is required to offer a review. Expired and discarded proposals
+can display the warning but cannot be linked by the trader.
+
+For an explicit check of an existing order, send the fresh
+`reconcile_terms_digest` to the single proposal's confirm route. Null and
+empty values fail validation. The server locks the proposal and matching
+order, checks ownership, status, turn completion, policy and exact terms
+against the original self-service creation hash, then records the link and
+one audit entry. This branch never calls the placement command. If the
+order cannot be verified, the client can refresh or inspect its listings.
+It must never fall back to ordinary confirmation. A later replay returns
+the originally recorded receipt. The optional `reconciled: true` on the
+audit entry and receipt means the credential verified an existing order.
 
 A client that can show the app beside the call adds `screen=1` to the socket
 URL (`voice/gateway.rs`, `tools/screen.rs`). It then also gets `show_view`
@@ -516,13 +729,42 @@ challenge lives 60 s and is used once (`UPDATE ... WHERE used_at IS NULL AND
 expires_at > now() RETURNING`); `target_digest` is the SHA-256 of the exact
 target text, so a signature binds one purpose and one target. When the user
 has an active passkey, it must sign each confirm (`confirm_proposal`, the
-proposal id), confirm-all (`confirm_ladder`, the ladder group id), mandate
+proposal id for placement or
+`reconcile:<proposal id>:<terms digest>` for verification), confirm-all (`confirm_ladder`, the ladder group id), mandate
 create (`activate_mandate`, `create-mandate:<terms digest>`), resume
-(`resume-mandate:<id>`) and revoke (`revoke-mandate:<id>`), a second passkey
+(`resume-mandate:<id>:<updated_at>`) and revoke (`revoke-mandate:<id>`), a second passkey
 (`register`, `add-credential`) and a passkey removal (`register`,
 `revoke-credential:<id>`). Only `register/start` can make the registration
 challenge. A refusal is 403 (`WEBAUTHN_REQUIRED`, `WEBAUTHN_CHALLENGE_INVALID`,
 `WEBAUTHN_ASSERTION_INVALID`), never 401.
+
+**Resuming a mandate.** The client returns the reviewed row's exact
+`updated_at` as `expected_updated_at` when changing a paused mandate to
+active. Preserve all six UTC fractional digits. With or without a passkey,
+the server compares that text under the row lock. A missing or stale
+revision returns 409 `MANDATE_CHANGED`. An already active mandate is an
+idempotent read. An older server can reject the new field with 422.
+Refresh the review on either refusal. Never retry by omitting the field.
+
+The active revision also dates the authority for automated orders. A
+resume uses the database clock and requires a time later than the pause
+and before expiry. A slow or reversed clock cannot stop a pause or revoke.
+Drain old writers together and refresh clients when adopting this contract.
+During a mixed rollout Resume can be unavailable.
+
+**Drafting a mandate in chat.** When proactive features are enabled, a
+trusted typed turn may request one `draft_mandate` card. The same eligibility
+check controls the model schema and server dispatch. Voice, dictation and
+threads containing forwarded or attached text cannot use this tool. The
+server derives the role, checks the SPOT market and exact limits, and
+generates the artifact ID. After a successful draft the model words the reply
+and the verifier checks it. If that reply is missing or fails the check, a
+short localized server line replaces it. Additional draft calls in the turn
+are refused. This step creates no mandate. The user can review
+and activate the terms through the ordinary mandate route, with the artifact
+ID as the idempotency key. Passkey verification still applies. History matches
+the actor, organization, derived ID and signed terms digest before showing an
+activation. Draft limits are never evidence of a market quote.
 
 **Mandates.** A buyer has buyer mandates and a supplier has supplier quote
 rules, each for one catalog market (`rules`), with a largest order, a daily
@@ -533,17 +775,33 @@ mandate id is derived from the user and `client_request_id`, a retry with the
 same terms returns the stored mandate and other terms get 409. The terms
 digest is the SHA-256 of the canonical JSON of the terms as sent (keys sorted,
 no request id), the same digest that the client signs. A pause needs no
-passkey. The mandate engine (`policy.rs`) runs only while
+passkey. Creation and resume require the matching role and an enabled
+proactive engine. A replay of a successful create still returns the stored
+mandate. The owner can read, pause or revoke a rule while the engine is off.
+
+A new order, ladder or mandate requires a catalog lane whose qualification
+profile is scalar. Desk cannot supply the extra fields required by the
+other profiles. Their prices are still available for monitoring. The
+smallest admissible caps are 0.01 MT and 0.01 USD/MT. Signed caps can have
+additional decimals. The engine rechecks the mutable minimum lot at execution.
+
+The mandate engine (`policy.rs`) runs only while
 `DESK_V2_PROACTIVE_ENABLED` is true. It reads the best live order of the
-mandate market (demo orders never count) and decides with exact decimals:
+mandate market (demo orders never count). A spread rule also requires a
+real reference. A seed benchmark is display data only. The engine compares
+the live price minus the index with the signed spread. This avoids rounding
+a long fractional limit by adding it to the index. The decision also checks
 pause, mandate state, kind, KYC (`KYC_EXECUTION_GATE_ENABLED`), market, price,
 open work, the hourly order limit and cancel ratio of `desk_controls`, then
 the size (the offer, the largest order and the rest of the UTC daily total, at
 least the minimum lot, two decimals). Step 1 stores a pending proposal that
 names the mandate (`executed_by_mandate_id`) under the mandate's row lock and
-a cross-process advisory lock; the usage read and the reservation also hold
-one advisory lock per user and organization, because the hourly and daily
-limits span the user's mandates. The proposal reserves its quantity at once.
+a cross-process advisory lock. The usage read and the reservation also hold
+one advisory lock per user and organization. The hourly attempt limit and
+the rolling cancellation ratio span that user's mandates. The engine compares
+the ratio with the configured decimal digit by digit and checks the remainder.
+The UTC daily quantity limit applies to one mandate. A pending proposal
+reserves its quantity at once.
 Step 2 places the order through the confirm reservation and order key, with
 the mandate's activation time as the issuance time of the order access (a
 later revocation of the user's credentials stops the mandate), and marks the
@@ -557,14 +815,72 @@ evidence); an order with other terms is not attached and the reservation stays
 unresolved (`PROPOSAL_ORDER_MISMATCH`). A reservation without an order is
 withdrawn after its expiry. Until then the reservation keeps counting against
 the mandate's limits, and a human confirm of it is refused with 409
-`MANDATE_EXECUTION_SETTLING`. At or
-above the last-look size, the proposal stays pending as a feed card (its
-`event_id`) and a push, and only the user's confirm places it. A pass reads
-at most 200 active mandates and continues after the last one that it
-evaluated.
+`MANDATE_EXECUTION_SETTLING`. A pass reads at most 200 active mandates and
+continues after the last one it evaluated.
 
-**Triggers, feed and reactor.** `triggers.rs` stores the six trigger kinds
-with their exact config shapes and a cooldown of at least 60 s. The feed
+When acting on a mandate fails, the engine increments the failure count.
+The warning and the report’s `last_failure` field record a fixed error
+category and HTTP status. They omit the underlying error text, account and
+order details. Processing continues with the next mandate.
+
+**Last look.** At or above the last-look size, the engine sends a feed card
+and a push. Only a human can confirm it. A fresh confirmation takes the same
+user and organization reservation lock. After any wait it checks that the
+mandate is active and that both the mandate and card are unexpired. A pause or
+revocation committed before this check prevents a new placement. An order
+already admitted can finish. The order uses the fresh admission time. A
+committed order can still be recorded after revocation by replaying its key.
+
+Usage follows the UTC day of each placed order, including last-look orders.
+A live or partially filled order holds the mandate. If the order committed
+and the proposal update failed, an order under the same key, owner, actor,
+operation and organization still contributes to usage. This lookup only
+counts exposure. Recording an order requires the normal idempotency checks.
+
+**Recovering interrupted receipts.** A separate process-local cursor
+rotates through up to 50 unresolved reservations per pass in creation time
+and ID order. The cursor advances for each attempted row, even if a busy
+slot or a mismatch prevents settlement. On a stable queue, one process
+that keeps completing passes will visit every row within the number of
+pages. Restarts reset the position. Selection does not change the checks
+for matching orders, expiry or budget usage.
+
+**Older updates.** Each feed page rechecks the caller and pause state.
+The cursor identifies a position only. A new alert can appear above that
+position between reads. A targeted notification lookup leaves the position
+unchanged. The page excludes legacy chat rows before applying the limit.
+
+**Open order reviews.** The single-order worker publishes `proposal_updated`
+to the actor's user and organization after the proposal transaction commits.
+Each successfully placed ladder row does this independently. A disconnected
+HTTP client cannot skip the publish once its worker has started. Busy rows,
+failed attempts and already placed rows revisited by a group emit nothing.
+An explicit single-order replay still publishes its stored outcome.
+This in-process signal can reach other open tabs connected to the same
+server. A separate process or a disconnected client still needs a status
+read. The order record remains authoritative.
+
+Automatic execution feed receipts may include `mandate_id`. The final
+proposal update returns this reference only for the rule that reserved the
+order, matching user, organization, rule kind, order side, product and port.
+This works for recovered orders after a rule is paused or revoked. Missing
+evidence leaves a complete receipt without the link. Human confirmations,
+Last Look, push payloads and older receipts keep their existing formats.
+
+For older receipts, `GET /api/desk/mandates?mandate_id=<uuid>` returns
+zero or one row scoped to the actor and their organization, even when the
+rule has expired or was revoked. This read takes no mutation lock. A
+missing or inaccessible ID yields an empty list. Reject malformed or
+repeated identifiers and mixing a filter with a page limit.
+
+**Triggers, feed and reactor.** `triggers.rs` stores six recurring trigger
+kinds with a cooldown of at least 60 s and a one-time `port_savings` alert.
+The optional `DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED` switch allows an
+approved two-port comparison to follow a saved SPOT voyage up to its
+booking deadline. The server binds the private source and coverage revision,
+rechecks both at evaluation and push time, and retires pending alerts in
+the same transaction as a hold or a revision change. Cancelling a port
+alert leaves the voyage unchanged. The feed
 lists the caller's proactive events (`proactive_card`, and `system_event` for
 mandate receipts) newest first by the feed thread's `seq`, which writers take
 under the thread lock and so follows the commit order, with an opaque `seq`
@@ -579,15 +895,34 @@ shutdown, checking the stop between work items. It wakes on stream hub market
 changes (after a 5 s pause) and every 60 s, runs the mandate engine and the
 triggers, and sends the morning brief at the profile's brief time. Market and
 scheduled triggers are read 200 at a time from separate round-robin
-positions; `last_fired_at` is only the cooldown. A card is stored only
-without a pause, after the trigger's cooldown (claimed atomically) and under
-the daily wake cap, counted under one lock per user and organization; it is
-not pushed during the user's quiet hours unless it needs the user. A
+positions. Port alerts run first within each market page. A recurring
+trigger claims its cooldown using `last_fired_at`. A port alert disables
+itself in the same transaction that records its single feed card. Both
+respect pauses and the daily wake cap, counted under one lock per user
+and organization. Push delivery respects the user's quiet hours unless
+the card needs the user. See [port savings alerts](docs/desk-voyages.md#one-time-port-savings-alerts)
+for the activation, expiry and quote checks. A
 `compliant_savings` trigger compares Total Compliant Cost (fuel, EU ETS and
 FuelEU, as `evaluate_compliant_options` prices it) of the best live offer with
 the benchmark index on the profile's voyage (`fleet_defaults.from_port` and
 `to_port`), and stays silent without that voyage, reviewed fuel properties or
 an index. The reactor makes no model call.
+
+**Check a price alert.** The reactor claims the trigger version it evaluated.
+If the owner edits the rule before the claim, the earlier result cannot use
+the new rule's cooldown. New price cards keep the exact threshold, product,
+delivery point, SPOT window, side, observed price and quantity. The feed
+continues to serve older cards without those fields.
+
+`GET /api/desk/feed/{event_id}/price` looks up one typed price card in the
+active trader's own organization feed. It uses the recorded terms even after
+a rule changes or is deleted. The public market visibility query selects
+eligible REAL orders at the lowest offer or highest bid, adding quantities
+only at that level. The result includes the check time and uses inclusive
+thresholds. An empty side returns `current: null`. The observation has no
+seller identity, reservation or promise of execution. A check leaves the
+conversation, alert, cooldown and order state alone. Responses are private
+and uncached.
 
 **Web Push.** `proactive/push.rs` signs RFC 8292 VAPID tokens (ES256, the
 endpoint origin, 12 h, `mailto:desk@verdaxis.exchange`) and encrypts every
@@ -599,7 +934,23 @@ still has that owner and those keys. The account cutoff
 (`revoke_account_credentials`) and password reset revoke every push
 subscription of the user in their transactions. A device logout also revokes
 every subscription of each user whose session it ends, because a subscription
-records no device; a device that is still signed in registers again.
+records no device. A device that is still signed in can register again.
+
+Registration returns an opaque `subscription_binding`. Each encrypted
+notice includes that value and `subscription_sha256`, the hash of the exact
+endpoint. The binding is an HMAC over the user, organization, role,
+subscription public key and endpoint, keyed by the subscription auth text.
+It lets an updated worker recognize messages sent before a workspace
+change. It grants no access. A matching endpoint alone does not establish
+who should see the alert. The client checks its current registration again
+on click.
+
+Update registration and delivery together before updating the worker
+and app. An earlier worker cannot enforce these checks. Existing browser
+subscriptions without a verified local registration need another explicit
+opt-in from Desk → Profile → Notifications. Until then an updated worker
+can show only a generic legacy message without an event link. It suppresses
+a personalized message whose registration cannot be verified.
 
 ## Schema and runtime identity
 
@@ -611,8 +962,18 @@ partial index) and `template_order_id` (a reference to the supply template, an
 existing ask order). Migration `5` (`sqlx_5`) adds the Desk v2 tables: desk
 profiles, supply compliance profiles, threads, events, memory, mandates,
 turn attempts, proposals, proactive triggers, push subscriptions, WebAuthn credentials and
-challenges, the desk audit chain and desk controls. Runtime admission accepts
-only `sqlx_5` and binds the environment, full source SHA and
+challenges, the desk audit chain and desk controls. Migration `6` adds voyage
+requirements, manual watches, command receipts and reminder notices.
+Migration `7` adds optional spread monitors and append-only crossing receipts.
+Existing voyages keep their booking reminders and have monitoring off.
+Migration `8` extends the existing trigger table for one-shot port savings
+alerts. Existing rules retain their schedules and no account is enrolled.
+Migration `9` adds one-shot full-size SPOT alerts linked to an active fuel requirement.
+Migration `10` preserves booking cutoffs and records coverage holds and reviewed fuel and swap balances.
+Upgrade from `sqlx_5`, `sqlx_6`, `sqlx_7`, `sqlx_8` or `sqlx_9`, or redeploy on `sqlx_10`.
+Refresh grants before starting services. Keep monitoring disabled until all
+replicas use the new release. To suspend monitoring, keep the schema and
+receipts intact. Runtime admission accepts only `sqlx_10` and binds the environment, full source SHA and
 verified binary identity. Agent audit events have runtime INSERT and SELECT
 authority only; ACL convergence grants only USAGE on their sequence. Drafts do
 not create orders. The frozen baseline and its catalog manifest stay unchanged.
@@ -712,7 +1073,7 @@ durable limits, busy responses, safe history, strict body validation,
 transactional control evidence, draft confirms and discards, including an order
 retry on the reserved connection with no free pool connection, the voice token
 lock, rate limit and audit, and voice call sessions, tool calls and turns.
-`run_desk_unit.sh` requires one hundred and ninety-seven desk library cases, three
+`run_desk_unit.sh` requires 299 desk library cases, five
 desk settings cases, six model-client cases against a loopback stub and the
 fifty offline evaluation scenarios of `desk_eval_suite.rs` (flows, compliance
 math, the price guard, refusals, mandates, passkeys, the reactor, Web Push and
@@ -720,7 +1081,7 @@ voice tool safety). The
 library cases include the voice protocol, the voice tickets, the session loop
 against a scripted live model (held answers, expiry and shutdown during tool
 calls, budget claims) and a loopback Live socket. `run_desk_postgres.sh`
-requires eighty-three desk HTTP cases (every `desk_*_postgres` module) with a
+requires 215 desk HTTP cases (every `desk_*_postgres` module) with a
 scripted model on a migrated database with
 deployed ACLs, including order placement through the real order command,
 turn retries with changed terms, expired attempt leases, concurrent attempt

@@ -63,5 +63,7 @@ pub mod desk_feed_postgres;
 pub mod desk_push_postgres;
 #[path = "desk_routes_postgres.rs"]
 pub mod desk_routes_postgres;
+#[path = "desk_watches_postgres.rs"]
+pub mod desk_watches_postgres;
 #[path = "desk_webauthn_postgres.rs"]
 pub mod desk_webauthn_postgres;

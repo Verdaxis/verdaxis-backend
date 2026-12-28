@@ -370,11 +370,12 @@ fn string_literals(source: &str) -> Vec<String> {
 /// The files whose SQL reads the account cutoffs to admit a token. Each such
 /// statement must read the marker in the same literal; a new file here needs
 /// review before it joins this list.
-const ACCOUNT_PROJECTIONS: [&str; 8] = [
+const ACCOUNT_PROJECTIONS: [&str; 9] = [
     "auth/store.rs",
     "auth/transaction.rs",
     "business/membership.rs",
     "business/transaction.rs",
+    "desk/mandates/pause.rs",
     "kyc/review.rs",
     "order_write/admission.rs",
     "order_write/support.rs",

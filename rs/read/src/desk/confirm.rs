@@ -53,8 +53,9 @@ use uuid::Uuid;
 
 use super::artifacts::{DeskArtifact, ExecutedVia, ProposalStatus, Side};
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
-use super::feed::{self, FeedEventKind};
+use super::feed::{self, FeedEventKind, FeedMessage, FeedScope};
 use super::policy::{self, ExecutionPath};
+use super::proactive::scan::ScanCursor;
 use super::tools::proposals::{
     StoredProposal, ladder_artifact, ladder_proposals, lock_owned_proposal, owned_proposal,
     turn_completed,
@@ -295,10 +296,37 @@ pub async fn confirm_proposal(
     request: ConfirmRequest,
     proposal_id: Uuid,
 ) -> Result<Value, ApiError> {
+    confirm_single(app, request, proposal_id, ConfirmIntent::Single(None)).await
+}
+
+pub(super) enum ConfirmIntent {
+    /// One explicit confirmation, optionally restricted to a reviewed digest.
+    Single(Option<String>),
+    /// A row selected as pending before taking its lock.
+    LadderRow,
+}
+
+pub(super) async fn confirm_single(
+    app: &AppState,
+    request: ConfirmRequest,
+    proposal_id: Uuid,
+    intent: ConfirmIntent,
+) -> Result<Value, ApiError> {
     let app = app.clone();
-    match tokio::spawn(run_confirm(app, request, proposal_id)).await {
+    match tokio::spawn(run_confirm(app, request, proposal_id, intent)).await {
         Ok(result) => result,
         Err(_) => Err(ApiError::internal()),
+    }
+}
+
+/// Notify the actor's other open feeds only after a successful commit.
+pub(super) fn publish_proposal(app: &AppState, actor: &DeskActor, result: &Value) {
+    if result["proposal"].is_object() {
+        let proposal = result["proposal"].clone();
+        app.desk_feed.publish(
+            FeedScope::of(actor),
+            FeedMessage::ProposalUpdated { proposal },
+        );
     }
 }
 
@@ -307,14 +335,19 @@ enum Decision {
     /// The proposal is confirmed already; return its stored result.
     AlreadyConfirmed,
     /// Place (or replay) the order.
-    Place,
+    Place(DateTime<Utc>),
 }
 
 async fn run_confirm(
     app: AppState,
     request: ConfirmRequest,
     proposal_id: Uuid,
+    intent: ConfirmIntent,
 ) -> Result<Value, ApiError> {
+    let (reconcile_terms_digest, notify_replay) = match intent {
+        ConfirmIntent::Single(digest) => (digest, true),
+        ConfirmIntent::LadderRow => (None, false),
+    };
     let ConfirmRequest {
         access,
         actor,
@@ -340,20 +373,116 @@ async fn run_confirm(
     let proposal = owned_proposal(&mut locked.tx, &actor, proposal_id)
         .await?
         .ok_or_else(proposal_not_found)?;
-    let decision = decide(&mut locked.tx, &actor, &proposal).await?;
-    if let Decision::AlreadyConfirmed = decision {
-        let result = confirmed_result(&mut locked.tx, &proposal, executed_via).await?;
+    // A verification can only record a proven existing order. Never hand it
+    // to the placement command, even if the key disappeared after the read.
+    let placed = if let Some(digest) = reconcile_terms_digest.as_deref() {
+        existing_order(&mut locked.tx, &app.policy, &actor, &proposal, digest).await?
+    } else {
+        match decide(&mut locked.tx, &actor, &proposal, now).await? {
+            Decision::AlreadyConfirmed => None,
+            Decision::Place(now) => {
+                Some(place_order(&app, access, audit, now, order_lane, &proposal).await?)
+            }
+        }
+    };
+    let Some(placed) = placed else {
+        let confirmation = recorded_execution(&mut locked.tx, &proposal).await?;
+        let result = confirmed_result(&mut locked.tx, &proposal, confirmation).await?;
         locked.commit().await?;
+        // Keep explicit single-order readbacks. A ladder may have selected
+        // this row just before another confirm committed and notified it.
+        if notify_replay {
+            publish_proposal(&app, &actor, &result);
+        }
         return Ok(result);
-    }
-    let placed = place_order(&app, access, audit, now, order_lane, &proposal).await?;
-    record_confirmation(&mut locked.tx, &actor, &proposal, &placed, executed_via).await?;
+    };
+    let confirmation = Confirmation {
+        via: executed_via,
+        reconciled: reconcile_terms_digest.is_some(),
+    };
+    record_confirmation(&mut locked.tx, &actor, &proposal, &placed, confirmation).await?;
     let confirmed = owned_proposal(&mut locked.tx, &actor, proposal_id)
         .await?
         .ok_or_else(ApiError::internal)?;
-    let result = confirmed_result(&mut locked.tx, &confirmed, executed_via).await?;
+    let result = confirmed_result(&mut locked.tx, &confirmed, confirmation).await?;
     locked.commit().await?;
+    // Publish from the worker even if the HTTP client or the rest of the
+    // ladder has gone away. A partial result belongs to each committed row.
+    publish_proposal(&app, &actor, &result);
     Ok(result)
+}
+
+/// Under the proposal lock, verify both the terms the user just reviewed
+/// and the original self-service request. None means already recorded.
+async fn existing_order(
+    conn: &mut PgConnection,
+    policy: &MarketPolicy,
+    actor: &DeskActor,
+    proposal: &StoredProposal,
+    digest: &str,
+) -> Result<Option<PlacedOrder>, ApiError> {
+    let mismatch = || {
+        conflict(
+            "PROPOSAL_ORDER_MISMATCH",
+            "The order or proposal does not match the reviewed terms.",
+        )
+    };
+    let missing = || {
+        conflict(
+            "PROPOSAL_ORDER_NOT_FOUND",
+            "No eligible existing order was found for this proposal.",
+        )
+    };
+    if proposal.terms.kind != policy::ProposalKind::SingleOrder
+        || proposal.terms.ladder_group_id.is_some()
+        || proposal.terms.ladder_row_index.is_some()
+    {
+        return Err(missing());
+    }
+    if proposal.event_id.is_none() {
+        if mandate_reservation(&mut *conn, proposal.id).await?.0 {
+            return Err(mandate_settling());
+        }
+        return Err(missing());
+    }
+    if proposal.terms_digest != digest || proposal.terms.digest()? != digest {
+        return Err(mismatch());
+    }
+    let recorded = match (proposal.status(), proposal.order_id) {
+        (ProposalStatus::Confirmed, Some(_)) => true,
+        (ProposalStatus::Pending, None) => false,
+        _ => return Err(missing()),
+    };
+    if !turn_completed(&mut *conn, proposal.id).await? {
+        return Err(missing());
+    }
+    profile::ensure_not_paused(&mut *conn, actor).await?;
+    check_human_terms(actor, proposal)?;
+
+    // Same ownership as order_under_key. Keep the reference, owner and
+    // request hash stable until the link and audit event commit together.
+    let order_id: Uuid = sqlx::query_scalar(
+        "SELECT o.id FROM public.orderbook_orders o \
+         WHERE o.idempotency_operation = 'order.create' AND o.idempotency_key = $1 \
+         AND o.organization_id = $2 AND o.owner_user_id = $3 AND o.created_by_actor_user_id = $3 \
+         FOR SHARE OF o",
+    )
+    .bind(order_key(proposal.id))
+    .bind(actor.organization_id)
+    .bind(actor.user_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(lock_error)?
+    .ok_or_else(missing)?;
+    if proposal.order_id.is_some_and(|linked| linked != order_id)
+        || !has_proposal_terms(conn, policy, proposal, order_id).await?
+    {
+        return Err(mismatch());
+    }
+    Ok((!recorded).then_some(PlacedOrder {
+        order_id,
+        replayed: true,
+    }))
 }
 
 /// The order under the proposal's key that the proposal's user owns and
@@ -376,21 +505,61 @@ async fn order_under_key(
     .map_err(|_| ApiError::database())
 }
 
-/// Whether the locked proposal is an automatic reservation of the mandate
-/// engine whose order outcome is not recorded.
-async fn is_unresolved_reservation(
+/// Identify the two kinds of mandate work while the caller holds the
+/// proposal lock. Only a last-look card can admit a fresh human order.
+async fn mandate_reservation(
     conn: &mut PgConnection,
     proposal_id: Uuid,
-) -> Result<bool, ApiError> {
+) -> Result<(bool, Option<Uuid>), ApiError> {
     let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM public.desk_proposals p \
-         WHERE p.id = $1 AND {UNRESOLVED_RESERVATION})"
+        "SELECT {UNRESOLVED_RESERVATION}, \
+         CASE WHEN p.event_id IS NOT NULL THEN p.executed_by_mandate_id END \
+         FROM public.desk_proposals p WHERE p.id = $1"
     );
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(proposal_id)
         .fetch_one(conn)
         .await
         .map_err(|_| ApiError::database())
+}
+
+/// A last-look order and the next engine pass must agree about when the
+/// reservation ends. Serialize the decision through the order commit using
+/// the same user/org lock as the engine. Read the mandate after waiting,
+/// without holding a mandate row lock across the separate order command.
+async fn admit_last_look(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    mandate_id: Uuid,
+) -> Result<DateTime<Utc>, ApiError> {
+    policy::lock_user_reservations(conn, actor)
+        .await
+        .map_err(lock_error)?;
+    sqlx::query_scalar(
+        "SELECT clock_timestamp() FROM public.desk_mandates \
+         WHERE id = $1 AND user_id = $2 AND organization_id = $3 \
+         AND status = 'active' AND expires_at > clock_timestamp()",
+    )
+    .bind(mandate_id)
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| ApiError::database())?
+    .ok_or_else(mandate_not_active)
+}
+
+fn mandate_not_active() -> ApiError {
+    conflict("MANDATE_NOT_ACTIVE", "The mandate is no longer active.")
+}
+
+fn mandate_settling() -> ApiError {
+    let mut error = conflict(
+        "MANDATE_EXECUTION_SETTLING",
+        "Mandate execution is settling automatically. Try again later.",
+    );
+    error.retry_after = Some(RETRY_AFTER_SECONDS);
+    error
 }
 
 /// Step 3 under the row lock. A proposal with an order under its key skips
@@ -399,6 +568,7 @@ async fn decide(
     conn: &mut PgConnection,
     actor: &DeskActor,
     proposal: &StoredProposal,
+    now: DateTime<Utc>,
 ) -> Result<Decision, ApiError> {
     // A proposal that the mandate engine executed is settled: a click on its
     // card returns the stored result and never replaces its status.
@@ -412,26 +582,32 @@ async fn decide(
     // confirmation would mark its order `confirmed` and remove it from the
     // mandate's accounting. A last-look proposal has a card and stays
     // confirmable.
-    if is_unresolved_reservation(&mut *conn, proposal.id).await? {
-        let mut error = conflict(
-            "MANDATE_EXECUTION_SETTLING",
-            "Mandate execution is settling automatically. Try again later.",
-        );
-        error.retry_after = Some(RETRY_AFTER_SECONDS);
-        return Err(error);
+    let (unresolved, last_look) = mandate_reservation(&mut *conn, proposal.id).await?;
+    if unresolved {
+        return Err(mandate_settling());
     }
     if order_under_key(&mut *conn, actor, proposal.id)
         .await?
         .is_some()
     {
-        return Ok(Decision::Place);
+        return Ok(Decision::Place(now));
     }
     if proposal.stored_status != ProposalStatus::Pending {
         let mut error = conflict("PROPOSAL_NOT_PENDING", "The proposal is not pending.");
         error.detail["status"] = json!(proposal.stored_status);
         return Err(error);
     }
-    if proposal.past_expiry {
+    let now = match last_look {
+        Some(id) => admit_last_look(conn, actor, id).await?,
+        // The click and the transaction can both predate a proposal lock wait.
+        None => Utc::now(),
+    };
+    if proposal.past_expiry
+        || proposal
+            .terms
+            .expires_at
+            .is_some_and(|expiry| expiry <= now)
+    {
         return Err(conflict("PROPOSAL_EXPIRED", "The proposal has expired."));
     }
     // Only the attempt that answers its turn leaves confirmable proposals;
@@ -449,6 +625,11 @@ async fn decide(
             "The proposal terms have changed.",
         ));
     }
+    check_human_terms(actor, proposal)?;
+    Ok(Decision::Place(now))
+}
+
+fn check_human_terms(actor: &DeskActor, proposal: &StoredProposal) -> Result<(), ApiError> {
     policy::check_execution(actor, &proposal.terms, ExecutionPath::HumanConfirm).map_err(
         |refused| {
             let status = match refused {
@@ -458,8 +639,7 @@ async fn decide(
             };
             refusal(status, refused.code(), refused.message())
         },
-    )?;
-    Ok(Decision::Place)
+    )
 }
 
 struct PlacedOrder {
@@ -553,13 +733,21 @@ pub fn order_body(policy: &MarketPolicy, proposal: &StoredProposal) -> Result<Va
     Ok(body)
 }
 
+/// When reconciled, the credential verified an existing order. It may
+/// have been enrolled after the order was placed.
+#[derive(Clone, Copy)]
+struct Confirmation {
+    via: ExecutedVia,
+    reconciled: bool,
+}
+
 /// Step 5: mark the proposal and append the evidence in the locked transaction.
 async fn record_confirmation(
     conn: &mut PgConnection,
     actor: &DeskActor,
     proposal: &StoredProposal,
     placed: &PlacedOrder,
-    executed_via: ExecutedVia,
+    confirmation: Confirmation,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE public.desk_proposals SET status = 'confirmed', order_id = $2, updated_at = now() \
@@ -570,7 +758,7 @@ async fn record_confirmation(
     .execute(&mut *conn)
     .await
     .map_err(|_| ApiError::database())?;
-    let event = AuditEvent {
+    let mut event = AuditEvent {
         kind: AuditKind::ProposalConfirmed,
         mode: ActorMode::UserClick,
         user_id: Some(actor.user_id),
@@ -582,13 +770,57 @@ async fn record_confirmation(
             "order_id": placed.order_id,
             "replayed": placed.replayed,
             "ladder_group_id": proposal.terms.ladder_group_id,
-            "passkey": executed_via == ExecutedVia::PasskeyConfirm,
+            "passkey": confirmation.via == ExecutedVia::PasskeyConfirm,
         }),
     };
+    if confirmation.reconciled {
+        event.payload["reconciled"] = Value::Bool(true);
+    }
     audit::append(conn, event)
         .await
         .map_err(|_| audit_unavailable())?;
     Ok(())
+}
+
+/// A replay may use a different credential from the original confirmation.
+/// Automatic orders are identified by their side. A last look is a human
+/// confirmation, so it uses the audit record even though it has a mandate.
+async fn recorded_execution(
+    conn: &mut PgConnection,
+    proposal: &StoredProposal,
+) -> Result<Confirmation, ApiError> {
+    if proposal.stored_status == ProposalStatus::AutoExecuted {
+        let via = match proposal.terms.side {
+            Side::Bid => ExecutedVia::BuyerMandate,
+            Side::Ask => ExecutedVia::SupplierQuoteRule,
+        };
+        return Ok(Confirmation {
+            via,
+            reconciled: false,
+        });
+    }
+    // Earlier audit entries can omit either field.
+    let (passkey, reconciled): (bool, bool) = sqlx::query_as(
+        "SELECT coalesce((payload->>'passkey')::boolean, false), \
+                coalesce((payload->>'reconciled')::boolean, false) FROM public.desk_audit_events \
+         WHERE user_id = $1 AND organization_id = $2 AND thread_id = $3 \
+         AND kind = 'proposal_confirmed' AND payload->>'proposal_id' = $4::uuid::text \
+         AND payload->>'order_id' = $5::uuid::text",
+    )
+    .bind(proposal.terms.user_id)
+    .bind(proposal.terms.organization_id)
+    .bind(proposal.thread_id)
+    .bind(proposal.id)
+    .bind(proposal.order_id)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    let via = if passkey {
+        ExecutedVia::PasskeyConfirm
+    } else {
+        ExecutedVia::HumanConfirm
+    };
+    Ok(Confirmation { via, reconciled })
 }
 
 /// The stored result of a confirmed proposal: the proposal, its order and
@@ -596,7 +828,7 @@ async fn record_confirmation(
 async fn confirmed_result(
     conn: &mut PgConnection,
     proposal: &StoredProposal,
-    executed_via: ExecutedVia,
+    confirmation: Confirmation,
 ) -> Result<Value, ApiError> {
     let order = match proposal.order_id {
         Some(order_id) => {
@@ -611,9 +843,13 @@ async fn confirmed_result(
         }
         None => Value::Null,
     };
-    let receipt = proposal
-        .order_id
-        .map(|order_id| execution_receipt(proposal, order_id, executed_via));
+    let receipt = proposal.order_id.map(|order_id| {
+        let mut card = json!(execution_receipt(proposal, order_id, confirmation.via));
+        if confirmation.reconciled {
+            card["reconciled"] = Value::Bool(true);
+        }
+        card
+    });
     Ok(json!({
         "proposal": proposal.to_json(),
         "order": order,
@@ -630,6 +866,7 @@ pub fn execution_receipt(
     DeskArtifact::ExecutionReceipt {
         artifact_id: Uuid::new_v4(),
         order_id,
+        mandate_id: None,
         side: terms.side,
         market_product: terms.market_product.clone(),
         delivery_point: terms.delivery_point.clone(),
@@ -669,7 +906,7 @@ pub async fn confirm_ladder(
             now: Utc::now(),
             executed_via: request.executed_via,
         };
-        match confirm_proposal(app, row_request, row.id).await {
+        match confirm_single(app, row_request, row.id, ConfirmIntent::LadderRow).await {
             Ok(result) => {
                 confirmed_count += 1;
                 results.push(json!({
@@ -833,7 +1070,6 @@ async fn run_mandate_execution(
         issued_at,
         executed_via,
     } = execution;
-    let now = Utc::now();
     let Reservation {
         slot,
         transaction_permit,
@@ -851,11 +1087,11 @@ async fn run_mandate_execution(
     let proposal = owned_proposal(&mut locked.tx, &actor, proposal_id)
         .await?
         .ok_or_else(proposal_not_found)?;
-    let allowed: Option<Uuid> = sqlx::query_scalar(
-        "SELECT m.id FROM public.desk_mandates m \
+    let mandate_expiry: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT m.expires_at FROM public.desk_mandates m \
          JOIN public.desk_proposals p ON p.executed_by_mandate_id = m.id \
          WHERE p.id = $1 AND m.id = $2 AND m.user_id = $3 AND m.organization_id = $4 \
-         AND m.status = 'active' AND m.expires_at > now() FOR SHARE OF m",
+         AND m.status = 'active' AND m.expires_at > clock_timestamp() FOR SHARE OF m",
     )
     .bind(proposal_id)
     .bind(mandate_id)
@@ -864,13 +1100,17 @@ async fn run_mandate_execution(
     .fetch_optional(&mut *locked.tx)
     .await
     .map_err(lock_error)?;
-    if allowed.is_none() {
-        return Err(conflict(
-            "MANDATE_NOT_ACTIVE",
-            "The mandate is no longer active.",
-        ));
+    // The mandate lock can also have waited after the proposal was read.
+    let now = Utc::now();
+    if mandate_expiry.is_none_or(|expiry| expiry <= now) {
+        return Err(mandate_not_active());
     }
-    if proposal.status() != ProposalStatus::Pending {
+    if proposal.status() != ProposalStatus::Pending
+        || proposal
+            .terms
+            .expires_at
+            .is_some_and(|expiry| expiry <= now)
+    {
         return Err(conflict(
             "PROPOSAL_NOT_PENDING",
             "The proposal is not pending.",
@@ -939,16 +1179,34 @@ async fn record_mandate_execution(
     placed: &PlacedOrder,
 ) -> Result<Value, ApiError> {
     let actor = &order.actor;
-    sqlx::query(
-        "UPDATE public.desk_proposals SET status = 'auto_executed', order_id = $2, \
-         updated_at = now() WHERE id = $1",
+    // A recovery can finish after the mandate was paused or revoked. Verify
+    // its identity and owner in the existing write, independent of its status.
+    // Missing evidence suppresses the link without losing a committed receipt.
+    let kind = match (order.executed_via, proposal.terms.side) {
+        (ExecutedVia::BuyerMandate, Side::Bid) => Some("buyer_mandate"),
+        (ExecutedVia::SupplierQuoteRule, Side::Ask) => Some("supplier_quote_rule"),
+        _ => None,
+    };
+    let source: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE public.desk_proposals p SET status = 'auto_executed', order_id = $2, \
+         updated_at = now() WHERE p.id = $1 \
+         RETURNING (SELECT m.id FROM public.desk_mandates m \
+            WHERE m.id = p.executed_by_mandate_id AND m.id = $3 AND m.kind = $4 \
+              AND m.user_id = p.user_id AND m.organization_id = p.organization_id \
+              AND m.rules->>'market_product' = p.market_product \
+              AND m.rules->>'delivery_point' = p.delivery_point AND p.event_id IS NULL)",
     )
     .bind(proposal.id)
     .bind(placed.order_id)
-    .execute(&mut *conn)
+    .bind(order.mandate_id)
+    .bind(kind)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| ApiError::database())?;
-    let receipt = execution_receipt(proposal, placed.order_id, order.executed_via);
+    let mut receipt = execution_receipt(proposal, placed.order_id, order.executed_via);
+    if let DeskArtifact::ExecutionReceipt { mandate_id, .. } = &mut receipt {
+        *mandate_id = source;
+    }
     let event = feed::append_feed_event(
         &mut *conn,
         actor,
@@ -1011,21 +1269,40 @@ pub async fn unresolved_reservations(
     conn: &mut PgConnection,
     limit: i64,
 ) -> Result<Vec<UnresolvedReservation>, ApiError> {
+    Ok(reservation_page(conn, None, limit)
+        .await?
+        .into_iter()
+        .map(|(_, reservation)| reservation)
+        .collect())
+}
+
+/// Continue past `after`, wrapping through it once. The current indexes
+/// do not cover a global reservation scan. Sort the two ranges together so
+/// a short queue needs just one query and one snapshot per pass.
+pub(super) async fn reservation_page(
+    conn: &mut PgConnection,
+    after: Option<ScanCursor>,
+    limit: i64,
+) -> Result<Vec<(ScanCursor, UnresolvedReservation)>, ApiError> {
     let sql = format!(
-        "SELECT p.id, p.user_id, p.organization_id, p.side, m.id AS mandate_id, m.kind \
+        "SELECT p.id, p.user_id, p.organization_id, p.side, m.id AS mandate_id, m.kind, p.created_at \
          FROM public.desk_proposals p \
          JOIN public.desk_mandates m ON m.id = p.executed_by_mandate_id \
-         WHERE {UNRESOLVED_RESERVATION} ORDER BY p.created_at, p.id LIMIT $1"
+         WHERE {UNRESOLVED_RESERVATION} \
+         ORDER BY CASE WHEN (p.created_at, p.id) <= ($1::timestamptz, $2::uuid) \
+                       THEN 1 ELSE 0 END, p.created_at, p.id LIMIT $3"
     );
-    let rows: Vec<(Uuid, Uuid, Uuid, String, Uuid, String)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(limit)
-            .fetch_all(conn)
-            .await
-            .map_err(|_| ApiError::database())?;
+    type ReservationRow = (Uuid, Uuid, Uuid, String, Uuid, String, DateTime<Utc>);
+    let rows: Vec<ReservationRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(after.map(|cursor| cursor.created_at))
+        .bind(after.map(|cursor| cursor.id))
+        .bind(limit)
+        .fetch_all(conn)
+        .await
+        .map_err(|_| ApiError::database())?;
     rows.into_iter()
         .map(
-            |(proposal_id, user_id, organization_id, side, mandate_id, kind)| {
+            |(proposal_id, user_id, organization_id, side, mandate_id, kind, created_at)| {
                 let role = match Side::parse(&side) {
                     Some(Side::Bid) => DeskRole::Buyer,
                     Some(Side::Ask) => DeskRole::Supplier,
@@ -1036,7 +1313,11 @@ pub async fn unresolved_reservations(
                     "supplier_quote_rule" => ExecutedVia::SupplierQuoteRule,
                     _ => return Err(ApiError::internal()),
                 };
-                Ok(UnresolvedReservation {
+                let cursor = ScanCursor {
+                    created_at,
+                    id: proposal_id,
+                };
+                let reservation = UnresolvedReservation {
                     proposal_id,
                     mandate_id,
                     actor: DeskActor {
@@ -1045,7 +1326,8 @@ pub async fn unresolved_reservations(
                         role,
                     },
                     executed_via,
-                })
+                };
+                Ok((cursor, reservation))
             },
         )
         .collect()

@@ -5,12 +5,15 @@
 //! `rules.delivery_point`), a largest order, a daily total, a price bound and
 //! an expiry. A buyer has buyer mandates only and a supplier has supplier
 //! quote rules only.
+//! Creating or resuming a mandate requires a proactive desk. When it is off,
+//! owners can still view, pause and revoke existing mandates.
 //!
 //! Every change that widens what the engine may do is signed with the user's
 //! passkey when the user has one (`desk::webauthn`): a create is bound to the
 //! SHA-256 digest of its canonical terms (`create-mandate:<digest>`), a
-//! resume to `resume-mandate:<id>`, and a revoke to `revoke-mandate:<id>`. A
-//! pause only narrows what the engine may do, so it is never signed.
+//! resume to `resume-mandate:<id>:<updated_at>`, and a revoke to
+//! `revoke-mandate:<id>`. Every resume must name the observed pause,
+//! including when the user has no passkey. A pause is never signed.
 //!
 //! A create is idempotent by `(user_id, client_request_id)`: the mandate id
 //! is derived from that pair, so a retry with the same terms gets the stored
@@ -22,7 +25,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{Path, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
@@ -34,7 +37,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::artifacts::{MandateKind, MandateStatus};
+use super::artifacts::{DeskArtifact, MandateKind, MandateStatus};
 use super::audit::AuditKind;
 use super::orchestrator::DeskRuntime;
 use super::proactive::scan::ScanCursor;
@@ -48,6 +51,10 @@ use super::{
     DeskActor, DeskRole, amounts, conflict, invalid_request, is_bounded_text, not_found, refusal,
 };
 use crate::{ApiError, MarketPolicy, auth::AuthenticatedTransaction};
+
+mod pause;
+pub(in crate::desk) use pause::project;
+pub use pause::resume_due;
 
 pub const MANDATES: &str = "/api/desk/mandates";
 pub const MANDATE: &str = "/api/desk/mandates/{mandate_id}";
@@ -64,7 +71,7 @@ const MAX_LABEL_CHARS: usize = 120;
 /// A mandate expires at most this many days after its creation.
 const MAX_LIFETIME_DAYS: i64 = 366;
 /// A new mandate must be valid for at least this long.
-const MIN_LIFETIME_SECONDS: i64 = 60;
+pub(super) const MIN_LIFETIME_SECONDS: i64 = 60;
 /// The most active or paused mandates of one user.
 const MAX_LIVE_MANDATES: i64 = 20;
 /// The longest catalog code or point name that a rule may hold.
@@ -98,6 +105,28 @@ pub fn kind_for_role(role: DeskRole) -> MandateKind {
     }
 }
 
+fn require_kind(role: DeskRole, kind: MandateKind) -> Result<(), ApiError> {
+    if kind != kind_for_role(role) {
+        return Err(refusal(
+            StatusCode::FORBIDDEN,
+            "MANDATE_KIND_NOT_ALLOWED",
+            "Buyers can activate buyer mandates and suppliers can activate quote rules.",
+        ));
+    }
+    Ok(())
+}
+
+fn require_proactive(enabled: bool) -> Result<(), ApiError> {
+    if !enabled {
+        return Err(refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DESK_PROACTIVE_OFF",
+            "Mandate activation is unavailable.",
+        ));
+    }
+    Ok(())
+}
+
 /// The body of `POST /api/desk/mandates`. The text fields are kept as the
 /// client sent them, because the passkey challenge of a create is bound to
 /// the digest of exactly these values.
@@ -120,6 +149,44 @@ pub struct MandateInput {
     pub client_request_id: Uuid,
     #[serde(default)]
     pub webauthn_assertion: Option<WebAuthnAssertion>,
+}
+
+/// Reconstruct the exact create input from an immutable draft. Never
+/// revalidate the expiry here. Its activation may already be in the past.
+pub(super) fn draft_input(card: &Value) -> Option<MandateInput> {
+    let DeskArtifact::MandateProposal {
+        artifact_id,
+        mandate_id: None,
+        kind,
+        label,
+        rules,
+        max_order_qty_mt,
+        max_daily_qty_mt,
+        max_price_usd,
+        spread_over_index_usd,
+        last_look_threshold_mt,
+        expires_at,
+        status: MandateStatus::Proposed,
+    } = DeskArtifact::deserialize(card).ok()?
+    else {
+        return None;
+    };
+    if !rules["market_product"].is_string() || !rules["delivery_point"].is_string() {
+        return None;
+    }
+    Some(MandateInput {
+        client_request_id: artifact_id,
+        kind,
+        label,
+        rules,
+        max_order_qty_mt,
+        max_daily_qty_mt,
+        max_price_usd,
+        spread_over_index_usd,
+        last_look_threshold_mt,
+        expires_at,
+        webauthn_assertion: None,
+    })
 }
 
 /// The checked terms of a new mandate.
@@ -169,13 +236,7 @@ impl MandateInput {
         policy: &MarketPolicy,
         now: DateTime<Utc>,
     ) -> Result<MandateTerms, ApiError> {
-        if self.kind != kind_for_role(role) {
-            return Err(refusal(
-                StatusCode::FORBIDDEN,
-                "MANDATE_KIND_NOT_ALLOWED",
-                "Buyers create buyer mandates and suppliers create quote rules.",
-            ));
-        }
+        require_kind(role, self.kind)?;
         if !is_bounded_text(&self.label, MAX_LABEL_CHARS) {
             return Err(invalid_request("A mandate label has 1 to 120 characters."));
         }
@@ -185,6 +246,13 @@ impl MandateInput {
                 .ok_or_else(|| {
                     invalid_request("max_order_qty_mt is above 0 and at most 100000.")
                 })?;
+        // A cap can be more precise than an order, but it must allow at
+        // least one representable order. The engine checks the current lot.
+        if max_order_qty < Decimal::new(1, 2) {
+            return Err(invalid_request(
+                "max_order_qty_mt must allow at least 0.01 MT.",
+            ));
+        }
         let max_daily_qty =
             amounts::parse_bounded(&self.max_daily_qty_mt, Decimal::ZERO, MAX_DAILY_QTY_MT)
                 .ok_or_else(|| {
@@ -247,9 +315,9 @@ fn check_price_bounds(
         MandateKind::BuyerMandate => {
             let price =
                 max_price.ok_or_else(|| invalid_request("A buyer mandate needs max_price_usd."))?;
-            if price <= Decimal::ZERO || price > MAX_PRICE_USD {
+            if price < Decimal::new(1, 2) || price > MAX_PRICE_USD {
                 return Err(invalid_request(
-                    "max_price_usd is above 0 and at most 100000.",
+                    "max_price_usd must be between 0.01 and 100000.",
                 ));
             }
         }
@@ -300,17 +368,7 @@ fn checked_rules(rules: &Value, policy: &MarketPolicy) -> Result<(String, String
     };
     let market_product = text("market_product")?;
     let delivery_point = text("delivery_point")?;
-    let known_product = policy
-        .products
-        .iter()
-        .any(|product| product.code == market_product);
-    let known_point = policy
-        .points
-        .iter()
-        .any(|point| point.name == delivery_point);
-    if !known_product || !known_point {
-        return Err(invalid_request("The mandate market is not in the catalog."));
-    }
+    super::check_order_market(policy, &market_product, &delivery_point)?;
     Ok((market_product, delivery_point))
 }
 
@@ -353,8 +411,8 @@ pub fn create_target(terms_digest: &str) -> String {
     format!("create-mandate:{terms_digest}")
 }
 
-pub fn resume_target(mandate_id: Uuid) -> String {
-    format!("resume-mandate:{mandate_id}")
+pub fn resume_target(mandate_id: Uuid, revision: &str) -> String {
+    format!("resume-mandate:{mandate_id}:{revision}")
 }
 
 pub fn revoke_target(mandate_id: Uuid) -> String {
@@ -396,6 +454,16 @@ pub struct StoredMandate {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Mandate bounds may include fractions of a cent. Keep two decimal places
+/// for whole-cent bounds and show the exact value used by the policy otherwise.
+fn price_bound_text(value: Decimal) -> String {
+    if amounts::has_cent_scale(value) {
+        amounts::money_text(value)
+    } else {
+        amounts::plain_text(value)
+    }
+}
+
 impl StoredMandate {
     /// The scan position of this mandate in the engine's passes.
     pub fn scan_cursor(&self) -> ScanCursor {
@@ -426,6 +494,10 @@ impl StoredMandate {
         self.rules["delivery_point"].as_str().unwrap_or_default()
     }
 
+    fn revision(&self) -> String {
+        self.updated_at.to_rfc3339_opts(SecondsFormat::Micros, true)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -434,13 +506,13 @@ impl StoredMandate {
             "rules": self.rules,
             "max_order_qty_mt": amounts::plain_text(self.max_order_qty),
             "max_daily_qty_mt": amounts::plain_text(self.max_daily_qty),
-            "max_price_usd": self.max_price.map(amounts::money_text),
-            "spread_over_index_usd": self.spread_over_index.map(amounts::money_text),
+            "max_price_usd": self.max_price.map(price_bound_text),
+            "spread_over_index_usd": self.spread_over_index.map(price_bound_text),
             "last_look_threshold_mt": self.last_look_threshold.map(amounts::plain_text),
             "expires_at": self.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             "status": status_text(self.status()),
             "created_at": self.created_at,
-            "updated_at": self.updated_at,
+            "updated_at": self.revision(),
         })
     }
 }
@@ -492,7 +564,8 @@ pub fn mandate_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredMandate, Ap
     })
 }
 
-/// The actor's mandates, newest first.
+/// Keep all live controls on the default page, then show recent history.
+/// The live limit is smaller than the default page size.
 pub async fn list_mandates(
     conn: &mut PgConnection,
     actor: &DeskActor,
@@ -501,7 +574,8 @@ pub async fn list_mandates(
     let sql = format!(
         "SELECT {MANDATE_COLUMNS} FROM public.desk_mandates m \
          WHERE m.user_id = $1 AND m.organization_id = $2 \
-         ORDER BY m.created_at DESC, m.id DESC LIMIT $3"
+         ORDER BY (m.status IN ('active', 'paused') AND m.expires_at > now()) DESC, \
+                  m.created_at DESC, m.id DESC LIMIT $3"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(actor.user_id)
@@ -519,9 +593,19 @@ pub async fn lock_owned_mandate(
     actor: &DeskActor,
     id: Uuid,
 ) -> Result<Option<StoredMandate>, ApiError> {
+    owned_mandate(conn, actor, id, true).await
+}
+
+async fn owned_mandate(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    id: Uuid,
+    for_update: bool,
+) -> Result<Option<StoredMandate>, ApiError> {
+    let lock = if for_update { " FOR UPDATE OF m" } else { "" };
     let sql = format!(
         "SELECT {MANDATE_COLUMNS} FROM public.desk_mandates m \
-         WHERE m.id = $1 AND m.user_id = $2 AND m.organization_id = $3 FOR UPDATE OF m"
+         WHERE m.id = $1 AND m.user_id = $2 AND m.organization_id = $3{lock}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
@@ -619,6 +703,7 @@ fn challenge_hash(step_up: &StepUp, assertion: Option<&WebAuthnAssertion>) -> Op
 pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
         .route(MANDATES, get(list).post(create))
+        .route(pause::PATH, post(pause::confirm))
         .route(MANDATE, patch(set_status))
         .route(MANDATE_REVOKE, post(revoke))
 }
@@ -634,6 +719,8 @@ fn with_status(result: Result<(StatusCode, Value), Response>) -> Response {
 #[serde(deny_unknown_fields)]
 struct ListQuery {
     limit: Option<i64>,
+    /// An automatic receipt can outlive its source's place in the list.
+    mandate_id: Option<Uuid>,
 }
 
 async fn list(
@@ -651,7 +738,12 @@ async fn list(
         move |tx| Box::pin(list_in(tx, query)),
     )
     .await;
-    super::routes::respond(result)
+    let mut response = super::routes::respond(result);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 async fn list_in(
@@ -659,9 +751,16 @@ async fn list_in(
     query: Result<ListQuery, ApiError>,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
-    let limit = page_limit(query?.limit)?;
-    let mandates = list_mandates(tx.connection(), &actor, limit).await?;
-    let items: Vec<Value> = mandates.iter().map(StoredMandate::to_json).collect();
+    let query = query?;
+    let mandates = match (query.mandate_id, query.limit) {
+        (Some(_), Some(_)) => return Err(invalid_request("Use either a mandate ID or a limit.")),
+        (Some(id), None) => owned_mandate(tx.connection(), &actor, id, false)
+            .await?
+            .into_iter()
+            .collect(),
+        (None, limit) => list_mandates(tx.connection(), &actor, page_limit(limit)?).await?,
+    };
+    let items = project(tx.connection(), &actor, &mandates).await?;
     Ok(json!({"mandates": items}))
 }
 
@@ -669,6 +768,7 @@ async fn create(State(runtime): State<DeskRuntime>, request: Request) -> Respons
     let headers = request.headers().clone();
     let parsed = super::routes::body::<MandateInput>(request).await;
     let policy = runtime.app.policy.clone();
+    let proactive = runtime.app.config.phase2.desk.proactive_enabled;
     let settings = WebAuthnSettings::from_app(&runtime.app);
     let result = authenticated(
         &runtime,
@@ -676,7 +776,7 @@ async fn create(State(runtime): State<DeskRuntime>, request: Request) -> Respons
         "POST",
         MANDATES,
         Gate::ActiveTrader,
-        move |tx| Box::pin(create_in(tx, parsed, policy, settings)),
+        move |tx| Box::pin(create_in(tx, parsed, policy, settings, proactive)),
     )
     .await;
     with_status(result)
@@ -687,6 +787,7 @@ async fn create_in(
     parsed: Result<MandateInput, ApiError>,
     policy: Arc<MarketPolicy>,
     settings: Option<WebAuthnSettings>,
+    proactive: bool,
 ) -> Result<(StatusCode, Value), ApiError> {
     let actor = desk_actor(tx)?;
     let input = parsed?;
@@ -711,7 +812,8 @@ async fn create_in(
         }
         return Ok((StatusCode::OK, json!({"mandate": stored.to_json()})));
     }
-    // Only a new mandate is checked against the clock and the catalog.
+    // A retry reads the stored result even if deployment settings changed.
+    require_proactive(proactive)?;
     let terms = input.validate(actor.role, &policy, Utc::now())?;
     let step_up = require_step_up(
         &mut *conn,
@@ -722,9 +824,12 @@ async fn create_in(
         input.webauthn_assertion.as_ref(),
     )
     .await?;
+    // The authenticated transaction holds the owner's user row FOR UPDATE
+    // through commit. This serializes distinct request IDs too. A paused
+    // mandate already consumes a slot, so resuming never needs another.
     let live: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM public.desk_mandates WHERE user_id = $1 AND organization_id = $2 \
-         AND status IN ('active', 'paused') AND expires_at > now()",
+         AND status IN ('active', 'paused') AND expires_at > statement_timestamp()",
     )
     .bind(actor.user_id)
     .bind(actor.organization_id)
@@ -741,11 +846,16 @@ async fn create_in(
         "market_product": terms.market_product,
         "delivery_point": terms.delivery_point,
     });
+    // The client compares revisions across responses and history. Date each
+    // write at the statement after admission, not the start of a transaction
+    // that may have waited for another change to commit.
     let sql = format!(
         "INSERT INTO public.desk_mandates AS m (id, user_id, organization_id, kind, label, rules, \
          max_order_qty_mt, max_daily_qty_mt, max_price_usd, spread_over_index_usd, \
-         last_look_threshold_mt, expires_at, status, terms_digest, passkey_challenge_hash) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'active', $13, $14) \
+         last_look_threshold_mt, expires_at, status, terms_digest, passkey_challenge_hash, \
+         created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'active', $13, $14, \
+         statement_timestamp(), statement_timestamp()) \
          RETURNING {MANDATE_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -781,6 +891,8 @@ async fn create_in(
 struct StatusBody {
     status: String,
     #[serde(default)]
+    expected_updated_at: Option<String>,
+    #[serde(default)]
     webauthn_assertion: Option<WebAuthnAssertion>,
 }
 
@@ -791,6 +903,7 @@ async fn set_status(
 ) -> Response {
     let headers = request.headers().clone();
     let parsed = super::routes::body::<StatusBody>(request).await;
+    let proactive = runtime.app.config.phase2.desk.proactive_enabled;
     let settings = WebAuthnSettings::from_app(&runtime.app);
     let result = authenticated(
         &runtime,
@@ -798,7 +911,7 @@ async fn set_status(
         "PATCH",
         MANDATE,
         Gate::ActiveTrader,
-        move |tx| Box::pin(set_status_in(tx, mandate_id, parsed, settings)),
+        move |tx| Box::pin(set_status_in(tx, mandate_id, parsed, settings, proactive)),
     )
     .await;
     super::routes::respond(result)
@@ -809,6 +922,7 @@ async fn set_status_in(
     mandate_id: Uuid,
     parsed: Result<StatusBody, ApiError>,
     settings: Option<WebAuthnSettings>,
+    proactive: bool,
 ) -> Result<Value, ApiError> {
     let actor = desk_actor(tx)?;
     let body = parsed?;
@@ -822,8 +936,22 @@ async fn set_status_in(
         .await?
         .ok_or_else(mandate_not_found)?;
     let current = stored.status();
+    if requested == MandateStatus::Paused
+        && let Some(revision) = body.expected_updated_at.as_deref()
+    {
+        if current == MandateStatus::Paused {
+            return pause::cancel(conn, &actor, &stored, revision).await;
+        }
+        if stored.revision() != revision {
+            return Err(conflict(
+                "MANDATE_CHANGED",
+                "Review the current rule before pausing.",
+            ));
+        }
+    }
     if current == requested {
-        return Ok(json!({"mandate": stored.to_json()}));
+        let mut rows = project(conn, &actor, std::slice::from_ref(&stored)).await?;
+        return Ok(json!({"mandate": rows.pop().ok_or_else(ApiError::internal)?}));
     }
     match current {
         MandateStatus::Revoked => {
@@ -835,12 +963,24 @@ async fn set_status_in(
         _ => {}
     }
     let kind = if requested == MandateStatus::Active {
+        require_proactive(proactive)?;
+        require_kind(actor.role, stored.kind)?;
+        // Under the owner row lock, compare all six fractional digits.
+        // A second pause must invalidate an earlier prompt even if the
+        // status has returned to paused. Never infer a missing revision.
+        let revision = stored.revision();
+        if body.expected_updated_at.as_deref() != Some(revision.as_str()) {
+            return Err(conflict(
+                "MANDATE_CHANGED",
+                "Review the latest paused mandate before resuming.",
+            ));
+        }
         require_step_up(
             &mut *conn,
             settings.as_ref(),
             actor.user_id,
             StepUpPurpose::ActivateMandate,
-            &resume_target(mandate_id),
+            &resume_target(mandate_id, &revision),
             body.webauthn_assertion.as_ref(),
         )
         .await?;
@@ -859,17 +999,41 @@ async fn update_status(
     mandate_id: Uuid,
     status: MandateStatus,
 ) -> Result<StoredMandate, ApiError> {
+    // An active mandate's revision is also its credential issuance time.
+    // Only pause and revoke can advance it past a stalled or reversed clock.
+    // Resume must use real database time newer than the observed pause.
     let sql = format!(
-        "UPDATE public.desk_mandates AS m SET status = $2, updated_at = now() \
-         WHERE m.id = $1 RETURNING {MANDATE_COLUMNS}"
+        "UPDATE public.desk_mandates AS m SET status = $2, \
+         updated_at = CASE WHEN $2 = 'active' THEN statement_timestamp() \
+             ELSE GREATEST(statement_timestamp(), m.updated_at + interval '1 microsecond') END \
+         WHERE m.id = $1 AND ($2 <> 'active' OR \
+             (m.updated_at < statement_timestamp() AND m.expires_at > statement_timestamp())) \
+         RETURNING {MANDATE_COLUMNS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(mandate_id)
         .bind(status_text(status))
-        .fetch_one(conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|_| ApiError::database())?;
-    mandate_from_row(&row)
+    if let Some(row) = row {
+        return mandate_from_row(&row);
+    }
+    // We still own the row lock. Only a refused resume needs this read.
+    let expired: bool = sqlx::query_scalar(
+        "SELECT expires_at <= statement_timestamp() FROM public.desk_mandates WHERE id = $1",
+    )
+    .bind(mandate_id)
+    .fetch_one(conn)
+    .await
+    .map_err(|_| ApiError::database())?;
+    if expired {
+        return Err(conflict("MANDATE_EXPIRED", "The mandate has expired."));
+    }
+    Err(conflict(
+        "MANDATE_CHANGED",
+        "The mandate cannot resume yet. Refresh and try again later.",
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -997,11 +1161,64 @@ mod tests {
     }
 
     #[test]
+    fn caps_must_allow_an_order_without_rounding_the_signed_limits() {
+        let policy = policy();
+        for (cap, valid) in [("0.009999", false), ("0.01", true), ("0.010001", true)] {
+            for input in [
+                MandateInput {
+                    max_order_qty_mt: cap.into(),
+                    ..buyer_input()
+                },
+                MandateInput {
+                    max_price_usd: Some(cap.into()),
+                    ..buyer_input()
+                },
+            ] {
+                let result = input.validate(DeskRole::Buyer, &policy, now());
+                assert_eq!(result.is_ok(), valid, "{cap}");
+                if let Ok(terms) = result {
+                    let exact = amounts::parse_exact(cap).unwrap();
+                    assert!(terms.max_order_qty == exact || terms.max_price == Some(exact));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_market_with_extra_terms_can_be_watched_without_offering_unfillable_orders() {
+        let mut policy = policy();
+        let input = buyer_input();
+        let product = input.rules["market_product"].as_str().unwrap();
+        let point = input.rules["delivery_point"].as_str().unwrap();
+        for profile in ["fame_v1", "lng_v1"] {
+            policy
+                .products
+                .iter_mut()
+                .find(|p| p.code == product)
+                .unwrap()
+                .qualification_profile = profile.to_owned();
+            assert!(crate::desk::check_market(&policy, product, point).is_ok());
+            assert!(crate::desk::check_order_market(&policy, product, point).is_err());
+            assert!(input.validate(DeskRole::Buyer, &policy, now()).is_err());
+        }
+    }
+
+    #[test]
     fn a_buyer_mandate_is_checked_against_the_role_market_and_bounds() {
         let policy = policy();
         let terms = buyer_input()
             .validate(DeskRole::Buyer, &policy, now())
             .unwrap();
+        // Both names can still exist after the lane is withdrawn.
+        let mut suspended = policy.clone();
+        for product in &mut suspended.products {
+            product.lanes.clear();
+        }
+        assert!(
+            buyer_input()
+                .validate(DeskRole::Buyer, &suspended, now())
+                .is_err()
+        );
         assert_eq!(terms.max_order_qty, Decimal::new(500, 0));
         assert_eq!(terms.max_price, Some(Decimal::new(90550, 2)));
         assert_eq!(
@@ -1102,12 +1319,16 @@ mod tests {
         assert_ne!(id, mandate_id_for(Uuid::from_u128(3), request));
         assert_ne!(id, mandate_id_for(user, Uuid::from_u128(4)));
         assert_eq!(id.get_version_num(), 8);
-        assert_eq!(resume_target(id), format!("resume-mandate:{id}"));
+        let revision = "2026-12-04T08:00:00.000001Z";
+        assert_eq!(
+            resume_target(id, revision),
+            format!("resume-mandate:{id}:{revision}")
+        );
         assert_eq!(revoke_target(id), format!("revoke-mandate:{id}"));
     }
 
     #[test]
-    fn a_live_mandate_past_its_expiry_reads_as_expired() {
+    fn stored_mandates_report_exact_price_bounds_and_effective_status() {
         let mandate = StoredMandate {
             id: Uuid::from_u128(1),
             user_id: Uuid::from_u128(2),
@@ -1129,7 +1350,20 @@ mod tests {
         };
         assert_eq!(mandate.status(), MandateStatus::Expired);
         assert_eq!(mandate.to_json()["status"], "expired");
+        assert_eq!(
+            mandate.to_json()["updated_at"],
+            "2026-12-04T08:00:00.000000Z"
+        );
         assert_eq!(mandate.to_json()["max_price_usd"], "900.00");
+        assert!(mandate.to_json()["spread_over_index_usd"].is_null());
+        let fractional = StoredMandate {
+            max_price: Some(Decimal::new(900005, 3)),
+            spread_over_index: Some(Decimal::new(-1, 3)),
+            ..mandate.clone()
+        };
+        let bounds = fractional.to_json();
+        assert_eq!(bounds["max_price_usd"], "900.005");
+        assert_eq!(bounds["spread_over_index_usd"], "-0.001");
         let revoked = StoredMandate {
             stored_status: MandateStatus::Revoked,
             ..mandate

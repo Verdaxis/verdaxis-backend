@@ -708,13 +708,30 @@ async fn cited_reply_is_allowed_after_six_tools() {
 #[ignore = "requires disposable PostgreSQL runner"]
 async fn sleeping_model_obeys_short_deadline_and_persists_safe_reply() {
     let f = Fixture::new().await;
-    let model = f.model(vec![ScriptStep::Sleep(
-        Duration::from_secs(5),
-        json!({"reply":"Late text must not be used.","citations":[]}).to_string(),
-    )]);
+    let dispatched = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let model = f.model(vec![ScriptStep::Wait {
+        started: dispatched.clone(),
+        release: release.clone(),
+        content: json!({"reply":"Late text must not be used.","citations":[]}).to_string(),
+    }]);
     let mut turn_deps = deps(model.clone());
     turn_deps.limits.timeout = Duration::from_millis(250);
+    // Cover a timeout during the model call, even on a cold database.
+    // This bounded blocking task prevents Tokio's paused clock from jumping
+    // to the deadline while SQLx is writing and checking the audit intent.
+    let (ready, wait) = std::sync::mpsc::channel();
+    let setup = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(3)));
+    tokio::time::pause();
+    let late_reply = tokio::spawn(async move {
+        dispatched.notified().await;
+        tokio::time::resume();
+        ready.send(()).unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        release.notify_one();
+    });
     let started = std::time::Instant::now();
+    let budget_started = tokio::time::Instant::now();
     let outcome = run_turn(
         &turn_deps,
         f.context(),
@@ -723,12 +740,19 @@ async fn sleeping_model_obeys_short_deadline_and_persists_safe_reply() {
     )
     .await
     .unwrap();
+    late_reply.abort();
+    setup
+        .await
+        .unwrap()
+        .expect("model reached after audit intent");
+    assert!(budget_started.elapsed() >= turn_deps.limits.timeout);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(outcome.stopped, Some(StopReason::Timeout));
     assert_eq!(outcome.reply, SAFE_STOP_REPLY);
     assert_eq!(model.calls(), 1);
     f.assert_messages(1, 1).await;
     f.assert_audit_pairs(1, 0).await;
+    assert_eq!(model_receipt_outcomes(&f).await[0]["error_code"], "timeout");
     let follow_up_model = f.model(vec![reply("Please select a market.", &[])]);
     let follow_up = tokio::time::timeout(
         Duration::from_secs(3),

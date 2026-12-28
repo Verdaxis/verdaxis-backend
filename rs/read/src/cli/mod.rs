@@ -818,6 +818,9 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
     // The proactive reactor runs only while the desk and its proactive
     // switch are on; it watches the stream hub that `start_streams` made.
     let reactor = crate::desk::proactive::reactor::start(&state);
+    let booking = crate::desk::proactive::booking::start(&state);
+    let book_watch = crate::desk::proactive::booking::start_book(&state);
+    let retention = crate::desk::proactive::booking::start_retention(&state);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|_| Exit::Dependency)?;
@@ -847,6 +850,13 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
                 error_code = "shutdown_drain_incomplete",
                 "long-lived work did not end before the shutdown limit"
             );
+        }
+        retention.shutdown().await;
+        if let Some(book_watch) = book_watch {
+            book_watch.shutdown().await;
+        }
+        if let Some(booking) = booking {
+            booking.shutdown().await;
         }
         if let Some(reactor) = reactor {
             reactor.shutdown().await;

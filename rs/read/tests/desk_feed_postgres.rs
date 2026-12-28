@@ -58,6 +58,11 @@ fn stream_token(user: Uuid, organization: Uuid, seconds: i64) -> String {
 
 fn opportunity(headline: &str) -> DeskArtifact {
     DeskArtifact::ProactiveOpportunity {
+        morning_brief: None,
+        annual_availability: None,
+        port_savings: None,
+        physical_offer_alert: None,
+        price_alert: None,
         artifact_id: Uuid::new_v4(),
         trigger_kind: "price_below".to_owned(),
         headline: headline.to_owned(),
@@ -339,8 +344,21 @@ async fn due_triggers_follow_the_cooldown_and_one_claim_wins() {
     assert!(other_kind.is_empty());
 
     let mut tx = connection.begin_with(BEGIN_READ_WRITE).await.unwrap();
-    assert!(claim_fire(&mut tx, id, now).await.unwrap());
-    assert!(!claim_fire(&mut tx, id, now).await.unwrap());
+    // The reader evaluated the old price while the owner changed the rule.
+    sqlx::query("UPDATE public.desk_proactive_triggers SET config = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&price_trigger("701")["config"])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!claim_fire(&mut tx, &due[0].1, now).await.unwrap());
+    let revised = due_triggers(&mut tx, &[TriggerKind::PriceBelow], now, 10)
+        .await
+        .unwrap();
+    assert_eq!(revised.len(), 1);
+    assert!(revised[0].1.last_fired_at.is_none());
+    assert!(claim_fire(&mut tx, &revised[0].1, now).await.unwrap());
+    assert!(!claim_fire(&mut tx, &revised[0].1, now).await.unwrap());
     tx.commit().await.unwrap();
     let cooling = due_triggers(connection, &[TriggerKind::PriceBelow], now, 10)
         .await
@@ -422,6 +440,19 @@ async fn feed_pages_walk_back_without_skips_or_repeats() {
         .await;
     assert_eq!(other["items"].as_array().unwrap().len(), 1);
     assert_eq!(other["next_cursor"], Value::Null);
+    // A delayed notification must reach its original event in one read,
+    // even when more than a page of new alerts has arrived.
+    store_cards(&f, f.buyer, 51).await;
+    let path = format!("{DESK}/feed?event_id={}", stored[0]);
+    let (status, linked) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["items"].as_array().unwrap().len(), 1);
+    assert_eq!(linked["items"][0]["id"], stored[0]);
+    assert_eq!(linked["next_cursor"], Value::Null);
+    let (status, other) = f.send(Method::GET, &path, Some(f.other_buyer), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(other, json!({"items": [], "next_cursor": null}));
+
     // The cursor is the opaque text of a page; a time is not a cursor.
     for bad in [
         "?before=2999-01-01T00:00:00Z",
@@ -429,6 +460,8 @@ async fn feed_pages_walk_back_without_skips_or_repeats() {
         "?limit=0",
         "?limit=51",
         "?other=1",
+        "?event_id=invalid",
+        "?event_id=11111111-1111-4111-8111-111111111111&before=c2VxOjE",
     ] {
         let (status, _) = f
             .send(
@@ -440,6 +473,101 @@ async fn feed_pages_walk_back_without_skips_or_repeats() {
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_older_feed_page_survives_new_alerts_and_rechecks_access() {
+    fn ids(page: &Value) -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    let f = DeskFixture::new().await;
+    let mut older = store_cards(&f, f.buyer, 50).await;
+    older.reverse();
+    let thread = feed_thread_id(f.buyer, f.buyer_organization);
+    // A legacy chat message sits at the page boundary. It must neither
+    // appear in the feed nor displace the oldest alert to a third page.
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, \
+         kind, mode, content, artifacts, created_at) \
+         VALUES ($1, $2, $3, $4, 51, 'user_text', 'type', $5, '[]', now() - interval '1 hour')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(thread)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .bind(json!({"text":"Legacy chat"}))
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    // The three foreign keys are independent. Put two otherwise valid alerts
+    // immediately below the cursor, each mismatching just one owner field.
+    // Leave room for the next 50 alerts and one final append at i32::MAX.
+    for (seq, user, organization) in [
+        (i32::MAX - 52, f.other_buyer, f.buyer_organization),
+        (i32::MAX - 51, f.buyer, f.supplier_organization),
+    ] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, \
+             kind, mode, artifacts) VALUES ($1, $2, $3, $4, $5, 'proactive_card', 'proactive', $6)",
+        )
+        .bind(id)
+        .bind(thread)
+        .bind(user)
+        .bind(organization)
+        .bind(seq)
+        .bind(json!([opportunity("Out of scope")]))
+        .execute(&f.admin)
+        .await
+        .unwrap();
+        let link = format!("{DESK}/feed?event_id={id}");
+        let (status, page) = f.send(Method::GET, &link, Some(f.buyer), None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page, json!({"items": [], "next_cursor": null}));
+    }
+    let mut newer = store_cards(&f, f.buyer, 50).await;
+    newer.reverse();
+    let path = format!("{DESK}/feed?limit=50");
+    let (status, first) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(ids(&first), newer);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let next = format!("{path}&before={cursor}");
+
+    let newest = store_cards(&f, f.buyer, 1).await;
+    f.pause(true).await;
+    let (status, refused) = f.send(Method::GET, &next, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::LOCKED, "{refused}");
+    assert_eq!(refused["detail"]["code"], "DESK_PAUSED");
+    f.pause(false).await;
+    let (status, last) = f.send(Method::GET, &next, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(ids(&last), older);
+    assert_eq!(last.get("next_cursor"), Some(&Value::Null));
+    let single = format!("{DESK}/feed?limit=1");
+    let (status, head) = f.send(Method::GET, &single, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{head}");
+    assert_eq!(head["items"][0]["id"], newest[0]);
+    assert_eq!(head["items"][0]["seq"], i32::MAX);
+    let restart = format!("{path}&before={}", head["next_cursor"].as_str().unwrap());
+    let (status, page) = f.send(Method::GET, &restart, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page, first);
+
+    // A cursor supplies only a position. Another buyer in this organization
+    // sees their own feed at that position.
+    let own = store_cards(&f, f.other_buyer, 1).await;
+    let (status, other) = f.send(Method::GET, &next, Some(f.other_buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert_eq!(ids(&other), own);
+    assert_eq!(other.get("next_cursor"), Some(&Value::Null));
 }
 
 #[tokio::test]
@@ -661,4 +789,54 @@ async fn the_stream_is_refused_while_the_proactive_switch_is_off() {
         .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["items"], json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn alerts_do_not_replace_the_conversation_on_resume() {
+    let f = DeskFixture::new().await;
+    let path = format!("{DESK}/threads");
+    let (status, chat) = f
+        .send(Method::POST, &path, Some(f.buyer), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{chat}");
+    store_cards(&f, f.buyer, 1).await;
+    let (status, listed) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    // This is how useDeskThread selects the conversation on mount.
+    let selected = listed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|thread| thread["status"] == "open")
+        .unwrap();
+    assert_eq!(selected["id"], chat["id"], "resumed {}", selected["title"]);
+
+    // Simulate an older client that used the feed as its default thread.
+    // Its conversation is still recoverable. A later alert must not bump
+    // it above the more recent chat, even with a one-row page.
+    let feed = feed_thread_id(f.buyer, f.buyer_organization);
+    sqlx::query(
+        "INSERT INTO public.desk_events (id, thread_id, user_id, organization_id, seq, \
+         kind, mode, content, artifacts, created_at) \
+         VALUES ($1, $2, $3, $4, 2, 'user_text', 'type', $5, '[]', now() - interval '1 hour')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(feed)
+    .bind(f.buyer)
+    .bind(f.buyer_organization)
+    .bind(json!({"text":"My trades"}))
+    .execute(&f.admin)
+    .await
+    .unwrap();
+    store_cards(&f, f.buyer, 1).await;
+    let (_, listed) = f.send(Method::GET, &path, Some(f.buyer), None).await;
+    assert_eq!(listed["threads"][0]["id"], chat["id"]);
+    assert_eq!(listed["threads"][1]["id"], json!(feed));
+    assert!(listed["threads"][0]["preview"].is_null());
+    assert_eq!(listed["threads"][1]["preview"], "My trades");
+    let (_, page) = f
+        .send(Method::GET, &format!("{path}?limit=1"), Some(f.buyer), None)
+        .await;
+    assert_eq!(page["threads"][0]["id"], chat["id"]);
 }

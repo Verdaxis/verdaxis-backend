@@ -14,18 +14,17 @@ use std::{collections::VecDeque, fmt, time::Duration};
 use axum::body::Bytes;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
+use reqwest::{StatusCode, header, redirect};
 use serde_json::{Map, Value, json};
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout_at},
-};
+use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    WebSocketStream,
     tungstenite::{
         Message,
         client::IntoClientRequest,
+        handshake::derive_accept_key,
         http::HeaderValue,
-        protocol::{WebSocketConfig, frame::coding::CloseCode},
+        protocol::{Role, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
@@ -133,24 +132,14 @@ impl GeminiLiveFactory {
     }
 
     async fn open(&self, setup: VoiceSetup) -> Result<Box<dyn LiveVoiceSession>, UpstreamError> {
-        let mut request = self
-            .endpoint
-            .as_str()
-            .into_client_request()
-            .map_err(|_| UpstreamError::Unavailable)?;
         let mut key = HeaderValue::from_str(&self.key.0).map_err(|_| UpstreamError::Rejected)?;
         key.set_sensitive(true);
-        request.headers_mut().insert(KEY_HEADER, key);
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_UPSTREAM_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_UPSTREAM_MESSAGE_BYTES));
-        // Small audio messages must not wait for Nagle's algorithm.
-        let disable_nagle = true;
-        let (mut socket, _response) =
-            connect_async_with_config(request, Some(config), disable_nagle)
-                .await
-                .map_err(|_| UpstreamError::Unavailable)?;
-        let message = setup_message(&self.model, &self.voice, &setup).to_string();
+        let mut socket = open_socket(&self.endpoint, key, config).await?;
+        let model = self.model_for(setup.mode);
+        let message = setup_message(model, &self.voice, &setup).to_string();
         socket
             .send(Message::text(message))
             .await
@@ -175,11 +164,88 @@ impl GeminiLiveFactory {
         }
         let session = GeminiLiveSession {
             socket,
+            output: Output::default(),
+            transcribe_only: setup.mode == VoiceMode::Dictate
+                && model == crate::agent::voice::TRANSCRIPTION_MODEL,
             pending: VecDeque::new(),
             settle_until: None,
         };
         Ok(Box::new(session) as Box<dyn LiveVoiceSession>)
     }
+}
+
+async fn open_socket(
+    endpoint: &str,
+    key: header::HeaderValue,
+    config: WebSocketConfig,
+) -> Result<WebSocketStream<reqwest::Upgraded>, UpstreamError> {
+    // Build the WebSocket request with tungstenite. Use the same HTTPS
+    // transport as chat so system trust roots, HTTPS_PROXY and NO_PROXY work.
+    let (mut request, _) = endpoint
+        .into_client_request()
+        .map_err(|_| UpstreamError::Protocol)?
+        .into_parts();
+    let secure = match request.uri.scheme_str() {
+        Some("wss") => true,
+        Some("ws")
+            if matches!(
+                request.uri.host(),
+                Some("localhost" | "127.0.0.1" | "[::1]")
+            ) =>
+        {
+            false
+        }
+        _ => return Err(UpstreamError::Protocol),
+    };
+    let url = endpoint.replacen("ws", "http", 1);
+    let accept = derive_accept_key(request.headers[header::SEC_WEBSOCKET_KEY].as_bytes());
+    request.headers.insert(KEY_HEADER, key);
+    let mut client = reqwest::Client::builder()
+        .http1_only()
+        .tcp_nodelay(true)
+        .redirect(redirect::Policy::none());
+    if !secure {
+        client = client.no_proxy();
+    }
+    let response = client
+        .build()
+        .map_err(|_| UpstreamError::Unavailable)?
+        .get(url)
+        .headers(request.headers)
+        .send()
+        .await
+        .map_err(|_| UpstreamError::Unavailable)?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(if response.status().is_client_error() {
+            UpstreamError::Rejected
+        } else {
+            UpstreamError::Unavailable
+        });
+    }
+    // Only upgrade the intended connection. We offered no subprotocol or extensions.
+    let headers = response.headers();
+    let upgrades = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .flat_map(|h| h.as_bytes().split(|byte| *byte == b','))
+        .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+    if !upgrades
+        || headers
+            .get(header::UPGRADE)
+            .is_none_or(|h| !h.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        || headers
+            .get(header::SEC_WEBSOCKET_ACCEPT)
+            .is_none_or(|h| h.as_bytes() != accept.as_bytes())
+        || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
+        || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+    {
+        return Err(UpstreamError::Protocol);
+    }
+    let stream = response
+        .upgrade()
+        .await
+        .map_err(|_| UpstreamError::Unavailable)?;
+    Ok(WebSocketStream::from_raw_socket(stream, Role::Client, Some(config)).await)
 }
 
 impl VoiceSessionFactory for GeminiLiveFactory {
@@ -196,6 +262,19 @@ impl VoiceSessionFactory for GeminiLiveFactory {
 
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn model_for(&self, mode: VoiceMode) -> &str {
+        // The conversational default produces (and bills for) an unused
+        // spoken answer even with only inputAudioTranscription configured.
+        // Keep custom deployments on their selected model for both modes.
+        if mode == VoiceMode::Dictate
+            && self.model == crate::runtime::desk_config::DEFAULT_VOICE_MODEL
+        {
+            crate::agent::voice::TRANSCRIPTION_MODEL
+        } else {
+            &self.model
+        }
     }
 }
 
@@ -283,23 +362,83 @@ pub enum ServerMessage {
     Events(Vec<UpstreamEvent>),
 }
 
-/// Parse one JSON message of the model. The events keep the order in which
-/// the user hears them: the user's words, an interruption, the model's
-/// audio and words, then the end of the turn.
+/// Parse a standalone JSON message. Live sockets also track the generation
+/// boundary across related messages via `parse_message`.
 pub fn parse_server_message(text: &str) -> Result<ServerMessage, UpstreamError> {
+    parse_message(text, &mut Output::default(), false)
+}
+
+/// Gemini Live sends the last output transcript before generationComplete.
+/// Its ordering relative to audio is unspecified (ai.google.dev/api/live,
+/// BidiGenerateContentServerContent). Older explicit markers take precedence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Output {
+    #[default]
+    Empty,
+    Unmarked,
+    Explicit,
+    Generated,
+    Interrupted,
+}
+
+fn parse_message(
+    text: &str,
+    output: &mut Output,
+    transcribe_only: bool,
+) -> Result<ServerMessage, UpstreamError> {
     let message: Value = serde_json::from_str(text).map_err(|_| UpstreamError::Protocol)?;
     if !message.is_object() {
+        return Err(UpstreamError::Protocol);
+    }
+    if message.get("error").is_some() {
         return Err(UpstreamError::Protocol);
     }
     if message.get("setupComplete").is_some() {
         return Ok(ServerMessage::SetupComplete);
     }
     let mut events = Vec::new();
-    if let Some(content) = message.get("serverContent") {
-        server_content(content, &mut events)?;
+    let content = &message["serverContent"];
+    if transcribe_only {
+        // Transcribe Live sends whole, replaceable hypotheses and confirmed
+        // phrases. These are not deltas and may arrive after a boundary.
+        for (key, confirmed) in [
+            ("interimInputTranscription", false),
+            ("inputTranscription", true),
+        ] {
+            if let Some(text) = content
+                .get(key)
+                .and_then(|v| v.get("text"))
+                .and_then(Value::as_str)
+            {
+                events.push(UpstreamEvent::DictationPhrase {
+                    text: text.to_owned(),
+                    confirmed,
+                });
+            }
+        }
+        if is_true(content.get("generationComplete")) || is_true(content.get("turnComplete")) {
+            events.push(UpstreamEvent::DictationBoundary);
+        }
+        return Ok(ServerMessage::Events(events));
     }
-    if let Some(calls) = message.pointer("/toolCall/functionCalls") {
+    if !content.is_null() {
+        server_content(content, &mut events, output)?;
+    }
+    if *output != Output::Interrupted
+        && let Some(calls) = message.pointer("/toolCall/functionCalls")
+    {
+        if *output == Output::Generated {
+            return Err(UpstreamError::Protocol);
+        }
         events.push(UpstreamEvent::ToolCalls(tool_calls(calls)?));
+    }
+    if is_true(content.get("turnComplete")) {
+        // Barge-in already stored the interrupted turn. A fresh question
+        // arriving during the drain belongs to the next response.
+        if *output != Output::Interrupted {
+            events.push(UpstreamEvent::TurnComplete);
+        }
+        *output = Output::Empty;
     }
     Ok(ServerMessage::Events(events))
 }
@@ -308,7 +447,15 @@ fn is_true(value: Option<&Value>) -> bool {
     value.and_then(Value::as_bool) == Some(true)
 }
 
-fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<(), UpstreamError> {
+fn server_content(
+    content: &Value,
+    events: &mut Vec<UpstreamEvent>,
+    state: &mut Output,
+) -> Result<(), UpstreamError> {
+    if *state != Output::Interrupted && is_true(content.get("interrupted")) {
+        events.push(UpstreamEvent::Interrupted);
+        *state = Output::Interrupted;
+    }
     if let Some(input) = content.get("inputTranscription") {
         let text = input
             .get("text")
@@ -322,8 +469,14 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
             });
         }
     }
-    if is_true(content.get("interrupted")) {
-        events.push(UpstreamEvent::Interrupted);
+    // Never start a new answer with residual speech from a barge-in.
+    if *state == Output::Interrupted {
+        return Ok(());
+    }
+    if *state == Output::Generated
+        && (content.get("modelTurn").is_some() || content.get("outputTranscription").is_some())
+    {
+        return Err(UpstreamError::Protocol);
     }
     let parts = content
         .pointer("/modelTurn/parts")
@@ -359,13 +512,33 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
         }
     }
     if let Some(output) = content.get("outputTranscription") {
-        let said = output
+        let said = match output
+            .as_object()
+            .ok_or(UpstreamError::Protocol)?
             .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        {
+            Some(Value::String(text)) => text.as_str(),
+            Some(_) => return Err(UpstreamError::Protocol),
+            None => "",
+        };
         // The end mark may come on the last words or alone, on an empty
         // chunk; both are kept.
-        let finished = is_true(output.get("finished"));
+        let finished = match output.get("finished") {
+            Some(Value::Bool(flag)) => {
+                if !flag && said.is_empty() {
+                    return Err(UpstreamError::Protocol);
+                }
+                *state = Output::Explicit;
+                *flag
+            }
+            Some(_) => return Err(UpstreamError::Protocol),
+            None => {
+                if *state == Output::Empty && !said.trim().is_empty() {
+                    *state = Output::Unmarked;
+                }
+                false
+            }
+        };
         if !said.is_empty() || finished {
             events.push(UpstreamEvent::OutputTranscript {
                 text: said.to_owned(),
@@ -374,10 +547,12 @@ fn server_content(content: &Value, events: &mut Vec<UpstreamEvent>) -> Result<()
         }
     }
     if is_true(content.get("generationComplete")) {
-        events.push(UpstreamEvent::GenerationComplete);
-    }
-    if is_true(content.get("turnComplete")) {
-        events.push(UpstreamEvent::TurnComplete);
+        // An explicit transcript marker must stand on its own. Otherwise
+        // Gemini signals completion via generationComplete. Allow late
+        // words until the socket releases the settled generation.
+        if *state != Output::Explicit {
+            events.push(UpstreamEvent::GenerationComplete);
+        }
     }
     Ok(())
 }
@@ -464,7 +639,9 @@ fn message_text(message: &Message) -> MessageText<'_> {
 
 /// One open Gemini Live session.
 struct GeminiLiveSession {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    socket: WebSocketStream<reqwest::Upgraded>,
+    output: Output,
+    transcribe_only: bool,
     /// Events of a received message that the gateway has not taken yet.
     pending: VecDeque<UpstreamEvent>,
     /// When a held `GenerationComplete` is due.
@@ -484,7 +661,9 @@ impl GeminiLiveSession {
                     continue;
                 }
                 UpstreamEvent::OutputTranscript { .. } | UpstreamEvent::Audio(_) => {
-                    if self.settle_until.is_some() {
+                    if self.output == Output::Explicit {
+                        self.settle_until = None;
+                    } else if self.settle_until.is_some() {
                         self.settle_until = Some(Instant::now() + TRANSCRIPT_SETTLE);
                     }
                 }
@@ -494,7 +673,9 @@ impl GeminiLiveSession {
                     }
                 }
                 UpstreamEvent::Interrupted => self.settle_until = None,
-                UpstreamEvent::InputTranscript { .. } => {}
+                UpstreamEvent::InputTranscript { .. }
+                | UpstreamEvent::DictationPhrase { .. }
+                | UpstreamEvent::DictationBoundary => {}
             }
             self.pending.push_back(event);
         }
@@ -526,6 +707,7 @@ impl LiveVoiceSession for GeminiLiveSession {
                         Ok(received) => received,
                         Err(_) => {
                             self.settle_until = None;
+                            self.output = Output::Generated;
                             return Some(Ok(UpstreamEvent::GenerationComplete));
                         }
                     },
@@ -536,11 +718,13 @@ impl LiveVoiceSession for GeminiLiveSession {
                     Some(Ok(received)) => received,
                 };
                 match message_text(&received) {
-                    MessageText::Json(text) => match parse_server_message(text) {
-                        Ok(ServerMessage::Events(events)) => self.queue(events),
-                        Ok(ServerMessage::SetupComplete) => {}
-                        Err(error) => return Some(Err(error)),
-                    },
+                    MessageText::Json(text) => {
+                        match parse_message(text, &mut self.output, self.transcribe_only) {
+                            Ok(ServerMessage::Events(events)) => self.queue(events),
+                            Ok(ServerMessage::SetupComplete) => {}
+                            Err(error) => return Some(Err(error)),
+                        }
+                    }
                     MessageText::Closed(true) => return None,
                     MessageText::Closed(false) => return Some(Err(UpstreamError::Unavailable)),
                     MessageText::Control => {}
@@ -607,6 +791,164 @@ mod tests {
         );
         // The key is never part of a message.
         assert!(!call.to_string().contains(FIXTURE_KEY));
+    }
+
+    fn read_content(output: &mut Output, content: Value) -> Vec<UpstreamEvent> {
+        let text = json!({"serverContent": content}).to_string();
+        let ServerMessage::Events(events) = parse_message(&text, output, false).unwrap() else {
+            panic!("unexpected setup")
+        };
+        events
+    }
+
+    #[test]
+    fn live_transcription_can_precede_speech_but_needs_both_boundaries() {
+        // Gemini Live emitted this sequence for the synthetic price sample.
+        // Keep just a single audio sample and no provider identifiers.
+        let mut output = Output::default();
+        let words = json!({"outputTranscription": {"text": "732"}});
+        let audio = json!({"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQA="}}]}});
+        let generated = json!({"generationComplete":true});
+        let end = json!({"turnComplete":true});
+        assert_eq!(
+            read_content(&mut output, words.clone()),
+            [UpstreamEvent::OutputTranscript {
+                text: "732".into(),
+                finished: false
+            }]
+        );
+        assert_eq!(
+            read_content(&mut output, audio.clone()),
+            [UpstreamEvent::Audio(Bytes::from_static(&[1, 0]))]
+        );
+        assert_eq!(
+            read_content(&mut output, generated.clone()),
+            [UpstreamEvent::GenerationComplete]
+        );
+        // The socket sets this only after the settling interval.
+        output = Output::Generated;
+        for late in [words.clone(), audio] {
+            assert_eq!(
+                parse_message(
+                    &json!({"serverContent":late}).to_string(),
+                    &mut output,
+                    false
+                ),
+                Err(UpstreamError::Protocol)
+            );
+        }
+        assert_eq!(
+            read_content(&mut output, end.clone()),
+            [UpstreamEvent::TurnComplete]
+        );
+        // No previous transcript crosses the next turn. Turn completion
+        // alone cannot finish the words, nor can generation without words.
+        assert_eq!(
+            read_content(&mut output, generated),
+            [UpstreamEvent::GenerationComplete]
+        );
+        read_content(&mut output, end.clone());
+        read_content(&mut output, words);
+        assert_eq!(
+            read_content(&mut output, end),
+            [UpstreamEvent::TurnComplete]
+        );
+    }
+
+    #[test]
+    fn interrupted_or_explicitly_unfinished_speech_is_never_completed_by_inference() {
+        let mut output = Output::default();
+        for flag in [false, true] {
+            read_content(
+                &mut output,
+                json!({"outputTranscription":{"text":"732","finished":flag}}),
+            );
+            read_content(&mut output, json!({"outputTranscription":{"text":" USD"}}));
+            assert_eq!(
+                read_content(
+                    &mut output,
+                    json!({"generationComplete":true,"turnComplete":true})
+                ),
+                [UpstreamEvent::TurnComplete]
+            );
+        }
+        for bad in [json!(null), json!("false")] {
+            let text =
+                json!({"serverContent":{"outputTranscription":{"text":"732","finished":bad}}})
+                    .to_string();
+            assert_eq!(
+                parse_message(&text, &mut output, false),
+                Err(UpstreamError::Protocol)
+            );
+        }
+        read_content(&mut output, json!({"outputTranscription":{"text":"732"}}));
+        assert_eq!(
+            read_content(
+                &mut output,
+                json!({"interrupted":true, "outputTranscription":{"text":"USD","finished":true},"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQA="}}]}})
+            ),
+            [UpstreamEvent::Interrupted]
+        );
+        assert!(
+            read_content(&mut output, json!({"outputTranscription":{"text":"again"}})).is_empty()
+        );
+        assert_eq!(
+            read_content(
+                &mut output,
+                json!({"interrupted":true,"inputTranscription":{"text":"new question"}})
+            ),
+            [UpstreamEvent::InputTranscript {
+                text: "new question".into(),
+                finished: false
+            }]
+        );
+        assert!(
+            read_content(
+                &mut output,
+                json!({"turnComplete":true,"generationComplete":true})
+            )
+            .is_empty()
+        );
+        for bad in [json!(null), json!({"text":732})] {
+            let text =
+                json!({"serverContent":{"outputTranscription":bad,"generationComplete":true}})
+                    .to_string();
+            assert_eq!(
+                parse_message(&text, &mut output, false),
+                Err(UpstreamError::Protocol)
+            );
+        }
+        assert_eq!(read_content(&mut output,json!({"outputTranscription":{"text":"Hello"},"generationComplete":true,"turnComplete":true})).len(),3);
+    }
+
+    #[test]
+    fn default_dictation_uses_replacement_phrases_and_custom_models_are_respected() {
+        let factory =
+            GeminiLiveFactory::new(FIXTURE_KEY.into(), "gemini-3.8-live", "Kore", ENDPOINT)
+                .unwrap();
+        assert_eq!(factory.model_for(VoiceMode::Call), "gemini-3.8-live");
+        assert_eq!(
+            factory.model_for(VoiceMode::Dictate),
+            crate::agent::voice::TRANSCRIPTION_MODEL
+        );
+        let custom =
+            GeminiLiveFactory::new(FIXTURE_KEY.into(), "custom", "Kore", ENDPOINT).unwrap();
+        assert_eq!(custom.model_for(VoiceMode::Dictate), "custom");
+        let text = json!({"serverContent":{"interimInputTranscription":{"text":"730"},"inputTranscription":{"text":"732"},"generationComplete":true}}).to_string();
+        assert_eq!(
+            parse_message(&text, &mut Output::default(), true).unwrap(),
+            ServerMessage::Events(vec![
+                UpstreamEvent::DictationPhrase {
+                    text: "730".into(),
+                    confirmed: false
+                },
+                UpstreamEvent::DictationPhrase {
+                    text: "732".into(),
+                    confirmed: true
+                },
+                UpstreamEvent::DictationBoundary,
+            ])
+        );
     }
 
     #[test]
@@ -861,6 +1203,49 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_redirect_or_unrecognized_websocket_handshake_prevents_setup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (response, expected) in [
+            ("302 Found\r\nLocation: /other", UpstreamError::Unavailable),
+            (
+                "101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: invalid",
+                UpstreamError::Protocol,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("ws://{}/ws/live", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                stream
+                    .write_all(
+                        format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut first = [0u8];
+                let bytes = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut first))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(bytes, 0, "sent setup on a refused connection");
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                        .await
+                        .is_err()
+                );
+            });
+            let factory =
+                GeminiLiveFactory::new(FIXTURE_KEY.into(), "m", "Kore", &endpoint).unwrap();
+            assert_eq!(factory.connect(call_setup()).await.err(), Some(expected));
+            server.await.unwrap();
+        }
+    }
+
     /// A loopback Live server: it checks the handshake and the setup, then
     /// answers one turn with audio and a tool call, and reads the result.
     #[tokio::test]
@@ -874,7 +1259,11 @@ mod tests {
             // The handshake `Callback` trait fixes this error type; it
             // cannot be boxed.
             #[allow(clippy::result_large_err)]
-            let callback = |request: &Request, response: Response| {
+            let callback = |request: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    header::CONNECTION,
+                    HeaderValue::from_static("keep-alive, Upgrade"),
+                );
                 seen_key = request
                     .headers()
                     .get(KEY_HEADER)

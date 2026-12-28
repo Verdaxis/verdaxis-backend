@@ -1,6 +1,8 @@
 //! Exact decimal parsing and text for desk numbers. No desk number passes
 //! through a binary floating-point value.
+use regex::Regex;
 use rust_decimal::{Decimal, RoundingStrategy};
+use std::sync::LazyLock;
 
 /// The largest quantity of one proposal, in metric tonnes (the schema bound).
 pub const MAX_QUANTITY_MT: Decimal = Decimal::from_parts(100_000, 0, 0, false, 0);
@@ -26,6 +28,37 @@ pub fn parse_exact(text: &str) -> Option<Decimal> {
 /// Exact decimal text above `minimum_exclusive` and at most `maximum`.
 pub fn parse_bounded(text: &str, minimum_exclusive: Decimal, maximum: Decimal) -> Option<Decimal> {
     parse_exact(text).filter(|value| *value > minimum_exclusive && *value <= maximum)
+}
+
+/// Complete numeric mentions in lowercased buyer text. A product code,
+/// partial decimal, time or percentage is not an independent price.
+pub(super) fn quoted_numbers(text: &str) -> impl Iterator<Item = Decimal> + '_ {
+    static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"[0-9]+:[0-9]+(?::[0-9]+)?|",
+            r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
+        ))
+        .unwrap()
+    });
+    NUMBER
+        .find_iter(text)
+        .filter(move |m| {
+            let before = &text[..m.start()];
+            let prefix = before.trim_end_matches('$').trim_end_matches("usd");
+            !prefix.ends_with(['-', '−', '.'])
+                && (prefix != before || !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
+                && !text[m.end()..].starts_with('%')
+        })
+        .filter_map(|m| parse_exact(&m.as_str().replace(',', "")))
+}
+
+/// A price on a different physical basis is neither a low USD/mt
+/// observation nor an invitation to guess a conversion factor.
+pub(super) fn other_unit(text: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:gallons?|lit(?:er|re)s?|barrels?|bbls?|gal|kgs?|kilograms?|(?:short|long|imperial)\s+tons?)\b|(?:每|/)\s*(?:升|桶|公斤|千克)").unwrap()
+    });
+    RE.is_match(text)
 }
 
 /// True when `value` has at most two decimal places after trailing zeros

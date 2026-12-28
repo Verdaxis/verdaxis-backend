@@ -22,11 +22,13 @@
 //! `crate::market_create` only from [`confirm`], after the user's click, or
 //! from the mandate engine in [`policy`], inside an active mandate that the
 //! user signed.
+mod alert_price;
 pub mod amounts;
 pub mod artifacts;
 pub mod audit;
 pub mod confirm;
 pub mod feed;
+mod fuel_names;
 pub mod llm;
 pub mod mandates;
 pub mod orchestrator;
@@ -37,6 +39,7 @@ pub mod routes;
 pub mod tools;
 pub mod triggers;
 pub mod voice;
+mod watches;
 pub mod webauthn;
 
 use axum::http::StatusCode;
@@ -127,6 +130,46 @@ pub fn refusal(status: StatusCode, code: &str, message: &str) -> ApiError {
         detail: json!({"code": code, "message": message}),
         retry_after: None,
     }
+}
+
+/// Every trade, mandate and price alert must name a supported product and delivery point together.
+fn check_market<'a>(
+    policy: &'a crate::MarketPolicy,
+    product: &str,
+    point: &str,
+) -> Result<&'a crate::ProductPolicy, ApiError> {
+    let product = policy
+        .products
+        .iter()
+        .find(|item| item.code == product)
+        .ok_or_else(|| invalid_request("Choose a product from the market catalog."))?;
+    let point = policy
+        .points
+        .iter()
+        .find(|item| item.name == point)
+        .ok_or_else(|| invalid_request("Choose a delivery point from the market catalog."))?;
+    if !product.lanes.contains(&point.id) {
+        return Err(invalid_request(
+            "The product is not traded at that delivery point.",
+        ));
+    }
+    Ok(product)
+}
+
+/// Desk order bodies carry scalar terms only. A market that requires
+/// additional product terms is still available for price alerts and reads.
+fn check_order_market(
+    policy: &crate::MarketPolicy,
+    product: &str,
+    point: &str,
+) -> Result<(), ApiError> {
+    let product = check_market(policy, product, point)?;
+    if product.qualification_profile != "scalar" {
+        return Err(invalid_request(
+            "This product requires extra terms. Use the full order form.",
+        ));
+    }
+    Ok(())
 }
 
 /// The refusal of a request body or query that the desk does not accept.

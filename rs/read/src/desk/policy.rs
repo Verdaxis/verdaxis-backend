@@ -13,6 +13,7 @@
 //! changed row is refused before any order exists.
 use std::collections::HashMap;
 
+use axum::http::StatusCode;
 use chrono::{DateTime, Duration, SecondsFormat, SubsecRound, Utc};
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ use super::proactive::scan::{PassStop, ScanLane, wrapped_page};
 use super::profile::{self, EffectiveLimits};
 use super::tools::proposals::{MarketCheck, owned_proposal};
 use super::{DeskActor, DeskRole, USER_ORGANIZATION_LOCK, amounts, audit_unavailable};
-use crate::{ApiError, AppState};
+use crate::{ApiError, ApiErrorKind, AppState};
 
 /// How an order may enter the order command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +204,7 @@ const MANDATE_RUN_SPACE: i32 = i32::from_be_bytes(*b"DMRN");
 /// ASCII `DMRS`: one reservation of one user in one organization at a time,
 /// in all processes. The hourly and daily limits span the user's mandates.
 const MANDATE_RESERVE_SPACE: i32 = i32::from_be_bytes(*b"DMRS");
-/// The most unresolved mandate orders that one engine pass settles.
+/// The most unresolved mandate orders that one engine pass checks.
 const MAX_RECONCILED_PER_PASS: i64 = 50;
 const BEGIN_READ_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
 
@@ -332,9 +333,11 @@ pub async fn read_market(
         .as_str()
         .ok_or_else(ApiError::internal)?
         .to_owned();
-    let index_price = read.slice["benchmark_usd_per_mt"]
-        .as_str()
-        .and_then(amounts::parse_exact);
+    let index_price = read
+        .reference_benchmark
+        .as_deref()
+        .and_then(amounts::parse_exact)
+        .filter(|price| *price > Decimal::ZERO);
     let minimum_lot = crate::run_admitted(app, move |conn| {
         Box::pin(async move {
             crate::market_create::product_minimum_lot(conn, product_id)
@@ -524,10 +527,14 @@ pub fn decide_mandate(
 /// it set one. A supplier sells at no less than the index plus its spread.
 /// A bound that needs the index and has none is not met.
 fn check_price(mandate: &StoredMandate, opportunity: &Opportunity) -> Result<(), SkipReason> {
-    let index_plus_spread = |spread: Decimal| -> Result<Decimal, SkipReason> {
+    // Both order prices and benchmarks are cent-scale. Their difference
+    // fits exactly, while adding a 28-place signed spread to the index can
+    // silently round the bound in favor of an otherwise ineligible order.
+    let market_spread = || -> Result<Decimal, SkipReason> {
         let index = opportunity.index_price.ok_or(SkipReason::NoIndex)?;
-        index
-            .checked_add(spread)
+        opportunity
+            .price
+            .checked_sub(index)
             .ok_or(SkipReason::PriceOutOfBounds)
     };
     match mandate.kind {
@@ -537,7 +544,7 @@ fn check_price(mandate: &StoredMandate, opportunity: &Opportunity) -> Result<(),
                 return Err(SkipReason::PriceOutOfBounds);
             }
             if let Some(spread) = mandate.spread_over_index
-                && opportunity.price > index_plus_spread(spread)?
+                && market_spread()? > spread
             {
                 return Err(SkipReason::PriceOutOfBounds);
             }
@@ -546,7 +553,7 @@ fn check_price(mandate: &StoredMandate, opportunity: &Opportunity) -> Result<(),
             let spread = mandate
                 .spread_over_index
                 .ok_or(SkipReason::PriceOutOfBounds)?;
-            if opportunity.price < index_plus_spread(spread)? {
+            if market_spread()? < spread {
                 return Err(SkipReason::PriceOutOfBounds);
             }
         }
@@ -554,19 +561,28 @@ fn check_price(mandate: &StoredMandate, opportunity: &Opportunity) -> Result<(),
     Ok(())
 }
 
-/// True when the share of cancelled engine orders of the last 24 hours is
-/// above `max_ratio`: `cancelled / orders > max_ratio`, compared without a
-/// division as `cancelled > max_ratio * orders`.
+/// Compare the cancellation fraction at the exact scale of the control.
+/// Decimal multiplication can round an allowance just below a whole order
+/// up to that order. Long division retains the remainder for a strict test.
 pub fn cancel_ratio_tripped(usage: &MandateUsage, max_ratio: Decimal) -> bool {
     if usage.orders_last_day <= 0 {
         return false;
     }
-    let orders = Decimal::from(usage.orders_last_day);
-    let cancelled = Decimal::from(usage.cancelled_last_day);
-    match max_ratio.checked_mul(orders) {
-        Some(allowed) => cancelled > allowed,
-        None => true,
+    let orders = i128::from(usage.orders_last_day);
+    let cancelled = i128::from(usage.cancelled_last_day);
+    if !(0..=orders).contains(&cancelled) {
+        return true;
     }
+    // The quotient is at most 10^28 and the dividend at most 10 * i64::MAX.
+    let mut units = cancelled / orders;
+    let mut remainder = cancelled % orders;
+    for _ in 0..max_ratio.scale() {
+        remainder *= 10;
+        units = units * 10 + remainder / orders;
+        remainder %= orders;
+    }
+    let limit = max_ratio.mantissa();
+    units > limit || (units == limit && remainder != 0)
 }
 
 /// What one engine pass did.
@@ -577,6 +593,34 @@ pub struct EngineReport {
     pub last_look: usize,
     pub skipped: usize,
     pub failed: usize,
+    /// The last failed action's fixed error class and HTTP status.
+    pub last_failure: Option<(&'static str, u16)>,
+}
+
+// A failed action can include details from the order command. Keep only
+// fixed labels, including for unknown codes, in both the log and the report.
+fn action_failure(error: &ApiError) -> (&'static str, u16) {
+    let class = match error.kind {
+        ApiErrorKind::Database => "database",
+        ApiErrorKind::Unexpected => "internal",
+        ApiErrorKind::Expected => match error.detail.get("code").and_then(Value::as_str) {
+            Some("DESK_CONFIRM_BUSY") => "confirm_busy",
+            Some("PROPOSAL_BUSY") => "proposal_busy",
+            Some("ORDER_UNAVAILABLE") => "order_unavailable",
+            Some("ORDER_REFUSED") => "order_refused",
+            Some("PROPOSAL_ORDER_MISMATCH") => "order_mismatch",
+            Some("DESK_AUDIT_UNAVAILABLE") => "audit_unavailable",
+            // Read admission returns an unstructured 503 with Retry-After.
+            None if error.status == StatusCode::SERVICE_UNAVAILABLE
+                && error.retry_after.is_some() =>
+            {
+                "admission_busy"
+            }
+            _ if error.status.is_client_error() => "refused",
+            _ => "other",
+        },
+    };
+    (class, error.status.as_u16())
 }
 
 /// The result of the first step for one mandate.
@@ -653,27 +697,36 @@ pub async fn run_mandates_until(
             }
             Ok(Reserved::LastLook { .. }) => report.last_look += 1,
             Ok(Reserved::Execute { .. }) => report.executed += 1,
-            Err(_) => report.failed += 1,
+            Err(error) => {
+                let (error_class, status) = action_failure(&error);
+                report.failed += 1;
+                report.last_failure = Some((error_class, status));
+                tracing::warn!(error_class, status, "desk mandate action failed");
+            }
         }
     }
     Ok(report)
 }
 
 /// Settle the automatic reservations whose order outcome is not recorded,
-/// before the pass creates new work. An order under a reservation's key
-/// marks it `auto_executed` with its receipt; a reservation that stays open
-/// keeps counting against its mandate's limits ([`read_usage`]).
+/// before the pass creates new work. Advance for every attempted check,
+/// including locked rows, open reservations and mismatches. With a stable
+/// queue and a running process each row gets a turn. Reservations stay
+/// counted until settled ([`read_usage`]).
 async fn reconcile_reservations(app: &AppState, stop: &PassStop) -> Result<(), ApiError> {
+    let lane = ScanLane::Reservations;
+    let after = app.desk_scans.position(lane);
     let unresolved = crate::run_admitted(app, move |conn| {
         Box::pin(
-            async move { confirm::unresolved_reservations(conn, MAX_RECONCILED_PER_PASS).await },
+            async move { confirm::reservation_page(conn, after, MAX_RECONCILED_PER_PASS).await },
         )
     })
     .await?;
-    for reservation in unresolved {
+    for (cursor, reservation) in unresolved {
         if stop.requested(app) {
             break;
         }
+        app.desk_scans.advance(lane, cursor);
         match confirm::reconcile_reservation(app, reservation).await {
             Ok(Reconciled::Executed(executed)) => {
                 announce_execution(app, reservation.actor, reservation.proposal_id, executed);
@@ -713,7 +766,7 @@ fn announce_execution(
     );
     push::dispatch(
         app,
-        actor.user_id,
+        actor,
         PushNotice {
             title: "Order placed by your mandate".to_owned(),
             body: "Open the Desk to see the receipt.".to_owned(),
@@ -759,7 +812,7 @@ async fn act_on_mandate(
             );
             push::dispatch(
                 app,
-                actor.user_id,
+                actor,
                 PushNotice {
                     title: "Last-Look approval needed".to_owned(),
                     body: "A mandate order waits for your confirmation.".to_owned(),
@@ -816,7 +869,9 @@ async fn reserve_mandate_work(
     // of the user's mandates. One lock per user and organization, held from
     // the usage read to the commit of the new proposal, stops two workers on
     // different mandates from both taking the last slot.
-    lock_user_reservations(&mut tx, &actor).await?;
+    lock_user_reservations(&mut tx, &actor)
+        .await
+        .map_err(database)?;
     let Some(mandate) = mandates::lock_owned_mandate(&mut tx, &actor, mandate_id).await? else {
         return Ok(Reserved::Skipped(SkipReason::NotActive));
     };
@@ -938,6 +993,11 @@ async fn reserve_mandate_work(
         mandate.label,
     );
     let card = DeskArtifact::ProactiveOpportunity {
+        morning_brief: None,
+        annual_availability: None,
+        port_savings: None,
+        physical_offer_alert: None,
+        price_alert: None,
         artifact_id: Uuid::new_v4(),
         trigger_kind: "mandate_last_look".to_owned(),
         headline: "Last-Look approval needed".to_owned(),
@@ -990,17 +1050,16 @@ async fn reserve_mandate_work(
 
 /// Take the reservation lock of the actor's user and organization until the
 /// caller's transaction ends.
-async fn lock_user_reservations(
+pub(super) async fn lock_user_reservations(
     conn: &mut PgConnection,
     actor: &DeskActor,
-) -> Result<(), ApiError> {
+) -> Result<(), sqlx::Error> {
     sqlx::query(USER_ORGANIZATION_LOCK)
         .bind(MANDATE_RESERVE_SPACE)
         .bind(actor.user_id)
         .bind(actor.organization_id)
         .execute(conn)
-        .await
-        .map_err(|_| ApiError::database())?;
+        .await?;
     Ok(())
 }
 
@@ -1011,6 +1070,11 @@ async fn lock_user_reservations(
 /// ([`UNRESOLVED_RESERVATION`]) counts as reserved quantity and open work
 /// also past its expiry: its order may exist. It stops counting only when
 /// reconciliation records the order or withdraws the proposal.
+///
+/// Use the UTC day of the order once placed. A last-look card can be
+/// confirmed after midnight, and its order can commit before the proposal
+/// update. Look up the owner's order under the proposal key in that gap.
+/// This only accounts for exposure. It never attaches an order to a card.
 pub async fn read_usage(
     conn: &mut PgConnection,
     actor: &DeskActor,
@@ -1019,19 +1083,33 @@ pub async fn read_usage(
 ) -> Result<MandateUsage, ApiError> {
     let database = |_| ApiError::database();
     let sql = format!(
-        "SELECT coalesce(sum(p.quantity_mt) FILTER (WHERE p.executed_by_mandate_id = $3 \
-           AND p.created_at >= date_trunc('day', $4 AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
-           AND (p.status IN ('auto_executed', 'confirmed') \
-             OR (p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4)) \
-             OR {UNRESOLVED_RESERVATION})), 0)::text AS reserved_today, \
-         count(*) FILTER (WHERE p.created_at > $4 - interval '1 hour') AS last_hour, \
-         count(*) FILTER (WHERE p.executed_by_mandate_id = $3 \
-           AND ((p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4)) \
-             OR {UNRESOLVED_RESERVATION})) AS open_cards \
+        "WITH activity AS ( \
+         SELECT p.executed_by_mandate_id = $3 AS this_mandate, p.quantity_mt, p.status, p.created_at, \
+           (p.status = 'pending' AND (p.expires_at IS NULL OR p.expires_at > $4::timestamptz) \
+             OR {UNRESOLVED_RESERVATION}) AS held, \
+           coalesce(o.created_at, k.created_at) AS placed_at, \
+           coalesce(o.status, k.status) AS order_status \
          FROM public.desk_proposals p \
-         WHERE p.user_id = $1 AND p.organization_id = $2 AND p.executed_by_mandate_id IS NOT NULL"
+         LEFT JOIN public.orderbook_orders o ON o.id = p.order_id \
+           AND o.organization_id = p.organization_id AND o.owner_user_id = p.user_id \
+         LEFT JOIN public.orderbook_orders k ON p.order_id IS NULL AND p.status = 'pending' \
+           AND p.executed_by_mandate_id = $3 AND k.idempotency_operation = 'order.create' \
+           AND k.idempotency_key = 'desk-proposal-' || p.id::text \
+           AND k.organization_id = p.organization_id AND k.owner_user_id = p.user_id \
+           AND k.created_by_actor_user_id = p.user_id \
+         WHERE p.user_id = $1 AND p.organization_id = $2 AND p.executed_by_mandate_id IS NOT NULL \
+        ) SELECT coalesce(sum(quantity_mt) FILTER (WHERE this_mandate \
+           AND (held OR status IN ('auto_executed', 'confirmed') OR placed_at IS NOT NULL) \
+           AND coalesce(placed_at, created_at) >= date_trunc('day', $4 AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
+           ), 0)::text AS reserved_today, \
+         count(*) FILTER (WHERE created_at > $4 - interval '1 hour') AS last_hour, \
+         count(*) FILTER (WHERE this_mandate AND (held OR order_status IN ('OPEN', 'PARTIALLY_FILLED'))) > 0 AS open_work, \
+         count(*) FILTER (WHERE status = 'auto_executed' AND placed_at > $4 - interval '24 hours') AS day_orders, \
+         count(*) FILTER (WHERE status = 'auto_executed' AND placed_at > $4 - interval '24 hours' \
+           AND order_status = 'CANCELLED') AS day_cancelled \
+         FROM activity"
     );
-    let proposals = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let usage = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(actor.user_id)
         .bind(actor.organization_id)
         .bind(mandate_id)
@@ -1039,32 +1117,13 @@ pub async fn read_usage(
         .fetch_one(&mut *conn)
         .await
         .map_err(database)?;
-    let orders = sqlx::query(
-        "SELECT count(*) FILTER (WHERE p.executed_by_mandate_id = $3 \
-           AND o.status::text IN ('OPEN', 'PARTIALLY_FILLED')) AS live_orders, \
-         count(*) FILTER (WHERE p.created_at > $4 - interval '24 hours') AS day_orders, \
-         count(*) FILTER (WHERE p.created_at > $4 - interval '24 hours' \
-           AND o.status::text = 'CANCELLED') AS day_cancelled \
-         FROM public.desk_proposals p JOIN public.orderbook_orders o ON o.id = p.order_id \
-         WHERE p.user_id = $1 AND p.organization_id = $2 \
-         AND p.executed_by_mandate_id IS NOT NULL AND p.status = 'auto_executed'",
-    )
-    .bind(actor.user_id)
-    .bind(actor.organization_id)
-    .bind(mandate_id)
-    .bind(now)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(database)?;
-    let reserved_today: String = proposals.try_get("reserved_today").map_err(database)?;
-    let open_cards: i64 = proposals.try_get("open_cards").map_err(database)?;
-    let live_orders: i64 = orders.try_get("live_orders").map_err(database)?;
+    let reserved_today: String = usage.try_get("reserved_today").map_err(database)?;
     Ok(MandateUsage {
         reserved_today_mt: amounts::parse_exact(&reserved_today).ok_or_else(ApiError::internal)?,
-        orders_last_hour: proposals.try_get("last_hour").map_err(database)?,
-        orders_last_day: orders.try_get("day_orders").map_err(database)?,
-        cancelled_last_day: orders.try_get("day_cancelled").map_err(database)?,
-        open_work: open_cards > 0 || live_orders > 0,
+        orders_last_hour: usage.try_get("last_hour").map_err(database)?,
+        orders_last_day: usage.try_get("day_orders").map_err(database)?,
+        cancelled_last_day: usage.try_get("day_cancelled").map_err(database)?,
+        open_work: usage.try_get("open_work").map_err(database)?,
     })
 }
 
@@ -1110,6 +1169,28 @@ fn mandate_source_text(mandate: &StoredMandate, terms: &ProposalTerms, last_look
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mandate_failures_distinguish_busy_and_order_errors_without_exposing_details() {
+        use crate::desk::refusal;
+
+        let unavailable = |code| refusal(StatusCode::SERVICE_UNAVAILABLE, code, "private detail");
+        for (error, expected) in [
+            (crate::busy(), "admission_busy"),
+            (unavailable("DESK_CONFIRM_BUSY"), "confirm_busy"),
+            (unavailable("PROPOSAL_BUSY"), "proposal_busy"),
+            (unavailable("ORDER_UNAVAILABLE"), "order_unavailable"),
+            (audit_unavailable(), "audit_unavailable"),
+            (unavailable("unrecognised external code"), "other"),
+        ] {
+            assert_eq!(action_failure(&error), (expected, 503));
+        }
+        let mut refused = refusal(StatusCode::UNPROCESSABLE_ENTITY, "ORDER_REFUSED", "private");
+        refused.detail["order_error"] = json!({"code": "private code", "message": "private text"});
+        assert_eq!(action_failure(&refused), ("order_refused", 422));
+        assert_eq!(action_failure(&ApiError::database()), ("database", 500));
+        assert_eq!(action_failure(&ApiError::internal()), ("internal", 500));
+    }
 
     fn actor(role: DeskRole) -> DeskActor {
         DeskActor {
@@ -1338,6 +1419,32 @@ mod tests {
             ),
             MandateDecision::Skip(SkipReason::WrongKind)
         );
+    }
+
+    #[test]
+    fn signed_spread_limits_keep_the_last_decimal_at_the_execution_boundary() {
+        let unit = Decimal::new(1, 28);
+        for cents in [-1, 0, 1] {
+            let quote = opportunity(Decimal::new(90_000 + cents, 2), Decimal::new(300, 0));
+            let actual = Decimal::new(cents, 2);
+            for kind in [MandateKind::BuyerMandate, MandateKind::SupplierQuoteRule] {
+                let mut rule = mandate(kind);
+                // A buyer accepts a lower spread, a supplier a higher one.
+                let tolerance = match kind {
+                    MandateKind::BuyerMandate => unit,
+                    MandateKind::SupplierQuoteRule => -unit,
+                };
+                rule.spread_over_index = Some(actual - tolerance);
+                assert_eq!(
+                    check_price(&rule, &quote),
+                    Err(SkipReason::PriceOutOfBounds)
+                );
+                rule.spread_over_index = Some(actual);
+                assert_eq!(check_price(&rule, &quote), Ok(()));
+                rule.spread_over_index = Some(actual + tolerance);
+                assert_eq!(check_price(&rule, &quote), Ok(()));
+            }
+        }
     }
 
     #[test]

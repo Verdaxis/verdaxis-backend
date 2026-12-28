@@ -3,7 +3,8 @@
 //!
 //! Every file check runs before the one connection: the deployed `.env` must
 //! name this environment and release, and its `DATABASE_URL` must be this
-//! environment's app role and database. The connection then attests, as
+//! environment's app role and database. The Desk settings must also pass
+//! serve's validation before the deploy migrates. The connection attests, as
 //! `verify_database_runtime` did, that PostgreSQL reports the same database and
 //! role, that the role is least-privilege, and that `max_connections` holds the
 //! configured budget (Python, the Rust pool and the reserve).
@@ -16,6 +17,7 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 use super::budget;
 use super::runtime_env::{
     Refusal, app_database_url, identity, read_environment_file, require_identity,
+    validate_desk_settings,
 };
 use crate::cli::{Exit, PreflightArgs};
 
@@ -50,6 +52,7 @@ pub async fn run(args: &PreflightArgs) -> Result<(), (Exit, &'static str)> {
         read_environment_file(&args.environment_file).map_err(|exit| (exit, "environment_file"))?;
     require_identity(&values, environment, &args.identity.release_sha).map_err(refused)?;
     let url = app_database_url(&values, environment).map_err(refused)?;
+    validate_desk_settings(&values).map_err(refused)?;
     let settings = budget::configured_settings(&values).map_err(refused)?;
     let configured = budget::derive(
         &settings,

@@ -16,9 +16,10 @@ cd "$ROOT"
 IMAGE=$(sed -n "s/^image='\(postgis\/postgis:[^']*\)'$/\1/p" rs/read/tests/run_postgres.sh)
 [[ -n $IMAGE ]] || { echo "the pinned PostGIS image was not found" >&2; exit 1; }
 
-container=$(docker run --platform linux/amd64 -d --rm -e POSTGRES_PASSWORD=disposable_admin_pw -p 127.0.0.1::5432 "$IMAGE")
+container=$(docker run --platform linux/amd64 -d --rm -e POSTGRES_PASSWORD=disposable_admin_pw "$IMAGE")
 trap 'docker rm -f -v "$container" > /dev/null 2>&1 || true' EXIT
-port=$(docker port "$container" 5432/tcp | sed -n 's/^127\.0\.0\.1://p' | head -n 1)
+docker cp deploy/postgres/converge_runtime_object_acls.sql "$container:/tmp/"
+docker cp deploy/postgres/app_acl_policy.sql "$container:/tmp/"
 for _ in $(seq 1 120); do
   docker exec "$container" pg_isready -h 127.0.0.1 -U postgres -q 2> /dev/null && break
   sleep 1
@@ -70,6 +71,11 @@ adopted_database() {
   as_role verdaxis_migrator "$database" < rs/read/migrations/3_agent_foundation.sql > /dev/null
   as_role verdaxis_migrator "$database" < rs/read/migrations/4_agent_ladders.sql > /dev/null
   as_role verdaxis_migrator "$database" < rs/read/migrations/5_desk_v2.sql > /dev/null
+  as_role verdaxis_migrator "$database" < rs/read/migrations/6_desk_watches.sql > /dev/null
+  as_role verdaxis_migrator "$database" < rs/read/migrations/7_desk_spread_monitors.sql > /dev/null
+  as_role verdaxis_migrator "$database" < rs/read/migrations/8_desk_port_savings.sql > /dev/null
+  as_role verdaxis_migrator "$database" < rs/read/migrations/9_desk_physical_offers.sql > /dev/null
+  as_role verdaxis_migrator "$database" < rs/read/migrations/10_desk_coverage.sql > /dev/null
   as_role verdaxis_migrator "$database" <<'SQL'
 CREATE TABLE public._sqlx_migrations (
     version BIGINT PRIMARY KEY, description TEXT NOT NULL,
@@ -79,15 +85,14 @@ INSERT INTO public._sqlx_migrations (version, description, success, checksum, ex
 VALUES (1, 'baseline', true, '\x00', 0);
 SQL
 }
-# The repository's ACL convergence, run by this Mac's psql as the administrator
-# so that its \i of app_acl_policy.sql resolves inside the checkout.
+# Keep the policy beside the convergence script for its relative \ir.
+# Use the same client as the other checks, without a host database port.
 converge() {
   local database=$1
-  PGPASSWORD=disposable_admin_pw psql -X -q -h 127.0.0.1 -p "$port" -U postgres -d "$database" \
-    --single-transaction -v ON_ERROR_STOP=1 \
+  as_role postgres "$database" --single-transaction \
     -v database_name="$database" -v app_role=verdaxis_app \
     -v migrator_role=verdaxis_migrator -v backup_role=verdaxis_backup \
-    -f deploy/postgres/converge_runtime_object_acls.sql > /dev/null
+    -f /tmp/converge_runtime_object_acls.sql > /dev/null
 }
 acl_snapshot() {
   as_role postgres "$1" -tA -c "SELECT string_agg(relname || '=' || COALESCE(relacl::text, '-'), E'\n' ORDER BY relname)
@@ -146,6 +151,23 @@ else
   fail "agent_audit_runtime_can_append_and_read_only"
 fi
 
+# State updates can replace the current quotes. A crossing is a permanent receipt.
+if [[ $(as_role verdaxis_app verdaxis_acl_test -tA -c "
+    SELECT has_table_privilege('desk_spread_monitors', 'SELECT')
+       AND has_table_privilege('desk_spread_monitors', 'INSERT')
+       AND has_table_privilege('desk_spread_monitors', 'UPDATE')
+       AND has_table_privilege('desk_spread_crossings', 'SELECT')
+       AND has_table_privilege('desk_spread_crossings', 'INSERT')") == t ]] \
+  && denied verdaxis_app verdaxis_acl_test 'DELETE FROM public.desk_spread_monitors' \
+  && denied verdaxis_app verdaxis_acl_test 'TRUNCATE public.desk_spread_monitors' \
+  && denied verdaxis_app verdaxis_acl_test 'UPDATE public.desk_spread_crossings SET episode = 2' \
+  && denied verdaxis_app verdaxis_acl_test 'DELETE FROM public.desk_spread_crossings' \
+  && denied verdaxis_app verdaxis_acl_test 'TRUNCATE public.desk_spread_crossings'; then
+  pass "spread_monitor_runtime_grants_preserve_crossings"
+else
+  fail "spread_monitor_runtime_grants_preserve_crossings"
+fi
+
 # Rebuild stale table and column grants, including authority through PUBLIC.
 as_role verdaxis_migrator verdaxis_acl_test <<'SQL' > /dev/null
 GRANT UPDATE, DELETE ON public.agent_audit_events TO verdaxis_app;
@@ -193,8 +215,8 @@ else
   pass "convergence_refuses_a_history_owned_by_another_role"
 fi
 
-if ((passes != 7)); then
-  fail "expected exactly 7 passing ACL cases, got $passes"
+if ((passes != 8)); then
+  fail "expected exactly 8 passing ACL cases, got $passes"
 fi
 if ((failures > 0)); then
   echo "SQLX_CONTROL_ACL=failed ($failures)" >&2

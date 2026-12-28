@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, Row};
 use uuid::Uuid;
 
-use super::market::{canonical_window, difference, read_slice};
+use super::market::{canonical_window, checked_price, parse_limit_price, read_slice};
 use super::{ToolContext, ToolError, ToolOutput, WriteDeadline};
 use crate::desk::artifacts::{DemoStatus, DeskArtifact, LadderRow, ProposalStatus, Side};
 use crate::desk::audit::{self, AuditEvent, AuditKind};
@@ -26,8 +26,10 @@ use crate::desk::policy::{ProposalKind, ProposalTerms};
 use crate::desk::profile::{self, MemoryFact, SupplyProfile};
 use crate::desk::{DeskActor, amounts};
 use crate::market::terms::digest_terms;
-use crate::order_write::{OrderQuantity, Price};
-use crate::{ApiError, AppState, MarketPolicy};
+use crate::order_write::OrderQuantity;
+use crate::{ApiError, AppState};
+
+mod execution;
 
 /// The most rows of one ladder.
 pub const MAX_LADDER_STEPS: usize = 24;
@@ -85,13 +87,13 @@ pub const SAVE_MEMORY: (&str, &str) = (
 
 // ---- stored proposals -----------------------------------------------------------
 
-/// The columns of a stored proposal `p`. `past_expiry` uses the database clock.
+/// Use the statement clock so a read after a lock wait sees elapsed time.
 pub const PROPOSAL_COLUMNS: &str = "p.id, p.thread_id, p.event_id, p.user_id, p.organization_id, \
      p.kind, p.ladder_group_id, p.ladder_row_index, p.side, p.market_product, p.delivery_point, \
      p.availability_window, p.quantity_mt::text AS quantity, p.limit_price_usd::text AS limit_price, \
      p.expires_at, p.compliance_profile_id, p.compliance_snapshot, p.terms_digest, p.source_text, \
      p.status, p.order_id, p.created_at, p.updated_at, \
-     (p.expires_at IS NOT NULL AND p.expires_at <= now()) AS past_expiry";
+     (p.expires_at IS NOT NULL AND p.expires_at <= statement_timestamp()) AS past_expiry";
 
 /// One stored proposal.
 #[derive(Clone, Debug, PartialEq)]
@@ -250,24 +252,150 @@ pub fn stored_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredProposal, Ap
     })
 }
 
+/// Projection only. An order under the same key can have different terms,
+/// so never infer approval, an order link or a fill. As in confirm::order_under_key,
+/// both owner and creator must be this user. Eventless mandate reservations
+/// settle automatically. A last-look card has an event and needs human review.
+///
+/// Return only the proposal's own event ID. The unique organization / operation /
+/// key index bounds the lookup, and CASE skips it for ineligible proposals.
+pub(in crate::desk) const RECOVERY_EVENT: &str = "CASE
+    WHEN p.kind = 'single_order' AND p.event_id IS NOT NULL
+     AND p.ladder_group_id IS NULL AND p.ladder_row_index IS NULL
+     AND p.status IN ('pending','expired','rejected') AND p.order_id IS NULL
+    THEN (SELECT p.event_id FROM public.orderbook_orders o
+          WHERE o.organization_id = p.organization_id
+            AND o.idempotency_operation = 'order.create'
+            AND o.idempotency_key = 'desk-proposal-' || p.id::text
+            AND o.owner_user_id = p.user_id AND o.created_by_actor_user_id = p.user_id)
+    END";
+
+/// Read metadata is deliberately separate from the proposal used by commands.
+pub struct ProposalView {
+    pub stored: StoredProposal,
+    recovery_required: bool,
+    execution: Option<Value>,
+}
+
+impl ProposalView {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, ApiError> {
+        let event: Option<Uuid> = row
+            .try_get("recovery_event")
+            .map_err(|_| ApiError::database())?;
+        Ok(Self {
+            stored: stored_from_row(row)?,
+            recovery_required: event.is_some(),
+            execution: None,
+        })
+    }
+
+    pub fn to_json(&self, market: Option<MarketCheck>) -> Value {
+        let mut item = match market {
+            Some(market) => self.stored.to_json_with_market(market),
+            None => self.stored.to_json(),
+        };
+        if self.recovery_required {
+            item["order_recovery_required"] = Value::Bool(true);
+        }
+        if let Some(execution) = &self.execution {
+            item["execution"] = execution.clone();
+        }
+        item
+    }
+}
+
 /// One proposal of the actor, or `None`.
 pub async fn owned_proposal(
     conn: &mut PgConnection,
     actor: &DeskActor,
     id: Uuid,
 ) -> Result<Option<StoredProposal>, ApiError> {
+    let row = owned_row(conn, actor, id, false).await?;
+    row.as_ref().map(stored_from_row).transpose()
+}
+
+pub async fn proposal_view(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    id: Uuid,
+    policy: &crate::MarketPolicy,
+) -> Result<Option<ProposalView>, ApiError> {
+    let Some(row) = owned_row(conn, actor, id, true).await? else {
+        return Ok(None);
+    };
+    let mut view = ProposalView::from_row(&row)?;
+    if actor.role == crate::desk::DeskRole::Buyer {
+        view.execution = execution::from_row(&row, &view.stored, policy);
+    }
+    Ok(Some(view))
+}
+
+async fn owned_row(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    id: Uuid,
+    display: bool,
+) -> Result<Option<sqlx::postgres::PgRow>, ApiError> {
+    let recovery = if display {
+        RECOVERY_EVENT
+    } else {
+        "NULL::uuid"
+    };
+    // Only the single buyer detail includes a live order snapshot. Command
+    // reads and the paginated list never join trades.
+    let expose = display && actor.role == crate::desk::DeskRole::Buyer;
+    let (columns, join) = if expose {
+        (", fills.*", execution::READ)
+    } else {
+        ("", "")
+    };
     let sql = format!(
-        "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
+        "SELECT {PROPOSAL_COLUMNS}, {recovery} AS recovery_event{columns} FROM public.desk_proposals p {join} \
          WHERE p.id = $1 AND p.user_id = $2 AND p.organization_id = $3"
     );
-    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(actor.user_id)
-        .bind(actor.organization_id)
+        .bind(actor.organization_id);
+    let query = if expose {
+        query
+            .bind(execution::DEMO_ORGS.as_slice())
+            .bind(crate::desk::confirm::order_key(id))
+    } else {
+        query
+    };
+    query
         .fetch_optional(conn)
         .await
+        .map_err(|_| ApiError::database())
+}
+
+/// A turn may create several ladders. Read all of its rows in a single query
+/// and preserve the order the tools returned, including on idempotent replay.
+pub async fn turn_proposals(
+    conn: &mut PgConnection,
+    actor: &DeskActor,
+    thread_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Vec<StoredProposal>, ApiError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {PROPOSAL_COLUMNS} FROM unnest($1::uuid[]) WITH ORDINALITY AS r(id, position) \
+         JOIN public.desk_proposals p ON p.id = r.id \
+         WHERE p.user_id = $2 AND p.organization_id = $3 AND p.thread_id = $4 \
+         ORDER BY r.position"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .bind(thread_id)
+        .fetch_all(conn)
+        .await
         .map_err(|_| ApiError::database())?;
-    row.as_ref().map(stored_from_row).transpose()
+    rows.iter().map(stored_from_row).collect()
 }
 
 /// Lock the row of one proposal of the actor until the caller's transaction
@@ -320,11 +448,11 @@ pub async fn list_proposals(
     status: Option<ProposalStatus>,
     ladder_group_id: Option<Uuid>,
     limit: i64,
-) -> Result<Vec<StoredProposal>, ApiError> {
+) -> Result<Vec<ProposalView>, ApiError> {
     let sql = format!(
-        "SELECT {PROPOSAL_COLUMNS} FROM public.desk_proposals p \
+        "SELECT {PROPOSAL_COLUMNS}, {RECOVERY_EVENT} AS recovery_event FROM public.desk_proposals p \
          WHERE p.user_id = $1 AND p.organization_id = $2 AND ($3::text IS NULL OR \
-         (CASE WHEN p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= now() \
+         (CASE WHEN p.status = 'pending' AND p.expires_at IS NOT NULL AND p.expires_at <= statement_timestamp() \
          THEN 'expired' ELSE p.status END) = $3) \
          AND ($4::uuid IS NULL OR p.ladder_group_id = $4) \
          ORDER BY p.created_at DESC, p.id DESC LIMIT $5"
@@ -338,7 +466,7 @@ pub async fn list_proposals(
         .fetch_all(conn)
         .await
         .map_err(|_| ApiError::database())?;
-    rows.iter().map(stored_from_row).collect()
+    rows.iter().map(ProposalView::from_row).collect()
 }
 
 // ---- creating proposals ------------------------------------------------------
@@ -368,26 +496,6 @@ pub struct CreateLadderArguments {
     pub supply_profile_id: Option<Uuid>,
 }
 
-/// The checked market of one request.
-fn check_market(policy: &MarketPolicy, product: &str, point: &str) -> Result<(), ToolError> {
-    let product = policy
-        .products
-        .iter()
-        .find(|item| item.code == product)
-        .ok_or_else(|| ToolError::invalid("Use a market product code from list_markets."))?;
-    let point = policy
-        .points
-        .iter()
-        .find(|item| item.name == point)
-        .ok_or_else(|| ToolError::invalid("Use a delivery point name from list_markets."))?;
-    if !product.lanes.contains(&point.id) {
-        return Err(ToolError::invalid(
-            "The product is not traded at that delivery point.",
-        ));
-    }
-    Ok(())
-}
-
 /// A quantity in the desk bound and in the scale of order creation
 /// (`OrderQuantity`: two decimal places), so its confirm never fails on
 /// scale. Trailing zeros do not count: confirm sends the shortest text.
@@ -401,19 +509,6 @@ fn checked_quantity(text: &str) -> Result<Decimal, ToolError> {
     OrderQuantity::checked(quantity.normalize())
         .map_err(|_| ToolError::invalid("Use at most two decimal places for the quantity."))?;
     Ok(quantity)
-}
-
-/// A limit price in the desk bound and in the scale of order creation
-/// (`Price`: two decimal places).
-fn checked_price(value: Decimal) -> Result<Decimal, ToolError> {
-    if value <= Decimal::ZERO || value > amounts::MAX_PRICE_USD {
-        return Err(ToolError::invalid(
-            "Each limit price must be above 0 and at most 100000 USD.",
-        ));
-    }
-    Price::checked(value.normalize())
-        .map_err(|_| ToolError::invalid("Use at most two decimal places for each limit price."))?;
-    Ok(value)
 }
 
 /// A ladder price step in whole cents, as every row price must be.
@@ -562,29 +657,6 @@ pub async fn market_check_at(
     market_check(&lookup)
 }
 
-/// The distance of a limit price from the best real prices of its slice, as
-/// exact money text. The model quotes these values and does not subtract in
-/// prose. A side with no real order has no distance.
-fn limit_distances(
-    best_real_bid: Option<&str>,
-    best_real_ask: Option<&str>,
-    limit_price: Decimal,
-) -> Value {
-    let limit = amounts::money_text(limit_price);
-    let limit_minus_bid = difference(best_real_bid, Some(limit.as_str()))
-        .ok()
-        .flatten();
-    let ask_minus_limit = difference(Some(limit.as_str()), best_real_ask)
-        .ok()
-        .flatten();
-    json!({
-        "best_real_bid_usd_per_mt": best_real_bid,
-        "best_real_ask_usd_per_mt": best_real_ask,
-        "limit_minus_best_real_bid_usd_per_mt": limit_minus_bid,
-        "best_real_ask_minus_limit_usd_per_mt": ask_minus_limit,
-    })
-}
-
 /// The market claims of one slice, read now, and the distance of
 /// `limit_price` from its best real prices. A failed read gives no distance.
 async fn check_liquidity(
@@ -595,13 +667,9 @@ async fn check_liquidity(
     limit_price: Decimal,
 ) -> (MarketCheck, Value) {
     let read = read_slice(&context.app, product, point, window, context.now).await;
-    let distances = read.as_ref().map_or(Value::Null, |read| {
-        limit_distances(
-            read.summary.best_real_bid_usd_per_mt.as_deref(),
-            read.summary.best_real_ask_usd_per_mt.as_deref(),
-            limit_price,
-        )
-    });
+    let distances = read
+        .as_ref()
+        .map_or(Value::Null, |read| read.limit_distances(limit_price));
     let market = market_check(&read.map(|read| read.summary.demo_status));
     (market, distances)
 }
@@ -638,13 +706,21 @@ pub async fn create_proposal(
     context: &ToolContext,
     args: CreateProposalArguments,
 ) -> Result<ToolOutput, ToolError> {
+    prepare_single(context, args, None).await
+}
+
+/// The recommendation guard is supplied only by the server when a buyer
+/// asks to review a specific cost comparison. It is never a model argument.
+pub(in crate::desk) async fn prepare_single(
+    context: &ToolContext,
+    args: CreateProposalArguments,
+    review: Option<super::advisor::review::BidReview>,
+) -> Result<ToolOutput, ToolError> {
     let policy = &context.app.policy;
-    check_market(policy, &args.market_product, &args.delivery_point)?;
+    crate::desk::check_order_market(policy, &args.market_product, &args.delivery_point)?;
     let window = canonical_window(&args.availability_window, context.now)?;
     let quantity_mt = checked_quantity(&args.quantity_mt)?;
-    let limit_price = amounts::parse_exact(&args.limit_price_usd)
-        .ok_or_else(|| ToolError::invalid("Use exact decimal text for limit_price_usd."))
-        .and_then(checked_price)?;
+    let limit_price = parse_limit_price(&args.limit_price_usd)?;
     let expires_at = expiry(context.now, args.expires_in_hours)?;
     let supply_profile =
         match choose_profile(context, &args.market_product, args.supply_profile_id).await? {
@@ -684,7 +760,7 @@ pub async fn create_proposal(
         limit_price,
     )
     .await;
-    let stored = insert_proposals(context, vec![new], None).await?;
+    let stored = insert_proposals(context, vec![new], None, review).await?;
     let proposal = stored
         .into_iter()
         .next()
@@ -742,7 +818,7 @@ pub async fn create_ladder_proposal(
         ));
     }
     let policy = &context.app.policy;
-    check_market(policy, &args.market_product, &args.delivery_point)?;
+    crate::desk::check_order_market(policy, &args.market_product, &args.delivery_point)?;
     let step_quantity = checked_quantity(&args.quantity_mt_per_step)?;
     let start_price = amounts::parse_exact(&args.start_price_usd)
         .ok_or_else(|| ToolError::invalid("Use exact decimal text for start_price_usd."))?;
@@ -793,7 +869,7 @@ pub async fn create_ladder_proposal(
             compliance_profile_id: supply_profile.as_ref().map(|item| item.id),
         });
     }
-    let stored = insert_proposals(context, rows, Some(ladder_group_id)).await?;
+    let stored = insert_proposals(context, rows, Some(ladder_group_id), None).await?;
     // A repeated call gets the rows, and so the group, of its earlier call.
     let ladder_group_id = stored_ladder_group(&stored)?;
     let artifact = ladder_artifact(&stored, ladder_group_id, price_step, &[])?;
@@ -913,6 +989,7 @@ async fn insert_proposals(
     context: &ToolContext,
     rows: Vec<NewProposal>,
     ladder_group_id: Option<Uuid>,
+    review: Option<super::advisor::review::BidReview>,
 ) -> Result<Vec<StoredProposal>, ToolError> {
     let actor = context.actor;
     let thread_id = context.thread_id;
@@ -928,6 +1005,7 @@ async fn insert_proposals(
         Box::pin(async move {
             let backend = deadline.backend(conn).await?;
             let canceller = deadline.clone();
+            let review_app = &app;
             let write = async move {
                 let mut tx = conn
                     .begin_with(BEGIN_READ_WRITE)
@@ -942,6 +1020,12 @@ async fn insert_proposals(
                 deadline.bound(&mut tx).await?;
                 if !holds_live_attempt(&mut tx, &actor, turn).await? {
                     return Ok(None);
+                }
+                if let Some(review) = review {
+                    deadline.bound(&mut tx).await?;
+                    review
+                        .verify(&mut tx, review_app, actor, thread_id, turn.user_event_id)
+                        .await?;
                 }
                 let mut created: Vec<&NewProposal> = Vec::with_capacity(rows.len());
                 for row in &rows {
@@ -1310,18 +1394,6 @@ mod tests {
             now(),
         );
         assert!(stepped.is_err());
-    }
-
-    #[test]
-    fn limit_distances_are_exact_and_absent_without_a_real_price() {
-        let both = limit_distances(Some("905.00"), Some("944.00"), decimal("931.5"));
-        assert_eq!(both["limit_minus_best_real_bid_usd_per_mt"], "26.50");
-        assert_eq!(both["best_real_ask_minus_limit_usd_per_mt"], "12.50");
-        // A bid above the best ask has a negative distance, not a wrong sign.
-        let crossed = limit_distances(None, Some("944.00"), decimal("950"));
-        assert_eq!(crossed["best_real_ask_minus_limit_usd_per_mt"], "-6.00");
-        assert_eq!(crossed["limit_minus_best_real_bid_usd_per_mt"], Value::Null);
-        assert_eq!(crossed["best_real_bid_usd_per_mt"], Value::Null);
     }
 
     #[test]

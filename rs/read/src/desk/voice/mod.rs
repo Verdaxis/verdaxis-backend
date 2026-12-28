@@ -27,6 +27,10 @@
 //! * server to client, JSON: [`ServerFrame`].
 pub mod gateway;
 pub mod gemini;
+mod quotes;
+pub(super) use quotes::{
+    REPEAT as REPEAT_QUOTES, REPEAT_ZH as REPEAT_QUOTES_ZH, ambiguous as ambiguous_quotes,
+};
 #[cfg(any(test, feature = "contract-tests"))]
 pub mod scripted;
 pub mod ticket;
@@ -218,6 +222,11 @@ pub enum UpstreamEvent {
     /// More words of the user's speech. `finished` is true when the model
     /// marks the end of the phrase.
     InputTranscript { text: String, finished: bool },
+    /// A full transcription-only phrase. A preview replaces the last preview
+    /// and may be revised until the provider confirms the phrase.
+    DictationPhrase { text: String, confirmed: bool },
+    /// A transcription-only generation ended. A further phrase can follow.
+    DictationBoundary,
     /// More words of the model's speech. `finished` is true when the model
     /// marks the end of the transcript of its answer, on the last words or
     /// on an empty final chunk. Without that mark the transcript may lack
@@ -309,8 +318,13 @@ pub trait VoiceSessionFactory: Send + Sync {
         setup: VoiceSetup,
     ) -> BoxFuture<'_, Result<Box<dyn LiveVoiceSession>, UpstreamError>>;
 
-    /// The model name that stored events record.
+    /// The model name that stored call turns record.
     fn model(&self) -> &str;
+
+    /// The model actually opened at admission, also used for the session audit.
+    fn model_for(&self, _mode: VoiceMode) -> &str {
+        self.model()
+    }
 }
 
 /// The voice gateway of one process: the model factory and the session slots.

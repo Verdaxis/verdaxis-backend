@@ -37,6 +37,14 @@ INSERT INTO app_table_policy (table_name, privileges) VALUES
     ('desk_push_subscriptions', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_threads', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_turn_attempts', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    -- Manual voyage watches (sqlx_6). Preserve command and notice history.
+    ('desk_requirements', ARRAY['SELECT', 'INSERT']),
+    ('desk_spread_watches', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_watch_commands', ARRAY['SELECT', 'INSERT']),
+    ('desk_watch_notices', ARRAY['SELECT', 'INSERT']),
+    -- Only the latest spread-monitor state is mutable. Preserve crossing receipts.
+    ('desk_spread_monitors', ARRAY['SELECT', 'INSERT', 'UPDATE']),
+    ('desk_spread_crossings', ARRAY['SELECT', 'INSERT']),
     ('desk_webauthn_challenges', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('desk_webauthn_credentials', ARRAY['SELECT', 'INSERT', 'UPDATE']),
     ('supply_compliance_profiles', ARRAY['SELECT', 'INSERT', 'UPDATE']),

@@ -84,12 +84,14 @@ pub enum AuditKind {
     TriggerCreated,
     TriggerUpdated,
     TriggerDeleted,
+    /// The buyer saved or changed a manual voyage reminder.
+    WatchChanged,
     /// The reactor stored a proactive card in the user's feed.
     ProactiveCardSent,
 }
 
 impl AuditKind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::TurnCompleted,
         Self::TurnFailed,
         Self::ProposalCreated,
@@ -118,6 +120,7 @@ impl AuditKind {
         Self::TriggerCreated,
         Self::TriggerUpdated,
         Self::TriggerDeleted,
+        Self::WatchChanged,
         Self::ProactiveCardSent,
     ];
 
@@ -151,6 +154,7 @@ impl AuditKind {
             Self::TriggerCreated => "trigger_created",
             Self::TriggerUpdated => "trigger_updated",
             Self::TriggerDeleted => "trigger_deleted",
+            Self::WatchChanged => "watch_changed",
             Self::ProactiveCardSent => "proactive_card_sent",
         }
     }

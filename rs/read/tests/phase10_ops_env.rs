@@ -20,7 +20,7 @@ use verdaxis_read::auth::{
 use verdaxis_read::runtime::config::config_from_deployed_environment;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-const STAGING_REVISION: &str = "sqlx_5";
+const STAGING_REVISION: &str = "sqlx_10";
 const PRECONDITION: i32 = 3;
 const DEPENDENCY: i32 = 4;
 
@@ -43,6 +43,7 @@ const VOICE_KEYS: [&str; 2] = ["AGENT_VOICE_ENABLED", "GEMINI_API_KEY"];
 /// Serve receives this row only while `DESK_V2_ENABLED` and
 /// `DESK_V2_PROACTIVE_ENABLED` are both true; the full fixture leaves them off.
 const PROACTIVE_KEY: &str = "DESK_VAPID_PRIVATE_KEY";
+const CONNECTORS_KEY: &str = "DESK_SPREAD_CONNECTORS";
 
 // ---- harness ------------------------------------------------------------------------
 
@@ -153,6 +154,15 @@ impl EnvFile {
             "DESK_V2_ENABLED=off",
             "DESK_V2_VOICE_ENABLED=No",
             "DESK_V2_PROACTIVE_ENABLED=0",
+            "DESK_V2_PROCUREMENT_ENABLED=0",
+            "DESK_V2_WATCHES_ENABLED=0",
+            "DESK_V2_PHYSICAL_VOYAGES_ENABLED=0",
+            "DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED=0",
+            "DESK_V2_COVERAGE_HOLDS_ENABLED=0",
+            "DESK_V2_VOYAGE_BALANCES_ENABLED=0",
+            "DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED=0",
+            "DESK_V2_BOOK_WATCHES_ENABLED=0",
+            "DESK_V2_SPREADS_ENABLED=0",
             "DESK_MODEL=deepseek-v4-1-flash-1017",
             "DESK_VOICE_MODEL=gemini-4-live",
             "DESK_VOICE_NAME=Kore",
@@ -224,6 +234,16 @@ fn binary() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_verdaxis-read"));
     command.env_clear().env("PATH", "/usr/bin:/bin");
     command
+}
+
+fn rust_preflight(environment: &str, environment_file: &Path) -> Output {
+    binary()
+        .args(["ops", "preflight", "--environment", environment])
+        .args(["--release-sha", SHA])
+        .arg("--environment-file")
+        .arg(environment_file)
+        .output()
+        .unwrap()
 }
 
 fn rust_prepare_runtime(
@@ -480,10 +500,12 @@ fn serve_env_contains_only_reviewed_http_credentials() {
     let (_scratch, output) = prepared_staging_full();
     let projected = read_environment_file(&output.join("runtime.env"));
     let keys: BTreeSet<String> = projected.keys().cloned().collect();
-    // The full fixture leaves voice and proactive desk messages off, so the
-    // two voice rows and the private push key are not projected.
+    // Voice, push and spread connector credentials stay out of the full fixture.
     let mut expected = policy_keys("runtime.env");
-    for switched_key in VOICE_KEYS.into_iter().chain([PROACTIVE_KEY]) {
+    for switched_key in VOICE_KEYS
+        .into_iter()
+        .chain([PROACTIVE_KEY, CONNECTORS_KEY])
+    {
         assert!(
             expected.remove(switched_key),
             "{switched_key} is a policy row"
@@ -587,7 +609,7 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     let environment_file = EnvFile::staging_full()
         .with(&["AGENT_VOICE_ENABLED=yes"])
         .write(&scratch.path("be"));
-    // Every serve row except the private push key is then present.
+    // Every serve row except the private push key and connector digests is present.
     write_analytics_credentials(&scratch);
     let output = scratch.path("be/.runtime-rust");
     let result = rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION);
@@ -598,11 +620,21 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     let keys: BTreeSet<String> = projected.keys().cloned().collect();
     let mut expected = policy_keys("runtime.env");
     assert!(expected.remove(PROACTIVE_KEY));
+    assert!(expected.remove(CONNECTORS_KEY));
     assert_eq!(keys, expected);
     assert_eq!(projected["AGENT_VOICE_ENABLED"], "true");
     // The legacy agent voice route alone still gives serve the key.
     assert_eq!(projected["DESK_V2_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_VOICE_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_PROCUREMENT_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_WATCHES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_PHYSICAL_VOYAGES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_COVERAGE_HOLDS_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_VOYAGE_BALANCES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_BOOK_WATCHES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_SPREADS_ENABLED"], "false");
     assert_eq!(projected["GEMINI_API_KEY"], GEMINI_KEY);
     let news = read_environment_file(&output.join("jobs/news.env"));
     assert_eq!(news["GEMINI_API_KEY"], GEMINI_KEY);
@@ -676,12 +708,99 @@ fn serve_env_carries_the_push_private_key_only_while_proactive_desk_is_on() {
     }
 }
 
+fn connector_json() -> String {
+    serde_json::json!([{
+        "organization_id": Uuid::from_u128(1),
+        "user_id": Uuid::from_u128(2),
+        "swap_token_sha256": "a".repeat(64),
+        "supply_token_sha256": "b".repeat(64),
+    }])
+    .to_string()
+}
+
+#[test]
+fn serve_env_requires_three_switches_for_connector_digests() {
+    let digest = "a".repeat(64);
+    let value = connector_json();
+    for (desk, watches, spreads, enabled) in [
+        ("true", "true", "true", true),
+        ("false", "true", "true", false),
+        ("true", "false", "true", false),
+        ("true", "true", "false", false),
+    ] {
+        let fixture = desk_fixture(desk, "false", "false")
+            .set("DESK_V2_WATCHES_ENABLED", watches)
+            .set("DESK_V2_BOOK_WATCHES_ENABLED", "yes")
+            .set("DESK_V2_SPREADS_ENABLED", spreads)
+            .set(CONNECTORS_KEY, &format!("'{value}'"));
+        let scratch = Scratch::new();
+        let file = fixture.clone().on_closed_port().write(&scratch.path("be"));
+        let result = rust_preflight("staging", &file);
+        assert_eq!(result.status.code(), Some(DEPENDENCY));
+        assert!(!contains(&result.stdout, &digest));
+        assert!(!contains(&result.stderr, &digest));
+        let (_scratch, output) = prepared_staging(&fixture);
+        let projected = read_environment_file(&output.join("runtime.env"));
+        assert_eq!(projected["DESK_V2_BOOK_WATCHES_ENABLED"], "true");
+        assert_eq!(projected.get(CONNECTORS_KEY), enabled.then_some(&value));
+        for job in std::fs::read_dir(output.join("jobs")).unwrap() {
+            let bytes = std::fs::read(job.unwrap().path()).unwrap();
+            assert!(!contains(&bytes, &digest));
+        }
+    }
+}
+
+#[test]
+fn serve_env_refuses_missing_or_invalid_connector_settings_before_writing() {
+    let digest = "a".repeat(64);
+    let valid = connector_json();
+    let duplicate = valid.replace(&"b".repeat(64), &digest);
+    let multiline = valid.replace("[{", "[\n{");
+    for value in [
+        "",
+        "[]",
+        r#"'[{"user_id":"private-sentinel"}]'"#,
+        &format!("'{duplicate}'"),
+        &format!("'{multiline}'"),
+    ] {
+        let scratch = Scratch::new();
+        let environment_file = desk_fixture("true", "false", "false")
+            .set("DESK_V2_WATCHES_ENABLED", "true")
+            .set("DESK_V2_SPREADS_ENABLED", "true")
+            .set(CONNECTORS_KEY, value)
+            .on_closed_port()
+            .write(&scratch.path("be"));
+        let output = scratch.path("be/.runtime-rust");
+        // A connection to the closed port would return Dependency instead.
+        for result in [
+            rust_preflight("staging", &environment_file),
+            rust_prepare_runtime("staging", &environment_file, &output, STAGING_REVISION),
+        ] {
+            assert_eq!(result.status.code(), Some(PRECONDITION));
+            for stream in [&result.stdout, &result.stderr] {
+                assert!(!contains(stream, "private-sentinel"));
+                assert!(!contains(stream, &digest));
+            }
+        }
+        assert!(!output.join("runtime.env").exists());
+    }
+}
+
 #[test]
 fn serve_env_refuses_invalid_desk_settings_without_logging_values() {
     for (key, value) in [
         ("DESK_V2_ENABLED", "enabled"),
         ("DESK_V2_VOICE_ENABLED", "enabled"),
         ("DESK_V2_PROACTIVE_ENABLED", "enabled"),
+        ("DESK_V2_PROCUREMENT_ENABLED", "enabled"),
+        ("DESK_V2_WATCHES_ENABLED", "enabled"),
+        ("DESK_V2_PHYSICAL_VOYAGES_ENABLED", "enabled"),
+        ("DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED", "enabled"),
+        ("DESK_V2_COVERAGE_HOLDS_ENABLED", "enabled"),
+        ("DESK_V2_VOYAGE_BALANCES_ENABLED", "enabled"),
+        ("DESK_V2_PORT_VOYAGE_SAVINGS_ENABLED", "enabled"),
+        ("DESK_V2_BOOK_WATCHES_ENABLED", "enabled"),
+        ("DESK_V2_SPREADS_ENABLED", "enabled"),
         ("DESK_MODEL", "unlisted-desk-model"),
         ("DESK_WEBAUTHN_ORIGIN", "http://staging.verdaxis.exchange"),
         ("DESK_VAPID_PUBLIC_KEY", "\"fixture\\tprivate\""),
@@ -1346,19 +1465,7 @@ fn preflight_rejects_wrong_database_role_and_environment() {
         // Precondition exit proves the refusal came before any connection.
         let fixture = fixture.on_closed_port();
         let environment_file = fixture.write(&scratch.path("be"));
-        binary()
-            .args([
-                "ops",
-                "preflight",
-                "--environment",
-                environment,
-                "--release-sha",
-                SHA,
-            ])
-            .arg("--environment-file")
-            .arg(&environment_file)
-            .output()
-            .unwrap()
+        rust_preflight(environment, &environment_file)
     };
     assert_eq!(
         preflight("staging", EnvFile::staging()).status.code(),
