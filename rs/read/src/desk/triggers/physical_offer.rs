@@ -507,13 +507,10 @@ mod tests {
         let now = Utc::now();
         let (terms, _) = sample(now);
         let mut source = Observation {
-            voyage: Candidate {
+            voyage: crate::desk::watches::offer::Candidate {
                 id: terms.watch_id,
                 revision: terms.revision,
                 vessel: terms.vessel.clone(),
-                port: "rotterdam".into(),
-                product: "Bio Methanol".into(),
-                delivery_window: "Spot".into(),
                 quantity_mt: terms.quantity_mt.clone(),
                 cutoff_at: terms.expires_at,
                 timezone: terms.timezone.clone(),

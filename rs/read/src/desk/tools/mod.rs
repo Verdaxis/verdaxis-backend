@@ -286,7 +286,7 @@ impl ToolOutput {
         self
     }
 
-    fn error(error: &ToolError) -> Self {
+    pub(super) fn error(error: &ToolError) -> Self {
         Self::content(json!({"error": {"code": error.code, "message": error.message}}))
     }
 
