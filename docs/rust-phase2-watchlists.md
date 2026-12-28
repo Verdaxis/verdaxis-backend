@@ -88,9 +88,11 @@ ended with exit 255 when the SSH connection to the host dropped; it was rerun.
 
 ## Task 12: containers (W02, W03, W11)
 
-`containers.rs` holds the three handlers. The user-row lock taken at
-authentication serializes every write of one user, so radar uniqueness and the
-container cap need no further locking.
+`containers.rs` holds the three handlers. W03 and W11 take the user-row lock
+exclusively at authentication, so the container cap needs no further locking. W02
+takes a shared lock, because the app sends it at every sign-in beside the trade
+reads and its summary is slow. The unique index `uq_watchlists_user_default_radar`
+keeps one radar per user when two W02 requests overlap.
 
 - W02 selects the user's default radar and inserts one only when none exists. The
   summary is read inside a savepoint after the insert, so a failed read returns the
