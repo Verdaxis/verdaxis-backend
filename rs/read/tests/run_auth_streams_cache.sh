@@ -294,6 +294,9 @@ seed_interop_account
 run_cargo_test crud_watchlist_reads 1 "${interop_env[@]}" \
   -- --test group_crud crud_watchlist_reads::database_detail_is_actor_scoped_and_does_not_mutate_rows
 seed_interop_account
+run_cargo_test 'crud_watchlist_reads, user row' 1 "${interop_env[@]}" \
+  -- --test group_crud crud_watchlist_reads::slow_watchlist_reads_leave_the_user_row_free
+seed_interop_account
 run_cargo_test 'auth_transactions and auth_transaction_panic' 6 "${interop_env[@]}" \
   -- --test group_auth -- auth_transactions:: auth_transaction_panic:: --test-threads=1
 seed_interop_account

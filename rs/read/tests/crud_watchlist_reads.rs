@@ -107,6 +107,137 @@ async fn database_detail_is_actor_scoped_and_does_not_mutate_rows() {
         .unwrap();
 }
 
+/// Sign-in, the trade reads and the desk wait for the actor's user row. The
+/// market read behind a watchlist can take seconds, so it must not hold that
+/// row. Here a table lock stands in for a slow market read.
+#[tokio::test]
+async fn slow_watchlist_reads_leave_the_user_row_free() {
+    use axum::{Router, body::Body, http::Request};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use std::time::Duration;
+    use tower::ServiceExt;
+    use verdaxis_read::auth::VerificationSettings;
+    use verdaxis_read::crud::watchlists::{WatchlistSettings, router};
+    let Ok(url) = std::env::var("AUTH_INTEROP_APP_URL") else {
+        assert!(
+            std::env::var("REQUIRE_AUTH_INTEROP").is_err(),
+            "auth interop URL required"
+        );
+        return;
+    };
+    let app_role = url::Url::parse(&url).unwrap().username().to_owned();
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&std::env::var("AUTH_INTEROP_ADMIN_URL").unwrap())
+        .await
+        .unwrap();
+    let config = verdaxis_read::Config {
+        kyc_execution_gate_enabled: true,
+        environment: "test".into(),
+        release_sha: verdaxis_read::compiled_sha().into(),
+        migration_revision: ALLOWED_REVISIONS[0].into(),
+        database_url: url,
+        db_session_time_zone: "UTC".into(),
+        prepared_budget: None,
+        bind: "127.0.0.1:0".parse().unwrap(),
+        read_admission_slots: 16,
+        pool_max: 17,
+        python_budget: 52,
+        configured_max_connections: 100,
+        compliance_eur_usd_rate: None,
+        fleet_artifact_path: "data/fleet_demand.json".into(),
+        phase2: Default::default(),
+    };
+    let pools = verdaxis_read::connect(&config).await.unwrap();
+    let policy = verdaxis_read::MarketPolicy {
+        source_sha: verdaxis_read::compiled_sha().into(),
+        products: vec![],
+        points: vec![],
+    };
+    let state = verdaxis_read::AppState::new(config, pools, policy).unwrap();
+    let key = "watchlist-lock-fixture-key-not-for-runtime-0001";
+    let settings = WatchlistSettings::new(
+        VerificationSettings::new(key.into(), None, "issuer".into(), "audience".into()),
+        None,
+    );
+    let app: Router = router(state, settings);
+    let actor = Uuid::parse_str("20000000-0000-4000-8000-000000000001").unwrap();
+    let now = Utc::now().timestamp();
+    let token = encode(
+        &Header::new(Algorithm::HS256),
+        &json!({"sub": actor, "type": "access", "iat": now, "exp": now + 3600,
+                "iss": "issuer", "aud": "audience"}),
+        &EncodingKey::from_secret(key.as_bytes()),
+    )
+    .unwrap();
+    let send = |method: &str, path: &str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        tokio::spawn(app.clone().oneshot(request))
+    };
+
+    let created = send("POST", "/api/watchlists/me").await.unwrap().unwrap();
+    assert_eq!(created.status(), 200);
+    let radar: Uuid =
+        sqlx::query_scalar("SELECT id FROM watchlists WHERE user_id=$1 AND kind='RADAR_DEFAULT'")
+            .bind(actor)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+
+    for (method, path) in [
+        ("POST", "/api/watchlists/me".to_owned()),
+        ("GET", format!("/api/watchlists/{radar}")),
+        ("GET", format!("/api/watchlists/{radar}/events")),
+    ] {
+        let mut slow_market = admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE orderbook_orders IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *slow_market)
+            .await
+            .unwrap();
+        let response = send(method, &path);
+        // The session gives up on a lock after three seconds, so stay below that.
+        tokio::time::timeout(Duration::from_millis(2_500), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE usename=$1 AND wait_event_type='Lock'",
+                )
+                .bind(&app_role)
+                .fetch_one(&admin)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{method} {path} never reached the market read"));
+        sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE NOWAIT")
+            .bind(actor)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("{method} {path} holds the user row: {error}"));
+        slow_market.rollback().await.unwrap();
+        assert_eq!(
+            response.await.unwrap().unwrap().status(),
+            200,
+            "{method} {path}"
+        );
+    }
+    sqlx::query("DELETE FROM watchlists WHERE id=$1")
+        .bind(radar)
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
 #[test]
 fn public_visibility_snapshot_owns_ids_and_count_keys_together() {
     use verdaxis_read::crud::watchlists::VisibleSnapshot;

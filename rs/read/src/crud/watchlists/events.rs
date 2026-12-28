@@ -492,11 +492,8 @@ pub(super) async fn list(
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     let now = Utc::now();
-    let policy = state.app.policy.clone();
-    let config = state.app.config.clone();
-    let admission = state.settings.admission();
     let raw_query = raw_query.unwrap_or_default();
-    let result = run(
+    let owned = run(
         &state,
         &headers,
         "GET",
@@ -507,33 +504,45 @@ pub(super) async fn list(
                     path_uuid("watchlist_id", &raw).map_err(|item| unprocessable(vec![item]))?;
                 let query = parse_event_query(&raw_query)?;
                 let actor = transaction.actor().id;
-                let connection = transaction.connection();
                 let owns: Option<Uuid> =
                     sqlx::query_scalar("SELECT id FROM watchlists WHERE id=$1 AND user_id=$2")
                         .bind(watchlist)
                         .bind(actor)
-                        .fetch_optional(&mut *connection)
+                        .fetch_optional(transaction.connection())
                         .await
                         .map_err(|_| ApiError::database())?;
                 if owns.is_none() {
                     return Err(not_found("Watchlist not found"));
                 }
-                let visible = super::capture_visible(
-                    connection,
-                    &policy,
-                    &crate::market::visibility::VisibilityClock::at(now),
-                    &config,
-                )
-                .await
-                .map_err(|_| ApiError::database())?;
-                feed_page(connection, watchlist, &visible, admission, query).await
+                Ok((watchlist, query))
             })
         },
     )
     .await;
-    match result {
+    let (watchlist, query) = match owned {
+        Ok(owned) => owned,
+        Err(response) => return response,
+    };
+    // The market read is slow, so it starts after the user-row lock is released.
+    let app = state.app.clone();
+    let admission = state.settings.admission();
+    let page = crate::run_admitted(&state.app, move |connection| {
+        Box::pin(async move {
+            let visible = super::capture_visible(
+                &mut *connection,
+                &app.policy,
+                &crate::market::visibility::VisibilityClock::at(now),
+                &app.config,
+            )
+            .await
+            .map_err(|_| ApiError::database())?;
+            feed_page(connection, watchlist, &visible, admission, query).await
+        })
+    })
+    .await;
+    match page {
         Ok(page) => page_response(page),
-        Err(response) => response,
+        Err(error) => error.into_response(),
     }
 }
 
