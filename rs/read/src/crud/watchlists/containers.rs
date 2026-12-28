@@ -1,7 +1,9 @@
 //! W02, W03 and W11: the default radar and custom container writes.
 //!
-//! Every handler holds the actor's user-row lock from authentication to commit,
-//! so the radar uniqueness and the container cap need no further locking.
+//! Every handler holds the actor's user-row lock from authentication to commit.
+//! The custom container writes hold it exclusively, so the container cap needs no
+//! further locking. The radar shares it with other reads, and the unique index
+//! `uq_watchlists_user_default_radar` keeps one radar per user.
 use super::http::{WatchlistState, WriteControls, not_found, refusal, run};
 use super::validation::{parse_body, path_uuid, unprocessable, validate_create};
 use super::{Summary, capture_visible};
