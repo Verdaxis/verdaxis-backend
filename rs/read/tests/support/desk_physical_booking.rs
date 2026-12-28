@@ -487,14 +487,21 @@ async fn booking_corrections_keep_the_local_clock_and_saved_stem_until_the_buyer
             at.with_timezone(&zone).format("%Y-%m-%d %H:%M")
         ),
     );
+    // The model gives the booking port's local time. The card keeps UTC.
+    let local = at.with_timezone(&zone).to_rfc3339();
+    let local_replies = |terms: &Value| {
+        let mut proposed = terms.clone();
+        proposed["cutoff_at"] = json!(local);
+        booking_replies(&proposed)
+    };
     let thread = f.thread(f.buyer).await;
-    let replies = booking_replies(&terms);
+    let replies = local_replies(&terms);
     let first = draft(&send(&f, thread, body(&user), replies).await, &terms);
     terms["quantity_mt"] = json!("600");
     // The clock still comes from the buyer's earlier message.
     let change = body("Actually, make that 600 MT.");
     let review = draft(
-        &send(&f, thread, change, booking_replies(&terms)).await,
+        &send(&f, thread, change, local_replies(&terms)).await,
         &terms,
     );
     assert_ne!(first["artifact_id"], review["artifact_id"]);
