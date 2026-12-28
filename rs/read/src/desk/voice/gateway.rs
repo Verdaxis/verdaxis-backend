@@ -116,7 +116,7 @@ use crate::{
         routes::{self, Gate},
         tools::{
             self, ToolContext, ToolName, ToolOutput,
-            screen::{ScreenView, followed_market},
+            screen::{ScreenView, Selection, followed_market},
         },
     },
     runtime::shutdown::stopped,
@@ -239,11 +239,13 @@ Never ask for market prices or reuse an earlier verdict. For this tool, speak on
 read_verbatim exactly, without an introduction, source tag or extra explanation.";
 
 /// The extra instruction of a call that runs beside the app.
-const SCREEN_PROMPT: &str = "The user has the Verdaxis app open beside this call. A market that \
-you look up opens there by itself, so do not call open_view for it as well. When the user asks to \
-see, open or go to something else in the app, call open_view and say in a few words what you are \
-opening. Opening a view only changes what the screen shows: you cannot fill in, submit or confirm \
-anything there, so never say that you did.";
+const SCREEN_PROMPT: &str = "The app is beside this call. Use open_view with page current to \
+read the selected curve or order book when asked about the screen. You get fresh data, not pixels. \
+Other pages provide their name only. Use available account tools for details. \
+For curve navigation or changes use page forward_curve, specifying only what changes. \
+Explain the selected mark, its source and how later periods compare when useful. \
+A curve is not a forecast. A market lookup opens its order book automatically. \
+Navigation may wait for a tap. You cannot fill in, submit or confirm anything on screen.";
 
 fn voice_prompt(role: DeskRole) -> &'static str {
     match role {
@@ -996,6 +998,7 @@ impl ClientChannel for SocketClient {
 /// multi-turn booking details. Never use them as independent market evidence.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallWords {
+    selection: Option<Selection>,
     current: String,
     recent: Vec<String>,
     /// A short suffix or a new call can omit a previously stated charge.
@@ -1223,6 +1226,9 @@ fn withdraw_card(card: &mut DeskArtifact) -> bool {
 /// The desk side of a session: setup, turn persistence, tools and the
 /// periodic access check.
 pub(crate) trait VoiceDesk: Send + Sync {
+    fn screen_enabled(&self) -> bool {
+        false
+    }
     /// Only opted-in buyer calls can compare two fresh full-size asks.
     fn port_policy(&self) -> Option<&crate::MarketPolicy> {
         None
@@ -1971,6 +1977,7 @@ pub(crate) async fn run_session<C: ClientChannel>(
         input_line: Utterance::default(),
         turn: CallTurn::default(),
         review: None,
+        selection: None,
         history: previous,
         port_prompt: None,
         awaiting_prices: false,
@@ -2016,6 +2023,7 @@ struct Session<'a, C> {
     /// The user's utterance on the client.
     input_line: Utterance,
     turn: CallTurn,
+    selection: Option<Selection>,
     // Session-owned so cancellation never leaves a detached verifier running.
     review: Option<futures_util::future::Shared<BoxFuture<'a, GuardedReply>>>,
     history: CallHistory,
@@ -2040,6 +2048,12 @@ struct Session<'a, C> {
 impl<'a, C: ClientChannel> Session<'a, C> {
     /// Relay until the session ends.
     async fn run(&mut self) -> Ending {
+        if self.mode == VoiceMode::Call
+            && self.desk.screen_enabled()
+            && let Err(ending) = self.send(ServerFrame::ScreenReady).await
+        {
+            return ending;
+        }
         if let Err(ending) = self.set_state(VoiceState::Listening).await {
             return ending;
         }
@@ -2210,6 +2224,12 @@ impl<'a, C: ClientChannel> Session<'a, C> {
                     "VOICE_FRAME_INVALID",
                     "The voice session got a frame that it does not accept.",
                 )),
+                Some(ClientFrame::ScreenContext { selection }) => {
+                    if self.mode == VoiceMode::Call && self.desk.screen_enabled() {
+                        self.selection = selection;
+                    }
+                    Ok(Next::Continue)
+                }
                 Some(ClientFrame::Hangup) => Err(Ending::Hangup),
                 Some(ClientFrame::EndTurn) => self.end_user_turn().await,
                 Some(ClientFrame::SetMode { mode }) if mode == self.mode => Ok(Next::Continue),
@@ -2515,6 +2535,7 @@ impl<'a, C: ClientChannel> Session<'a, C> {
 
     fn call_words(&self) -> CallWords {
         CallWords {
+            selection: self.selection.clone(),
             current: self.turn.heard_text(),
             recent: self.history.recent.clone(),
             complete: !self.history.truncated,
@@ -3029,6 +3050,7 @@ impl<'a, C: ClientChannel> Session<'a, C> {
             self.show_withdrawn(withdrawn).await?;
         }
         self.mode = mode;
+        self.selection = None;
         self.awaiting_prices = false;
         self.port_prompt = None;
         self.generation_ended = false;
@@ -3278,6 +3300,9 @@ async fn append_user_voice(
 }
 
 impl VoiceDesk for PgVoiceDesk {
+    fn screen_enabled(&self) -> bool {
+        self.screen
+    }
     fn port_policy(&self) -> Option<&crate::MarketPolicy> {
         tools::port_comparison::eligible(&self.runtime.app.config.phase2.desk, self.actor)
             .then_some(&self.runtime.app.policy)
@@ -3447,6 +3472,12 @@ impl VoiceDesk for PgVoiceDesk {
                     tools::delivered::answer(&context.recent_buyer_texts, &context.source_text)
             {
                 return ToolOutput::content(answer.facts);
+            }
+            if tool == ToolName::OpenView && tool.available_for(&context) {
+                let read = tools::screen::dispatch(&context, arguments, words.selection.as_ref());
+                return timeout_at(deadline, read)
+                    .await
+                    .unwrap_or_else(|_| ToolOutput::error(&tools::ToolError::unavailable()));
             }
             let arguments = arguments.to_string();
             let dispatched = tools::dispatch(&context, tool.as_str(), &arguments);
