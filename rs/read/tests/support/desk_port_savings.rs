@@ -510,7 +510,8 @@ async fn port_watch_reads_both_live_full_size_asks_and_two_reactors_can_fire_onl
         })
     );
     assert_eq!(fresh["comparison"]["result"]["net_savings_usd"], "48000");
-    assert_eq!(f.model.calls(), calls);
+    // Only the second comparison used the model. Both alerts ran without it.
+    assert_eq!(f.model.calls(), calls + 2);
     no_trade(&f).await;
 }
 

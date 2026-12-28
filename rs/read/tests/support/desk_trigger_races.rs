@@ -172,12 +172,18 @@ async fn arm_physical(f: &mut Fixture) -> (Value, String) {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{watch}");
+    let target = json!({"watch_id":watch["watch_id"],"comparator":"lte","target_usd_per_mt":"950"});
     let (status, answer) = f
-        .post_turn(
+        .turn(
             f.buyer,
             f.thread(f.buyer).await,
             json!({"mode":"type","client_turn_id":Uuid::new_v4(),
                "text":"Alert me once if one offer covers 500 MT for Aurora at $950 or less."}),
+            vec![
+                tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+                tool_reply("draft_offer_alert", target),
+                text_reply("Please check the terms on the card."),
+            ],
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{answer}");

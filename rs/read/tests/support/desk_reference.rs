@@ -997,7 +997,14 @@ async fn book_chat_keeps_assumptions_bound_to_this_message_and_consent_to_the_bu
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{check}");
-    assert!(voyage_tool_result(&f, "spread_monitor")["error"].is_object());
+    let wires = f.last_wire_messages();
+    let refused = wires
+        .iter()
+        .rev()
+        .filter(|m| m["role"] == "tool" && m["name"] == "spread_monitor")
+        .nth(1)
+        .unwrap();
+    assert!(refused["content"].as_str().unwrap().contains("\"error\""));
     let now = &check["artifacts"][0];
     assert_eq!(now["expected_version"], 1);
     assert_eq!(now["expected_enabled"], true);

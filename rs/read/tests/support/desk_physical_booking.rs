@@ -492,7 +492,7 @@ async fn booking_corrections_keep_the_local_clock_and_saved_stem_until_the_buyer
     let first = draft(&send(&f, thread, body(&user), replies).await, &terms);
     terms["quantity_mt"] = json!("600");
     // The clock still comes from the buyer's earlier message.
-    let change = body("Actually, make that 600 MT for Aurora.");
+    let change = body("Actually, make that 600 MT.");
     let review = draft(
         &send(&f, thread, change, booking_replies(&terms)).await,
         &terms,
