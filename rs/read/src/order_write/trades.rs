@@ -1059,6 +1059,7 @@ pub(crate) async fn owner_digest(
                AND t.status IN ('CONFIRMED','DELIVERED','PAID')
                AND ($3::timestamptz IS NULL OR t.confirmed_at >= $3)
                AND t.confirmed_at IS NOT NULL
+               AND t.confirmed_at <= clock_timestamp()
                AND ($4::timestamptz IS NULL OR t.confirmed_at < $4)
            )
            SELECT count(*) AS total,

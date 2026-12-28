@@ -503,3 +503,29 @@ async fn balance_changes_revoke_monitors_keep_one_reminder_and_require_a_separat
     assert_eq!(f.count("SELECT count(*) FROM desk_watch_notices").await, 1);
     f.assert_chain_valid().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn a_new_purchase_during_a_balance_review_reaches_the_model() {
+    let mut f = Fixture::with_watches(true).await;
+    gate(&mut f, true);
+    save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let thread = f.thread(f.buyer).await;
+    report(&f, thread).await;
+    card(&f, thread, "300 MT of each", "voyage_balance").await;
+    // The quantity belongs to a new request, not to the amounts under review.
+    let calls = f.model.calls();
+    let words = "Which delivery window do you need?";
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            thread,
+            request("Find me 300 MT of Bio Methanol in Rotterdam"),
+            vec![text_reply(words)],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(f.model.calls(), calls + 1);
+    assert_eq!(turn["assistant_event"]["content"]["reply"], words);
+    assert_eq!(turn["artifacts"], json!([]));
+}

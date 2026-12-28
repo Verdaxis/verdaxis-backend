@@ -32,7 +32,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{DeskActor, DeskRole, artifacts::DeskArtifact, audit::ActorMode, llm::ToolSpec};
+use super::{
+    DeskActor, DeskRole, artifacts::DeskArtifact, audit::ActorMode, llm::ToolSpec,
+    triggers::physical_offer,
+};
 use crate::{ApiError, ApiErrorKind, AppState};
 
 /// The largest tool result that the model receives, in characters.
@@ -413,6 +416,7 @@ pub enum ToolName {
     DraftMandatePause,
     VoyageAttention,
     DraftAlert,
+    DraftOfferAlert,
     DraftVoyage,
     FindVoyages,
     CheckVoyage,
@@ -423,7 +427,7 @@ pub enum ToolName {
 }
 
 impl ToolName {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::ListMarkets,
         Self::GetMarketSlice,
         Self::FindOffers,
@@ -447,6 +451,7 @@ impl ToolName {
         Self::DraftMandatePause,
         Self::VoyageAttention,
         Self::DraftAlert,
+        Self::DraftOfferAlert,
         Self::DraftVoyage,
         Self::FindVoyages,
         Self::CheckVoyage,
@@ -481,6 +486,7 @@ impl ToolName {
             Self::DraftMandatePause => "draft_mandate_pause",
             Self::VoyageAttention => "voyage_attention",
             Self::DraftAlert => "draft_alert",
+            Self::DraftOfferAlert => "draft_offer_alert",
             Self::DraftVoyage => "draft_voyage",
             Self::FindVoyages => "find_voyages",
             Self::CheckVoyage => "check_voyage",
@@ -562,7 +568,7 @@ impl ToolName {
     fn alert_tool(self) -> bool {
         matches!(
             self,
-            Self::DraftAlert | Self::ListAlerts | Self::DraftAlertChange
+            Self::DraftAlert | Self::DraftOfferAlert | Self::ListAlerts | Self::DraftAlertChange
         )
     }
     fn mandate_tool(self) -> bool {
@@ -599,7 +605,10 @@ impl ToolName {
     /// Supply profiles belong to suppliers. Procurement scenarios belong to buyers.
     pub fn allowed_for(self, role: DeskRole) -> bool {
         match role {
-            DeskRole::Supplier => !self.is_scenario() && self != Self::ComparePortOffers,
+            DeskRole::Supplier => {
+                !self.is_scenario()
+                    && !matches!(self, Self::ComparePortOffers | Self::DraftOfferAlert)
+            }
             DeskRole::Buyer => self != Self::ListSupplyProfiles,
         }
     }
@@ -622,6 +631,7 @@ impl ToolName {
             Self::DraftMandatePause => pause::DRAFT_MANDATE_PAUSE,
             Self::VoyageAttention => chat::VOYAGE_ATTENTION,
             Self::DraftAlert => alert::DRAFT_ALERT,
+            Self::DraftOfferAlert => alert::DRAFT_OFFER_ALERT,
             Self::DraftVoyage => chat::DRAFT_VOYAGE,
             Self::FindVoyages => chat::FIND_VOYAGES,
             Self::CheckVoyage => chat::CHECK_VOYAGE,
@@ -677,6 +687,7 @@ impl ToolName {
                 || (matches!(context.mode, ActorMode::Type | ActorMode::Dictate)
                     && desk.enabled
                     && desk.proactive_enabled))
+            && (self != Self::DraftOfferAlert || physical_offer::eligible(desk, context.actor))
             && (!self.mandate_tool()
                 || (context.mode == ActorMode::Type && desk.enabled && desk.proactive_enabled))
     }
@@ -860,6 +871,9 @@ async fn run(
             chat::voyage_attention(context, parse_arguments(arguments)?).await
         }
         ToolName::DraftAlert => alert::draft_alert(context, parse_arguments(arguments)?).await,
+        ToolName::DraftOfferAlert => {
+            alert::draft_offer_alert(context, parse_arguments(arguments)?).await
+        }
         ToolName::DraftVoyage => chat::draft_voyage(context, parse_arguments(arguments)?).await,
         ToolName::FindVoyages => chat::find_voyages(context, parse_arguments(arguments)?).await,
         ToolName::CheckVoyage => {
@@ -1077,7 +1091,9 @@ mod tests {
             assert!(!tool.writes());
         }
         assert!(!voice.contains(&"draft_alert") && !supplier_voice.contains(&"draft_alert"));
-        assert_eq!(voice.len(), ToolName::ALL.len() - 8);
+        assert!(!voice.contains(&"draft_offer_alert") && !buyer.contains(&"draft_offer_alert"));
+        assert!(!ToolName::DraftOfferAlert.allowed_for(DeskRole::Supplier));
+        assert_eq!(voice.len(), ToolName::ALL.len() - 9);
         let forwarded: Vec<&str> = tools_for(|tool| tool.available(DeskRole::Buyer, false, true))
             .iter()
             .map(|spec| spec.name)
@@ -1085,6 +1101,7 @@ mod tests {
         assert!(!forwarded.contains(&"save_memory"));
         assert!(!forwarded.contains(&"draft_mandate"));
         assert!(!forwarded.contains(&"draft_alert"));
+        assert!(!forwarded.contains(&"draft_offer_alert"));
         assert!(!forwarded.contains(&"spread_monitor"));
         let ports = ToolName::ComparePortOffers;
         assert!(!buyer.contains(&ports.as_str()) && !forwarded.contains(&ports.as_str()));

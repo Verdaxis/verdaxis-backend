@@ -21,29 +21,10 @@ fn deadline() -> Value {
 }
 
 async fn review(f: &Fixture, watch: &Value) -> Value {
-    let calls = f.model.calls();
     let thread = f.thread(f.buyer).await;
-    let costs = format!("{DELIVERY} {FUEL} {TIME}");
-    let mut card = Value::Null;
-    for text in [DETOUR, &costs, "Make the target $25,000 net savings."] {
-        let (status, turn) = f
-            .post_turn(
-                f.buyer,
-                thread,
-                json!({
-                    "mode":"type","text":text,"client_turn_id":Uuid::new_v4()
-                }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{turn}");
-        assert_eq!(turn["proposals"], json!([]));
-        assert_eq!(
-            turn["assistant_event"]["content"]["guard"]["replaced"],
-            false
-        );
-        card = turn["artifacts"][0].clone();
-    }
-    assert_eq!(f.model.calls(), calls);
+    let text = format!("{DETOUR} {DELIVERY} {FUEL} {TIME} I need at least $25,000 net savings.");
+    let turn = linked(f, thread, &text, watch, terms()).await;
+    let card = turn["artifacts"][0].clone();
     assert_eq!(card["voyage_linked"], true, "{card}");
     assert_eq!(card["comparison"]["terms"], terms());
     assert_eq!(card["comparison"]["availability_window"], "SPOT");

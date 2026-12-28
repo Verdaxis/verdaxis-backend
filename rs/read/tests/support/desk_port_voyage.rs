@@ -1,5 +1,6 @@
 //! An owner may reuse a saved vessel's stem for a separate SPOT comparison.
 //! It never supplies prices, protected hedge terms or permission to act.
+use super::desk_port_comparison::terms;
 use super::*;
 
 const DETOUR: &str = "Would a detour to Houston be worth it for Aurora?";
@@ -31,27 +32,10 @@ async fn setup() -> (Fixture, Value, Uuid) {
     (f, watch, alternate)
 }
 
-async fn submit(f: &Fixture, user: Uuid, thread: Uuid, mode: &str, text: &str) -> Value {
-    let calls = f.model.calls();
-    let checks = f.model.verifier_messages.lock().unwrap().len();
-    let (status, turn) = f
-        .post_turn(
-            user,
-            thread,
-            json!({
-                "text":text,"mode":mode,"client_turn_id":Uuid::new_v4()
-            }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{turn}");
-    assert_eq!(f.model.calls(), calls, "{text}");
-    assert_eq!(f.model.verifier_messages.lock().unwrap().len(), checks);
-    assert_eq!(turn["replayed"], false);
-    assert_eq!(turn["proposals"], json!([]));
-    let answer = &turn["assistant_event"];
-    assert_eq!(answer["content"]["guard"]["replaced"], false);
-    assert_eq!(answer["content"]["reply_to"], turn["user_event"]["id"]);
-    let shown = answer.to_string();
+const WORDS: &str = "Here is how the detour compares for Aurora.";
+
+/// The private terms of the saved hedge. A port comparison never needs them.
+fn hides_hedge(answer: &Value) {
     for hidden in [
         "Index X",
         "12 January",
@@ -62,55 +46,82 @@ async fn submit(f: &Fixture, user: Uuid, thread: Uuid, mode: &str, text: &str) -
         "delivery_window",
         "cutoff_at",
     ] {
-        assert!(!shown.contains(hidden), "{hidden}");
+        assert!(!answer.to_string().contains(hidden), "{hidden}");
     }
+}
+
+/// The model looks up the voyage, then proposes `proposed` for it.
+async fn propose(
+    f: &Fixture,
+    user: Uuid,
+    thread: Uuid,
+    mode: &str,
+    text: &str,
+    proposed: Value,
+) -> Value {
+    let body = json!({"text":text,"mode":mode,"client_turn_id":Uuid::new_v4()});
+    let replies = vec![
+        tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+        tool_reply("compare_port_offers", proposed),
+        text_reply(WORDS),
+    ];
+    let (status, turn) = f.turn(user, thread, body, replies).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["replayed"], false);
+    assert_eq!(turn["proposals"], json!([]));
+    let content = &turn["assistant_event"]["content"];
+    assert_eq!(content["reply"], WORDS);
+    assert_eq!(content["guard"]["replaced"], false);
+    assert_eq!(content["reply_to"], turn["user_event"]["id"]);
+    assert!(!f.model.last_messages().contains("Index X"));
     turn
 }
 
-async fn send(f: &Fixture, thread: Uuid, text: &str) -> Value {
-    submit(f, f.buyer, thread, "type", text).await
+/// The terms of one saved voyage, as the model must repeat them.
+fn for_watch(watch: &Value, mut proposed: Value) -> Value {
+    proposed["watch_id"] = watch["watch_id"].clone();
+    proposed
 }
 
-fn source(turn: &Value, watch: &Value) -> Value {
-    assert_eq!(turn["artifacts"], json!([]));
-    let answer = &turn["assistant_event"]["content"];
-    let evidence = &answer["turn_evidence"][0];
-    assert_eq!(
-        evidence["voyage_source"],
-        json!({
-            "watch_id":watch["watch_id"],"revision":watch["revision"]
-        })
-    );
-    assert!(
-        !answer["reply"]
-            .as_str()
-            .unwrap()
-            .contains(watch["watch_id"].as_str().unwrap())
-    );
-    evidence["port_terms"].clone()
+/// A comparison that the server tied to one exact revision of `watch`.
+fn assert_linked(f: &Fixture, turn: &Value, watch: &Value) {
+    let [card] = turn["artifacts"].as_array().unwrap().as_slice() else {
+        panic!("{turn}")
+    };
+    assert_eq!(card["artifact_type"], "port_comparison");
+    assert_eq!(card["voyage_linked"], true);
+    assert!(!card.to_string().contains("watch_id"));
+    let evidence = &turn["assistant_event"]["content"]["turn_evidence"];
+    assert_eq!(evidence.as_array().unwrap().len(), 1);
+    let source = &evidence[0]["voyage_source"];
+    assert_eq!(source["watch_id"], watch["watch_id"]);
+    assert_eq!(source["revision"], watch["revision"]);
+    // The model reads the outcome, never the stored link to the voyage.
+    let result = voyage_tool_result(f, "compare_port_offers");
+    assert!(result.get("voyage_source").is_none());
 }
 
-fn no_stem(turn: &Value) -> &str {
-    assert_eq!(turn["artifacts"], json!([]));
-    let content = &turn["assistant_event"]["content"];
-    for s in [
-        "voyage_source",
-        "port_terms",
-        "port_comparison",
-        "Rotterdam",
-        "BIO_METHANOL",
-        "鹿特丹",
-    ] {
-        assert!(!content.to_string().contains(s), "{s}: {content}");
+async fn linked(f: &Fixture, thread: Uuid, text: &str, watch: &Value, terms: Value) -> Value {
+    let turn = propose(f, f.buyer, thread, "type", text, for_watch(watch, terms)).await;
+    assert_linked(f, &turn, watch);
+    turn
+}
+
+/// No card and no stored terms. Returns why the server refused.
+fn refusal(f: &Fixture, turn: &Value) -> String {
+    assert_eq!(turn["artifacts"], json!([]), "{turn}");
+    let content = turn["assistant_event"]["content"].to_string();
+    for private in ["voyage_source", "port_comparison"] {
+        assert!(!content.contains(private), "{content}");
     }
-    let reply = content["reply"].as_str().unwrap();
-    assert!(!reply.replace(',', "").contains("3000"));
-    reply
+    voyage_tool_result(f, "compare_port_offers")["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
-fn changed(turn: &Value) {
-    assert!(no_stem(turn).to_lowercase().contains("voyage has changed"));
-    assert_eq!(turn["assistant_event"]["content"]["tool_calls"], json!([]));
+fn all_costs() -> String {
+    format!("{DETOUR} {DELIVERY} {FUEL} {TIME} I need at least $25,000 net savings.")
 }
 
 async fn update(f: &Fixture, watch: &Value, operation: &str) -> Value {
@@ -156,63 +167,40 @@ async fn unchanged(f: &Fixture, expected: &Value) {
 async fn detour_for_a_saved_vessel_reuses_only_its_stem_then_checks_current_spot_prices() {
     let (f, watch, alternate) = setup().await;
     let thread = f.thread(f.buyer).await;
-    let start = send(&f, thread, DETOUR).await;
-    let mut known = json!({"market_product":PRODUCT,"quantity_mt":"3000",
-        "planned_port":"Rotterdam","alternate_port":"Houston"});
-    assert_eq!(source(&start, &watch), known);
-    let intro = start["assistant_event"]["content"]["reply"]
-        .as_str()
-        .unwrap();
-    for word in [
-        "3,000 MT",
-        "Bio Methanol",
-        "Rotterdam",
-        "Houston",
-        "SPOT",
-        "hedge",
-        "delivery",
-    ] {
-        assert!(intro.contains(word), "{intro}");
-    }
-    let first = send(&f, thread, DELIVERY).await;
-    known["planned_delivery_usd_per_mt"] = json!("15");
-    known["alternate_delivery_usd_per_mt"] = json!("12");
-    assert_eq!(source(&first, &watch), known);
-    let second = send(&f, thread, FUEL).await;
-    known["extra_fuel_usd"] = json!("210000");
-    known["extra_port_fees_usd"] = json!("28000");
-    assert_eq!(source(&second, &watch), known);
-    let check = send(&f, thread, TIME).await;
-    let card = &check["artifacts"][0];
-    assert_eq!(card["artifact_type"], "port_comparison");
-    assert_eq!(card["voyage_linked"], true);
-    let e = &card["comparison"];
-    known["extra_hours"] = json!("380");
-    known["hourly_cost_usd"] = json!("850");
+    let start_body = json!({"text":DETOUR,"mode":"type","client_turn_id":Uuid::new_v4()});
+    let (status, start) = f
+        .turn(
+            f.buyer,
+            thread,
+            start_body.clone(),
+            vec![
+                tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+                text_reply("What does delivery cost at each port?"),
+            ],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    assert_eq!(start["artifacts"], json!([]));
+    hides_hedge(&start["assistant_event"]);
+    let mut known = terms();
+    known.as_object_mut().unwrap().remove("min_net_savings_usd");
+    let costs = format!("{DELIVERY} {FUEL} {TIME}");
+    let check = linked(&f, thread, &costs, &watch, known.clone()).await;
+    hides_hedge(&check["assistant_event"]);
+    let e = &check["artifacts"][0]["comparison"];
     assert_eq!(e["terms"], known);
     assert_eq!(e["availability_window"], "SPOT");
     assert_eq!(e["result"]["net_savings_usd"], "-87000");
-    assert!(!card.to_string().contains("watch_id"));
     desk_port_comparison::quote(&f, alternate, 800).await;
-    let next = send(&f, thread, "Make the target $25,000 net savings.").await;
-    assert_eq!(
-        next["artifacts"][0]["comparison"]["terms"],
-        desk_port_comparison::terms()
-    );
-    assert_eq!(
-        next["artifacts"][0]["comparison"]["result"]["net_savings_usd"],
-        "48000"
-    );
+    // A correction stays with the voyage, even without another lookup.
+    let goal = "Make the target $25,000 net savings.";
+    let next = desk_port_comparison::check(&f, thread, goal, terms()).await;
+    assert_linked(&f, &next, &watch);
+    let e = &next["artifacts"][0]["comparison"];
+    assert_eq!(e["terms"], terms());
+    assert_eq!(e["result"]["net_savings_usd"], "48000");
     let before = price_check_state(&f).await;
-    let (status, retry) = f
-        .post_turn(
-            f.buyer,
-            thread,
-            json!({
-                "text":DETOUR,"mode":"type","client_turn_id":start["user_event"]["client_turn_id"]
-            }),
-        )
-        .await;
+    let (status, retry) = f.post_turn(f.buyer, thread, start_body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retry["replayed"], true);
     assert_eq!(
@@ -230,63 +218,103 @@ async fn detour_for_a_saved_vessel_reuses_only_its_stem_then_checks_current_spot
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn detour_disambiguates_exact_active_names_and_hides_another_buyers_voyage() {
+async fn detour_names_a_wrong_stem_and_hides_another_buyers_voyage() {
     let (f, watch, _) = setup().await;
+    // A guessed identifier gives another buyer neither the stem nor a hint.
     let other = f.thread(f.other_buyer).await;
-    let denied = submit(&f, f.other_buyer, other, "type", DETOUR).await;
-    assert!(no_stem(&denied).contains("active voyage"));
-    let similar = send(
+    let denied = propose(
         &f,
-        f.thread(f.buyer).await,
-        "Would a detour to Houston be worth it for Aurora II?",
+        f.other_buyer,
+        other,
+        "type",
+        &all_costs(),
+        for_watch(&watch, terms()),
     )
     .await;
-    assert_eq!(no_stem(&similar), no_stem(&denied));
+    assert_eq!(voyage_tool_result(&f, "find_voyages")["watches"], json!([]));
+    let reason = refusal(&f, &denied);
+    assert!(reason.contains("not active"), "{reason}");
+    for private in ["Rotterdam", "3000", PRODUCT] {
+        assert!(!reason.contains(private), "{reason}");
+    }
+
+    // The model cannot attach the voyage to a different quantity.
+    let mut smaller = terms();
+    smaller["quantity_mt"] = json!("2000");
+    let text = format!("{} Use 2000 MT.", all_costs());
+    let wrong = propose(
+        &f,
+        f.buyer,
+        f.thread(f.buyer).await,
+        "type",
+        &text,
+        for_watch(&watch, smaller),
+    )
+    .await;
+    let reason = refusal(&f, &wrong);
+    assert!(
+        reason.contains("3000 MT") && reason.contains("Rotterdam"),
+        "{reason}"
+    );
+
     let duplicate = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
-    let ambiguous = send(&f, f.thread(f.buyer).await, DETOUR).await;
-    assert!(no_stem(&ambiguous).contains("Which voyage"));
-    assert!(!ambiguous.to_string().contains("Singapore"));
-    update(&f, &duplicate, "pause").await;
-    let spoken = submit(
+    let spoken = propose(
         &f,
         f.buyer,
         f.thread(f.buyer).await,
         "dictate",
-        "Aurora 绕航去休斯敦划算吗？",
+        "Aurora 绕航去休斯敦划算吗？鹿特丹送船费每吨15美元，休斯敦每吨12美元。额外燃料费21万美元，港杂费28000美元，另需380小时，每小时850美元，至少净省25000美元。",
+        for_watch(&watch, terms()),
     )
     .await;
-    let saved = source(&spoken, &watch);
-    assert_eq!(saved["quantity_mt"], "3000");
-    assert_eq!(saved["alternate_port"], "Houston");
-    let reply = spoken["assistant_event"]["content"]["reply"]
-        .as_str()
-        .unwrap();
-    for word in ["鹿特丹", "休斯敦", "3,000", "生物甲醇", "套保", "现货"] {
-        assert!(reply.contains(word), "{reply}");
-    }
+    assert_eq!(voyage_tool_result(&f, "find_voyages")["total"], 2);
+    assert_linked(&f, &spoken, &watch);
+    let summary = voyage_tool_result(&f, "compare_port_offers")["checked_summary"].clone();
+    assert!(summary.as_str().unwrap().contains("美元"), "{summary}");
+    update(&f, &duplicate, "stop").await;
     unchanged(&f, &watch).await;
 }
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn port_prompt_cannot_survive_a_pause_resume_or_silently_switch_to_a_replacement() {
+async fn a_correction_cannot_survive_a_pause_resume_or_silently_switch_to_a_replacement() {
     let (f, watch, _) = setup().await;
     let paused_thread = f.thread(f.buyer).await;
     let resumed_thread = f.thread(f.buyer).await;
     for thread in [paused_thread, resumed_thread] {
-        source(&send(&f, thread, DETOUR).await, &watch);
+        linked(&f, thread, &all_costs(), &watch, terms()).await;
     }
+    let goal = "Make the target $30,000 net savings.";
+    let mut revised = terms();
+    revised["min_net_savings_usd"] = json!("30000");
+    let correct = |thread| propose(&f, f.buyer, thread, "type", goal, revised.clone());
     let paused = update(&f, &watch, "pause").await;
-    changed(&send(&f, paused_thread, DELIVERY).await);
+    let reason = refusal(&f, &correct(paused_thread).await);
+    assert!(reason.contains("voyage has changed"), "{reason}");
     let resumed = update(&f, &paused, "resume").await;
-    changed(&send(&f, resumed_thread, DELIVERY).await);
+    let reason = refusal(&f, &correct(resumed_thread).await);
+    assert!(reason.contains("voyage has changed"), "{reason}");
     let stopped_thread = f.thread(f.buyer).await;
-    source(&send(&f, stopped_thread, DETOUR).await, &resumed);
+    linked(&f, stopped_thread, &all_costs(), &resumed, terms()).await;
     update(&f, &resumed, "stop").await;
     let new = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
-    changed(&send(&f, stopped_thread, DELIVERY).await);
-    let direct = send(&f, f.thread(f.buyer).await, DETOUR).await;
-    assert_eq!(source(&direct, &new)["planned_port"], "Singapore");
+    let reason = refusal(&f, &correct(stopped_thread).await);
+    assert!(reason.contains("voyage has changed"), "{reason}");
+    // The replacement has another stem, so its identifier cannot lend one.
+    let switched = propose(
+        &f,
+        f.buyer,
+        f.thread(f.buyer).await,
+        "type",
+        &all_costs(),
+        for_watch(&new, terms()),
+    )
+    .await;
+    let reason = refusal(&f, &switched);
+    assert!(
+        reason.contains("500 MT") && reason.contains("Singapore"),
+        "{reason}"
+    );
     unchanged(&f, &new).await;
 }
 
@@ -295,9 +323,7 @@ async fn port_prompt_cannot_survive_a_pause_resume_or_silently_switch_to_a_repla
 async fn port_recheck_revalidates_saved_terms_even_after_a_successful_price_check() {
     let (mut f, watch, _) = setup().await;
     let thread = f.thread(f.buyer).await;
-    source(&send(&f, thread, DETOUR).await, &watch);
-    let costs = format!("{DELIVERY} {FUEL} {TIME}");
-    let checked = send(&f, thread, &costs).await;
+    let checked = linked(&f, thread, &all_costs(), &watch, terms()).await;
     assert_eq!(
         checked["artifacts"][0]["comparison"]["result"]["net_savings_usd"],
         "-87000"
@@ -313,17 +339,20 @@ async fn port_recheck_revalidates_saved_terms_even_after_a_successful_price_chec
     .await
     .unwrap();
     assert_eq!(updated.rows_affected(), 1);
-    changed(&send(&f, thread, "Recheck both ports").await);
+    let recheck = async |f: &Fixture, thread: Uuid| {
+        let text = "Recheck both ports";
+        refusal(f, &propose(f, f.buyer, thread, "type", text, terms()).await)
+    };
+    let reason = recheck(&f, thread).await;
+    assert!(reason.contains("voyage has changed"), "{reason}");
+    let mut current = terms();
+    current["quantity_mt"] = json!("500");
     let new = f.thread(f.buyer).await;
+    let relinked = linked(&f, new, &all_costs(), &watch, current).await;
     assert_eq!(
-        source(&send(&f, new, DETOUR).await, &watch)["quantity_mt"],
+        relinked["artifacts"][0]["comparison"]["terms"]["quantity_mt"],
         "500"
     );
-    watches(&mut f, false);
-    changed(&send(&f, new, DELIVERY).await);
-    watches(&mut f, true);
-    let expiry = f.thread(f.buyer).await;
-    source(&send(&f, expiry, DETOUR).await, &watch);
     sqlx::query(
         "UPDATE public.desk_spread_watches SET cutoff_at=now()-interval '1 second',
         reminder_at=now()-interval '31 minutes' WHERE id=$1::text::uuid",
@@ -332,9 +361,29 @@ async fn port_recheck_revalidates_saved_terms_even_after_a_successful_price_chec
     .execute(&f.admin)
     .await
     .unwrap();
-    changed(&send(&f, expiry, DELIVERY).await);
-    let gone = send(&f, f.thread(f.buyer).await, DETOUR).await;
-    assert!(no_stem(&gone).contains("active voyage"));
+    let expired = propose(
+        &f,
+        f.buyer,
+        f.thread(f.buyer).await,
+        "type",
+        &all_costs(),
+        for_watch(&watch, terms()),
+    )
+    .await;
+    let reason = refusal(&f, &expired);
+    assert!(reason.contains("not active"), "{reason}");
+    watches(&mut f, false);
+    let off = propose(
+        &f,
+        f.buyer,
+        f.thread(f.buyer).await,
+        "type",
+        &all_costs(),
+        for_watch(&watch, terms()),
+    )
+    .await;
+    let reason = refusal(&f, &off);
+    assert!(reason.contains("unavailable"), "{reason}");
     assert_eq!(
         f.count("SELECT count(*) FROM public.desk_watch_commands")
             .await,

@@ -299,7 +299,7 @@ switch stays off. `DESK_VAPID_PRIVATE_KEY` reaches serve only while
 | `watches/spread/` | Consent, indicative book comparisons, paired firm quotes, crossing receipts and expiry |
 | `watches/coverage_hold.rs` and `watches/balance.rs` | [Hold pricing and review open fuel and swap quantities](docs/desk-voyages.md#when-only-one-side-changes) without moving the booking deadline |
 | `fuel_names.rs` and `fuel_names.json` | Chinese names and common spellings of catalog fuels, kept as data |
-| `orchestrator/hedge_chat.rs` | Reprice a buyer-supplied matched long against a corrected swap bid, preserving the original 15-minute deadline |
+| `orchestrator/revised_bid.rs` | Recognize a message that changes only the swap bid, so the calculator can keep the earlier costs |
 | `tools/hedge.rs` | Matched long swap spread, effective cost and optional earlier quote comparison |
 | `tools/voyage.rs` | Port cost comparison, annual volume screen and shared decimal validation |
 | `tools/mandate.rs` | Read-only mandate drafts with validated limits for review |
@@ -757,9 +757,10 @@ trusted typed turn may request one `draft_mandate` card. The same eligibility
 check controls the model schema and server dispatch. Voice, dictation and
 threads containing forwarded or attached text cannot use this tool. The
 server derives the role, checks the SPOT market and exact limits, and
-generates the artifact ID. A successful draft ends the model loop with a
-localized server acknowledgment that activation is still required. Additional
-draft calls in the batch are refused. This step creates no mandate. The user can review
+generates the artifact ID. After a successful draft the model words the reply
+and the verifier checks it. If that reply is missing or fails the check, a
+short localized server line replaces it. Additional draft calls in the turn
+are refused. This step creates no mandate. The user can review
 and activate the terms through the ordinary mandate route, with the artifact
 ID as the idempotency key. Passkey verification still applies. History matches
 the actor, organization, derived ID and signed terms digest before showing an

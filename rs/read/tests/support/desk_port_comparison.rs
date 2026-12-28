@@ -295,22 +295,52 @@ async fn paired_port_tool_enforces_buyer_identity_gate_and_whole_lot() {
     assert!(compare(&ctx, terms()).await.is_error());
 }
 
-// The supplier setup uses the scripted provider. Once the buyer starts the
-// comparison, neither the answering model nor the verifier should run.
-async fn message(f: &Fixture, thread: Uuid, text: &str) -> Value {
+const WORDS: &str = "Here is how the two ports compare.";
+
+/// One buyer message that the model answers with the paired tool. The model
+/// maps the words to the terms. The server reads both prices.
+pub(super) async fn check(f: &Fixture, thread: Uuid, text: &str, proposed: Value) -> Value {
     let calls = f.model.calls();
     let checks = f.model.verifier_messages.lock().unwrap().len();
     let body = json!({"mode":"type","text":text,"client_turn_id":Uuid::new_v4()});
-    let (status, turn) = f.post_turn(f.buyer, thread, body).await;
+    let replies = vec![
+        tool_reply("compare_port_offers", proposed),
+        text_reply(WORDS),
+    ];
+    let (status, turn) = f.turn(f.buyer, thread, body, replies).await;
     assert_eq!(status, StatusCode::OK, "{turn}");
-    assert_eq!(f.model.calls(), calls, "{text}");
-    assert_eq!(f.model.verifier_messages.lock().unwrap().len(), checks);
+    assert_eq!(f.model.calls(), calls + 2, "{text}");
+    assert_eq!(
+        f.model.verifier_messages.lock().unwrap().len(),
+        checks + 1,
+        "a verdict about the card is always checked"
+    );
     assert_eq!(turn["replayed"], false);
     assert_eq!(turn["proposals"], json!([]));
     let answer = &turn["assistant_event"]["content"];
+    assert_eq!(answer["reply"], WORDS);
     assert_eq!(answer["guard"]["replaced"], false);
     assert_eq!(answer["reply_to"], turn["user_event"]["id"]);
     assert_eq!(turn["artifacts"], turn["assistant_event"]["artifacts"]);
+    turn
+}
+
+/// The exact outcome that the model reads before it writes its reply.
+fn checked_summary(f: &Fixture) -> String {
+    voyage_tool_result(f, "compare_port_offers")["checked_summary"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A turn that the model answers in words alone.
+async fn talk(f: &Fixture, thread: Uuid, text: &str, reply: &str) -> Value {
+    let body = json!({"mode":"type","text":text,"client_turn_id":Uuid::new_v4()});
+    let (status, turn) = f.turn(f.buyer, thread, body, vec![text_reply(reply)]).await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["assistant_event"]["content"]["reply"], reply);
+    assert_eq!(turn["artifacts"], json!([]));
+    assert_eq!(turn["proposals"], json!([]));
     turn
 }
 
@@ -328,7 +358,7 @@ fn card(turn: &Value) -> &Value {
 }
 
 pub(super) async fn first_card(f: &Fixture, thread: Uuid) -> Value {
-    card(&message(f, thread, &question()).await).clone()
+    card(&check(f, thread, &question(), terms()).await).clone()
 }
 
 #[tokio::test]
@@ -336,24 +366,23 @@ pub(super) async fn first_card(f: &Fixture, thread: Uuid) -> Value {
 async fn paired_port_dialogue_reprices_then_changes_costs_without_rewriting_history() {
     let (f, _, alternate) = market().await;
     let thread = f.thread(f.buyer).await;
-    let first = message(&f, thread, &question()).await;
+    let first = check(&f, thread, &question(), terms()).await;
     quote(&f, alternate, 800).await;
-    let second = message(&f, thread, "Recheck both ports").await;
-    let third = message(
+    let second = check(&f, thread, "Recheck both ports", terms()).await;
+    assert!(!checked_summary(&f).contains("estimate"));
+    let mut revised = terms();
+    revised["extra_hours"] = json!("400");
+    revised["extra_fuel_usd"] = json!("260000");
+    let third = check(
         &f,
         thread,
         "Actually, make that 400 hours total and $260,000 extra fuel",
+        revised,
     )
     .await;
     assert_eq!(
-        third["assistant_event"]["content"]["reply"],
+        checked_summary(&f),
         "Rotterdam is now $19,000 cheaper. Your detour estimate for fuel and time rose by $67,000. To save $25,000, you’d need an offer in Houston at $785.33/MT or less."
-    );
-    assert!(
-        !second["assistant_event"]["content"]["reply"]
-            .as_str()
-            .unwrap()
-            .contains("estimate")
     );
     let mut expected = terms();
     let mut prior = None;
@@ -412,7 +441,7 @@ async fn paired_port_dialogue_reprices_then_changes_costs_without_rewriting_hist
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn paired_port_recheck_supports_the_english_and_chinese_editable_cost_questions() {
+async fn paired_port_comparison_supports_the_english_and_chinese_editable_cost_questions() {
     let (f, _, _) = market().await;
     let en = "Recheck SPOT offers for 3000 MT of Bio Methanol. I plan to load in Rotterdam and could divert to Houston. \
         Delivery adds $15/MT in Rotterdam and $12/MT in Houston. The detour adds $210000 for fuel, \
@@ -430,7 +459,6 @@ async fn paired_port_recheck_supports_the_english_and_chinese_editable_cost_ques
     ] {
         for ending in [goal, open] {
             let thread = f.thread(f.buyer).await;
-            let turn = message(&f, thread, &format!("{base}{ending}")).await;
             let mut expected = terms();
             if ending == open {
                 expected
@@ -438,6 +466,7 @@ async fn paired_port_recheck_supports_the_english_and_chinese_editable_cost_ques
                     .unwrap()
                     .remove("min_net_savings_usd");
             }
+            let turn = check(&f, thread, &format!("{base}{ending}"), expected.clone()).await;
             let e = &card(&turn)["comparison"];
             assert_eq!(e["terms"], expected);
             assert_eq!(e["result"]["net_savings_usd"], "-87000");
@@ -445,15 +474,13 @@ async fn paired_port_recheck_supports_the_english_and_chinese_editable_cost_ques
                 e["result"]["max_alternate_ask_usd_per_mt"],
                 if ending == goal { "807.66" } else { "815.99" }
             );
-            let reply = turn["assistant_event"]["content"]["reply"]
-                .as_str()
-                .unwrap();
+            let summary = checked_summary(&f);
             assert_eq!(
-                reply
+                summary
                     .chars()
                     .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
                 base == zh,
-                "{reply}"
+                "{summary}"
             );
         }
     }
@@ -461,41 +488,38 @@ async fn paired_port_recheck_supports_the_english_and_chinese_editable_cost_ques
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn paired_port_dialogue_waits_for_both_deliveries_and_never_guesses_the_corrected_port() {
+async fn paired_port_tool_refuses_a_cost_the_buyer_never_gave_until_they_answer() {
     let (f, _, _) = market().await;
     let thread = f.thread(f.buyer).await;
     let delivery = "Delivery is $15/MT at Rotterdam and $12/MT at Houston.";
     let missing = question().replace(&format!("{delivery} "), "");
-    let ask = message(&f, thread, &missing).await;
-    let answer = &ask["assistant_event"]["content"];
-    assert_eq!(ask["artifacts"], json!([]));
-    assert_eq!(answer["tool_calls"], json!([]));
-    let prompt = answer["reply"].as_str().unwrap();
-    assert!(
-        prompt.to_lowercase().contains("delivery")
-            && prompt.contains("Houston")
-            && prompt.contains("Rotterdam"),
-        "{prompt}"
-    );
-    let partial = &answer["turn_evidence"][0]["port_terms"];
-    assert_eq!(partial["extra_fuel_usd"], "210000");
-    assert!(partial["planned_delivery_usd_per_mt"].is_null());
-    assert!(partial["alternate_delivery_usd_per_mt"].is_null());
-    let completed = message(&f, thread, delivery).await;
-    assert_eq!(card(&completed)["comparison"]["terms"], terms());
-    let ask = message(&f, thread, "Actually make delivery $20/MT.").await;
-    assert_eq!(ask["artifacts"], json!([]));
-    let answer = &ask["assistant_event"]["content"];
-    assert_eq!(answer["tool_calls"], json!([]));
-    let prompt = answer["reply"].as_str().unwrap();
-    assert!(
-        prompt.to_lowercase().contains("which")
-            || (prompt.contains("Rotterdam") && prompt.contains("Houston")),
-        "{prompt}"
-    );
-    for old in ["845", "1000", "87000", "807.66"] {
-        assert!(!prompt.replace(',', "").contains(old), "{prompt}");
+    let ask = "What does delivery cost per tonne at Rotterdam and at Houston?";
+    let mut zero = terms();
+    zero["planned_delivery_usd_per_mt"] = json!("0");
+    zero["alternate_delivery_usd_per_mt"] = json!("0");
+    // Neither a plausible rate nor a silent zero can stand in for an answer.
+    for invented in [terms(), zero] {
+        let body = json!({"mode":"type","text":missing,"client_turn_id":Uuid::new_v4()});
+        let replies = vec![tool_reply("compare_port_offers", invented), text_reply(ask)];
+        let (status, turn) = f.turn(f.buyer, thread, body, replies).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        assert_eq!(turn["artifacts"], json!([]));
+        assert_eq!(turn["assistant_event"]["content"]["reply"], ask);
+        assert_eq!(
+            turn["assistant_event"]["content"]["turn_evidence"],
+            json!([])
+        );
+        let refused = voyage_tool_result(&f, "compare_port_offers");
+        let reason = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            reason.contains(
+                "these figures: planned_delivery_usd_per_mt, alternate_delivery_usd_per_mt."
+            ),
+            "{reason}"
+        );
     }
+    let completed = check(&f, thread, delivery, terms()).await;
+    assert_eq!(card(&completed)["comparison"]["terms"], terms());
 }
 
 #[tokio::test]
@@ -505,28 +529,21 @@ async fn paired_port_dialogue_updates_only_the_explicit_goal_and_keeps_other_que
     let thread = f.thread(f.buyer).await;
     first_card(&f, thread).await;
     quote(&f, alternate, 800).await;
-    let changed = message(&f, thread, "Make the target $40,000 net savings.").await;
     let mut expected = terms();
     expected["min_net_savings_usd"] = json!("40000");
+    let changed = check(
+        &f,
+        thread,
+        "Make the target $40,000 net savings.",
+        expected.clone(),
+    )
+    .await;
     let e = &card(&changed)["comparison"];
     assert_eq!(e["terms"], expected);
     assert_eq!(e["result"]["net_savings_usd"], "48000");
     assert_eq!(e["result"]["max_alternate_ask_usd_per_mt"], "802.66");
-    let calls = f.model.calls();
     let reply = "Laycan is the agreed window for presenting a vessel for loading.";
-    let (status, turn) = f
-        .turn(
-            f.buyer,
-            thread,
-            json!({"mode":"type","text":"What does laycan mean?"}),
-            vec![text_reply(reply)],
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{turn}");
-    assert_eq!(f.model.calls(), calls + 1);
-    assert_eq!(turn["assistant_event"]["content"]["reply"], reply);
-    assert_eq!(turn["artifacts"], json!([]));
-    assert_eq!(turn["proposals"], json!([]));
+    talk(&f, thread, "What does laycan mean?", reply).await;
 }
 
 #[tokio::test]
@@ -535,7 +552,9 @@ async fn paired_port_button_rechecks_the_selected_costs_once_and_rejects_old_tab
     let (f, _, alternate) = market().await;
     let thread = f.thread(f.buyer).await;
     let old = first_card(&f, thread).await;
-    let changed = message(&f, thread, "Actually make that 400 hours").await;
+    let mut revised = terms();
+    revised["extra_hours"] = json!("400");
+    let changed = check(&f, thread, "Actually make that 400 hours", revised).await;
     let id = &card(&changed)["artifact_id"];
     let body = json!({"mode":"type","text":"重查两港报价","port_comparison_id":id,"client_turn_id":Uuid::new_v4()});
     let events = f.events(f.buyer, thread).await;
@@ -588,27 +607,23 @@ async fn paired_port_button_rechecks_the_selected_costs_once_and_rejects_old_tab
 async fn paired_port_conversation_keeps_incremental_costs_until_the_last_missing_answer() {
     let (f, _, _) = market().await;
     let thread = f.thread(f.buyer).await;
-    for (text, mentions) in [
+    for (text, reply) in [
         (
             "For 3000 MT of Bio Methanol, would a detour to Houston save $25,000 over Rotterdam?",
-            "delivery",
+            "What does delivery cost at each port?",
         ),
         (
             "Delivery is $15/MT at Rotterdam and $12/MT at Houston.",
-            "fuel",
+            "How much extra fuel and port fees does the detour add?",
         ),
-        ("$210k for fuel and $28k in port fees.", "hours"),
+        (
+            "$210k for fuel and $28k in port fees.",
+            "How many extra hours, and what does an hour cost?",
+        ),
     ] {
-        let t = message(&f, thread, text).await;
-        let answer = &t["assistant_event"]["content"];
-        assert_eq!(t["artifacts"], json!([]));
-        assert_eq!(answer["tool_calls"], json!([]));
-        assert!(
-            answer["reply"].as_str().unwrap().contains(mentions),
-            "{answer}"
-        );
+        talk(&f, thread, text, reply).await;
     }
-    let t = message(&f, thread, "380 extra hours at $850/hour.").await;
+    let t = check(&f, thread, "380 extra hours at $850/hour.", terms()).await;
     let comparison = &card(&t)["comparison"];
     assert_eq!(comparison["terms"], terms());
     assert_eq!(comparison["result"]["net_savings_usd"], "-87000");

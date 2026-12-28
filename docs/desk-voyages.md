@@ -160,8 +160,6 @@ A dated check uses the saved entry and revision. It needs the current fuel, deli
 
 For a new check on the same revision, the model and verifier receive changes in delivered cost including fees, the bid, the spread and the hedged total. The earlier summary alone cannot identify which component of the delivered cost changed. These comparison fields stay out of the public card and the alert worker.
 
-When a buyer gives two or more amounts after a saved check and the first draft uses no tools, Vela gets one read-only look within the same turn budget. She sees the latest question and up to four earlier buyer messages. That second look omits her earlier replies. She can read the saved terms, calculate or ask for a missing input. A forwarded or attached message in the thread disables this automatic retry.
-
 A buyer can change just the swap bid. When the buyer types a bid alone immediately after a trusted voyage check, the calculator keeps the earlier delivered price and any separate fees. If Vela tests the saved target, the calculator keeps its exact condition too. The same applies when the buyer explicitly keeps the costs unchanged. For example, $2,060 fuel plus $20 delivery and $9 fees against a $2,054 exit is $35 per tonne. A new quote of $2,060 **delivered** with no extra fees against that bid gives $6.
 
 Vela handles a longer question as a whole. If the exit bid is the only figure in the question, a conflicting reconstruction of the earlier costs cannot support a verdict. A buyer can also change a cost in words. For example, “What if the broker waives the fee?” keeps the bid and drops $9. The calculator asks for the buyer’s exact words about the change so the verifier can check the new assumption. This checks the source of the words. Their meaning still depends on model judgment. None of these comparisons refresh the saved prices.
@@ -186,7 +184,7 @@ On a standalone matched hedge, the delivered subtotal is fuel plus delivery. Wit
 >
 > **Buyer**  None.
 
-The net spread is $30/MT, $5/MT inside the target. Vela asks for a per-tonne rate when barging might be a flat amount for the whole stem. It also checks fees given before the two prices, or unqualified charges as large as the fuel price. “Delivery included?” leaves delivery open. A time like “delivery at 0930” cannot supply a rate. If Vela asks for just one amount in USD/MT, the buyer can answer “1.50” and Vela keeps the unit and language of the question. “My bid” alone could be a fuel order price, so Vela needs the swap exit bid identified before using it. The calculation uses the original typed amounts, with no market lookup, alert or order.
+The net spread is $30/MT, $5/MT inside the target. Vela asks for a per-tonne rate when barging might be a flat amount for the whole stem. It also checks fees given before the two prices, or unqualified charges as large as the fuel price. “Delivery included?” leaves delivery open. A time like “delivery at 0930” cannot supply a rate. “My bid” alone could be a fuel order price, so Vela needs the swap exit bid identified before using it. The model reads each message and calls `check_hedge` once it has every amount. The server does the arithmetic, with no market lookup, alert or order.
 
 ### A quick correction to a standalone quote
 
@@ -198,7 +196,7 @@ A buyer can type “Long 500 MT at $2,000. Physical $2,060, delivery $20, no oth
 
 If the buyer says “target below $35”, a $2,045 bid produces a spread of exactly $35 and misses. A bid **above** $2,045 is needed. The standalone check, subsequent bids and saved voyage use the same comparison. For a strict limit, `check_hedge` takes `target_comparator: "lt"` alongside the target. Missing comparators on older cards mean “at most”. The price preview and reminder draft keep the distinction.
 
-This correction reuses only the buyer's recent, explicitly identified inputs in the same conversation. The original 15-minute clock continues across corrections. An interrupted answer, unrelated turn, forwarded quote, book lookup, changed unit or ambiguous source requires a fresh check. The calculation cannot approve a change to a watch, provide an executable quote or create a bid.
+The model carries the buyer's own inputs forward from the same conversation and runs the calculator again. It asks when a unit, a source or a missing charge is unclear. The calculation cannot approve a change to a watch, provide an executable quote or create a bid.
 
 ## Delivery and failure cases
 

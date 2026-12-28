@@ -196,74 +196,6 @@ impl MatchedQuotes {
     }
 }
 
-/// A typed follow-up supplies every leg of a manually priced, matched stem.
-/// Use the same calculator as check_hedge, including its limits and precision.
-pub(in crate::desk) fn supplied(
-    quantity: Decimal,
-    entry: Decimal,
-    quotes: MatchedQuotes,
-    target: Option<(Decimal, bool)>,
-) -> Option<ToolOutput> {
-    calculate(
-        Hedge {
-            matched_long: true,
-            quantity_mt: plain_text(quantity),
-            entry_usd_per_mt: plain_text(entry),
-            physical_ask_usd_per_mt: Some(plain_text(quotes.ask)),
-            physical_book: None,
-            exit_bid_usd_per_mt: plain_text(quotes.bid),
-            delivery_usd_per_mt: plain_text(quotes.delivery),
-            other_costs_usd_per_mt: plain_text(quotes.other),
-            target_usd_per_mt: target.map(|(value, _)| plain_text(value)),
-            target_comparator: target
-                .and_then(|(_, strict)| strict.then_some(TargetComparator::Lt)),
-            earlier_quotes: None,
-        },
-        None,
-    )
-    .ok()
-}
-
-/// A bid-only what-if keeps the buyer's two charges separate and compares
-/// with the last calculation. A book price must always be fetched afresh.
-pub(in crate::desk) fn reprice(card: &DeskArtifact, bid: &str) -> Option<ToolOutput> {
-    let DeskArtifact::HedgeCheck {
-        provenance: Provenance::Calculated,
-        physical_book: None,
-        quantity_mt,
-        entry_usd_per_mt,
-        physical_ask_usd_per_mt,
-        exit_bid_usd_per_mt,
-        delivery_usd_per_mt,
-        other_costs_usd_per_mt,
-        target_usd_per_mt,
-        target_comparator,
-        ..
-    } = card
-    else {
-        return None;
-    };
-    let terms = Hedge {
-        matched_long: true,
-        quantity_mt: quantity_mt.clone(),
-        entry_usd_per_mt: entry_usd_per_mt.clone(),
-        physical_ask_usd_per_mt: Some(physical_ask_usd_per_mt.clone()),
-        physical_book: None,
-        exit_bid_usd_per_mt: bid.to_owned(),
-        delivery_usd_per_mt: delivery_usd_per_mt.clone(),
-        other_costs_usd_per_mt: other_costs_usd_per_mt.clone(),
-        target_usd_per_mt: target_usd_per_mt.clone(),
-        target_comparator: *target_comparator,
-        earlier_quotes: Some(EarlierQuotes {
-            physical_ask_usd_per_mt: physical_ask_usd_per_mt.clone(),
-            delivery_usd_per_mt: delivery_usd_per_mt.clone(),
-            other_costs_usd_per_mt: other_costs_usd_per_mt.clone(),
-            exit_bid_usd_per_mt: exit_bid_usd_per_mt.clone(),
-        }),
-    };
-    calculate(terms, None).ok()
-}
-
 /// The delivered subtotal excludes separate charges. Both models see
 /// how those charges enter the spread and invoice exactly once. Only
 /// private copies change, leaving saved cards replayable.
@@ -539,9 +471,10 @@ mod tests {
             assert_eq!(facts["exit_bid_condition"], condition);
             assert_eq!(facts["exit_bid_boundary_usd_per_mt"], "2045");
             assert_eq!(facts["minimum_exit_bid_usd_per_mt"].is_string(), met);
-            let card: DeskArtifact = serde_json::from_value(facts["hedge"].clone()).unwrap();
             for (bid, inside) in [("2044.999999", false), ("2045", met), ("2045.000001", true)] {
-                let revised = reprice(&card, bid).unwrap();
+                let mut next = v.clone();
+                next["exit_bid_usd_per_mt"] = json!(bid);
+                let revised = run(next).unwrap();
                 assert_eq!(revised.content["hedge"]["target_met"], inside);
                 assert_eq!(revised.content["exit_bid_condition"], condition);
             }

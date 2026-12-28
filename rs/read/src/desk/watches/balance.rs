@@ -174,6 +174,7 @@ pub(in crate::desk) async fn answer(
         || context.voice
         || context.untrusted_input
         || !pair::partial(text)
+        || !pair::understood(text)
     {
         return Ok(None);
     }

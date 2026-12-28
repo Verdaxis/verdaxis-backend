@@ -1,5 +1,5 @@
 //! Activate one accepted comparison, never a client-supplied price or a bid.
-use super::desk_port_comparison::{first_card, market, quote, terms};
+use super::desk_port_comparison::{check, first_card, market, quote, terms};
 use super::*;
 
 const RULES: &str = "/api/desk/triggers";
@@ -72,14 +72,12 @@ async fn port_watch_uses_only_the_latest_reviewed_terms_and_replays_one_owner_de
         "I need at least $25,000 net savings.",
         "Would the detour save money overall?",
     );
-    let (status, reply) = f
-        .post_turn(
-            f.buyer,
-            f.thread(f.buyer).await,
-            json!({"mode":"type","text":open,"client_turn_id":Uuid::new_v4()}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut no_target = terms();
+    no_target
+        .as_object_mut()
+        .unwrap()
+        .remove("min_net_savings_usd");
+    let reply = check(&f, f.thread(f.buyer).await, &open, no_target).await;
     let (open_path, _) = paths(&reply["artifacts"][0]);
     let (status, reply) = f
         .send(Method::POST, &open_path, Some(f.buyer), Some(deadline()))
@@ -291,9 +289,11 @@ async fn port_watch_rejects_a_superseded_card_and_cancellation_is_final_even_on_
     let original = first_card(&f, thread).await;
     let (old, _) = paths(&original);
     let body = deadline();
-    let (status, reply) = f.post_turn(f.buyer, thread,
-        json!({"mode":"type","text":"Actually, make that 400 hours total and $260,000 extra fuel","client_turn_id":Uuid::new_v4()})).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut costs = terms();
+    costs["extra_hours"] = json!("400");
+    costs["extra_fuel_usd"] = json!("260000");
+    let text = "Actually, make that 400 hours total and $260,000 extra fuel";
+    let reply = check(&f, thread, text, costs).await;
     let revised = reply["artifacts"][0].clone();
     assert_eq!(revised["comparison"]["terms"]["extra_hours"], "400");
     assert_eq!(revised["comparison"]["terms"]["extra_fuel_usd"], "260000");

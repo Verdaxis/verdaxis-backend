@@ -1,9 +1,9 @@
 //! A buyer can name one saved physical requirement. Candidate matching is
 //! separate from pricing so two voyages with the same name stay ambiguous.
-use super::{Watch, book, open_watches, spread::physical};
+use super::{Watch, book, spread::physical};
 use crate::{
     ApiError, AppState,
-    desk::{DeskActor, DeskRole, amounts::plain_text, triggers::physical_offer::changed},
+    desk::{DeskActor, amounts::plain_text, triggers::physical_offer::changed},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,9 +15,6 @@ pub(in crate::desk) struct Candidate {
     pub id: Uuid,
     pub revision: i32,
     pub vessel: String,
-    pub port: String,
-    pub product: String,
-    pub delivery_window: String,
     pub quantity_mt: String,
     pub cutoff_at: DateTime<Utc>,
     pub timezone: String,
@@ -33,28 +30,11 @@ impl Candidate {
             id: watch.id,
             revision: watch.revision,
             vessel: t.vessel,
-            port: t.port,
-            product: t.product,
-            delivery_window: t.delivery_window,
             quantity_mt: t.quantity_mt,
             cutoff_at: t.cutoff_at,
             timezone: t.timezone,
         })
     }
-}
-
-pub(in crate::desk) async fn candidates(
-    conn: &mut PgConnection,
-    actor: DeskActor,
-) -> Result<Vec<Candidate>, ApiError> {
-    if actor.role != DeskRole::Buyer {
-        return Ok(vec![]);
-    }
-    Ok(open_watches(conn, actor)
-        .await?
-        .into_iter()
-        .filter_map(Candidate::from_watch)
-        .collect())
 }
 
 /// The same public amounts and timestamps as the optional booking recap.
@@ -152,6 +132,5 @@ mod tests {
         physical.terms.cutoff_at = Utc::now() + chrono::Duration::days(2);
         let current = Candidate::from_watch(physical).unwrap();
         assert_eq!(current.vessel, "Aurora");
-        assert_eq!(current.delivery_window, "Friday afternoon");
     }
 }

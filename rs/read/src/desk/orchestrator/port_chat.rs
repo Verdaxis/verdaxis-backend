@@ -1,18 +1,24 @@
-//! Read a buyer's own diversion assumptions. Only the last checked comparison
-//! or its open question can lend terms to a follow-up. Never carry over asks.
+//! Price a detour from the buyer's own assumptions. In chat the model reads
+//! the message and this module checks that the buyer gave every figure. On a
+//! call the final transcript is read here, so no model writes a price.
+//! Only the last checked comparison can lend terms. Never carry over asks.
 use super::{HistoryEvent, LoopOutcome, annual::grouped, contains_cjk, port_voyage};
 use crate::{
     ApiError, MarketPolicy,
     desk::{
-        amounts, fuel_names,
+        amounts,
+        artifacts::DeskArtifact,
+        fuel_names,
         tools::{
-            ToolContext, ToolName,
+            ToolContext, ToolError, ToolName, ToolOutput,
             port_comparison::{self, DetourChange, Evidence, Terms, Voyage},
         },
+        watches::booking_clock,
     },
 };
 use regex::Regex;
-use serde_json::json;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
@@ -124,7 +130,7 @@ impl Prompt {
                 if tool["input_source"] == "spot_book_with_buyer_costs"
                     && tool["executable"] == false
                     && event.content["guard"]["unverified"] == json!([])
-                    && event.content["tool_calls"] == json!([ToolName::ComparePortOffers.as_str()])
+                    && event.attempted(ToolName::ComparePortOffers)
                 {
                     reviewed = serde_json::from_value(card["comparison"].clone())
                         .ok()
@@ -132,7 +138,6 @@ impl Prompt {
                 }
                 &card["comparison"]["terms"]
             }
-            [] if tool["input_source"] == "buyer_port_terms" => &tool["port_terms"],
             _ => return None,
         };
         Some(Self {
@@ -647,7 +652,7 @@ fn initial(text: &str) -> bool {
         || (book && mentions(text, &["both ports", "two ports", "两港"]))
 }
 
-fn recheck(text: &str) -> bool {
+fn asks_to_recheck(text: &str) -> bool {
     let request = text.trim_end_matches(['?', '.', '!', '。', '？', '！']);
     let request = request
         .strip_suffix(" please")
@@ -723,7 +728,7 @@ pub(in crate::desk) fn resolve(
         prompt.zh = contains_cjk(input);
     }
     if !start {
-        if recheck(&text) {
+        if asks_to_recheck(&text) {
             return Some(prompt.next(policy));
         }
         // Keep other buying, hedging and reminder requests in the main chat.
@@ -1011,146 +1016,269 @@ pub(in crate::desk) fn lead(e: &Evidence, zh: bool, change: Option<DetourChange>
     format!("{decision}{}{next}", if zh { "" } else { " " })
 }
 
-/// Start with one named saved voyage, or continue a question about the last
-/// comparison. A fresh, fully specified question has its own physical terms.
-pub(super) async fn typed(
+/// Repeat the comparison on screen with fresh offers. The button never adds
+/// or changes a term.
+pub(super) async fn recheck(
     context: &ToolContext,
     previous: Option<&Prompt>,
-    bound: bool,
-) -> Result<Option<(String, LoopOutcome)>, ApiError> {
-    if !bound && let Some(resolved) = port_voyage::resolve(context).await? {
-        return match resolved {
-            port_voyage::Resolution::Ask(reply) => Ok(Some((reply, LoopOutcome::default()))),
-            port_voyage::Resolution::Seed(seed, voyage) => {
-                let prompt = Prompt {
-                    fields: seed.fields(),
-                    zh: seed.zh,
-                    voyage: Some(seed.source),
-                    reviewed: None,
-                };
-                let question = prompt.missing().ok_or_else(ApiError::internal)?;
-                let reply = format!(
-                    "{}{}{question}",
-                    seed.intro(),
-                    if seed.zh { "" } else { " " }
-                );
-                answer(
-                    context,
-                    prompt.question(&reply),
-                    Some((seed.source, voyage)),
-                    None,
-                )
-                .await
-                .map(Some)
-            }
-        };
-    }
-    let Some(request) = resolve(&context.app.policy, &context.source_text, previous) else {
-        return Ok(None);
-    };
-    if bound && !matches!(request, Request::Check(..)) {
+) -> Result<(String, LoopOutcome), ApiError> {
+    let previous = previous.ok_or_else(changed)?;
+    let Some(Request::Check(terms, zh)) =
+        resolve(&context.app.policy, &context.source_text, Some(previous))
+    else {
         return Err(changed());
-    }
-    let previous = previous.filter(|_| !initial(&normalized(&context.source_text)));
-    let source = previous.and_then(|p| p.voyage);
-    let link = if let Some(source) = source {
-        let (fields, zh) = match &request {
-            Request::Ask(p, _) => (p.fields.clone(), p.zh),
-            Request::Check(terms, zh) => (
-                serde_json::from_value(json!(terms)).map_err(|_| ApiError::internal())?,
-                *zh,
-            ),
-        };
-        let Some(voyage) = port_voyage::current(context, &source, &fields).await? else {
-            if bound {
-                return Err(changed());
-            }
-            let reply = if zh {
-                "航次已变更或已停用。请确认最新加注计划后再比较。"
-            } else {
-                "The voyage has changed or is no longer active. Check the current stem before comparing again."
-            };
-            return Ok(Some((reply.to_owned(), LoopOutcome::default())));
-        };
-        Some((source, voyage))
-    } else {
-        None
     };
-    let prior = previous
-        .filter(|_| {
-            !bound
-                && context.mode == crate::desk::audit::ActorMode::Type
-                && !context.untrusted_input
-        })
-        .and_then(|p| p.reviewed.as_deref());
-    answer(context, request, link, prior).await.map(Some)
+    let link = match previous.voyage {
+        Some(source) => {
+            let fields = serde_json::from_value(json!(terms)).map_err(|_| ApiError::internal())?;
+            let voyage = port_voyage::current(context, &source, &fields)
+                .await?
+                .ok_or_else(changed)?;
+            Some((source, voyage))
+        }
+        None => None,
+    };
+    let evidence = read_offers(context, terms).await?;
+    let (reply, output) = present(context, evidence, link, None, zh);
+    Ok((
+        reply,
+        LoopOutcome {
+            artifacts: output.artifacts,
+            evidence: vec![output.content],
+            tool_names: vec![ToolName::ComparePortOffers.as_str().to_owned()],
+            ..LoopOutcome::default()
+        },
+    ))
 }
 
-async fn answer(
+/// Run the model's call. It chooses the ports and which cost each figure
+/// is. Every figure must come from the buyer, the adjacent checked
+/// comparison or one saved voyage.
+pub(super) async fn compare(
     context: &ToolContext,
-    request: Request,
-    source: Option<(port_voyage::Source, Voyage)>,
-    prior: Option<&Evidence>,
-) -> Result<(String, LoopOutcome), ApiError> {
-    let (reply, mut outcome) = match request {
-        Request::Ask(prompt, question) => (
-            question,
-            LoopOutcome {
-                evidence: vec![
-                    json!({"input_source":"buyer_port_terms","port_terms":prompt.fields}),
-                ],
-                ..Default::default()
-            },
-        ),
-        Request::Check(terms, zh) => {
-            let app = context.app.clone();
-            let actor = context.actor;
-            let evidence = crate::run_admitted(&context.app, move |conn| {
-                Box::pin(async move {
-                    port_comparison::read(conn, &app, actor, chrono::Utc::now(), terms).await
-                })
-            })
-            .await?;
-            let change = prior.and_then(|before| {
-                evidence.detour_change(before, &context.app.policy, chrono::Utc::now())
-            });
-            let reply = lead(&evidence, zh, change);
-            let output = evidence.output();
-            (
-                reply,
-                LoopOutcome {
-                    artifacts: output.artifacts,
-                    evidence: vec![output.content],
-                    tool_names: vec![ToolName::ComparePortOffers.as_str().to_owned()],
-                    ..Default::default()
-                },
-            )
+    arguments: &str,
+    previous: Option<&Prompt>,
+    earlier: &[String],
+) -> Result<(String, ToolOutput), ToolError> {
+    if !ToolName::ComparePortOffers.available_for(context) {
+        return Err(ToolError::forbidden(
+            "Port comparisons are unavailable for this request.",
+        ));
+    }
+    let (watch, mut terms) = arguments_of(arguments)?;
+    let link = match watch {
+        Some(id) => {
+            let (stem, source, voyage) = port_voyage::saved(context, id, &terms).await?;
+            terms = stem;
+            Some((source, voyage))
         }
+        None => carried(context, previous, &terms).await?,
     };
-    if let Some((link, display)) = source {
-        outcome.evidence[0]["voyage_source"] = json!(link);
-        for card in &mut outcome.artifacts {
-            if let crate::desk::artifacts::DeskArtifact::PortComparison {
+    let texts = std::iter::once(context.source_text.as_str())
+        .chain(earlier.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    let unsupported = unsupported_figures(&terms, link.is_some(), previous, &texts);
+    if !unsupported.is_empty() {
+        return Err(ToolError::invalid(format!(
+            "The buyer did not give these figures: {}. Ask for them. Use zero only when the buyer says a cost is included or zero.",
+            unsupported.join(", ")
+        )));
+    }
+    let prior = previous
+        .filter(|prompt| {
+            context.mode == crate::desk::audit::ActorMode::Type
+                && prompt.voyage == link.as_ref().map(|(source, _)| *source)
+        })
+        .and_then(|prompt| prompt.reviewed.as_deref());
+    let zh = contains_cjk(&context.source_text);
+    let evidence = read_offers(context, terms).await?;
+    Ok(present(context, evidence, link, prior, zh))
+}
+
+fn arguments_of(arguments: &str) -> Result<(Option<uuid::Uuid>, Terms), ToolError> {
+    let invalid = || ToolError::invalid("The arguments do not match the tool schema.");
+    let mut fields: serde_json::Map<String, Value> =
+        serde_json::from_str(arguments).map_err(|_| invalid())?;
+    let watch = match fields.remove("watch_id") {
+        None | Some(Value::Null) => None,
+        Some(id) => Some(serde_json::from_value(id).map_err(|_| invalid())?),
+    };
+    let terms = serde_json::from_value(Value::Object(fields)).map_err(|_| invalid())?;
+    Ok((watch, terms))
+}
+
+/// A correction to a comparison of one saved voyage stays with that voyage.
+/// Terms for another stem never do.
+async fn carried(
+    context: &ToolContext,
+    previous: Option<&Prompt>,
+    terms: &Terms,
+) -> Result<Option<(port_voyage::Source, Voyage)>, ToolError> {
+    let Some((prompt, source)) = previous.and_then(|p| Some((p, p.voyage?))) else {
+        return Ok(None);
+    };
+    let fields: Fields = serde_json::from_value(json!(terms)).map_err(|_| ApiError::internal())?;
+    if [PRODUCT, PLANNED, ALT, MT]
+        .iter()
+        .any(|key| fields.get(*key) != prompt.fields.get(*key))
+    {
+        return Ok(None);
+    }
+    if let Some(voyage) = port_voyage::current(context, &source, &fields).await? {
+        return Ok(Some((source, voyage)));
+    }
+    // The buyer can still compare a stem that they state again in full.
+    let restated = amounts::parse_exact(&terms.quantity_mt)
+        .is_some_and(|quantity| said(&context.source_text, false).contains(&quantity));
+    if restated {
+        return Ok(None);
+    }
+    Err(ToolError::invalid(
+        "The saved voyage has changed or is no longer active. Look it up again before comparing.",
+    ))
+}
+
+/// The amounts that a buyer's words can mean: digits, thousands and
+/// millions, short number words and, for time, days.
+fn said(text: &str, time: bool) -> Vec<Decimal> {
+    static CHINESE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[零〇一二两三四五六七八九十]+").unwrap());
+    static THOUSANDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9]\s*k\b|thousand|千").unwrap());
+    static MILLIONS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9]\s*m\b|million|百万").unwrap());
+    let text = text.to_lowercase();
+    let words = text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter_map(booking_clock::word_number)
+        .chain(
+            CHINESE
+                .find_iter(&text)
+                .filter_map(|m| booking_clock::chinese_number(m.as_str())),
+        )
+        .map(Decimal::from);
+    let mut scales = vec![1_u32];
+    if THOUSANDS.is_match(&text) {
+        scales.push(1_000);
+    }
+    if text.contains('万') {
+        scales.push(10_000);
+    }
+    if MILLIONS.is_match(&text) {
+        scales.push(1_000_000);
+    }
+    if time && (text.contains("day") || text.contains('天') || text.contains('日')) {
+        scales.push(24);
+    }
+    amounts::quoted_numbers(&text)
+        .chain(words)
+        .flat_map(|amount| {
+            scales
+                .iter()
+                .filter_map(move |scale| amount.checked_mul(Decimal::from(*scale)))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The cost fields that no buyer message supports. The card shows each term
+/// for review, so this check guards against an invented figure only.
+fn unsupported_figures(
+    terms: &Terms,
+    saved_quantity: bool,
+    previous: Option<&Prompt>,
+    texts: &[&str],
+) -> Vec<&'static str> {
+    static ZERO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:zero|no|none|nothing|without|free|includ(?:ed|es?|ing)|waived)\b|零|无|没有|免|含|不用|不需要")
+            .unwrap()
+    });
+    let amounts_said = |time| {
+        texts
+            .iter()
+            .flat_map(|text| said(text, time))
+            .collect::<Vec<_>>()
+    };
+    let (plain, hours) = (amounts_said(false), amounts_said(true));
+    let mut missing = Vec::new();
+    for (key, value) in [
+        (MT, Some(&terms.quantity_mt)),
+        (PLANNED_FEE, Some(&terms.planned_delivery_usd_per_mt)),
+        (ALT_FEE, Some(&terms.alternate_delivery_usd_per_mt)),
+        (FUEL, Some(&terms.extra_fuel_usd)),
+        (PORT_FEES, Some(&terms.extra_port_fees_usd)),
+        (HOURS, Some(&terms.extra_hours)),
+        (RATE, Some(&terms.hourly_cost_usd)),
+        (FLOOR, terms.min_net_savings_usd.as_ref()),
+    ] {
+        let Some(value) = value else { continue };
+        if key == MT && saved_quantity {
+            continue;
+        }
+        let checked = previous
+            .and_then(|prompt| prompt.fields.get(key))
+            .is_some_and(|old| old == value);
+        // The calculator refuses text that is not an exact decimal.
+        let Some(amount) = amounts::parse_exact(value) else {
+            continue;
+        };
+        let stated = if amount.is_zero() {
+            // No target is the same as a target of zero.
+            key == FLOOR || plain.contains(&amount) || texts.iter().any(|text| ZERO.is_match(text))
+        } else {
+            (if key == HOURS { &hours } else { &plain }).contains(&amount)
+        };
+        if !checked && !stated {
+            missing.push(key);
+        }
+    }
+    missing
+}
+
+async fn read_offers(context: &ToolContext, terms: Terms) -> Result<Evidence, ApiError> {
+    let app = context.app.clone();
+    let actor = context.actor;
+    crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move {
+            port_comparison::read(conn, &app, actor, chrono::Utc::now(), terms).await
+        })
+    })
+    .await
+}
+
+/// The checked line and the card of one comparison. A linked card also
+/// names the saved voyage that supplied the stem.
+fn present(
+    context: &ToolContext,
+    evidence: Evidence,
+    link: Option<(port_voyage::Source, Voyage)>,
+    prior: Option<&Evidence>,
+    zh: bool,
+) -> (String, ToolOutput) {
+    let change = prior
+        .and_then(|before| evidence.detour_change(before, &context.app.policy, chrono::Utc::now()));
+    let reply = lead(&evidence, zh, change);
+    let mut output = evidence.output();
+    if let Some((source, display)) = link {
+        output.content["voyage_source"] = json!(source);
+        let desk = &context.app.config.phase2.desk;
+        let show_voyage = desk.port_voyage_savings_configured();
+        if show_voyage {
+            output.content["voyage"] = json!(display);
+        }
+        for card in &mut output.artifacts {
+            if let DeskArtifact::PortComparison {
                 voyage_linked,
                 voyage,
                 ..
             } = card
             {
                 *voyage_linked = Some(true);
-                if context
-                    .app
-                    .config
-                    .phase2
-                    .desk
-                    .port_voyage_savings_configured()
-                {
-                    outcome.evidence[0]["voyage"] = json!(display);
-                    *voyage = Some(display.clone());
-                }
+                *voyage = show_voyage.then(|| display.clone());
             }
         }
     }
-    Ok((reply, outcome))
+    (reply, output)
 }
 
 #[cfg(test)]

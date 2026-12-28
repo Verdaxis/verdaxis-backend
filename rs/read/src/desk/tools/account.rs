@@ -206,6 +206,7 @@ pub async fn get_my_trades(
                 actor.organization_id,
                 start,
                 // All trades include one confirmed in the current second.
+                // The query itself excludes a confirmation dated in the future.
                 start.map(|_| end),
                 i64::from(limit),
             )

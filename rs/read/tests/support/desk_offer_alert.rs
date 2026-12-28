@@ -48,17 +48,34 @@ fn message(text: &str) -> Value {
     json!({"mode":"type","client_turn_id":Uuid::new_v4(),"text":text})
 }
 
-async fn send(f: &Fixture, thread: Uuid, input: Value) -> Value {
-    let calls = f.model.calls();
-    let (status, response) = f.post_turn(f.buyer, thread, input).await;
+const WORDS: &str = "Please check the terms on the card.";
+
+/// The model finds the saved voyage, then drafts the buyer's own target.
+fn offer_replies(watch: &Value, comparator: &str) -> Vec<ChatReply> {
+    vec![
+        tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+        tool_reply(
+            "draft_offer_alert",
+            json!({"watch_id":watch["watch_id"],"comparator":comparator,"target_usd_per_mt":"950"}),
+        ),
+        text_reply(WORDS),
+    ]
+}
+
+async fn send(f: &Fixture, thread: Uuid, input: Value, replies: Vec<ChatReply>) -> Value {
+    let (status, response) = f.turn(f.buyer, thread, input, replies).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["proposals"], json!([]));
     assert_eq!(
         response["assistant_event"]["content"]["guard"]["replaced"],
         false
     );
-    assert_eq!(f.model.calls(), calls, "buyer terms need no model rewrite");
     response
+}
+
+/// The strict or inclusive reading that the buyer's words ask for.
+fn comparator(text: &str) -> &'static str {
+    if text == INCLUSIVE { "lte" } else { "lt" }
 }
 
 fn review(response: &Value, watch: &Value) -> Value {
@@ -83,7 +100,20 @@ fn review(response: &Value, watch: &Value) -> Value {
 
 async fn draft(f: &Fixture, watch: &Value, text: &str) -> Value {
     let thread = f.thread(f.buyer).await;
-    review(&send(f, thread, message(text)).await, watch)
+    draft_in(f, thread, watch, text).await
+}
+
+async fn draft_in(f: &Fixture, thread: Uuid, watch: &Value, text: &str) -> Value {
+    let replies = offer_replies(watch, comparator(text));
+    let response = send(f, thread, message(text), replies).await;
+    let content = &response["assistant_event"]["content"];
+    assert_eq!(content["reply"], WORDS);
+    let card = review(&response, watch);
+    assert_eq!(
+        content["turn_evidence"],
+        json!([{"physical_offer":card["terms"]}])
+    );
+    card
 }
 
 fn id(card: &Value) -> &str {
@@ -149,20 +179,22 @@ async fn one_short_answer_preserves_the_exact_lot_until_the_owner_confirms_once(
         &f,
         thread,
         message("Ping me when one offer covers all 500 MT below $950."),
+        vec![text_reply("Which vessel is it for?")],
     )
     .await;
     assert_eq!(first["artifacts"], json!([]));
-    assert!(
-        first["assistant_event"]["content"]["reply"]
-            .as_str()
-            .unwrap()
-            .contains("vessel")
-    );
+    // The target comes from the earlier message of the same buyer.
     let input = message("For Aurora.");
-    let answer = send(&f, thread, input.clone()).await;
+    let answer = send(&f, thread, input.clone(), offer_replies(&watch, "lt")).await;
     let card = review(&answer, &watch);
     assert_eq!(card["terms"]["comparator"], "lt");
-    assert_eq!(review(&send(&f, thread, input).await, &watch), card);
+    let result = voyage_tool_result(&f, "draft_offer_alert");
+    assert_eq!(result["active"], false);
+    assert!(!result.to_string().contains("watch_id"));
+    let calls = f.model.calls();
+    let replay = send(&f, thread, input, Vec::new()).await;
+    assert_eq!(review(&replay, &watch), card);
+    assert_eq!(f.model.calls(), calls);
     assert_eq!(get(&f, f.buyer, ALL).await["triggers"], json!([]));
     assert!(feed(&f, f.buyer).await.is_empty());
     for user in [f.other_buyer, f.supplier] {
@@ -311,8 +343,8 @@ async fn an_inclusive_offer_met_at_approval_is_a_quiet_historical_receipt() {
 async fn an_older_review_and_a_second_target_cannot_override_an_approved_rule() {
     let (f, watch, _) = fixture().await;
     let thread = f.thread(f.buyer).await;
-    let old = review(&send(&f, thread, message(STRICT)).await, &watch);
-    let new = review(&send(&f, thread, message(INCLUSIVE)).await, &watch);
+    let old = draft_in(&f, thread, &watch, STRICT).await;
+    let new = draft_in(&f, thread, &watch, INCLUSIVE).await;
     let rejected = accept(&f, &old, f.buyer, json!({}), StatusCode::CONFLICT).await;
     assert_eq!(rejected["detail"]["code"], "PHYSICAL_OFFER_CHANGED");
     let saved = confirm(&f, &new).await;
@@ -329,59 +361,49 @@ async fn an_older_review_and_a_second_target_cannot_override_an_approved_rule() 
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn questions_never_silently_change_the_saved_grade_size_port_or_delivery_window() {
+async fn a_draft_uses_the_saved_stem_and_a_target_that_the_buyer_gave() {
     let (mut f, _, _) = market().await;
     enable(&mut f, true);
+    let refused = async |f: &Fixture, text: &str, tool: &str, arguments: Value| {
+        let replies = vec![
+            tool_reply(tool, arguments),
+            text_reply("Which target and voyage should I use?"),
+        ];
+        let turn = send(f, f.thread(f.buyer).await, message(text), replies).await;
+        assert_eq!(turn["artifacts"], json!([]), "{text}");
+        let result = voyage_tool_result(f, tool);
+        assert!(result["error"].is_object(), "{result}");
+        result["error"]["message"].as_str().unwrap().to_owned()
+    };
+    let offer = |watch: &Value, target: &str| json!({"watch_id":watch["watch_id"],"comparator":"lt","target_usd_per_mt":target});
+    let tool = "draft_offer_alert";
+    // A dated delivery is not SPOT, so no alert can stand for it.
     let dated = save(&f, "Houston", false).await;
-    let thread = f.thread(f.buyer).await;
-    let wrong_window = send(&f, thread, message(STRICT)).await;
-    assert_eq!(wrong_window["artifacts"], json!([]));
     assert_ne!(dated["delivery_window"], "SPOT");
-    let watch = save(&f, "rotterdam", true).await;
-    let which = send(&f, thread, message(INCLUSIVE)).await;
-    assert_eq!(which["artifacts"], json!([]));
-    assert!(
-        which["assistant_event"]["content"]["reply"]
-            .as_str()
-            .unwrap()
-            .contains('港')
-    );
-    let named = send(&f, thread, message("在鹿特丹。")).await;
-    assert_eq!(review(&named, &watch)["terms"]["comparator"], "lte");
+    refused(&f, STRICT, tool, offer(&dated, "950")).await;
 
-    // A correction carries forward only the requested comparison. Even
-    // when it matches the saved requirement, the buyer still has to opt in.
-    for (question, correction) in [
-        (
-            "Alert me if 550 MT for Aurora in Rotterdam is below $950.",
-            "500 MT.",
-        ),
-        (
-            "Alert me if 500 MT for Solstice in Rotterdam is below $950.",
-            "Aurora.",
-        ),
-        (
-            "Alert me if 500 MT for Aurora in Singapore is below $950.",
-            "Rotterdam.",
-        ),
-    ] {
-        let thread = f.thread(f.buyer).await;
-        let retry = send(&f, thread, message(question)).await;
-        assert_eq!(retry["artifacts"], json!([]));
-        let corrected = send(&f, thread, message(correction)).await;
-        assert_eq!(review(&corrected, &watch)["terms"]["comparator"], "lt");
-    }
-    for text in [
-        "Alert me if 550 MT for Aurora in Rotterdam costs below $950.",
-        "Alert me if 550 MT for Aurora in Rotterdam is below $950.",
-        "Alert me if 500 MT of VLSFO for Aurora in Rotterdam is below $950.",
-        "Alert me if 500 MT for Aurora in Singapore is below $950.",
-        "Ping me if 500 MT for Aurora in Rotterdam is below $950 including delivery.",
-        "Let me know if 500 MT for Aurora in Rotterdam is under $950 until Friday.",
-    ] {
-        let clarification = send(&f, thread, message(text)).await;
-        assert_eq!(clarification["artifacts"], json!([]), "{text}");
-    }
+    let watch = save(&f, "rotterdam", true).await;
+    let reason = refused(&f, STRICT, tool, offer(&watch, "940")).await;
+    assert!(reason.contains("did not give this target"), "{reason}");
+    refused(
+        &f,
+        STRICT,
+        tool,
+        offer(&json!({"watch_id":Uuid::new_v4()}), "950"),
+    )
+    .await;
+    // The saved voyage alone sets the grade, size, port and deadline.
+    let mut resized = offer(&watch, "950");
+    resized["quantity_mt"] = json!("550");
+    refused(&f, STRICT, tool, resized).await;
+    // A general price alert must not stand in for a whole-stem request.
+    let price_only = json!({"kind":"price_below","config":{"market_product":PRODUCT,
+        "delivery_point":"Rotterdam","threshold_usd_per_mt":"950"}});
+    let reason = refused(&f, STRICT, "draft_alert", price_only).await;
+    assert!(reason.contains("draft_offer_alert"), "{reason}");
+
+    let card = draft(&f, &watch, INCLUSIVE).await;
+    assert_eq!(card["terms"]["comparator"], "lte");
     assert_eq!(get(&f, f.buyer, ALL).await["triggers"], json!([]));
     no_order(&f).await;
 }

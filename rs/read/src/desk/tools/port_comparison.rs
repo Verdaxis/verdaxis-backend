@@ -30,10 +30,12 @@ const WINDOW: &str = "SPOT";
 pub(super) const COMPARE_PORT_OFFERS: (&str, &str) = (
     "Compare live Verdaxis SPOT asks for one whole stem at two buyer-named ports. \
      Use compare_port_costs instead for the buyer's own prices. Ask for every missing cost. \
-     Zero must be explicit or included. Never infer the route, time or fuel. \
+     Zero must be explicit or included. Never infer the route, time or fuel. Every figure must be the buyer's. \
+     On a correction repeat the other checked costs. Read checked_summary for the outcome. \
      Recheck both asks on corrections. Positive net_savings_usd favors the alternate. \
      A null result means a qualifying full-size ask is missing. No EU costs, slot, watch or bid.",
     r#"{"type":"object","properties":{
+        "watch_id":{"type":"string","description":"Only for a voyage from find_voyages. Repeat its fuel, port and tonnes."},
         "market_product":{"type":"string","description":"Exact standard fuel code from list_markets."},
         "planned_port":{"type":"string","description":"Planned loading point, not necessarily the voyage origin."},
         "alternate_port":{"type":"string","description":"Different loading point requested by the buyer."},

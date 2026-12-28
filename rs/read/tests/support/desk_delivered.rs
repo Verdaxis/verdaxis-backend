@@ -714,7 +714,7 @@ async fn a_call_distinguishes_the_saved_swap_from_a_separate_position() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft() {
+async fn a_requote_at_the_exact_target_is_checked_once_and_replays() {
     let f = Fixture::with_watches(true).await;
     let thread = f.thread(f.buyer).await;
     let saved = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
@@ -729,15 +729,12 @@ async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft()
     pair["exit_bid_usd_per_mt"] = json!("2045");
     let body = json!({"mode":"type","client_turn_id":Uuid::new_v4(),
         "text":"Same Aurora. Fuel USD2060, delivery USD20, no other fees, swap exit bid USD2045. Still inside?"});
-    let draft = "Yes, still $28 a tonne.";
     let (status, next) = f
         .turn(
             f.buyer,
             thread,
             body.clone(),
             vec![
-                text_reply(draft),
-                tool_reply("create_proposal", proposal_arguments()),
                 tool_reply("find_voyages", json!({"vessel":"Aurora"})),
                 tool_reply("check_voyage", pair),
                 text_reply("No. You're right at $35 a tonne, not below it."),
@@ -747,30 +744,22 @@ async fn a_skipped_requote_gets_one_read_only_look_without_replaying_the_draft()
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         next["assistant_event"]["content"]["tool_calls"],
-        json!(["create_proposal", "find_voyages", "check_voyage"])
+        json!(["find_voyages", "check_voyage"])
     );
-    assert!(f.model.last_tools().contains(&"check_voyage".to_owned()));
-    assert!(!f.model.last_tools().contains(&"create_proposal".to_owned()));
     assert_eq!(
         f.count(
             r#"SELECT count(*) FROM desk_audit_events WHERE
-        payload->'tool_calls'='["create_proposal","find_voyages","check_voyage"]'::jsonb
+        payload->'tool_calls'='["find_voyages","check_voyage"]'::jsonb
         AND payload->'proposal_ids'='[]'::jsonb"#
         )
         .await,
         1
-    );
-    assert_eq!(
-        voyage_tool_result(&f, "create_proposal")["error"]["code"],
-        "not_allowed"
     );
     assert_eq!(next["proposals"], json!([]));
     assert_eq!(next["artifacts"].as_array().unwrap().len(), 1);
     let result = &next["artifacts"][0]["result"];
     assert_eq!(result["spread_usd_per_mt"], "35");
     assert_eq!(result["target_met"], false);
-    assert!(!next.to_string().contains(draft));
-    assert!(!f.model.last_verifier_payload().to_string().contains(draft));
     let calls = f.model.calls();
     let (status, replay) = f.post_turn(f.buyer, thread, body).await;
     assert_eq!(status, StatusCode::OK);
@@ -812,11 +801,11 @@ async fn a_recheck_with_no_current_evidence_still_verifies_a_word_only_verdict()
     f.model.push_verifier(Err(ModelError::Transport));
     let (status,turn) = f.turn(f.buyer,thread,
         json!({"mode":"type","text":"New pair. Fuel 2060, delivery 20, no other costs, bid 2045 to exit. Still below?"}),
-        vec![text_reply("Yes."),text_reply("Yes, still below.")],
+        vec![text_reply("Yes, still below.")],
     ).await;
     assert_eq!(status, StatusCode::OK);
     let final_answer = &turn["assistant_event"]["content"];
-    assert_eq!(f.model.calls(), before + 2);
+    assert_eq!(f.model.calls(), before + 1);
     assert!(f.model.last_verifier_payload()["desk_context"]["current_voyage_check"].is_string());
     assert_eq!(
         final_answer["guard"]["unverified"],
@@ -956,10 +945,11 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
     let watch = save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
     let new_prices = "Aurora again. Fuel 2060, delivery 20, exit bid 2045. No fees. Still inside?";
     let latest_question = "What should I allow for delivery?";
+    const STALE: &str = r#"{"ok":false,"issues":["no calculation for these prices"]}"#;
     for (route, verdict, accepted) in [
-        ("skipped", r#"{"ok":true}"#, false),
-        ("single", r#"{"ok":true}"#, false),
-        ("deadlines", r#"{"ok":true}"#, false),
+        ("skipped", STALE, false),
+        ("single", STALE, false),
+        ("deadlines", STALE, false),
         (
             "lookup",
             r#"{"ok":false,"issues":["price"],"corrected_reply":"Yes. The spread is still $28/mt."}"#,
@@ -967,21 +957,15 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
         ),
         (
             "failed",
-            r#"{"ok":false,"edits":[{"find":"No.","replace":"Yes."}]}"#,
+            r#"{"ok":false,"edits":[{"find":"Yes","replace":"No"}]}"#,
             false,
         ),
         (
             "skipped",
-            r#"{"no_new_valuation":true,"corrected_reply":"Use the old bid."}"#,
+            r#"{"ok":false,"corrected_reply":"Use the old bid."}"#,
             false,
         ),
-        (
-            "skipped",
-            r#"{"no_new_valuation":false,"no_new_valuation":true}"#,
-            false,
-        ),
-        ("skipped", r#"{"no_new_valuation":false}"#, false),
-        ("question", r#"{"no_new_valuation":true}"#, true),
+        ("question", r#"{"ok":true}"#, true),
     ] {
         let thread = f.thread(f.buyer).await;
         let first_pair =
@@ -1005,11 +989,11 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
         } else {
             "Yes, still inside."
         };
-        let first_attempt = match route {
-            "lookup" => tool_reply("find_voyages", json!({"vessel":"Aurora"})),
-            "deadlines" => tool_reply("voyage_attention", json!({})),
-            "failed" => tool_reply("check_voyage", json!({})),
-            _ => text_reply("Yes, still $28 a tonne."),
+        let lookup = match route {
+            "lookup" => Some(tool_reply("find_voyages", json!({"vessel":"Aurora"}))),
+            "deadlines" => Some(tool_reply("voyage_attention", json!({}))),
+            "failed" => Some(tool_reply("check_voyage", json!({}))),
+            _ => None,
         };
         let text = match route {
             "question" => "Aurora. Fuel 2060, bid 2045. Waiting on delivery.",
@@ -1017,10 +1001,7 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
             "deadlines" => "2080 delivered and 2045 exit. Still inside? Also show my deadlines.",
             _ => new_prices,
         };
-        let mut responses = Vec::new();
-        if route != "single" {
-            responses.push(first_attempt);
-        }
+        let mut responses = Vec::from_iter(lookup);
         responses.push(text_reply(draft));
         let body = json!({"text":text, "mode":"type", "client_turn_id":Uuid::new_v4()});
         let (status, turn) = f.turn(f.buyer, thread, body.clone(), responses).await;
@@ -1042,10 +1023,6 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
         assert!(
             f.model.last_verifier_payload()["desk_context"]["current_voyage_check"].is_string()
         );
-        if matches!(route, "skipped" | "question") {
-            assert!(!f.model.last_messages().contains("An earlier result"));
-            assert!(f.model.last_messages().contains("exit bid 2052"));
-        }
         if route == "deadlines" {
             assert_eq!(turn["artifacts"][0]["artifact_type"], "voyage_attention");
         } else {
@@ -1341,7 +1318,9 @@ async fn a_revised_bid_can_continue_without_inheriting_an_unconfirmed_verdict() 
 
         let missing = case == "no calculation";
         let next = if missing {
-            f.model.push_verifier(Ok(text_reply(r#"{"ok":true}"#)));
+            f.model.push_verifier(Ok(text_reply(
+                r#"{"ok":false,"issues":["no calculation for this bid"]}"#,
+            )));
             vec![text_reply("Yes, you're inside.")]
         } else {
             vec![

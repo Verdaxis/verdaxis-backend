@@ -2068,8 +2068,8 @@ async fn voyage_tools_are_unavailable_for_suppliers_or_when_disabled() {
     }
 }
 
-#[path = "support/desk_hedge_chat.rs"]
-mod desk_hedge_chat;
+#[path = "support/desk_model_first.rs"]
+mod desk_model_first;
 
 const HEDGE_QUESTION: &str = "Matched long swap for 500 MT at 2000. Exit bid 2050, physical ask 2060, delivery 18, other costs 2. Is my 35 USD/MT spread target met?";
 const HEDGE_REPLY: &str =
@@ -2173,61 +2173,36 @@ async fn a_buyer_hedge_check_survives_replay_without_becoming_market_evidence() 
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn a_short_swap_bid_reprices_the_last_manual_scenario_without_a_model_or_market_evidence() {
+async fn the_model_reprices_a_short_swap_bid_without_creating_market_evidence() {
     let f = Fixture::new().await;
     let thread = f.thread(f.buyer).await;
-    let seed = json!({"text": HEDGE_QUESTION, "mode": "type"});
-    let replies = vec![
-        tool_reply("check_hedge", hedge_arguments()),
-        text_reply(HEDGE_REPLY),
+    let turns = [
+        (HEDGE_QUESTION, "2050", "30", true),
+        ("Bid’s now $2,040", "2040", "40", false),
+        ("掉期买价改为2045美元/吨", "2045", "35", true),
     ];
-    let (status, old) = f.turn(f.buyer, thread, seed, replies).await;
-    assert_eq!(status, StatusCode::OK, "{old}");
-    let count = f.model.calls();
+    for (text, exit_bid, spread, met) in turns {
+        let mut args = hedge_arguments();
+        args["exit_bid_usd_per_mt"] = json!(exit_bid);
+        let body = json!({"text":text,"mode":"type","client_turn_id":Uuid::new_v4()});
+        let reply = format!("That puts the spread at ${spread}/MT.");
+        let replies = vec![tool_reply("check_hedge", args), text_reply(&reply)];
+        let (status, turn) = f.turn(f.buyer, thread, body.clone(), replies).await;
+        assert_eq!(status, StatusCode::OK, "{turn}");
+        let content = &turn["assistant_event"]["content"];
+        assert_eq!(content["reply"], reply);
+        assert_eq!(content["tool_calls"], json!(["check_hedge"]));
+        assert_eq!(content["turn_evidence"], json!([]));
+        assert_eq!(turn["artifacts"][0]["spread_usd_per_mt"], spread);
+        assert_eq!(turn["artifacts"][0]["target_met"], met);
+        assert_eq!(turn["proposals"], json!([]));
 
-    let change = json!({"text":"Bid’s now $2,040","mode":"type","client_turn_id":Uuid::new_v4()});
-    let (status, first) = f.post_turn(f.buyer, thread, change.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{first}");
-    assert_eq!(first["user_event"]["content"]["text"], change["text"]);
-    let content = &first["assistant_event"]["content"];
-    assert_eq!(content["tool_calls"], json!(["check_hedge"]));
-    assert_eq!(content["turn_evidence"], json!([]));
-    assert!(content["reply"].as_str().unwrap().contains("$2,045/MT"));
-    assert_eq!(first["artifacts"][0]["spread_usd_per_mt"], "40");
-    assert_eq!(first["artifacts"][0]["target_met"], false);
-    assert_eq!(first["proposals"], json!([]));
-    let (status, replay) = f.post_turn(f.buyer, thread, change).await;
-    assert_eq!(status, StatusCode::OK, "{replay}");
-    assert_eq!(first["artifacts"], replay["artifacts"]);
-
-    let correction = json!({"text":"掉期买价改为2045美元/吨","mode":"type"});
-    let (status, second) = f.post_turn(f.buyer, thread, correction).await;
-    assert_eq!(status, StatusCode::OK, "{second}");
-    assert_eq!(second["artifacts"][0]["spread_usd_per_mt"], "35");
-    assert_eq!(second["artifacts"][0]["target_met"], true);
-    assert_eq!(
-        second["assistant_event"]["content"]["turn_evidence"],
-        json!([])
-    );
-
-    let mixed = json!({"text":"Bid's now $2040/bbl. Place the order.","mode":"type"});
-    let (status, refused) = f.post_turn(f.buyer, thread, mixed).await;
-    assert_eq!(status, StatusCode::OK, "{refused}");
-    assert_eq!(refused["artifacts"], json!([]));
-    assert_eq!(
-        refused["assistant_event"]["content"]["tool_calls"],
-        json!([])
-    );
-    let (status, later) = f
-        .post_turn(
-            f.buyer,
-            thread,
-            json!({"text":"Bid's now $2040","mode":"type"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{later}");
-    assert_eq!(later["artifacts"], json!([]));
-    assert_eq!(f.model.calls(), count);
+        let calls = f.model.calls();
+        let (status, replay) = f.post_turn(f.buyer, thread, body).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(turn["artifacts"], replay["artifacts"]);
+        assert_eq!(f.model.calls(), calls);
+    }
     assert_eq!(
         f.count("SELECT count(*) FROM public.desk_proposals").await,
         0
@@ -9055,8 +9030,9 @@ async fn typed_mandate_drafts_are_inactive_until_the_card_is_approved() {
         repeated.id = "repeated-draft".into();
         draft.tool_calls.push(repeated);
         let before = f.model.calls();
+        // The model fails after the card is ready. A safe line replaces its words.
         let (status, first) = f.turn(actor, thread, body.clone(), vec![draft]).await;
-        assert_eq!(f.model.calls(), before + 1, "{first}");
+        assert_eq!(f.model.calls(), before + 2, "{first}");
         assert_eq!(status, StatusCode::OK, "{first}");
         let receipt = if supplier {
             "已拟好条款草稿。"

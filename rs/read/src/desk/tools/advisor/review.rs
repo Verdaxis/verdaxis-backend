@@ -29,31 +29,42 @@ use crate::{
 /// A model cannot turn "yes" or "draft it" into an ordinary bid copied
 /// from a ranking. A separate order with a fresh size and limit is still
 /// possible. Those user terms must appear as complete, distinct amounts.
-pub(in crate::desk) fn independent_bid(text: &str, arguments: &str) -> bool {
+/// A buyer can give them across a few messages, but the current message must
+/// supply at least one of them. "Yes" alone never completes a bid.
+pub(in crate::desk) fn independent_bid(current: &str, earlier: &[String], arguments: &str) -> bool {
+    const EARLIER_MESSAGES: usize = 4;
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?").unwrap()
     });
     static BID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:bid|buy|ladder|order)\b|买单|买入|出价|阶梯").unwrap()
     });
-    if !BID.is_match(text) {
+    let amounts_in = |text: &str| {
+        NUMBER
+            .find_iter(text)
+            .filter_map(|m| {
+                // A product code (B30) or delivery year is not an order quantity.
+                let previous = text[..m.start()].chars().next_back();
+                let next = text[m.end()..].chars().next();
+                if previous.is_some_and(|c| c.is_ascii_alphabetic() || c == '-')
+                    || next == Some('-')
+                {
+                    return None;
+                }
+                amounts::parse_exact(&m.as_str().replace(',', ""))
+            })
+            .collect::<Vec<_>>()
+    };
+    let recent = &earlier[earlier.len().saturating_sub(EARLIER_MESSAGES)..];
+    if !BID.is_match(current) && !recent.iter().any(|text| BID.is_match(text)) {
         return false;
     }
     let Ok(args) = serde_json::from_str::<Value>(arguments) else {
         return false;
     };
-    let mut numbers = NUMBER
-        .find_iter(text)
-        .filter_map(|m| {
-            // A product code (B30) or delivery year is not an order quantity.
-            let previous = text[..m.start()].chars().next_back();
-            let next = text[m.end()..].chars().next();
-            if previous.is_some_and(|c| c.is_ascii_alphabetic() || c == '-') || next == Some('-') {
-                return None;
-            }
-            amounts::parse_exact(&m.as_str().replace(',', ""))
-        })
-        .collect::<Vec<_>>();
+    let mut new_terms = amounts_in(current);
+    let mut old_terms: Vec<_> = recent.iter().flat_map(|text| amounts_in(text)).collect();
+    let mut from_current = false;
     let pair = if args.get("windows").is_some() {
         ["quantity_mt_per_step", "start_price_usd"]
     } else {
@@ -63,12 +74,16 @@ pub(in crate::desk) fn independent_bid(text: &str, arguments: &str) -> bool {
         let Some(value) = args[key].as_str().and_then(amounts::parse_exact) else {
             return false;
         };
-        let Some(index) = numbers.iter().position(|n| *n == value) else {
+        if let Some(index) = new_terms.iter().position(|n| *n == value) {
+            new_terms.swap_remove(index);
+            from_current = true;
+        } else if let Some(index) = old_terms.iter().position(|n| *n == value) {
+            old_terms.swap_remove(index);
+        } else {
             return false;
-        };
-        numbers.swap_remove(index);
+        }
     }
-    true
+    from_current
 }
 
 pub(in crate::desk) fn unavailable() -> ApiError {
@@ -330,17 +345,32 @@ mod tests {
             "Buy 30 MT at $1900.50",
             "Compare 30 at 900.50",
         ] {
-            assert!(!independent_bid(text, args), "{text}");
+            assert!(!independent_bid(text, &[], args), "{text}");
         }
         for text in [
             "Buy 30 mt at $900.50",
             "Bid 30.00 MT at 900.5",
             "买入30吨，出价900.50美元",
         ] {
-            assert!(independent_bid(text, args), "{text}");
+            assert!(independent_bid(text, &[], args), "{text}");
         }
         let args = r#"{"quantity_mt":"900","limit_price_usd":"900.00"}"#;
-        assert!(!independent_bid("Bid 900", args));
-        assert!(independent_bid("Bid 900 MT at 900", args));
+        assert!(!independent_bid("Bid 900", &[], args));
+        assert!(independent_bid("Bid 900 MT at 900", &[], args));
+    }
+
+    #[test]
+    fn a_bid_can_arrive_in_two_messages_but_consent_never_completes_it() {
+        let args = r#"{"quantity_mt":"500","limit_price_usd":"640"}"#;
+        let earlier = ["Bid 500 MT B30 Singapore SPOT".to_owned()];
+        assert!(independent_bid("$640", &earlier, args));
+        assert!(independent_bid("make it 640 then", &earlier, args));
+        for text in ["Yes", "Draft that", "$650", "B640"] {
+            assert!(!independent_bid(text, &earlier, args), "{text}");
+        }
+        let both = ["Bid 500 MT at $640".to_owned()];
+        assert!(!independent_bid("Yes", &both, args));
+        let no_bid = ["I need 500 MT of B30".to_owned()];
+        assert!(!independent_bid("$640", &no_bid, args));
     }
 }

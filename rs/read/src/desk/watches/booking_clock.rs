@@ -14,64 +14,137 @@ static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
         |(?P<compact>[01][0-9]|2[0-3])(?P<minutes>[0-5][0-9])\s*(?:hrs?|hours|h)
     )(?:$|[^a-z0-9:]))
     |\b(?P<word>noon|midnight)\b
-    |(?P<period>上午|下午|晚上|中午|凌晨|早上)?\s*(?P<zh>[01]?[0-9]|2[0-3]|十二|十一|十|[一二两三四五六七八九])\s*[点時时](?:(?P<half>半)|(?P<minute>[0-5]?[0-9])分?)?"
+    |(?P<period>上午|下午|晚上|今晚|明晚|夜里|半夜|午夜|中午|傍晚|凌晨|早上|清晨)?\s*
+        (?P<zh>[01]?[0-9]|2[0-3]|二十[一二三]?|十[一二三四五六七八九]?|[零〇一二两三四五六七八九])\s*[点時时]
+        (?:(?P<half>半)|(?P<quarter>[一三])刻|(?P<minute>[0-5]?[0-9]|[二三四五]?十[一二三四五六七八九]?|[零〇]?[一二三四五六七八九])分?)?
+    |(?P<word_zh>正午|午夜)"
 ).expect("booking clock")
 });
 
-// Accept unambiguous clock spellings only. A bare 2000 is usually a price.
-fn latest_clock(text: &str) -> Option<(u32, u32)> {
-    let text = text.replace('：', ":");
-    let c = CLOCK.captures_iter(&text).last()?;
-    if let Some(word) = c.name("word") {
-        return Some((
-            if word.as_str().eq_ignore_ascii_case("noon") {
-                12
-            } else {
-                0
-            },
-            0,
-        ));
+pub(in crate::desk) fn word_number(word: &str) -> Option<u32> {
+    Some(match word {
+        "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        "eleven" => 11,
+        "twelve" => 12,
+        _ => return None,
+    })
+}
+
+/// A Chinese number below sixty, such as 五, 零五, 十二 or 四十五.
+pub(in crate::desk) fn chinese_number(text: &str) -> Option<u32> {
+    let digit = |text: &str| {
+        Some(match text {
+            "零" | "〇" => 0,
+            "一" => 1,
+            "二" | "两" => 2,
+            "三" => 3,
+            "四" => 4,
+            "五" => 5,
+            "六" => 6,
+            "七" => 7,
+            "八" => 8,
+            "九" => 9,
+            _ => return None,
+        })
+    };
+    let Some((tens, ones)) = text.split_once('十') else {
+        let plain = text.trim_start_matches(['零', '〇']);
+        return digit(if plain.is_empty() { "零" } else { plain });
+    };
+    let tens = if tens.is_empty() { 1 } else { digit(tens)? };
+    let ones = if ones.is_empty() { 0 } else { digit(ones)? };
+    Some(tens * 10 + ones)
+}
+
+fn number(text: &str) -> Option<u32> {
+    text.parse()
+        .ok()
+        .or_else(|| word_number(&text.to_ascii_lowercase()))
+        .or_else(|| chinese_number(text))
+}
+
+/// The hour of the day that a Chinese period and hour name together. `None`
+/// when the pair contradicts itself, so the buyer is asked again.
+fn period_hour(period: &str, hour: u32) -> Option<u32> {
+    match (period, hour) {
+        ("", _) => Some(hour),
+        ("凌晨" | "早上" | "清晨" | "上午", 0..=11) => Some(hour),
+        ("凌晨", 12) => Some(0),
+        ("中午", 11 | 12) => Some(hour),
+        ("中午", 1 | 2) => Some(hour + 12),
+        ("下午" | "傍晚", 12..=19) => Some(hour),
+        ("下午" | "傍晚", 1..=11) => Some(hour + 12),
+        ("晚上" | "今晚" | "明晚" | "夜里" | "半夜" | "午夜", 0 | 12) => Some(0),
+        // 晚上两点 is after midnight.
+        ("晚上" | "今晚" | "明晚" | "夜里" | "半夜" | "午夜", 1..=4 | 17..=23) => {
+            Some(hour)
+        }
+        ("晚上" | "今晚" | "明晚" | "夜里" | "半夜" | "午夜", 5..=11) => {
+            Some(hour + 12)
+        }
+        _ => None,
     }
-    let field = |key| c.name(key).map(|m| m.as_str()).unwrap_or("");
+}
+
+// Accept unambiguous clock spellings only. A bare 2000 is usually a price.
+fn clocks(text: &str) -> Vec<(u32, u32)> {
+    let text = text.replace('：', ":");
+    CLOCK
+        .captures_iter(&text)
+        .filter_map(|c| clock(&c))
+        .collect()
+}
+
+fn clock(c: &regex::Captures<'_>) -> Option<(u32, u32)> {
+    let field = |key| c.name(key).map_or("", |m| m.as_str());
+    match field("word").to_ascii_lowercase().as_str() {
+        "noon" => return Some((12, 0)),
+        "midnight" => return Some((0, 0)),
+        _ => {}
+    }
+    match field("word_zh") {
+        "正午" => return Some((12, 0)),
+        "午夜" => return Some((0, 0)),
+        _ => {}
+    }
     let hour = ["h", "twelve", "compact", "zh"]
         .into_iter()
         .find_map(|key| c.name(key))?
         .as_str();
-    let mut hour = match hour.to_ascii_lowercase().as_str() {
-        "one" | "一" => 1,
-        "two" | "二" | "两" => 2,
-        "three" | "三" => 3,
-        "four" | "四" => 4,
-        "five" | "五" => 5,
-        "six" | "六" => 6,
-        "seven" | "七" => 7,
-        "eight" | "八" => 8,
-        "nine" | "九" => 9,
-        "ten" | "十" => 10,
-        "eleven" | "十一" => 11,
-        "twelve" | "十二" => 12,
-        n => n.parse().ok()?,
-    };
+    let hour = number(hour)?;
     let suffix = format!("{}{}", field("ampm"), field("ap")).to_ascii_lowercase();
-    let period = field("period");
-    if !suffix.is_empty() || !period.is_empty() {
-        if hour == 0 || hour > 12 {
-            return None;
-        }
-        let pm = suffix.starts_with('p') || matches!(period, "下午" | "晚上" | "中午");
-        hour = hour % 12 + if pm { 12 } else { 0 };
-    }
+    let hour = if suffix.is_empty() {
+        period_hour(field("period"), hour)?
+    } else if (1..=12).contains(&hour) {
+        hour % 12 + if suffix.starts_with('p') { 12 } else { 0 }
+    } else {
+        return None;
+    };
     let minute = if c.name("half").is_some() {
         30
+    } else if let Some(quarters) = c.name("quarter") {
+        number(quarters.as_str())? * 15
     } else {
         ["m", "minutes", "minute"]
             .into_iter()
-            .find_map(|key| field(key).parse().ok())
-            .unwrap_or(0)
+            .find_map(|key| c.name(key))
+            .map_or(Some(0), |m| number(m.as_str()))?
     };
     Some((hour, minute))
 }
 
+/// Whether the buyer named the proposed local time. One message can hold
+/// several times, such as a deadline and a wish for an early note. The
+/// newest message that names any time replaces the earlier ones.
 pub(super) fn supported(
     current: &str,
     recent: &[String],
@@ -81,19 +154,30 @@ pub(super) fn supported(
     if proposed.second() != 0 || proposed.nanosecond() != 0 {
         return false;
     }
-    let clock = latest_clock(current).or_else(|| {
+    let named_now = clocks(current);
+    let named = if named_now.is_empty() {
         // A subsequent answer may supply a different missing term. Only
         // consult recent user turns for this vessel, stopping at a new mention.
         let name = vessel.to_lowercase();
-        let index = recent
-            .iter()
-            .rposition(|s| s.to_lowercase().contains(&name))?;
         if current.to_lowercase().contains(&name) {
-            return None;
+            return false;
         }
-        recent[index..].iter().rev().find_map(|s| latest_clock(s))
-    });
-    clock == Some((proposed.hour(), proposed.minute()))
+        let Some(index) = recent
+            .iter()
+            .rposition(|s| s.to_lowercase().contains(&name))
+        else {
+            return false;
+        };
+        recent[index..]
+            .iter()
+            .rev()
+            .map(|s| clocks(s))
+            .find(|times| !times.is_empty())
+            .unwrap_or_default()
+    } else {
+        named_now
+    };
+    named.contains(&(proposed.hour(), proposed.minute()))
 }
 
 #[cfg(test)]
@@ -105,7 +189,7 @@ mod tests {
             "500 MT on Jan 11-12. Long at 2000, target 35.",
             "2027 年 1 月 11 到 12 日在鹿特丹交付 500 吨，开仓价每吨 2000 美元，目标低于 35 美元。",
         ] {
-            assert_eq!(latest_clock(s), None);
+            assert!(clocks(s).is_empty(), "{s}");
         }
         for (s, clock) in [
             ("Friday 3 pm Rotterdam", (15, 0)),
@@ -117,10 +201,46 @@ mod tests {
             ("Booking 12:10 am", (0, 10)),
             ("1500 hrs", (15, 0)),
             ("noon", (12, 0)),
+            ("晚上12点", (0, 0)),
+            ("晚上十二点", (0, 0)),
+            ("午夜12点", (0, 0)),
+            ("午夜", (0, 0)),
+            ("正午", (12, 0)),
+            ("晚上8点", (20, 0)),
+            ("晚上20点", (20, 0)),
+            ("今晚九点半", (21, 30)),
+            ("晚上两点", (2, 0)),
+            ("凌晨12点半", (0, 30)),
+            ("早上九点", (9, 0)),
+            ("上午十点一刻", (10, 15)),
+            ("中午11点半", (11, 30)),
+            ("中午12点", (12, 0)),
+            ("中午一点", (13, 0)),
+            ("下午三点四十五分", (15, 45)),
+            ("下午三点零五分", (15, 5)),
+            ("下午3点45分", (15, 45)),
+            ("二十点", (20, 0)),
+            ("二十三点十分", (23, 10)),
+            ("十五点", (15, 0)),
         ] {
-            assert_eq!(latest_clock(s), Some(clock), "{s}");
+            assert_eq!(clocks(s), [clock], "{s}");
         }
     }
+    #[test]
+    fn a_contradictory_period_is_not_a_clock() {
+        for s in ["上午12点", "上午15点", "中午8点", "下午0点"] {
+            assert!(clocks(s).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_deadline_can_stand_beside_another_time_in_the_same_message() {
+        let text = "Aurora closes at 3 pm. Send me a note at 9 am too.";
+        let at = |clock: &str| format!("2027-01-08T{clock}:00Z").parse().unwrap();
+        assert!(supported(text, &[], "Aurora", at("15:00")));
+        assert!(!supported(text, &[], "Aurora", at("16:00")));
+    }
+
     #[test]
     fn an_early_reminder_never_supplies_or_changes_an_explicit_booking_clock() {
         let cutoff = "2027-01-08T14:30:00Z".parse().unwrap();
@@ -140,7 +260,7 @@ mod tests {
                 assert!(!supported(lead, &[], "Aurora", cutoff));
             }
         }
-        assert_eq!(latest_clock("2027-01-08T14:30:45Z"), None);
+        assert!(clocks("2027-01-08T14:30:45Z").is_empty());
     }
 
     #[test]

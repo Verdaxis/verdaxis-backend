@@ -32,8 +32,6 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub(in crate::desk) use crate::desk::watches::offer::{Candidate, candidates};
-
 pub(super) const PATH: &str = "/api/desk/triggers/from-physical-offer/{artifact_id}";
 const KIND: TriggerKind = TriggerKind::PhysicalOffer;
 

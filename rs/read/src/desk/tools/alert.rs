@@ -1,16 +1,21 @@
 //! Prepare an alert for review in chat. Only the authenticated trigger and
 //! profile routes can enable it after the trader confirms.
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 use uuid::Uuid;
 
-use super::{ToolContext, ToolError, ToolOutput, advisor};
+use super::{ToolContext, ToolError, ToolName, ToolOutput, advisor};
 use crate::MarketPolicy;
 use crate::desk::{
+    amounts,
     artifacts::DeskArtifact,
     proactive::reactor::voyage_ports,
     profile,
-    triggers::{StoredTrigger, TriggerKind, brief_clock, owned_triggers, validate_config},
+    triggers::{
+        StoredTrigger, TriggerKind, brief_clock, owned_triggers, physical_offer, validate_config,
+    },
 };
 
 pub(super) const DRAFT_ALERT: (&str, &str) = (
@@ -50,15 +55,107 @@ pub(super) struct DraftAlert {
     minute_utc: Option<u8>,
 }
 
-// The price-only trigger has neither a volume nor a deadline. This also
-// applies when a specific request reaches the model on an older client.
-fn require_price_only(context: &ToolContext) -> Result<(), ToolError> {
-    if crate::desk::orchestrator::offer_chat::size_or_deadline(&context.source_text) {
+pub(super) const DRAFT_OFFER_ALERT: (&str, &str) = (
+    "Draft a one-time alert for one SPOT offer that covers a saved physical voyage in full before its booking cutoff. \
+     Use it when the buyer wants the whole stem, a set quantity or a saved vessel at a target price. \
+     Get watch_id from find_voyages. The saved voyage sets the fuel, port, tonnes and deadline. If the buyer states \
+     different ones, ask before drafting. The target is an offer price before delivery costs, in USD/MT. Ask if it is missing. \
+     Below or under is lt. At most, or at or below, is lte. The buyer turns it on from the card. Never say it is active.",
+    r#"{"type":"object","properties":{
+        "watch_id":{"type":"string","description":"An active physical voyage from find_voyages."},
+        "comparator":{"type":"string","enum":["lt","lte"]},
+        "target_usd_per_mt":{"type":"string","description":"The buyer's own target in USD/MT, exact decimal text."}
+    },"required":["watch_id","comparator","target_usd_per_mt"],"additionalProperties":false}"#,
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DraftOfferAlert {
+    watch_id: Uuid,
+    comparator: String,
+    target_usd_per_mt: String,
+}
+
+/// Prepare the card only. The buyer's approval binds to these exact terms.
+pub(super) async fn draft_offer_alert(
+    context: &ToolContext,
+    input: DraftOfferAlert,
+) -> Result<ToolOutput, ToolError> {
+    let own_words = std::iter::once(&context.source_text).chain(context.recent_buyer_texts.iter());
+    let stated = amounts::parse_exact(&input.target_usd_per_mt).is_some_and(|target| {
+        own_words
+            .map(|text| text.to_lowercase())
+            .any(|text| amounts::quoted_numbers(&text).any(|figure| figure == target))
+    });
+    if !stated {
         return Err(ToolError::invalid(
-            "A price-only alert cannot enforce a quantity or booking cutoff. Ask which saved SPOT requirement to check.",
+            "The buyer did not give this target. Ask for the offer price in USD per MT.",
         ));
     }
-    Ok(())
+    let app = context.app.clone();
+    let actor = context.actor;
+    let terms = crate::run_admitted(&context.app, move |conn| {
+        Box::pin(async move {
+            profile::ensure_not_paused(conn, &actor).await?;
+            physical_offer::draft(
+                conn,
+                &app,
+                actor,
+                input.watch_id,
+                &input.comparator,
+                &input.target_usd_per_mt,
+            )
+            .await
+        })
+    })
+    .await?;
+    let mut content = json!({"physical_offer_draft":terms,"active":false});
+    if let Some(terms) = content["physical_offer_draft"].as_object_mut() {
+        terms.remove("watch_id");
+        terms.remove("revision");
+    }
+    Ok(ToolOutput::with_artifact(
+        content,
+        DeskArtifact::PhysicalOfferDraft {
+            artifact_id: Uuid::new_v4(),
+            terms,
+        },
+    ))
+}
+
+// Recognize more restrictions than an alert can enforce. In particular,
+// tons without "metric" and numbers in words still rule out a size-free
+// alert. An ordinary quote such as "USD 950 per tonne" has no quantity.
+static SHIPMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:(?:whole|full|entire) (?:lot|stem|amount|quantity|booking|requirement)|",
+        r"booking (?:closes|deadline|cut[ -]?off)|saved voyage|enough for|cut[ -]?off|deadline|before|until|through|",
+        r"by (?:today|tomorrow|next|mon|tue|wed|thu|fri|sat|sun)\w*|",
+        r"(?:single|one) (?:spot )?(?:offer|ask|supplier|seller|lot)|",
+        r"(?:[0-9,.]+|hundred|thousand)\s*[-‐‑–]?\s*(?:mt|t|(?:metric )?ton(?:ne)?s?))\b",
+        r"|截止|整批|足量|单笔|一笔|(?:[0-9零一二三四五六七八九十百千万两])\s*(?:公?吨|mt)"
+    ))
+    .expect("shipment terms")
+});
+
+/// Generic price_below triggers are inclusive, indefinite, best-price
+/// alerts. Never fall back to one when the buyer requested a specific lot.
+fn size_or_deadline(text: &str) -> bool {
+    SHIPMENT.is_match(text)
+}
+
+// The price-only trigger has neither a volume nor a deadline.
+fn require_price_only(context: &ToolContext) -> Result<(), ToolError> {
+    if !size_or_deadline(&context.source_text) {
+        return Ok(());
+    }
+    Err(ToolError::invalid(
+        if ToolName::DraftOfferAlert.available_for(context) {
+            "A price-only alert cannot enforce a quantity or booking cutoff. Use find_voyages, then draft_offer_alert for a saved physical voyage. If none fits, ask which saved requirement to check."
+        } else {
+            "A price-only alert cannot enforce a quantity or booking cutoff. Ask which saved SPOT requirement to check."
+        },
+    ))
 }
 
 pub(super) async fn draft_alert(
@@ -292,6 +389,27 @@ mod tests {
             "market_product":product_code("Methanol","Bio"),"delivery_point":" Singapore ",
             "threshold_usd_per_mt":"748.0050"
         }})
+    }
+
+    #[test]
+    fn a_price_only_alert_cannot_drop_a_quantity_or_a_deadline() {
+        for text in [
+            "Watch 500 MT for Aurora below $950 and buy it.",
+            "Notify me once if 500 MT for Aurora is below $950 until Friday.",
+            "Let me know when 500t for Aurora is under $950 delivered.",
+            "Watch a 500-tonne offer for Aurora below $950 until Friday.",
+            "Alert me for a single ask under $950 before the cutoff.",
+            "Watch five hundred tonnes for Aurora below $950.",
+            "如果 Aurora 的五百吨现货报价低于每吨 950 美元，提醒我。",
+        ] {
+            assert!(size_or_deadline(text), "{text}");
+        }
+        for text in [
+            "Alert me when Bio Methanol in Rotterdam is at or below $950/MT.",
+            "What's B30 at, and alert me below $900",
+        ] {
+            assert!(!size_or_deadline(text), "{text}");
+        }
     }
 
     #[test]

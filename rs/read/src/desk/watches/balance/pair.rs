@@ -128,6 +128,14 @@ pub(super) fn named_report(text: &str) -> bool {
     Named::parse(text).is_some()
 }
 
+/// Only a message that is an amount report as a whole can skip the model. A
+/// tonnage inside another request, such as a search, is not a report.
+pub(super) fn understood(text: &str) -> bool {
+    named_report(text)
+        || one_amount(text)
+        || Pair::parse(text, &plain_text(MAX_QUANTITY_MT)).is_some()
+}
+
 /// Keep the named context for a lone amount, never for a possible change
 /// of vessel or terms. Even a valid single leg cannot supply the other.
 pub(super) fn one_amount(input: &str) -> bool {
@@ -294,6 +302,19 @@ mod tests {
             "实货 300 吨，掉期 500 美元",
         ] {
             assert!(Pair::parse(text, "500").is_none(), "{text}");
+        }
+        for text in [
+            "300 MT",
+            "300 of each",
+            "Aurora Bio Methanol: still 500 of both",
+        ] {
+            assert!(understood(text), "{text}");
+        }
+        for text in [
+            "Find me 300 MT of Bio Methanol in Rotterdam",
+            "What happens to the 300 MT if the swap closes?",
+        ] {
+            assert!(!understood(text), "{text}");
         }
         assert!(partial("300 MT"));
         assert!(partial("300 needed"));

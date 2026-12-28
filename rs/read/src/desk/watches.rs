@@ -3,7 +3,7 @@
 //! Command retries return the response of that revision, not the latest state.
 pub(super) mod balance;
 mod book;
-mod booking_clock;
+pub(super) mod booking_clock;
 pub(super) mod chat;
 pub(super) mod coverage_hold;
 pub(in crate::desk) mod offer;

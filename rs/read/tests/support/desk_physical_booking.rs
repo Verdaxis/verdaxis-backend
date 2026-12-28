@@ -90,8 +90,15 @@ async fn post(f: &Fixture, url: &str, data: Value, expected: StatusCode) -> Valu
     reply
 }
 
-async fn send(f: &Fixture, thread: Uuid, data: Value) -> Value {
-    let (status, reply) = f.post_turn(f.buyer, thread, data).await;
+const WORDS: &str = "Please check the booking details on the card.";
+
+/// The model reads the buyer's message and proposes these terms.
+fn booking_replies(terms: &Value) -> Vec<ChatReply> {
+    vec![tool_reply("draft_voyage", terms.clone()), text_reply(WORDS)]
+}
+
+async fn send(f: &Fixture, thread: Uuid, data: Value, replies: Vec<ChatReply>) -> Value {
+    let (status, reply) = f.turn(f.buyer, thread, data, replies).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["proposals"], json!([]));
     assert_eq!(
@@ -149,10 +156,13 @@ async fn a_physical_booking_needs_explicit_save_then_delivers_two_reminders_and_
     for zh in [true, false] {
         let thread = f.thread(f.buyer).await;
         let data = body(&message(cutoff, zh));
-        let first = send(&f, thread, data.clone()).await;
+        let first = send(&f, thread, data.clone(), booking_replies(&terms)).await;
         assert_eq!(first["replayed"], false);
+        assert_eq!(first["assistant_event"]["content"]["reply"], WORDS);
         let shown = draft(&first, &terms);
-        let replay = send(&f, thread, data).await;
+        let calls = f.model.calls();
+        let replay = send(&f, thread, data, Vec::new()).await;
+        assert_eq!(f.model.calls(), calls);
         assert_eq!(replay["replayed"], true);
         assert_eq!(draft(&replay, &terms), shown);
         assert_eq!(f.events(f.buyer, thread).await[1]["artifacts"][0], shown);
@@ -175,6 +185,7 @@ async fn a_physical_booking_needs_explicit_save_then_delivers_two_reminders_and_
         reviewed = Some((thread, shown));
     }
     let (thread, shown) = reviewed.unwrap();
+    let calls = f.model.calls();
     let input = command(&terms, shown["artifact_id"].clone());
     let save = || post(&f, WATCHES, input.clone(), StatusCode::CREATED);
     let (watch, replay) = tokio::join!(save(), save());
@@ -270,8 +281,7 @@ async fn a_physical_booking_needs_explicit_save_then_delivers_two_reminders_and_
             .await,
         2
     );
-    assert_eq!(f.model.calls(), 0);
-    assert!(f.model.verifier_messages.lock().unwrap().is_empty());
+    assert_eq!(f.model.calls(), calls, "reminders need no model");
     no_trades(&f).await;
     f.assert_chain_valid().await;
 }
@@ -285,22 +295,25 @@ async fn a_physical_stem_without_a_booking_clock_asks_first_and_keeps_the_buyers
     let thread = f.thread(f.buyer).await;
     let when = format!("Booking closes at {} UTC.", cutoff.format("%Y-%m-%d %H:%M"));
     let prompt = message(cutoff, false).replace(&format!("{when} "), "");
-    let question = send(&f, thread, body(&prompt)).await;
+    let terms = request(cutoff);
+    // The model must not fill in a deadline that the buyer never gave.
+    let replies = vec![
+        tool_reply("draft_voyage", terms.clone()),
+        text_reply("What time does booking close?"),
+    ];
+    let question = send(&f, thread, body(&prompt), replies).await;
     assert_eq!(question["artifacts"], json!([]));
-    let reply = &question["assistant_event"]["content"];
-    assert_eq!(reply["tool_calls"], json!([]));
-    let words = reply["reply"].as_str().unwrap().to_lowercase();
-    assert!(words.contains("book") && words.contains("time"), "{words}");
+    let refused = voyage_tool_result(&f, "draft_voyage");
+    let reason = refused["error"]["message"].as_str().unwrap();
+    assert!(reason.contains("local booking deadline"), "{reason}");
     assert_eq!(get(&f, BOTH).await["watches"], json!([]));
-    let checked = send(&f, thread, body(&when)).await;
-    draft(&checked, &request(cutoff));
+    let checked = send(&f, thread, body(&when), booking_replies(&terms)).await;
+    draft(&checked, &terms);
     assert_eq!(
         f.count("SELECT count(*) FROM public.desk_watch_commands")
             .await,
         0
     );
-    assert_eq!(f.model.calls(), 0);
-    assert!(f.model.verifier_messages.lock().unwrap().is_empty());
     no_trades(&f).await;
 }
 
@@ -475,10 +488,13 @@ async fn booking_corrections_keep_the_local_clock_and_saved_stem_until_the_buyer
         ),
     );
     let thread = f.thread(f.buyer).await;
-    let first = draft(&send(&f, thread, body(&user)).await, &terms);
+    let replies = booking_replies(&terms);
+    let first = draft(&send(&f, thread, body(&user), replies).await, &terms);
     terms["quantity_mt"] = json!("600");
+    // The clock still comes from the buyer's earlier message.
+    let change = body("Actually, make that 600 MT for Aurora.");
     let review = draft(
-        &send(&f, thread, body("Actually, make that 600 MT.")).await,
+        &send(&f, thread, change, booking_replies(&terms)).await,
         &terms,
     );
     assert_ne!(first["artifact_id"], review["artifact_id"]);
@@ -490,46 +506,35 @@ async fn booking_corrections_keep_the_local_clock_and_saved_stem_until_the_buyer
         StatusCode::CREATED,
     )
     .await;
-    let after = send(&f, thread, body("Actually, make that 800 MT.")).await;
-    assert_eq!(after["artifacts"], json!([]));
-    assert!(
-        after["assistant_event"]["content"]["reply"]
-            .as_str()
-            .unwrap()
-            .contains("already saved")
-    );
     assert_eq!(get(&f, BOTH).await["watches"], json!([saved]));
     assert_eq!(
         f.count("SELECT count(*) FROM public.desk_watch_commands")
             .await,
         1
     );
-    let next = send(
-        &f,
-        thread,
-        body("Would a detour to Houston be worth it for Aurora?"),
-    )
-    .await;
-    let why = &next["assistant_event"]["content"];
+    // The saved stem can price a detour. It has no hedge to mention.
+    let mut costs = super::desk_port_comparison::terms();
+    costs["quantity_mt"] = json!("600");
+    costs["watch_id"] = saved["watch_id"].clone();
+    let detour = body(
+        "Would a detour to Houston save at least $25,000 for Aurora? Delivery is $15/MT at Rotterdam and $12/MT at Houston. $210,000 extra fuel and $28,000 extra port fees. 380 extra hours at $850/hour.",
+    );
+    let replies = vec![
+        tool_reply("find_voyages", json!({"vessel":"Aurora"})),
+        tool_reply("compare_port_offers", costs),
+        text_reply("Here is how the detour compares."),
+    ];
+    let check = send(&f, thread, detour, replies).await;
     assert_eq!(
-        why["turn_evidence"][0]["voyage_source"],
+        check["assistant_event"]["content"]["turn_evidence"][0]["voyage_source"],
         json!({"watch_id":saved["watch_id"],"revision":1,"unhedged":true})
     );
-    assert_eq!(why["turn_evidence"][0]["port_terms"]["quantity_mt"], "600");
-    assert!(
-        !why["reply"]
-            .as_str()
-            .unwrap()
-            .to_lowercase()
-            .contains("hedge")
-    );
-    let check=send(&f,thread,body("Delivery is $15/MT at Rotterdam and $12/MT at Houston. $210,000 extra fuel and $28,000 extra port fees. 380 extra hours at $850/hour.")).await;
     assert_eq!(
         check["artifacts"][0]["comparison"]["terms"]["quantity_mt"],
         "600"
     );
     assert_eq!(check["artifacts"][0]["voyage_linked"], true);
-    assert_eq!(f.model.calls(), 0);
+    no_hedge(&voyage_tool_result(&f, "find_voyages")["watches"][0]);
     no_trades(&f).await;
     f.assert_chain_valid().await;
 }
@@ -552,6 +557,7 @@ async fn a_model_prepared_fuel_reminder_is_a_review_and_cannot_claim_success() {
     model_terms["port"] = json!("rotterdam");
     let mut call = tool_reply("draft_voyage", model_terms);
     call.content = "Saved your booking. I've also ordered your fuel.".into();
+    // The words are lost after the card is ready. A safe line replaces them.
     let (status, reply) = f.turn(f.buyer, thread, body(&text), vec![call]).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     draft(&reply, &terms);
@@ -562,7 +568,11 @@ async fn a_model_prepared_fuel_reminder_is_a_review_and_cannot_claim_success() {
             .to_lowercase()
             .contains("saved")
     );
-    assert_eq!(f.model.calls(), 1);
+    assert_eq!(
+        reply["assistant_event"]["content"]["reply"],
+        "Does this timing work for you?"
+    );
+    assert_eq!(f.model.calls(), 2);
     assert_eq!(get(&f, BOTH).await["watches"], json!([]));
     no_trades(&f).await;
 }
