@@ -71,10 +71,13 @@ class DeskProviders(unittest.TestCase):
             )
             self.assertEqual(options["json"]["model"], "deepseek-v4-1-flash-1017")
             self.assertEqual(options["json"]["tool_choice"], "auto")
+            self.assertEqual(options["json"]["temperature"], 0)
             self.assertNotIn("sentinel", json.dumps(options["json"]))
         self.run_probe("text", "--live", "--chat-model", "mistral-5-flash")
         options = self.http.call_args.kwargs
         self.assertEqual(options["json"]["model"], "mistral-5-flash")
+        self.assertEqual(options["json"]["reasoning_effort"], "low")
+        self.assertNotIn("temperature", options["json"])
         self.ws.assert_not_called()
 
     def test_status_or_free_text_cannot_pass_as_a_tool_call(self):

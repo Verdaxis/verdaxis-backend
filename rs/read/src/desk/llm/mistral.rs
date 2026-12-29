@@ -196,7 +196,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|part| part == needle)
 }
 
-/// The request body: deterministic sampling and the tools in their order.
+/// The request body: the sampling that the model accepts and the tools in their
+/// order.
 fn request_body(request: &ChatRequest) -> Result<Vec<u8>, ModelError> {
     let valid = super::is_supported_model(&request.model)
         && !request.messages.is_empty()
@@ -208,10 +209,16 @@ fn request_body(request: &ChatRequest) -> Result<Vec<u8>, ModelError> {
     let mut payload = json!({
         "model": request.model,
         "messages": messages,
-        "temperature": 0,
         "max_tokens": request.max_tokens,
         "stream": false,
     });
+    if request.model == super::MISTRAL_5_FLASH {
+        // The provider refuses a temperature of 0 for this model. Low is its
+        // shortest reasoning, so the user waits less.
+        payload["reasoning_effort"] = json!("low");
+    } else {
+        payload["temperature"] = json!(0);
+    }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request.tools.iter().map(ToolSpec::to_wire).collect();
         payload["tools"] = json!(tools);
@@ -461,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn request_body_has_tools_and_deterministic_sampling() {
+    fn request_body_has_tools_and_the_sampling_of_its_model() {
         let request = ChatRequest {
             model: super::super::MODELS[0].to_owned(),
             messages: vec![ChatMessage::User("Find B100 offers.".to_owned())],
@@ -474,11 +481,20 @@ mod tests {
         };
         let body: Value = serde_json::from_slice(&request_body(&request).unwrap()).unwrap();
         assert_eq!(body["temperature"], 0);
+        assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["tools"][0]["function"]["name"], "list_markets");
+        let reasoning = ChatRequest {
+            model: super::super::MISTRAL_5_FLASH.to_owned(),
+            ..request
+        };
+        let body: Value = serde_json::from_slice(&request_body(&reasoning).unwrap()).unwrap();
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["tool_choice"], "auto");
         let unknown = ChatRequest {
             model: "unknown".to_owned(),
-            ..request
+            ..reasoning
         };
         assert_eq!(request_body(&unknown), Err(ModelError::InvalidRequest));
     }

@@ -23,7 +23,8 @@ VOICE_URL = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 CHAT_MODEL = "deepseek-v4-1-flash-1017"
-CHAT_MODELS = (CHAT_MODEL, "mistral-5-flash")
+MISTRAL_5_FLASH = "mistral-5-flash"
+CHAT_MODELS = (CHAT_MODEL, MISTRAL_5_FLASH)
 VOICE_MODEL = "gemini-3.8-live"
 VOICE_NAME = "Kore"
 DICTATION_MODEL = "gemini-3.5-transcribe-live"
@@ -45,12 +46,15 @@ def text_probe(key: str, model: str) -> str:
         "messages": [
             {"role": "user", "content": "Call read_sample once with no arguments."}
         ],
-        "temperature": 0,
         "max_tokens": 512,
         "stream": False,
         "tools": [{"type": "function", "function": TOOL}],
         "tool_choice": "auto",
     }
+    if model == MISTRAL_5_FLASH:
+        request["reasoning_effort"] = "low"
+    else:
+        request["temperature"] = 0
     with httpx.stream(
         "POST",
         CHAT_URL,
