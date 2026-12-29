@@ -10,13 +10,12 @@ use super::{ToolContext, ToolError, ToolOutput, market::canonical_window};
 use crate::MarketPolicy;
 
 pub const OPEN_VIEW: (&str, &str) = (
-    "Open one view of the app on the user's screen, when the user asks to see or go to it. page \
-     market opens one market and needs market_product and delivery_point; the other pages take no \
-     other argument. home shows the overview, marketplace the listings with the filters last used, \
-     forward_curve the prices by delivery period, trades the trade history. It only changes what \
-     the screen shows and returns no figures.",
+    "Use page current to read the selected market or curve without moving the screen. Other pages \
+     return their name only. To open or change the curve, use forward_curve and pass only the \
+     product, delivery point or period the caller changes. Omitted fields follow the current selection. \
+     Page market needs market_product and delivery_point. Other destinations take only page.",
     r#"{"type":"object","properties":{
-        "page":{"type":"string","enum":["market","home","map","marketplace","forward_curve","watchlist","analytics","trades"]},
+        "page":{"type":"string","enum":["current","market","home","map","marketplace","forward_curve","watchlist","analytics","trades"]},
         "market_product":{"type":"string","description":"Product code from list_markets."},
         "delivery_point":{"type":"string","description":"Delivery point name from list_markets."},
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL. Defaults to SPOT."}
@@ -24,7 +23,7 @@ pub const OPEN_VIEW: (&str, &str) = (
 );
 
 /// A page of the app that both trading roles have.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScreenPage {
     Home,
@@ -42,6 +41,13 @@ pub enum ScreenPage {
 pub enum ScreenView {
     Page {
         page: ScreenPage,
+    },
+    #[serde(rename = "page")]
+    Curve {
+        page: ScreenPage,
+        market_product: String,
+        delivery_point: String,
+        availability_window: String,
     },
     Market {
         market_product: String,
@@ -82,6 +88,7 @@ pub fn followed_market(lookups: &[ScreenView]) -> Option<&ScreenView> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PageArgument {
+    Current,
     Market,
     Home,
     Map,
@@ -101,27 +108,204 @@ pub struct OpenViewArguments {
     availability_window: Option<String>,
 }
 
-pub fn open_view(context: &ToolContext, args: OpenViewArguments) -> Result<ToolOutput, ToolError> {
+/// A route hint, never a source of prices, account data or permissions.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    page: ScreenPage,
+    market: Option<SelectedMarket>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedMarket {
+    product: String,
+    port: String,
+    window: String,
+}
+
+impl Selection {
+    fn market(&self) -> Option<&SelectedMarket> {
+        match self.page {
+            ScreenPage::Marketplace | ScreenPage::ForwardCurve => self.market.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+pub(in crate::desk) async fn dispatch(
+    context: &ToolContext,
+    arguments: serde_json::Value,
+    selection: Option<&Selection>,
+) -> ToolOutput {
+    let result = match super::parse_arguments(arguments) {
+        Ok(args) => open_view(context, args, selection).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(output) => super::bounded(output),
+        Err(error) => ToolOutput::error(&error),
+    }
+}
+
+pub(super) async fn open_view(
+    context: &ToolContext,
+    mut args: OpenViewArguments,
+    selection: Option<&Selection>,
+) -> Result<ToolOutput, ToolError> {
+    let reading = args.page == PageArgument::Current;
+    let selected = selection.and_then(Selection::market);
+    if reading {
+        if args.has_terms() {
+            return Err(ToolError::invalid(
+                "Use current alone to inspect the selected page.",
+            ));
+        }
+        let Some(screen) = selection else {
+            return Err(ToolError::invalid(
+                "No page selection is available. Ask which market to check.",
+            ));
+        };
+        if selected.is_none() {
+            return Ok(ToolOutput::content(
+                json!({"page":screen.page,"note":"Only the page name is known. Use a dedicated tool for data."}),
+            ));
+        }
+        if let Some(market) = selected
+            && screen.page == ScreenPage::Marketplace
+            && market.window.is_empty()
+            && has_market(&context.app.policy, &market.product, &market.port)
+        {
+            return Ok(ToolOutput::content(
+                json!({"page":screen.page,"market_product":market.product,
+                "delivery_point":market.port,"note":"All periods are shown. Ask which period to price."}),
+            ));
+        }
+        args.page = if screen.page == ScreenPage::ForwardCurve {
+            PageArgument::ForwardCurve
+        } else {
+            PageArgument::Market
+        };
+    }
+    if reading || args.page == PageArgument::ForwardCurve {
+        args.inherit(selected);
+    }
+    let requested = args.availability_window.clone();
     let view = args.view(&context.app.policy, context.now)?;
-    Ok(ToolOutput {
-        content: json!({
-            "view": view,
-            "note": "The app was asked to show this view. If the user turned screen moves off or \
-                     has a form open, they get a button to open it instead.",
-        }),
-        screen: Some(view),
-        ..ToolOutput::default()
-    })
+    if reading
+        && let ScreenView::Market {
+            market_product,
+            delivery_point,
+            availability_window,
+        } = view
+    {
+        let args = super::market::SliceArguments {
+            market_product,
+            delivery_point,
+            availability_window,
+            limit_price_usd: None,
+        };
+        return Ok(super::market::get_market_slice(context, args)
+            .await?
+            .showing(None));
+    }
+    let mut content = json!({"view":view});
+    if let ScreenView::Curve {
+        market_product,
+        delivery_point,
+        availability_window,
+        ..
+    } = &view
+    {
+        content["forward_curve"] =
+            super::curve::evidence(context, market_product, delivery_point, availability_window)
+                .await
+                .unwrap_or_else(|_| json!({"unavailable":true}));
+        if let Some(month) = requested
+            && super::curve::quarter_of(&month).as_ref() == Some(availability_window)
+        {
+            content["requested_month"] = json!(month);
+            content["period_note"] = json!(
+                "The curve has no column for that month, so this is its quarter. Say so. The mark is for the quarter, not the month."
+            );
+        }
+        let book = &content["forward_curve"]["selected"];
+        if book.is_object()
+            && (book["book_source"] != "LIVE_ORDER"
+                || book["best_bid_usd_per_mt"].is_null()
+                || book["best_ask_usd_per_mt"].is_null())
+        {
+            super::market::liquidity::attach(
+                context,
+                market_product,
+                delivery_point,
+                availability_window,
+                &mut content,
+            )
+            .await;
+        }
+    }
+    content["note"] = if reading {
+        json!(
+            "Fresh lookup for the selected market, not a screenshot. The displayed snapshot may differ."
+        )
+    } else {
+        json!(
+            "Navigation requested. The app may hold the view for the user to open. This does not confirm what is displayed."
+        )
+    };
+    Ok(ToolOutput::content(content).showing((!reading).then_some(view)))
 }
 
 impl OpenViewArguments {
+    fn has_terms(&self) -> bool {
+        self.market_product.is_some()
+            || self.delivery_point.is_some()
+            || self.availability_window.is_some()
+    }
+
+    fn inherit(&mut self, selected: Option<&SelectedMarket>) {
+        if let Some(market) = selected {
+            self.market_product
+                .get_or_insert_with(|| market.product.clone());
+            self.delivery_point
+                .get_or_insert_with(|| market.port.clone());
+            if !market.window.is_empty() {
+                self.availability_window
+                    .get_or_insert_with(|| market.window.clone());
+            }
+        }
+    }
+
     fn view(
         self,
         policy: &MarketPolicy,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<ScreenView, ToolError> {
         let page = match self.page {
+            PageArgument::Current => return Err(ToolError::invalid("No selected page.")),
             PageArgument::Market => return self.market(policy, now),
+            PageArgument::ForwardCurve if self.has_terms() => {
+                if self.market_product.is_none() || self.delivery_point.is_none() {
+                    return Err(ToolError::invalid(
+                        "Ask for the missing curve product or delivery point.",
+                    ));
+                }
+                let ScreenView::Market {
+                    market_product,
+                    delivery_point,
+                    availability_window,
+                } = self.market(policy, now)?
+                else {
+                    unreachable!()
+                };
+                return Ok(ScreenView::Curve {
+                    page: ScreenPage::ForwardCurve,
+                    market_product,
+                    delivery_point,
+                    availability_window: super::curve::column(&availability_window, now)?,
+                });
+            }
             PageArgument::Home => ScreenPage::Home,
             PageArgument::Map => ScreenPage::Map,
             PageArgument::Marketplace => ScreenPage::Marketplace,
@@ -135,7 +319,7 @@ impl OpenViewArguments {
             || self.availability_window.is_some()
         {
             return Err(ToolError::invalid(
-                "Only page market takes a product, delivery point or window.",
+                "Only market and forward_curve take a product, delivery point or window.",
             ));
         }
         Ok(ScreenView::Page { page })
@@ -184,21 +368,93 @@ mod tests {
     use serde_json::Value;
 
     fn view(arguments: Value) -> Result<ScreenView, ToolError> {
+        with_selection(arguments, None)
+    }
+
+    fn with_selection(
+        arguments: Value,
+        selection: Option<&Selection>,
+    ) -> Result<ScreenView, ToolError> {
         let policy: MarketPolicy = serde_json::from_str(include_str!(
             "../../../../../deploy/rust/market-policy.json"
         ))
         .unwrap();
         let now: DateTime<Utc> = Utc.with_ymd_and_hms(2026, 12, 3, 10, 30, 15).unwrap();
-        serde_json::from_value::<OpenViewArguments>(arguments)
-            .map_err(|_| ToolError::invalid("schema"))?
-            .view(&policy, now)
+        let mut args = serde_json::from_value::<OpenViewArguments>(arguments)
+            .map_err(|_| ToolError::invalid("schema"))?;
+        args.inherit(selection.and_then(Selection::market));
+        args.view(&policy, now)
+    }
+
+    #[test]
+    fn curve_inherits_only_unspecified_fields_and_checks_the_result() {
+        let selected: Selection = serde_json::from_value(json!({"page":"marketplace","market":{"product":"E_METHANOL","port":"Singapore","window":"2027-Q1"}})).unwrap();
+        for (product, port) in [
+            ("E_METHANOL", "Singapore"),
+            ("BIO_METHANOL", "Singapore"),
+            ("E_METHANOL", "Shanghai"),
+            ("BIO_ETHANOL", "Shanghai"),
+        ] {
+            let mut args = json!({"page":"forward_curve"});
+            if product != "E_METHANOL" {
+                args["market_product"] = json!(product);
+            }
+            if port != "Singapore" {
+                args["delivery_point"] = json!(port);
+            }
+            let opened = with_selection(args, Some(&selected)).unwrap();
+            assert_eq!(
+                serde_json::to_value(opened).unwrap(),
+                json!({"kind":"page","page":"forward_curve","market_product":product,"delivery_point":port,"availability_window":"2027-Q1"})
+            );
+        }
+        assert!(view(json!({"page":"forward_curve","delivery_point":"Shanghai"})).is_err());
+        assert!(
+            with_selection(
+                json!({"page":"forward_curve","market_product":"NOPE"}),
+                Some(&selected)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_curve_opens_only_on_a_period_it_shows() {
+        let open = |period: &str| {
+            view(json!({"page":"forward_curve","market_product":"E_METHANOL",
+                "delivery_point":"Singapore","availability_window":period}))
+        };
+        // On 3 December 2026 the only month column is December.
+        for (period, column) in [
+            ("SPOT", "SPOT"),
+            ("2026-12", "2026-12"),
+            ("2027-01", "2027-Q1"),
+            ("2027-12", "2027-Q4"),
+            ("2031-Q4", "2031-Q4"),
+        ] {
+            let opened = serde_json::to_value(open(period).unwrap()).unwrap();
+            assert_eq!(opened["availability_window"], column, "{period}");
+        }
+        // Refused before the screen moves, with the periods to offer instead.
+        for period in ["2026-11", "2027-CAL", "2032-01"] {
+            let error = open(period).unwrap_err();
+            assert!(error.message.contains("quarters up to 2031-Q4"), "{period}");
+        }
+    }
+
+    #[test]
+    fn screen_selection_excludes_client_prices() {
+        let mut frame = json!({"type":"screen_context","selection":{"page":"forward_curve","market":{"product":"B100","port":"Singapore","window":"SPOT"}}});
+        assert!(crate::desk::voice::ClientFrame::parse(&frame.to_string()).is_some());
+        frame["selection"]["market"]["price"] = json!(100);
+        assert!(crate::desk::voice::ClientFrame::parse(&frame.to_string()).is_none());
     }
 
     #[test]
     fn open_view_takes_every_listed_page_and_checks_a_market_against_the_catalog() {
         let schema: Value = serde_json::from_str(OPEN_VIEW.1).unwrap();
         for page in schema["properties"]["page"]["enum"].as_array().unwrap() {
-            if page == "market" {
+            if page == "market" || page == "current" {
                 continue;
             }
             let opened = serde_json::to_value(view(json!({"page": page})).unwrap()).unwrap();

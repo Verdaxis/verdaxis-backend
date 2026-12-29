@@ -8,6 +8,7 @@
 pub mod account;
 pub mod advisor;
 mod alert;
+mod curve;
 pub(super) mod delivered;
 pub(super) mod hedge;
 mod mandate;
@@ -918,7 +919,7 @@ async fn run(
             proposals::list_supply_profiles(context, parse_arguments(arguments)?).await
         }
         ToolName::SaveMemory => proposals::save_memory(context, parse_arguments(arguments)?).await,
-        ToolName::OpenView => screen::open_view(context, parse_arguments(arguments)?),
+        ToolName::OpenView => screen::open_view(context, parse_arguments(arguments)?, None).await,
     }
 }
 

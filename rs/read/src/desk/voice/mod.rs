@@ -52,7 +52,7 @@ use super::artifacts::DeskArtifact;
 use super::llm::ToolSpec;
 
 pub use super::tools::VOICE_SAFE_TOOLS;
-use super::tools::screen::ScreenView;
+use super::tools::screen::{ScreenView, Selection};
 
 /// The most voice sessions that one process holds open. Each holds one live
 /// model connection.
@@ -100,24 +100,28 @@ pub enum VoiceState {
 }
 
 /// One JSON frame from the client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
+    ScreenContext {
+        selection: Option<Selection>,
+    },
     /// The user finished speaking. A dictation then sends its last
     /// transcript and ends.
     EndTurn,
     /// The user ended the session.
     Hangup,
     /// Continue the session in another mode.
-    SetMode { mode: VoiceMode },
+    SetMode {
+        mode: VoiceMode,
+    },
 }
 
 /// The longest JSON frame that a client may send.
 pub const MAX_CLIENT_JSON_BYTES: usize = 1024;
 
 impl ClientFrame {
-    /// Parse one client text frame, or `None` when it is too long or not one
-    /// of the three frames.
+    /// Parse one client text frame, or `None` when it is too long or unsupported.
     pub fn parse(text: &str) -> Option<Self> {
         if text.len() > MAX_CLIENT_JSON_BYTES {
             return None;
@@ -137,6 +141,7 @@ impl ClientFrame {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
+    ScreenReady,
     State {
         state: VoiceState,
     },

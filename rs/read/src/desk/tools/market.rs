@@ -3,6 +3,8 @@
 //! The relations apply every visibility rule, so these tools see only what the
 //! public order book shows. Orders and trades carry no organization, owner or
 //! order identifier in any result.
+pub(super) mod liquidity;
+
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Datelike, Duration, NaiveTime, SecondsFormat, SubsecRound, Utc};
@@ -272,7 +274,19 @@ pub async fn get_market_slice(
         context.now,
     )
     .await?;
-    let output = slice_output(&args, &read, limit);
+    let mut output = slice_output(&args, &read, limit);
+    if read.summary.best_real_ask_usd_per_mt.is_none()
+        || read.summary.best_real_bid_usd_per_mt.is_none()
+    {
+        liquidity::attach(
+            context,
+            &args.market_product,
+            &args.delivery_point,
+            &read.window,
+            &mut output.content,
+        )
+        .await;
+    }
     let view = has_market(
         &context.app.policy,
         &args.market_product,
@@ -700,6 +714,18 @@ async fn offer_page(
     });
     if let Some(screen) = &annual_screen {
         content["annual_screen"] = json!(screen);
+    } else if let [port] = searched_points.as_slice()
+        && !search.certified_only
+        && !artifact_rows.iter().any(|r| r.executable)
+    {
+        liquidity::attach(
+            context,
+            &args.market_product,
+            port,
+            &search.window,
+            &mut content,
+        )
+        .await;
     }
     let screen = search_view(
         &args.market_product,
@@ -838,7 +864,7 @@ pub async fn find_bids(
         bids.first().and_then(|bid| bid["delivery_point"].as_str()),
         &searched_points,
     );
-    let content = json!({
+    let mut content = json!({
         "market_product": args.market_product,
         "availability_window": search.window,
         "searched_points": searched_points,
@@ -846,6 +872,18 @@ pub async fn find_bids(
         "bid_count": bids.len(),
         "bids": bids,
     });
+    if let [port] = searched_points.as_slice()
+        && !bids.iter().any(|r| r["executable"] == true)
+    {
+        liquidity::attach(
+            context,
+            &args.market_product,
+            port,
+            &search.window,
+            &mut content,
+        )
+        .await;
+    }
     Ok(ToolOutput::content(content).showing(screen))
 }
 
