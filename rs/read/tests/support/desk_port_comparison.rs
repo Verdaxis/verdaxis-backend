@@ -67,7 +67,7 @@ pub(super) async fn quote(f: &Fixture, id: Uuid, price: i32) {
     assert_eq!(updated.rows_affected(), 1);
 }
 
-fn context(f: &Fixture, mode: ActorMode) -> ToolContext {
+pub(super) fn context(f: &Fixture, mode: ActorMode) -> ToolContext {
     ToolContext {
         app: f.state.clone(),
         actor: buyer_actor(f),

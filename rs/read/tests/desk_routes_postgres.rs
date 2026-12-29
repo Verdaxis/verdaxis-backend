@@ -11075,6 +11075,8 @@ mod desk_port_comparison;
 mod desk_port_savings;
 #[path = "support/desk_port_voyage.rs"]
 mod desk_port_voyage;
+#[path = "support/desk_trade_context.rs"]
+mod desk_trade_context;
 #[path = "support/desk_trigger_races.rs"]
 mod desk_trigger_races;
 

@@ -3,8 +3,36 @@
 use super::{ToolContext, ToolError};
 use crate::desk::amounts::{money_text, parse_exact};
 use crate::routes::curves_canonical::{curve_projection::default_windows, load_curve};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+/// The quarter that contains a `YYYY-MM` month, or `None` for another period.
+pub(super) fn quarter_of(window: &str) -> Option<String> {
+    let (year, month) = window.split_once('-')?;
+    let month: u32 = month.parse().ok()?;
+    Some(format!("{year}-Q{}", month.checked_sub(1)? / 3 + 1))
+}
+
+/// The curve column that shows a canonical period. The curve has spot, the
+/// months left in this quarter and then whole quarters, so a later month is
+/// read from its quarter.
+pub(super) fn column(window: &str, now: DateTime<Utc>) -> Result<String, ToolError> {
+    let columns = default_windows(now.date_naive(), false);
+    if let Some(column) = [Some(window.to_owned()), quarter_of(window)]
+        .into_iter()
+        .flatten()
+        .find(|period| columns.contains(period))
+    {
+        return Ok(column);
+    }
+    let last = columns.last().map_or("SPOT", String::as_str);
+    Err(ToolError::invalid(format!(
+        "The curve has no {window} column. It shows spot, the months left in this quarter and \
+         quarters up to {last}. Ask which one to open."
+    )))
+}
+
+/// Evidence for one curve column, as [`column`] returns it.
 pub(super) async fn evidence(
     context: &ToolContext,
     product: &str,
@@ -22,11 +50,6 @@ pub(super) async fn evidence(
         .to_string();
     // Use the UTC horizon the workspace actually plots, including empty periods.
     let windows = default_windows(context.now.date_naive(), false);
-    if !windows.iter().any(|w| w == window) {
-        return Err(ToolError::invalid(
-            "That period is outside the displayed curve.",
-        ));
-    }
     let query =
         json!({"shape":"table", "market_products":[product], "delivery_point_ids":[point_id]});
     let table = load_curve(&context.app, &query, context.now).await?;
