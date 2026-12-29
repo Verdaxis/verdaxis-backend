@@ -1,4 +1,8 @@
-//! DeepSeek through the Mistral chat completions API, with native tool calls.
+//! The desk models through the Mistral chat completions API, with native tool
+//! calls.
+//!
+//! A model that reasons can return its thinking as separate content parts. The
+//! client drops those parts, so they never reach the user or the history.
 //!
 //! DeepSeek can write provider control text into the visible reply: DSML tool
 //! markup or `<｜...｜>` thinking tokens. The client removes that text. When
@@ -192,7 +196,8 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|part| part == needle)
 }
 
-/// The request body: deterministic sampling and the tools in their order.
+/// The request body: the sampling that the model accepts and the tools in their
+/// order.
 fn request_body(request: &ChatRequest) -> Result<Vec<u8>, ModelError> {
     let valid = super::is_supported_model(&request.model)
         && !request.messages.is_empty()
@@ -204,10 +209,16 @@ fn request_body(request: &ChatRequest) -> Result<Vec<u8>, ModelError> {
     let mut payload = json!({
         "model": request.model,
         "messages": messages,
-        "temperature": 0,
         "max_tokens": request.max_tokens,
         "stream": false,
     });
+    if request.model == super::MISTRAL_5_FLASH {
+        // The provider refuses a temperature of 0 for this model. Low is its
+        // shortest reasoning, so the user waits less.
+        payload["reasoning_effort"] = json!("low");
+    } else {
+        payload["temperature"] = json!(0);
+    }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request.tools.iter().map(ToolSpec::to_wire).collect();
         payload["tools"] = json!(tools);
@@ -250,14 +261,15 @@ fn parse_reply(bytes: &[u8]) -> Result<Attempt, ModelError> {
     Ok(Attempt::Clean(reply))
 }
 
-/// Message content is a string, null, or a list of text parts.
+/// Message content is a string, null, or a list of text and thinking parts.
+/// Only the text is part of the answer.
 fn message_text(content: &Value) -> Result<String, ModelError> {
     match content {
         Value::Null => Ok(String::new()),
         Value::String(text) => Ok(text.clone()),
         Value::Array(parts) => {
             let mut text = String::new();
-            for part in parts {
+            for part in parts.iter().filter(|part| part["type"] != "thinking") {
                 let piece = part["text"].as_str().ok_or(ModelError::InvalidResponse)?;
                 text.push_str(piece);
             }
@@ -402,6 +414,22 @@ mod tests {
     }
 
     #[test]
+    fn thinking_parts_are_dropped_and_other_unknown_parts_are_refused() {
+        let thinking = json!({"type": "thinking",
+            "thinking": [{"type": "text", "text": "Private reasoning."}]});
+        let answer = json!([thinking, {"type": "text", "text": "Best ask is 748.00."}]);
+        let Attempt::Clean(reply) = parse_reply(&response(answer, Value::Null)).unwrap() else {
+            panic!("a reply with thinking is a clean reply");
+        };
+        assert_eq!(reply.content, "Best ask is 748.00.");
+        let unknown = json!([thinking, {"type": "image_url", "image_url": "x"}]);
+        assert_eq!(
+            parse_reply(&response(unknown, Value::Null)),
+            Err(ModelError::InvalidResponse)
+        );
+    }
+
+    #[test]
     fn malformed_responses_are_refused() {
         assert_eq!(parse_reply(b"not json"), Err(ModelError::InvalidResponse));
         let two_choices = json!({"choices": [{"message": {}}, {"message": {}}]});
@@ -440,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn request_body_has_tools_and_deterministic_sampling() {
+    fn request_body_has_tools_and_the_sampling_of_its_model() {
         let request = ChatRequest {
             model: super::super::MODELS[0].to_owned(),
             messages: vec![ChatMessage::User("Find B100 offers.".to_owned())],
@@ -453,11 +481,20 @@ mod tests {
         };
         let body: Value = serde_json::from_slice(&request_body(&request).unwrap()).unwrap();
         assert_eq!(body["temperature"], 0);
+        assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["tools"][0]["function"]["name"], "list_markets");
+        let reasoning = ChatRequest {
+            model: super::super::MISTRAL_5_FLASH.to_owned(),
+            ..request
+        };
+        let body: Value = serde_json::from_slice(&request_body(&reasoning).unwrap()).unwrap();
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["reasoning_effort"], "low");
+        assert_eq!(body["tool_choice"], "auto");
         let unknown = ChatRequest {
             model: "unknown".to_owned(),
-            ..request
+            ..reasoning
         };
         assert_eq!(request_body(&unknown), Err(ModelError::InvalidRequest));
     }

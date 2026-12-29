@@ -509,6 +509,13 @@ mod tests {
 
     #[test]
     fn unsupported_models_and_unsafe_settings_are_refused() {
+        for model in crate::desk::llm::MODELS {
+            let options = DeskOptions {
+                model: model.to_owned(),
+                ..Default::default()
+            };
+            assert!(options.validate().is_ok(), "{model}");
+        }
         for model in ["unknown", "deepseek v4", "\u{e9}"] {
             let options = DeskOptions {
                 model: model.to_owned(),

@@ -71,7 +71,13 @@ class DeskProviders(unittest.TestCase):
             )
             self.assertEqual(options["json"]["model"], "deepseek-v4-1-flash-1017")
             self.assertEqual(options["json"]["tool_choice"], "auto")
+            self.assertEqual(options["json"]["temperature"], 0)
             self.assertNotIn("sentinel", json.dumps(options["json"]))
+        self.run_probe("text", "--live", "--chat-model", "mistral-5-flash")
+        options = self.http.call_args.kwargs
+        self.assertEqual(options["json"]["model"], "mistral-5-flash")
+        self.assertEqual(options["json"]["reasoning_effort"], "low")
+        self.assertNotIn("temperature", options["json"])
         self.ws.assert_not_called()
 
     def test_status_or_free_text_cannot_pass_as_a_tool_call(self):
@@ -120,6 +126,9 @@ class DeskProviders(unittest.TestCase):
         src = Path(__file__).resolve().parents[2] / "rs" / "read" / "src"
         desk = (src / "runtime" / "desk_config.rs").read_text()
         dictate = (src / "agent" / "voice.rs").read_text()
+        models = (src / "desk" / "llm" / "mod.rs").read_text()
+        for model in smoke.CHAT_MODELS:
+            self.assertIn(f'"{model}"', models)
         for name, value in (
             ("DEFAULT_MODEL", smoke.CHAT_MODEL),
             ("DEFAULT_VOICE_MODEL", smoke.VOICE_MODEL),
