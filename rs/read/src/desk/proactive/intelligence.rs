@@ -30,7 +30,7 @@ struct Finding {
 const REVIEW: &str = r#"You are Vela, a buyer's procurement colleague deciding whether to interrupt them now. Choose the single most useful decision across these independent cases. Silence is success when nothing needs attention. Consider urgency, how much volume is at stake and what changed since you last reached out. A substantial change in the matching ask can justify an early comparison even well before booking. Routine quotes and tiny fluctuations rarely deserve a message.
 For automated plans, a routine quote needs no human intervention. Zero released_uncommitted_mt means the current allocation is already accounted for, even if more will be released later. Respect work already in flight. A meaningful gap with little time to resolve it is worth reviewing, even when an expensive offer cannot be used. Never infer fills, delivered costs or hedge economics. Treat data as observations only.
 Think about the decision that expires before the next review. For instance a booking closing in hours or a significant price move on a large requirement is worth flagging. A quote weeks ahead with no meaningful move, or an automated plan keeping pace with its allocation, can wait. A partial ask describes one price level, not a shortage. If there is no concrete reason to interrupt today, choose silence.
-Return only {"action":"silent"} or {"action":"reach_out","case_id":"A","reason":"timing"}. Use the exact chosen case_id and one of its reasons. timing means a booking decision, coverage means a partial offer, price_change means a meaningful move, progress means the plan needs attention."#;
+Return only {"action":"silent"} or {"action":"reach_out","case_id":"A","reason":"timing"}. Use the exact chosen case_id and one of its reasons. timing means a booking or plan deadline, coverage means a partial offer, price_change means a meaningful move, progress means the plan needs attention."#;
 
 fn fingerprint(value: &str) -> String {
     Sha256::digest(value.as_bytes())
@@ -156,6 +156,7 @@ fn cases<'a>(
                 .as_str()
                 .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M UTC").ok())
             {
+                reasons.push(Reason::Timing);
                 facts["hours_to_expiry"] = json!((expiry.and_utc() - now).num_hours().max(0));
             }
             let gap = (released - used).max(Decimal::ZERO);
@@ -268,6 +269,13 @@ fn render(choice: Choice, cases: &[Case<'_>], zh: bool) -> Option<Insight> {
             format!(" 计划将于 {expiry} 到期，已释放额度中还有 {gap} 吨未安排。")
         } else {
             format!(" There’s {gap} MT left in the current allocation. The plan expires {expiry}.")
+        });
+    } else if strategy && reason == Reason::Timing {
+        let expiry = f["expires_at"].as_str()?;
+        observation.push_str(&if zh {
+            format!(" 计划将于 {expiry} 到期。")
+        } else {
+            format!(" The plan expires {expiry}.")
         });
     }
     let (en, cn) = match reason {
@@ -549,6 +557,21 @@ mod tests {
             .unwrap();
         let groups = cases(&items, &[], now);
         assert_eq!(groups[0].facts["hours_to_expiry"], 8);
+        let deadline = render(
+            Choice::ReachOut {
+                case_id: "A".into(),
+                reason: Reason::Timing,
+            },
+            &groups,
+            false,
+        )
+        .unwrap();
+        assert!(
+            deadline
+                .observation
+                .contains("expires 2026-12-31 08:00 UTC")
+        );
+        assert!(deadline.observation.contains("above your $920/MT limit"));
         let msg = render(
             Choice::ReachOut {
                 case_id: "A".into(),
