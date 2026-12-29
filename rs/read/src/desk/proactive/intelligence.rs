@@ -527,7 +527,7 @@ mod tests {
             f.en = "Shanghai".into();
         }
         other.append(&mut items);
-        let groups = cases(&other, &history);
+        let groups = cases(&other, &history, Utc::now());
         assert!(groups[0].last_outreach.is_none());
         let decision = Choice::ReachOut {
             case_id: "B".into(),
