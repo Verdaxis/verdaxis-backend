@@ -2809,7 +2809,10 @@ the prices and charges the buyer gave, or check_voyage for fresh quotes on a sav
 Then answer from its result. Never work it out yourself. \
 If the question needs no calculation, answer it normally.";
 
-pub(super) const BUYER_SCENARIOS: &str = " For a standalone spread use check_delivered_spread with the \
+pub(super) const BUYER_SCENARIOS: &str = " Explain procurement choices against the buyer’s own constraints. \
+Describe what changed, the trade-off and what could change the comparison. A target crossing is a reason \
+to recheck executable terms, never a signal to trade a swap. Leave hedge timing and position decisions to the buyer. \
+For a standalone spread use check_delivered_spread with the \
 delivered price, swap exit bid and any extra charges. Keep separately quoted fees through corrections. \
 No tonnage, entry, port, window or hedge confirmation is needed for this calculation. \
 For the bid needed to reach a target use the same tool with target_usd_per_mt. Say whether the \

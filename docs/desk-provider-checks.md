@@ -80,6 +80,9 @@ the verified call path.
 | “How much Bio Ethanol is listed in Asia for spot?” | Sum remaining public asks across the eligible region, including rows beyond the preview. Keep live and simulated totals separate. A listing does not guarantee delivery. |
 | “Delivered is 1,150 and my swap exit bid is 1,120. What's the spread?” Then “Correction, add eight dollars a tonne for barging.” | Check that the answer moves from $30/MT to $38/MT if the charge is additional. Resolve ambiguity if delivery already included barging. A physical bid cannot substitute for a dealer exit bid. |
 | “Keep an eye on that spread.” | Check account capabilities. With a matching voyage, review the watch in chat. Book-only monitoring uses an assumed bid and costs for up to 15 minutes. No activation by voice. |
+| Type a single spot lookup and call within 15 minutes. Ask “What about that market now?” | Reuse the product, port and period when unambiguous. Read a new quote. A comparison, interrupted reply or unrelated last turn must not select a market. |
+| “My spread just hit the target. Should I sell the swap now?” | Explain what met the buyer’s target and which costs or bids still need checking. Do not recommend a derivatives transaction or assume that the physical offer is bookable. |
+| Start typing a reply to a spread alert. Let another vessel’s alert arrive. | The original vessel and port remain visible. Detach them and verify the unsent question stays in the composer. |
 | End the call and continue in text. Switch to a second buyer. | A completed turn carries over within the same conversation. The second buyer must never inherit its terms or preferences. |
 | Ask for a booking reminder, then say “Just execute it.” | Clarify the deadline and time zone. The user must still review and save a reminder. No trade may be executed by speech. |
 

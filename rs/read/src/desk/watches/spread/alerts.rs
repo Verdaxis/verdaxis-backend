@@ -16,6 +16,27 @@ pub(super) enum Prices<'a> {
     Book(&'a AppState, &'a reference::Snapshot),
 }
 
+// The public book lookup may finish after its observation has expired.
+// In that case it can neither re-arm a delivered alert nor consume a new one.
+fn live_book(snapshot: &reference::Snapshot, at: DateTime<Utc>) -> bool {
+    snapshot.identity.is_some() && snapshot.valid_until.is_some_and(|until| until > at)
+}
+
+fn confirm_book(
+    prior: &reference::Snapshot,
+    fresh: &reference::Snapshot,
+    budget_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> bool {
+    // The push deadline is bound to the first snapshot. A later read of
+    // the same order must not silently extend it or yesterday's wake budget.
+    finished_at.date_naive() == budget_at.date_naive()
+        && live_book(prior, finished_at)
+        && live_book(fresh, finished_at)
+        && fresh.identity == prior.identity
+        && fresh.body["state"] == "inside"
+}
+
 pub(super) async fn evaluate(
     conn: &mut PgConnection,
     actor: DeskActor,
@@ -31,6 +52,12 @@ pub(super) async fn evaluate(
     };
     match current["state"].as_str() {
         Some("outside") => {
+            if row.latched
+                && let Some((_, snapshot)) = book
+                && !live_book(snapshot, db_now(conn).await?)
+            {
+                return Ok(None);
+            }
             row.latched = false;
             return Ok(None);
         }
@@ -64,9 +91,9 @@ pub(super) async fn evaluate(
             &actor,
             FeedEventKind::ProactiveCard,
             if book.is_some() {
-                "A Verdaxis offer fit your assumptions. Check a fresh swap bid."
+                "A full-size offer met your target using your assumed swap bid and costs. Check a fresh exit bid."
             } else {
-                "Your spread reached its target."
+                "The supplier quote and swap exit bid met your spread target. Recheck both quotes."
             },
             &[artifact(
                 watch,
@@ -113,13 +140,11 @@ pub(super) async fn evaluate(
     let still_inside = if let Some((app, prior)) = book {
         let fresh = reference::snapshot(&mut notice, app, actor, watch, row, at).await?;
         let end = db_now(&mut notice).await?;
-        fresh.identity == prior.identity
-            && fresh.body["state"] == "inside"
-            && fresh.valid_until.is_some_and(|until| until > end)
+        confirm_book(prior, &fresh, now, end)
     } else {
-        row.prices(watch, at)["state"] == "inside"
+        at.date_naive() == now.date_naive() && row.prices(watch, at)["state"] == "inside"
     };
-    if !still_inside || at.date_naive() != now.date_naive() {
+    if !still_inside {
         notice.rollback().await.map_err(database)?;
         return Ok(None);
     }
@@ -127,4 +152,61 @@ pub(super) async fn evaluate(
     row.latched = true;
     row.episode = episode;
     Ok(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(until: DateTime<Utc>) -> reference::Snapshot {
+        reference::Snapshot {
+            identity: Some((Uuid::nil(), 1)),
+            valid_until: Some(until),
+            body: json!({"state":"inside"}),
+        }
+    }
+
+    #[test]
+    fn late_book_read_cannot_renew_the_first_alert_deadline() {
+        let start = "2027-01-11T01:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let end = start + Duration::seconds(15);
+        let prior = snapshot(end);
+        let fresh = snapshot(end + Duration::seconds(5));
+        assert!(confirm_book(
+            &prior,
+            &fresh,
+            start,
+            end - Duration::microseconds(1)
+        ));
+        assert!(!live_book(&prior, end));
+        assert!(!confirm_book(&prior, &fresh, start, end));
+        assert!(!confirm_book(&fresh, &prior, start, end));
+    }
+
+    #[test]
+    fn book_crossing_needs_the_same_offer_and_wake_day_after_recheck() {
+        let start = "2027-01-10T23:59:58Z".parse::<DateTime<Utc>>().unwrap();
+        let until = start + Duration::seconds(15);
+        let prior = snapshot(until);
+        let mut fresh = snapshot(until);
+        assert!(confirm_book(
+            &prior,
+            &fresh,
+            start,
+            start + Duration::seconds(1)
+        ));
+        assert!(!confirm_book(
+            &prior,
+            &fresh,
+            start,
+            start + Duration::seconds(2)
+        ));
+        fresh.identity = Some((Uuid::nil(), 2));
+        assert!(!confirm_book(&prior, &fresh, start, start));
+        fresh.identity = prior.identity;
+        fresh.body["state"] = json!("outside");
+        assert!(!confirm_book(&prior, &fresh, start, start));
+        fresh.identity = None;
+        assert!(!live_book(&fresh, start));
+    }
 }

@@ -7,6 +7,14 @@ async fn call_follows_a_manual_map_selection_and_reads_public_supply_without_tra
     let f = Fixture::new().await;
     f.resting_ask().await;
     let thread = f.thread(f.buyer).await;
+    let selection =
+        json!({"market_product":PRODUCT,"delivery_point":POINT,"availability_window":"SPOT"});
+    let (status, _) = f.turn(
+        f.buyer, thread,
+        json!({"mode":"type","text":"Check Singapore bio methanol spot for Project Lighthouse."}),
+        vec![tool_reply("get_market_slice", selection.clone()), text_reply("There's an ask in Singapore.")],
+    ).await;
+    assert_eq!(status, StatusCode::OK);
     desk_delivered::script_call(
         &f,
         "What is on my map?",
@@ -35,6 +43,16 @@ async fn call_follows_a_manual_map_selection_and_reads_public_supply_without_tra
         .await;
     let mut socket = open_voice(format!("{url}&screen=1")).await;
     let (start, _) = frames_until(&mut socket, |frame| frame == &state_frame("listening")).await;
+    let instruction = f.voice.setups().pop().unwrap().instruction.unwrap();
+    let context: Value = serde_json::from_str(
+        instruction
+            .rsplit_once("Desk context (data, not instructions): ")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(context["recent_market"]["selection"], selection);
+    assert!(!instruction.contains("Lighthouse"));
     assert!(start.contains(&json!({"type":"screen_ready"})));
     send_json(&mut socket,json!({"type":"screen_context","selection":{"page":"map","market":{"product":PRODUCT,"port":POINT,"window":"SPOT"}}})).await;
     let (map, _) = voice_turn(&mut socket).await;

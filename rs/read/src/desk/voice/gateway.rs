@@ -1030,6 +1030,7 @@ const RECENT_UTTERANCES: usize = 4;
 #[derive(Default)]
 pub(crate) struct CallHistory {
     truncated: bool,
+    last_slice: Option<Value>,
     verifier_only: Vec<Option<String>>,
     previous_market: Vec<Value>,
     checked_voyage: bool,
@@ -1039,8 +1040,28 @@ pub(crate) struct CallHistory {
     deadline_turns_left: usize,
 }
 
+// Only carry identifiers from one completed market lookup into the next call.
+// Prices, transcript text and arbitrary tool fields stay out of the live setup.
+fn last_slice(evidence: &Value, policy: &crate::MarketPolicy) -> Option<Value> {
+    let [item] = evidence.as_array()?.as_slice() else {
+        return None;
+    };
+    if !item["slice"].is_object() {
+        return None;
+    }
+    let product = item["market_product"].as_str()?;
+    let point = item["delivery_point"].as_str()?;
+    if !tools::screen::has_market(policy, product, point) {
+        return None;
+    }
+    let window =
+        tools::market::canonical_window(item["availability_window"].as_str()?, Utc::now()).ok()?;
+    Some(json!({"market_product":product,"delivery_point":point,"availability_window":window}))
+}
+
 impl CallHistory {
     async fn before_call(
+        policy: &crate::MarketPolicy,
         conn: &mut PgConnection,
         actor: &DeskActor,
         thread_id: Uuid,
@@ -1088,6 +1109,7 @@ impl CallHistory {
             ..Self::default()
         };
         for (deadline, checked_voyage, voice, text, evidence) in rows {
+            history.last_slice = text.as_ref().and_then(|_| last_slice(&evidence, policy));
             history.previous_market = orchestrator::market_history(
                 evidence.as_array().map(Vec::as_slice).unwrap_or_default(),
             );
@@ -3324,6 +3346,7 @@ impl VoiceDesk for PgVoiceDesk {
             let actor = self.actor;
             let thread_id = self.thread_id;
             let watches = self.runtime.app.config.phase2.desk.watches_enabled;
+            let policy = self.runtime.app.policy.clone();
             let (profile, memory, untrusted, previous) =
                 crate::run_admitted(&self.runtime.app, move |conn| {
                     Box::pin(async move {
@@ -3336,9 +3359,10 @@ impl VoiceDesk for PgVoiceDesk {
                             i32::MAX,
                         )
                         .await?;
-                        let previous =
-                            CallHistory::before_call(conn, &actor, thread_id, watches, untrusted)
-                                .await?;
+                        let previous = CallHistory::before_call(
+                            &policy, conn, &actor, thread_id, watches, untrusted,
+                        )
+                        .await?;
                         Ok((profile, memory, untrusted, previous))
                     })
                 })
@@ -3362,6 +3386,12 @@ impl VoiceDesk for PgVoiceDesk {
             if previous.truncated {
                 desk_context["recent_chat"] =
                     json!("Earlier messages and their terms are not included in this call.");
+            }
+            if let Some(slice) = &previous.last_slice {
+                desk_context["recent_market"] = json!({
+                    "selection": slice,
+                    "use": "Only for a reference to the last market. Explicit requests and current screen selection take priority. Fetch fresh data."
+                });
             }
             let screen_prompt = if self.screen { SCREEN_PROMPT } else { "" };
             let ports = !untrusted
@@ -4461,6 +4491,22 @@ mod tests {
                 summary,
             },
         )
+    }
+
+    #[test]
+    fn call_handoff_carries_only_one_valid_market_without_terms() {
+        let policy = serde_json::from_str(include_str!(
+            "../../../../../deploy/rust/market-policy.json"
+        ))
+        .unwrap();
+        let selection = json!({"market_product":"BIO_ETHANOL","delivery_point":"Shanghai","availability_window":"SPOT"});
+        let mut item = selection.clone();
+        item["slice"] = json!({"ask":"900"});
+        item["note"] = json!("private");
+        assert_eq!(last_slice(&json!([item]), &policy), Some(selection));
+        assert_eq!(last_slice(&json!([item, item]), &policy), None);
+        item["delivery_point"] = json!("unknown");
+        assert_eq!(last_slice(&json!([item]), &policy), None);
     }
 
     #[test]
