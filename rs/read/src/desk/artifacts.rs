@@ -512,6 +512,12 @@ pub enum DeskArtifact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heads_up_hours: Option<u16>,
     },
+    ProcurementInsight {
+        artifact_id: Uuid,
+        topic: String,
+        observation: String,
+        question: String,
+    },
     ProactiveOpportunity {
         artifact_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,6 +579,7 @@ impl DeskArtifact {
             Self::VoyageBalance { .. } => "voyage_balance",
             Self::SpreadMonitor { .. } => "spread_monitor",
             Self::BookingReminder { .. } => "booking_reminder",
+            Self::ProcurementInsight { .. } => "procurement_insight",
             Self::ProactiveOpportunity { .. } => "proactive_opportunity",
             Self::ExecutionReceipt { .. } => "execution_receipt",
         }

@@ -7,8 +7,9 @@
 //! * [`scan`]: the round-robin positions of the bounded reactor passes.
 //!
 //! The booking worker uses the watch switch. It can run with the market
-//! reactor and push switched off. No model call is made by this module.
+//! reactor and push switched off. Only the opt-in intelligence worker calls a model.
 pub mod booking;
+pub mod intelligence;
 pub mod push;
 pub mod reactor;
 pub mod scan;

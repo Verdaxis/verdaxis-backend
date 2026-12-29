@@ -396,7 +396,7 @@ impl Fixture {
                 "jwt_secret": SECRET, "jwt_issuer": ISSUER, "jwt_audience": ISSUER,
                 "frontend_url": "https://app.example.test", "email_from": "team@example.test",
                 "resend_api_key": "test", "auth_domain_datasets": "null",
-                "desk": {"enabled": true, "proactive_enabled": true, "accumulation_enabled":true, "watches_enabled": watches_enabled, "book_watches_enabled":watches_enabled}
+                "desk": {"enabled": true, "proactive_enabled": true, "accumulation_enabled":true, "watches_enabled": watches_enabled, "book_watches_enabled":watches_enabled, "intelligence_enabled":watches_enabled}
             }
         }))
         .unwrap();
@@ -1883,6 +1883,168 @@ async fn save_voyage(f: &Fixture, mut terms: Value, command_id: &Value) -> Value
         .await;
     assert_eq!(status, StatusCode::CREATED, "{watch}");
     watch
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn intelligence_discards_a_reply_if_consent_or_the_voyage_changes_during_inference() {
+    use verdaxis_read::desk::proactive::intelligence::review;
+
+    struct EditDuringReview(PgPool, &'static str);
+    impl DeskModel for EditDuringReview {
+        fn chat<'a>(&'a self, request: &'a ChatRequest) -> ModelFuture<'a> {
+            Box::pin(async move {
+                assert!(request.tools.is_empty());
+                assert_eq!(
+                    sqlx::query(self.1)
+                        .execute(&self.0)
+                        .await
+                        .unwrap()
+                        .rows_affected(),
+                    1
+                );
+                Ok(text_reply(
+                    r#"{"action":"reach_out","primary":0,"follow_up":"timing"}"#,
+                ))
+            })
+        }
+    }
+    for edit in [
+        "UPDATE public.trader_desk_profiles SET brief_schedule='{}', updated_at=now()
+          WHERE brief_schedule->'intelligence_enabled'='true'::jsonb",
+        "UPDATE public.desk_spread_watches SET cutoff_at=cutoff_at+interval '1 day'",
+    ] {
+        let (f, buyer) = intelligence_fixture().await;
+        opt_into_intelligence(&f, buyer.user_id).await;
+        let model = EditDuringReview(f.admin.clone(), edit);
+        assert!(!review(&f.state, buyer, &model).await.unwrap());
+        assert_eq!(f.count("SELECT count(*) FROM public.desk_audit_events WHERE kind='intelligence_review_started'").await,1);
+        assert_eq!(
+            f.count("SELECT count(*) FROM public.desk_events WHERE kind='proactive_card'")
+                .await,
+            0
+        );
+        f.assert_chain_valid().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn intelligence_can_pair_a_voyage_with_a_real_partial_offer_without_trading() {
+    use verdaxis_read::desk::proactive::intelligence::review;
+    let f = Fixture::with_watches(true).await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let ask = f.resting_ask().await;
+    let before = f.order(&ask).await;
+    let mut voyage = voyage_arguments();
+    voyage["delivery_window"] = json!("SPOT");
+    save_voyage(&f, voyage, &json!(Uuid::new_v4())).await;
+    opt_into_intelligence(&f, f.buyer).await;
+    let buyer = DeskActor {
+        user_id: f.buyer,
+        organization_id: f.buyer_organization,
+        role: DeskRole::Buyer,
+    };
+    let model = ScriptedModel::default();
+    model.push_verifier(Ok(text_reply(
+        r#"{"action":"reach_out","primary":0,"support":1,"follow_up":"coverage"}"#,
+    )));
+    assert!(review(&f.state, buyer, &model).await.unwrap());
+    let observation:String=sqlx::query_scalar("SELECT artifacts->0->>'observation' FROM public.desk_events WHERE kind='proactive_card' AND user_id=$1")
+        .bind(f.buyer).fetch_one(&f.admin).await.unwrap();
+    for expected in ["500 MT", "SPOT", PRICE, QUANTITY] {
+        assert!(observation.contains(expected), "{observation}");
+    }
+    assert_eq!(f.order(&ask).await, before);
+    f.assert_chain_valid().await;
+}
+
+async fn intelligence_fixture() -> (Fixture, DeskActor) {
+    let f = Fixture::with_watches(true).await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    save_voyage(&f, voyage_arguments(), &json!(Uuid::new_v4())).await;
+    let actor = DeskActor {
+        user_id: f.buyer,
+        organization_id: f.buyer_organization,
+        role: DeskRole::Buyer,
+    };
+    (f, actor)
+}
+
+async fn opt_into_intelligence(f: &Fixture, user: Uuid) {
+    let (status, body) = f.send(
+        Method::PUT,
+        &format!("{DESK}/profile"),
+        Some(user),
+        Some(json!({"brief_schedule":{"enabled":false,"hour_utc":23,"minute_utc":40,"intelligence_enabled":true}})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["brief_schedule"]["intelligence_enabled"], true);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn intelligence_requires_owner_consent_and_can_stay_silent() {
+    use verdaxis_read::desk::proactive::intelligence::review;
+    let (f, buyer) = intelligence_fixture().await;
+    let model = ScriptedModel::default();
+    let other = DeskActor {
+        user_id: f.other_buyer,
+        ..buyer
+    };
+    opt_into_intelligence(&f, other.user_id).await;
+    f.set_daily_budget(f.buyer, 500).await;
+    // Neither consent nor voyage requirements cross a same-org user boundary.
+    for actor in [buyer, other] {
+        assert!(!review(&f.state, actor, &model).await.unwrap());
+    }
+    assert!(model.verifier_messages.lock().unwrap().is_empty());
+    opt_into_intelligence(&f, buyer.user_id).await;
+    model.push_verifier(Ok(text_reply(r#"{"action":"silent"}"#)));
+    assert!(!review(&f.state, buyer, &model).await.unwrap());
+    assert!(!review(&f.state, buyer, &model).await.unwrap());
+    let prompts = model.verifier_messages.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("Singapore"));
+    assert!(!prompts[0].contains("Aurora"));
+    assert_eq!(model.calls(), 0);
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_events WHERE kind = 'proactive_card'")
+            .await,
+        0
+    );
+    f.assert_chain_valid().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn intelligence_racing_reviews_publish_one_grounded_insight() {
+    use verdaxis_read::desk::proactive::intelligence::review;
+    let (f, buyer) = intelligence_fixture().await;
+    opt_into_intelligence(&f, buyer.user_id).await;
+    let model = ScriptedModel::default();
+    model.push_verifier(Ok(text_reply(
+        r#"{"action":"reach_out","primary":0,"follow_up":"timing"}"#,
+    )));
+    let run = || review(&f.state, buyer, &model);
+    let (a, b) = tokio::join!(run(), run());
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(!run().await.unwrap());
+    assert_eq!(model.verifier_messages.lock().unwrap().len(), 1);
+    let cards: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT user_id, artifacts->0 FROM public.desk_events WHERE kind='proactive_card'",
+    )
+    .fetch_all(&f.admin)
+    .await
+    .unwrap();
+    assert_eq!(cards.len(), 1);
+    let (owner, card) = &cards[0];
+    assert_eq!(*owner, buyer.user_id);
+    assert_eq!(card["artifact_type"], "procurement_insight");
+    let observation = card["observation"].as_str().unwrap();
+    assert!(observation.contains("Singapore") && observation.contains("500 MT"));
+    assert!(!card["question"].as_str().unwrap().is_empty());
+    f.assert_chain_valid().await;
 }
 
 #[tokio::test]

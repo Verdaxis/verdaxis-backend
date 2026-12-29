@@ -3,6 +3,7 @@
 //! Command retries return the response of that revision, not the latest state.
 pub(super) mod balance;
 mod book;
+pub(super) use book::catalog_grade;
 pub(super) mod booking_clock;
 pub(super) mod chat;
 pub(super) mod coverage_hold;
