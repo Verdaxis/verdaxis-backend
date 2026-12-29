@@ -362,6 +362,8 @@ pub async fn read_market(
 pub struct MandateUsage {
     /// The quantity of the mandate's orders and open cards of this UTC day.
     pub reserved_today_mt: Decimal,
+    /// Lifetime submissions and reservations, including cancelled orders.
+    pub committed_mt: Decimal,
     /// The engine proposals of all of the user's mandates in the last hour,
     /// in any status: a refused order also counts, so a mandate whose orders
     /// keep failing stops at the hourly limit.
@@ -405,6 +407,9 @@ pub enum SkipReason {
     CancelRatio,
     DailyLimit,
     BelowMinimumLot,
+    ScheduleLimit,
+    TargetReached,
+    InvalidStrategy,
     NoSupplyProfile,
     /// Another process evaluates this mandate now.
     Busy,
@@ -426,6 +431,9 @@ impl SkipReason {
             Self::HourlyLimit => "hourly_limit",
             Self::CancelRatio => "cancel_ratio",
             Self::DailyLimit => "daily_limit",
+            Self::ScheduleLimit => "schedule_limit",
+            Self::TargetReached => "target_reached",
+            Self::InvalidStrategy => "invalid_strategy",
             Self::BelowMinimumLot => "below_minimum_lot",
             Self::NoSupplyProfile => "no_supply_profile",
             Self::Busy => "busy",
@@ -447,6 +455,30 @@ pub enum MandateDecision {
         price: Decimal,
     },
     Skip(SkipReason),
+}
+
+/// Cumulative allocation through this UTC date. An expiry exactly at midnight
+/// does not create an extra day. Round down only after calculating the fraction.
+pub(super) fn allocation(
+    plan: &mandates::Accumulation,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Decimal {
+    if now < start || end <= start {
+        return Decimal::ZERO;
+    }
+    let days = ((end - Duration::nanoseconds(1)).date_naive() - start.date_naive()).num_days() + 1;
+    let elapsed = ((now.date_naive() - start.date_naive()).num_days() + 1).min(days);
+    let weight = |d: i64| {
+        if plan.accelerating {
+            Decimal::from(d) * Decimal::from(d)
+        } else {
+            Decimal::from(d)
+        }
+    };
+    (plan.target_mt * weight(elapsed) / weight(days))
+        .round_dp_with_strategy(QUANTITY_SCALE, RoundingStrategy::ToZero)
 }
 
 /// The deterministic decision of the mandate engine. Every bound is checked
@@ -508,8 +540,30 @@ pub fn decide_mandate(
     else {
         return Skip(SkipReason::DailyLimit);
     };
-    let quantity = opportunity
-        .quantity
+    let available = match mandates::accumulation(&mandate.rules) {
+        Ok(None) => opportunity.quantity,
+        Ok(Some(plan))
+            if role == DeskRole::Buyer && opportunity.availability_window == MANDATE_WINDOW =>
+        {
+            if usage.committed_mt >= plan.target_mt {
+                return Skip(SkipReason::TargetReached);
+            }
+            let released = allocation(&plan, mandate.created_at, mandate.expires_at, now);
+            if released <= usage.committed_mt {
+                return Skip(SkipReason::ScheduleLimit);
+            }
+            let Some(participation) = opportunity
+                .quantity
+                .checked_mul(plan.participation_pct)
+                .and_then(|x| x.checked_div(Decimal::from(100)))
+            else {
+                return Skip(SkipReason::InvalidStrategy);
+            };
+            participation.min(released - usage.committed_mt)
+        }
+        _ => return Skip(SkipReason::InvalidStrategy),
+    };
+    let quantity = available
         .min(mandate.max_order_qty)
         .min(remaining)
         .round_dp_with_strategy(QUANTITY_SCALE, RoundingStrategy::ToZero);
@@ -784,6 +838,9 @@ async fn act_on_mandate(
     opportunity: Opportunity,
     now: DateTime<Utc>,
 ) -> Result<Reserved, ApiError> {
+    if mandate.rules.get("accumulation").is_some() && !app.config.phase2.desk.accumulation_enabled {
+        return Ok(Reserved::Skipped(SkipReason::ProactiveOff));
+    }
     let mandate_id = mandate.id;
     let switches = (
         app.config.phase2.desk.proactive_enabled,
@@ -1102,6 +1159,7 @@ pub async fn read_usage(
            AND (held OR status IN ('auto_executed', 'confirmed') OR placed_at IS NOT NULL) \
            AND coalesce(placed_at, created_at) >= date_trunc('day', $4 AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' \
            ), 0)::text AS reserved_today, \
+         coalesce(sum(quantity_mt) FILTER (WHERE this_mandate AND (held OR status IN ('auto_executed','confirmed') OR placed_at IS NOT NULL)), 0)::text AS committed, \
          count(*) FILTER (WHERE created_at > $4 - interval '1 hour') AS last_hour, \
          count(*) FILTER (WHERE this_mandate AND (held OR order_status IN ('OPEN', 'PARTIALLY_FILLED'))) > 0 AS open_work, \
          count(*) FILTER (WHERE status = 'auto_executed' AND placed_at > $4 - interval '24 hours') AS day_orders, \
@@ -1118,7 +1176,9 @@ pub async fn read_usage(
         .await
         .map_err(database)?;
     let reserved_today: String = usage.try_get("reserved_today").map_err(database)?;
+    let committed: String = usage.try_get("committed").map_err(database)?;
     Ok(MandateUsage {
+        committed_mt: amounts::parse_exact(&committed).ok_or_else(ApiError::internal)?,
         reserved_today_mt: amounts::parse_exact(&reserved_today).ok_or_else(ApiError::internal)?,
         orders_last_hour: usage.try_get("last_hour").map_err(database)?,
         orders_last_day: usage.try_get("day_orders").map_err(database)?,
@@ -1315,6 +1375,93 @@ mod tests {
             paused: false,
             kyc_gate_enabled: true,
             kyc_approved: true,
+        }
+    }
+
+    #[test]
+    fn scheduled_quantities_respect_liquidity_lots_and_lifetime_usage() {
+        let mut buyer = mandate(MandateKind::BuyerMandate);
+        let start = "2027-01-01T15:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        buyer.created_at = start;
+        buyer.expires_at = "2027-01-05T00:00:00Z".parse().unwrap();
+        buyer.rules["accumulation"] =
+            json!({"target_mt":"4000","participation_pct":"20","pacing":"accelerating"});
+        let price = Decimal::from(900);
+        let decide = |quantity, used, day| {
+            let usage = MandateUsage {
+                committed_mt: Decimal::from(used),
+                ..Default::default()
+            };
+            decide_mandate(
+                DeskRole::Buyer,
+                &buyer,
+                &opportunity(price, quantity),
+                &usage,
+                &EffectiveLimits::default(),
+                &open_gates(),
+                start + Duration::days(day),
+            )
+        };
+        let ask = Decimal::from(5000);
+        assert_eq!(
+            decide(ask, 0, 0),
+            MandateDecision::Execute {
+                quantity: Decimal::from(250),
+                price
+            }
+        );
+        assert_eq!(
+            decide(ask, 250, 0),
+            MandateDecision::Skip(SkipReason::ScheduleLimit)
+        );
+        assert_eq!(
+            decide(Decimal::new(111111, 2), 250, 1),
+            MandateDecision::Execute {
+                quantity: Decimal::new(22222, 2),
+                price
+            }
+        );
+        assert_eq!(
+            decide(Decimal::from(999), 250, 1),
+            MandateDecision::Skip(SkipReason::BelowMinimumLot)
+        );
+        assert_eq!(
+            decide(ask, 3775, 3),
+            MandateDecision::Execute {
+                quantity: Decimal::from(225),
+                price
+            }
+        );
+        assert_eq!(
+            decide(ask, 4000, 3),
+            MandateDecision::Skip(SkipReason::TargetReached)
+        );
+        assert_eq!(
+            decide(ask, 0, 4),
+            MandateDecision::Skip(SkipReason::Expired)
+        );
+    }
+
+    #[test]
+    fn pacing_is_monotone_bounded_and_releases_the_last_hundredth() {
+        let start = "2028-02-27T23:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for days in [1, 2, 3, 7, 30, 366] {
+            let end = start + Duration::days(days) - Duration::hours(23);
+            for accelerating in [false, true] {
+                let plan = mandates::Accumulation {
+                    target_mt: Decimal::new(500001, 2),
+                    participation_pct: Decimal::ONE,
+                    accelerating,
+                };
+                let mut prev = Decimal::ZERO;
+                for i in 0..days {
+                    let amount = allocation(&plan, start, end, start + Duration::days(i));
+                    assert!(amount >= prev && amount <= plan.target_mt);
+                    assert!(amount.scale() <= 2);
+                    prev = amount;
+                }
+                assert_eq!(prev, plan.target_mt);
+            }
         }
     }
 

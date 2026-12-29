@@ -2959,6 +2959,15 @@ fn initial_messages(
         prompt.push_str(DRAFT_REPLY);
     }
     if can_draft_mandate {
+        if role == DeskRole::Buyer {
+            prompt.push_str(
+                " For a buyer accumulating a total over time, include accumulation in draft_mandate. \
+                 Ask for the total MT, maximum share of the best eligible ask per decision, and even or accelerating pacing. \
+                 Keep the total separate from per-order and daily caps. Never omit missing strategy terms to draft a wider mandate. \
+                 The cumulative allowance grows linearly or quadratically through expiry, measured at each UTC day end. \
+                 Held and submitted orders count toward the cap, even if later cancelled. Fills are not guaranteed.",
+            );
+        }
         prompt.push_str(
             " Use draft_mandate only when the user wants a recurring SPOT buying or quoting rule. \
              Ask for missing limits, market or expiry. Never infer consent or invent terms. \

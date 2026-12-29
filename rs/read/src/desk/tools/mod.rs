@@ -909,6 +909,14 @@ async fn run(
         ToolName::CreateLadderProposal => {
             proposals::create_ladder_proposal(context, parse_arguments(arguments)?).await
         }
+        ToolName::DraftMandate
+            if arguments.get("accumulation").is_some()
+                && !context.app.config.phase2.desk.accumulation_enabled =>
+        {
+            Err(ToolError::invalid(
+                "Paced buying is unavailable. Do not substitute a recurring rule without a total cap.",
+            ))
+        }
         ToolName::DraftMandate => mandate::draft_mandate(
             context.actor.role,
             &context.app.policy,

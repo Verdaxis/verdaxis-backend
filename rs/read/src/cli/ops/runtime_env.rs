@@ -567,6 +567,7 @@ fn desk_settings(
     let proactive_enabled = optional_switch(values, desk_config::PROACTIVE_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::PROCUREMENT_SWITCH, &mut desk)?;
     let watches_enabled = optional_switch(values, desk_config::WATCHES_SWITCH, &mut desk)?;
+    optional_switch(values, desk_config::ACCUMULATION_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::PHYSICAL_VOYAGES_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::PHYSICAL_OFFER_ALERTS_SWITCH, &mut desk)?;
     optional_switch(values, desk_config::COVERAGE_HOLDS_SWITCH, &mut desk)?;
@@ -995,6 +996,7 @@ mod tests {
             desk_config::PROACTIVE_SWITCH,
             desk_config::PROCUREMENT_SWITCH,
             desk_config::WATCHES_SWITCH,
+            desk_config::ACCUMULATION_SWITCH,
             desk_config::PHYSICAL_VOYAGES_SWITCH,
             desk_config::PHYSICAL_OFFER_ALERTS_SWITCH,
             desk_config::COVERAGE_HOLDS_SWITCH,

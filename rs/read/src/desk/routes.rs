@@ -396,6 +396,13 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
                 {
                     value["physical_offer_alerts"] = json!(true);
                 }
+                if value["paused"] == false
+                    && actor.role == super::DeskRole::Buyer
+                    && config.phase2.desk.proactive_enabled
+                    && config.phase2.desk.accumulation_enabled
+                {
+                    value["accumulation_strategies"] = json!(true);
+                }
                 if value["watch_mode"] == "manual" {
                     if value["paused"] == false {
                         value["booking_attention"] = json!(true);

@@ -396,7 +396,7 @@ impl Fixture {
                 "jwt_secret": SECRET, "jwt_issuer": ISSUER, "jwt_audience": ISSUER,
                 "frontend_url": "https://app.example.test", "email_from": "team@example.test",
                 "resend_api_key": "test", "auth_domain_datasets": "null",
-                "desk": {"enabled": true, "proactive_enabled": true, "watches_enabled": watches_enabled, "book_watches_enabled":watches_enabled}
+                "desk": {"enabled": true, "proactive_enabled": true, "accumulation_enabled":true, "watches_enabled": watches_enabled, "book_watches_enabled":watches_enabled}
             }
         }))
         .unwrap();
@@ -935,7 +935,7 @@ async fn authentication_and_the_trader_role_are_required() {
     assert_eq!(
         body,
         json!({
-            "enabled": true, "voice_enabled": true, "proactive_enabled": true, "watch_mode": "off",
+            "enabled": true, "voice_enabled": true, "proactive_enabled": true, "accumulation_strategies":true, "watch_mode": "off",
             "idempotent_thread_creation": true,
             "first_thread_guard": true,
             "clarification_guard": true,
@@ -7456,6 +7456,88 @@ async fn busy_last_look_keeps_the_same_card_pending_until_an_explicit_retry() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn accumulation_preview_is_read_only_and_reservations_survive_daily_reset() {
+    let f = Fixture::new().await;
+    f.resting_ask().await;
+    f.approve_kyc(f.buyer, f.buyer_organization).await;
+    let mut body = mandate_body(Uuid::new_v4());
+    // Even if this hour straddles midnight, the first day's allowance
+    // covers exactly one full-size order, as does the per-order cap.
+    body["expires_at"] = json!(
+        (Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    body["rules"]["accumulation"] = json!({
+        "target_mt":"501.00","participation_pct":"100","pacing":"even"
+    });
+    body["last_look_threshold_mt"] = json!("200");
+    const PROPOSALS: &str = "SELECT count(*) FROM public.desk_proposals";
+    let before = f.count(PROPOSALS).await;
+    let preview_path = format!("{DESK}/mandates/simulate");
+    for (cap, action, quantity) in [("900.00", "skip", "0"), ("910.00", "last_look", QUANTITY)] {
+        let mut candidate = body.clone();
+        candidate["max_price_usd"] = json!(cap);
+        let (status, preview) = f
+            .send(Method::POST, &preview_path, Some(f.buyer), Some(candidate))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["action"], action, "{preview}");
+        assert_eq!(preview["quantity_mt"], quantity);
+        assert_eq!(preview["reason"].is_string(), action == "skip");
+        assert!(preview["replay"]["samples"].is_u64(), "{preview}");
+    }
+    assert_eq!(
+        f.count("SELECT count(*) FROM public.desk_mandates").await,
+        0
+    );
+    assert_eq!(f.count(PROPOSALS).await, before);
+    assert_eq!(f.count(BUYER_BIDS).await, 0);
+    assert!(feed(&f, f.buyer).await.is_empty());
+
+    // Reuse the preview ID. A simulation must not consume activation or
+    // spend a last-look approval, place a bid or reserve exposure.
+    let (status, created) = create_mandate(&f, f.buyer, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["mandate"]["rules"], body["rules"]);
+    let mandate: Uuid = created["mandate"]["id"].as_str().unwrap().parse().unwrap();
+    let report = policy::run_mandates(&f.state, Utc::now()).await.unwrap();
+    assert_eq!((report.last_look, report.executed), (1, 0), "{report:?}");
+    assert_eq!(f.count(BUYER_BIDS).await, 0);
+    let (status, list) = f
+        .send(
+            Method::GET,
+            &format!("{DESK}/mandates"),
+            Some(f.buyer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["mandates"][0]["committed_qty_mt"], QUANTITY, "{list}");
+
+    let items = feed(&f, f.buyer).await;
+    assert_eq!(items.len(), 1);
+    let proposal = items[0]["artifacts"][0]["recommended_proposal_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (status, confirmed) = f.confirm(f.buyer, proposal).await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(f.count(BUYER_BIDS).await, 1);
+    let mut conn = f.app.acquire().await.unwrap();
+    let next_day = Utc::now() + chrono::Duration::days(1);
+    let usage = policy::read_usage(&mut conn, &buyer_actor(&f), mandate, next_day)
+        .await
+        .unwrap();
+    assert_eq!(usage.reserved_today_mt, rust_decimal::Decimal::ZERO);
+    assert_eq!(
+        usage.committed_mt,
+        QUANTITY.parse::<rust_decimal::Decimal>().unwrap()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
 async fn a_mandate_order_at_the_last_look_size_waits_for_the_users_confirm() {
     let f = Fixture::new().await;
     f.resting_ask().await;
@@ -9016,8 +9098,14 @@ async fn typed_mandate_drafts_are_inactive_until_the_card_is_approved() {
     for actor in [f.buyer, f.supplier] {
         let thread = f.thread(actor).await;
         let supplier = actor == f.supplier;
-        let args = mandate_draft_args(supplier);
-        let body = json!({"text": if supplier {"请起草新加坡现货报价规则。"} else {"Draft a Singapore SPOT buying mandate."},
+        let mut args = mandate_draft_args(supplier);
+        let mut expected_rules = json!({"market_product": PRODUCT, "delivery_point": POINT});
+        if !supplier {
+            args["accumulation"] =
+                json!({"target_mt":"2500.50","participation_pct":"20","pacing":"even"});
+            expected_rules["accumulation"] = args["accumulation"].clone();
+        }
+        let body = json!({"text": if supplier {"请起草新加坡现货报价规则。"} else {"Draft a Singapore SPOT buying mandate. Accumulate 2500.50 MT evenly at up to 20% of the best eligible offer per decision."},
             "mode":"type", "client_turn_id":Uuid::new_v4()});
         let mut draft = tool_reply("draft_mandate", args.clone());
         draft.content = if supplier {
@@ -9058,10 +9146,7 @@ async fn typed_mandate_drafts_are_inactive_until_the_card_is_approved() {
                 "buyer_mandate"
             }
         );
-        assert_eq!(
-            card["rules"],
-            json!({"market_product": PRODUCT, "delivery_point": POINT})
-        );
+        assert_eq!(card["rules"], expected_rules);
         assert_eq!(card["status"], "proposed");
         assert!(card["mandate_id"].is_null());
         for key in [
@@ -9087,10 +9172,12 @@ async fn typed_mandate_drafts_are_inactive_until_the_card_is_approved() {
         let activation = activation_from_draft(card);
         let (status, created) = create_mandate(&f, actor, activation.clone()).await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["mandate"]["rules"], expected_rules);
         let id = created["mandate"]["id"].as_str().unwrap();
         let (status, repeat) = create_mandate(&f, actor, activation).await;
         assert_eq!(status, StatusCode::OK, "{repeat}");
         assert_eq!(repeat["mandate"]["id"], id);
+        assert_eq!(repeat["mandate"]["rules"], expected_rules);
         let path = format!("{DESK}/mandates/{id}");
         for wanted in ["active", "paused", "revoked"] {
             if wanted != "active" {
@@ -9106,6 +9193,7 @@ async fn typed_mandate_drafts_are_inactive_until_the_card_is_approved() {
             assert_eq!(events[1]["content"]["text"], receipt);
             let updated = &events[1]["artifacts"][0];
             assert_eq!(updated["status"], wanted, "{updated}");
+            assert_eq!(updated["rules"], expected_rules);
             assert_eq!(updated["mandate_id"], id);
             assert_eq!(updated["spread_over_index_usd"], "-2.125");
             let (_, replay) = f.post_turn(actor, thread, body.clone()).await;
