@@ -2799,6 +2799,14 @@ Use change_usd_per_mt for the move versus the prior comparable trade. Omit missi
 Preserve required trade readbacks and on-screen approvals. \
 Attribute actions to the person or rule that authorized them.";
 
+/// Sent once when the model answers a quote follow-up with figures but runs
+/// no tool. The rejected draft is left out, so its figures cannot be reused.
+const CALCULATE_FIRST: &str = "No calculation has been run for the buyer's latest message. \
+If the answer states a spread, target, threshold or cost, call check_delivered_spread first with \
+the prices and charges the buyer gave, or check_voyage for fresh quotes on a saved voyage. \
+Then answer from its result. Never work it out yourself. \
+If the question needs no calculation, answer it normally.";
+
 pub(super) const BUYER_SCENARIOS: &str = " For a standalone spread use check_delivered_spread with the \
 delivered price, swap exit bid and any extra charges. Keep separately quoted fees through corrections. \
 No tonnage, entry, port, window or hedge confirmation is needed for this calculation. \
@@ -3209,6 +3217,7 @@ async fn tool_loop(
         };
         return Ok((LoopReply::Caption(label.to_owned()), outcome));
     }
+    let mut asked_to_calculate = false;
     for _ in 0..MAX_MODEL_ROUNDS {
         let request = ChatRequest {
             model: model_id.to_owned(),
@@ -3242,6 +3251,16 @@ async fn tool_loop(
                 && let Some(line) = outcome.review_line.clone()
             {
                 return Ok((LoopReply::Caption(line), outcome));
+            }
+            // The verifier refuses figures on changed prices without a
+            // calculation. Ask for it here, before the buyer sees a refusal.
+            let skipped_calculation = !inputs.follow_up.quoted.is_empty()
+                && outcome.tool_names.is_empty()
+                && needs_verification(&reply.content);
+            if skipped_calculation && !asked_to_calculate {
+                asked_to_calculate = true;
+                messages.push(ChatMessage::System(CALCULATE_FIRST.to_owned()));
+                continue;
             }
             return Ok((LoopReply::Draft(reply.content), outcome));
         }
