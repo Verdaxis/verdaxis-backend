@@ -33,6 +33,7 @@ pub(super) struct Reservation {
     actor: DeskActor,
     consent: Consent,
     review_id: i64,
+    pub(super) outreach: Vec<(DateTime<Utc>, Value)>,
     pub(super) prior: Option<(DateTime<Utc>, Value)>,
 }
 
@@ -146,6 +147,20 @@ async fn reserve_on(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| ApiError::database())?;
+    // Only delivered insights count as conversations. Silent reviews and
+    // failed deliveries must never become "last time I flagged this".
+    let outreach = sqlx::query_as(
+        "SELECT at, payload->'outreach' FROM public.desk_audit_events
+         WHERE user_id=$1 AND organization_id=$2 AND kind='proactive_card_sent'
+           AND payload->>'trigger_kind'='procurement_insight' AND payload ? 'outreach'
+           AND at > statement_timestamp() - interval '7 days'
+         ORDER BY at DESC,id DESC LIMIT 7",
+    )
+    .bind(actor.user_id)
+    .bind(actor.organization_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|_| ApiError::database())?;
     let review_id = audit::append(
         &mut tx,
         AuditEvent {
@@ -165,6 +180,7 @@ async fn reserve_on(
         consent,
         review_id,
         prior,
+        outreach,
     }))
 }
 
@@ -183,21 +199,12 @@ fn observation_key(observation: &str) -> String {
 pub(super) async fn deliver(
     app: &AppState,
     reservation: Reservation,
-    topic: String,
-    observation: String,
-    question: String,
+    insight: super::Insight,
 ) -> Result<bool, ApiError> {
     let actor = reservation.actor;
     let watches = app.config.phase2.desk.watches_enabled;
     let event = crate::run_admitted(app, move |conn| {
-        Box::pin(store(
-            conn,
-            reservation,
-            watches,
-            topic,
-            observation,
-            question,
-        ))
+        Box::pin(store(conn, reservation, watches, insight))
     })
     .await?;
     let Some(event) = event else { return Ok(false) };
@@ -210,10 +217,14 @@ async fn store(
     conn: &mut PgConnection,
     reservation: Reservation,
     watches: bool,
-    topic: String,
-    observation: String,
-    question: String,
+    insight: super::Insight,
 ) -> Result<Option<Value>, ApiError> {
+    let super::Insight {
+        topic,
+        observation,
+        question,
+        memory,
+    } = insight;
     let Reservation {
         actor,
         consent,
@@ -276,7 +287,7 @@ async fn store(
             organization_id: Some(actor.organization_id),
             thread_id: Some(feed::feed_thread_id(actor.user_id, actor.organization_id)),
             payload: json!({
-                "trigger_kind": "procurement_insight",
+                "trigger_kind": "procurement_insight", "outreach":memory,
                 "event_id": event["id"], "review_id": review_id, "observation_digest": key,
             }),
         },

@@ -1904,7 +1904,7 @@ async fn intelligence_discards_a_reply_if_consent_or_the_voyage_changes_during_i
                     1
                 );
                 Ok(text_reply(
-                    r#"{"action":"reach_out","primary":0,"follow_up":"timing"}"#,
+                    r#"{"action":"reach_out","case_id":"A","reason":"timing"}"#,
                 ))
             })
         }
@@ -1947,12 +1947,23 @@ async fn intelligence_can_pair_a_voyage_with_a_real_partial_offer_without_tradin
     };
     let model = ScriptedModel::default();
     model.push_verifier(Ok(text_reply(
-        r#"{"action":"reach_out","primary":0,"support":1,"follow_up":"coverage"}"#,
+        r#"{"action":"reach_out","case_id":"A","reason":"coverage"}"#,
     )));
     assert!(review(&f.state, buyer, &model).await.unwrap());
+    let sent:Value=sqlx::query_scalar("SELECT payload->'outreach' FROM public.desk_audit_events WHERE kind='proactive_card_sent' AND user_id=$1")
+        .bind(f.buyer).fetch_one(&f.admin).await.unwrap();
+    assert_eq!(sent["reason"], "coverage");
+    assert_eq!(sent["ask_usd_per_mt"], PRICE);
+    assert_eq!(sent["key"].as_str().unwrap().len(), 64);
+    let prompts = model.verifier_messages.lock().unwrap().clone();
+    let cases: Value =
+        serde_json::from_str(prompts[0].split_once("Observations: ").unwrap().1).unwrap();
+    assert_eq!(cases[0]["case_id"], "A");
+    assert_eq!(cases[0]["matching_ask"]["best_real_ask_usd_per_mt"], PRICE);
+    assert!(cases[0].get("last_outreach").is_none());
     let observation:String=sqlx::query_scalar("SELECT artifacts->0->>'observation' FROM public.desk_events WHERE kind='proactive_card' AND user_id=$1")
         .bind(f.buyer).fetch_one(&f.admin).await.unwrap();
-    for expected in ["500 MT", "SPOT", PRICE, QUANTITY] {
+    for expected in ["500 MT", "SPOT", PRICE, QUANTITY, "249.5 MT"] {
         assert!(observation.contains(expected), "{observation}");
     }
     assert_eq!(f.order(&ask).await, before);
@@ -2024,7 +2035,7 @@ async fn intelligence_racing_reviews_publish_one_grounded_insight() {
     opt_into_intelligence(&f, buyer.user_id).await;
     let model = ScriptedModel::default();
     model.push_verifier(Ok(text_reply(
-        r#"{"action":"reach_out","primary":0,"follow_up":"timing"}"#,
+        r#"{"action":"reach_out","case_id":"A","reason":"timing"}"#,
     )));
     let run = || review(&f.state, buyer, &model);
     let (a, b) = tokio::join!(run(), run());
