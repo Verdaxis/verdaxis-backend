@@ -3,6 +3,8 @@ use super::*;
 use std::sync::LazyLock;
 
 const DAYS: i64 = 5;
+/// The answer waits no longer than this for the optional trade context.
+const READ_LIMIT: std::time::Duration = std::time::Duration::from_millis(500);
 // Probe the snapshot aggregation index in sea-distance order, stopping
 // after two prints. Keep only those two rows for the final deterministic sort.
 // $7 is the ordered catalog lane list, $8 the code of product $4.
@@ -157,11 +159,17 @@ pub(in crate::desk::tools) async fn attach(
                 .map_err(|_| ApiError::internal())
         })
     });
-    // A failed tape read is not evidence of inactivity. Preserve the book.
-    if let Ok(Ok(prints)) =
-        tokio::time::timeout(std::time::Duration::from_millis(500), result).await
-    {
-        content["trade_context"] = summary(port, now, &prints);
+    // A failed tape read is not evidence of inactivity. Preserve the book, and
+    // log the failure, because the answer gives no sign of it.
+    match tokio::time::timeout(READ_LIMIT, result).await {
+        Ok(Ok(prints)) => content["trade_context"] = summary(port, now, &prints),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                status = error.status.as_u16(),
+                "desk last-trade read failed"
+            );
+        }
+        Err(_) => tracing::warn!("desk last-trade read timed out"),
     }
 }
 

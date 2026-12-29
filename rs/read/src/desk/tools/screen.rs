@@ -190,6 +190,7 @@ pub(super) async fn open_view(
     if reading || args.page == PageArgument::ForwardCurve {
         args.inherit(selected);
     }
+    let requested = args.availability_window.clone();
     let view = args.view(&context.app.policy, context.now)?;
     if reading
         && let ScreenView::Market {
@@ -220,6 +221,14 @@ pub(super) async fn open_view(
             super::curve::evidence(context, market_product, delivery_point, availability_window)
                 .await
                 .unwrap_or_else(|_| json!({"unavailable":true}));
+        if let Some(month) = requested
+            && super::curve::quarter_of(&month).as_ref() == Some(availability_window)
+        {
+            content["requested_month"] = json!(month);
+            content["period_note"] = json!(
+                "The curve has no column for that month, so this is its quarter. Say so. The mark is for the quarter, not the month."
+            );
+        }
         let book = &content["forward_curve"]["selected"];
         if book.is_object()
             && (book["book_source"] != "LIVE_ORDER"
@@ -294,7 +303,7 @@ impl OpenViewArguments {
                     page: ScreenPage::ForwardCurve,
                     market_product,
                     delivery_point,
-                    availability_window,
+                    availability_window: super::curve::column(&availability_window, now)?,
                 });
             }
             PageArgument::Home => ScreenPage::Home,
@@ -407,6 +416,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_curve_opens_only_on_a_period_it_shows() {
+        let open = |period: &str| {
+            view(json!({"page":"forward_curve","market_product":"E_METHANOL",
+                "delivery_point":"Singapore","availability_window":period}))
+        };
+        // On 3 December 2026 the only month column is December.
+        for (period, column) in [
+            ("SPOT", "SPOT"),
+            ("2026-12", "2026-12"),
+            ("2027-01", "2027-Q1"),
+            ("2027-12", "2027-Q4"),
+            ("2031-Q4", "2031-Q4"),
+        ] {
+            let opened = serde_json::to_value(open(period).unwrap()).unwrap();
+            assert_eq!(opened["availability_window"], column, "{period}");
+        }
+        // Refused before the screen moves, with the periods to offer instead.
+        for period in ["2026-11", "2027-CAL", "2032-01"] {
+            let error = open(period).unwrap_err();
+            assert!(error.message.contains("quarters up to 2031-Q4"), "{period}");
+        }
     }
 
     #[test]
