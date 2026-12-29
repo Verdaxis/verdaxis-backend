@@ -1,4 +1,8 @@
-//! DeepSeek through the Mistral chat completions API, with native tool calls.
+//! The desk models through the Mistral chat completions API, with native tool
+//! calls.
+//!
+//! A model that reasons can return its thinking as separate content parts. The
+//! client drops those parts, so they never reach the user or the history.
 //!
 //! DeepSeek can write provider control text into the visible reply: DSML tool
 //! markup or `<｜...｜>` thinking tokens. The client removes that text. When
@@ -250,14 +254,15 @@ fn parse_reply(bytes: &[u8]) -> Result<Attempt, ModelError> {
     Ok(Attempt::Clean(reply))
 }
 
-/// Message content is a string, null, or a list of text parts.
+/// Message content is a string, null, or a list of text and thinking parts.
+/// Only the text is part of the answer.
 fn message_text(content: &Value) -> Result<String, ModelError> {
     match content {
         Value::Null => Ok(String::new()),
         Value::String(text) => Ok(text.clone()),
         Value::Array(parts) => {
             let mut text = String::new();
-            for part in parts {
+            for part in parts.iter().filter(|part| part["type"] != "thinking") {
                 let piece = part["text"].as_str().ok_or(ModelError::InvalidResponse)?;
                 text.push_str(piece);
             }
@@ -399,6 +404,22 @@ mod tests {
             panic!("visible text with a thinking token is a clean reply");
         };
         assert_eq!(reply.content, "Best ask is 748.00.");
+    }
+
+    #[test]
+    fn thinking_parts_are_dropped_and_other_unknown_parts_are_refused() {
+        let thinking = json!({"type": "thinking",
+            "thinking": [{"type": "text", "text": "Private reasoning."}]});
+        let answer = json!([thinking, {"type": "text", "text": "Best ask is 748.00."}]);
+        let Attempt::Clean(reply) = parse_reply(&response(answer, Value::Null)).unwrap() else {
+            panic!("a reply with thinking is a clean reply");
+        };
+        assert_eq!(reply.content, "Best ask is 748.00.");
+        let unknown = json!([thinking, {"type": "image_url", "image_url": "x"}]);
+        assert_eq!(
+            parse_reply(&response(unknown, Value::Null)),
+            Err(ModelError::InvalidResponse)
+        );
     }
 
     #[test]

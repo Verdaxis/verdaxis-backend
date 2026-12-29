@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 /// The models that the desk may call. `DESK_MODEL` must name one of them.
-pub const MODELS: [&str; 1] = ["deepseek-v4-1-flash-1017"];
+pub const MODELS: [&str; 2] = ["deepseek-v4-1-flash-1017", "mistral-5-flash"];
 
 pub fn is_supported_model(model: &str) -> bool {
     MODELS.contains(&model)
