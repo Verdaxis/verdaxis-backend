@@ -1042,6 +1042,99 @@ async fn a_verifier_cannot_turn_a_previous_quote_into_a_new_verdict() {
     f.assert_chain_valid().await;
 }
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn figures_from_memory_get_one_request_to_calculate() {
+    let f = Fixture::with_watches(true).await;
+    let pair = json!({"delivered_usd_per_mt":"1158","exit_bid_usd_per_mt":"1120"});
+    let mut with_target = pair.clone();
+    with_target["target_usd_per_mt"] = json!("35");
+    let question = "My target is $35 a ton or less. What delivered price would get me there?";
+    let guess = "You need $1,140/mt delivered.";
+    let answer = "At a $1,120 exit bid, you need $1,155/mt delivered or less.";
+    let clarify = "Does the $35 include brokerage?";
+    // (replies, model rounds, stored reply, tools, refused)
+    for (replies, rounds, stored, tools, refused) in [
+        (
+            vec![
+                text_reply(guess),
+                tool_reply(CHECK, with_target.clone()),
+                text_reply(answer),
+            ],
+            3,
+            Some(answer),
+            json!([CHECK]),
+            false,
+        ),
+        // A question needs no calculation. The model can keep it.
+        (
+            vec![text_reply(clarify), text_reply(clarify)],
+            2,
+            Some(clarify),
+            json!([]),
+            false,
+        ),
+        // A second guess is refused, never asked for again.
+        (
+            vec![text_reply(guess), text_reply(guess)],
+            2,
+            None,
+            json!([]),
+            true,
+        ),
+        // A calculated answer takes no extra round.
+        (
+            vec![tool_reply(CHECK, with_target), text_reply(answer)],
+            2,
+            Some(answer),
+            json!([CHECK]),
+            false,
+        ),
+    ] {
+        let thread = f.thread(f.buyer).await;
+        let (status, _) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":"I have $1,158 delivered with the barge and a $1,120 swap exit bid. Spread?"}),
+                vec![tool_reply(CHECK, pair.clone()), text_reply("It's $38/mt.")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        if refused {
+            f.model.push_verifier(Ok(text_reply(
+                r#"{"ok":false,"issues":["no calculation for this target"]}"#,
+            )));
+        }
+        let before = f.model.calls();
+        let (status, turn) = f
+            .turn(
+                f.buyer,
+                thread,
+                json!({"mode":"type","text":question}),
+                replies,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.model.calls(), before + rounds);
+        let content = &turn["assistant_event"]["content"];
+        assert_eq!(content["tool_calls"], tools);
+        assert_eq!(content["guard"]["replaced"], refused);
+        if let Some(stored) = stored {
+            assert_eq!(content["reply"], stored);
+        } else {
+            assert_ne!(content["reply"], guess);
+            assert_eq!(
+                content["guard"]["unverified"],
+                json!(["missing_calculation"])
+            );
+        }
+        // The rejected figure never returns to the model.
+        assert!(!f.model.last_messages().contains(guess));
+    }
+    assert_advisory(&f).await;
+}
+
 async fn saved_check(f: &Fixture, saved: &Value) -> Uuid {
     let thread = f.thread(f.buyer).await;
     let (status, first) = f.turn(f.buyer, thread,

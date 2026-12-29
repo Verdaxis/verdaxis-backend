@@ -363,6 +363,9 @@ at invocation and requires enough size at the best real ask for the entire
 stem. The `hedge_check` card records the UTC observation time and available
 tonnes for a book lookup. The buyer supplies the external swap bid in both
 cases. The verifier receives scenario results under `scenario_calculations`.
+If a chat reply to a quote follow-up states figures but ran no tool, the tool
+loop asks the model once to calculate first. A second uncalculated reply still
+goes to the verifier, which refuses a corrected verdict without a calculation.
 These `CALCULATED` results and historical hedge cards cannot establish a
 market price. None of the tools registers a watch or sends a spread alert.
 
