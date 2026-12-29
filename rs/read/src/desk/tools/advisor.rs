@@ -504,6 +504,8 @@ pub async fn evaluate_compliant_options(
     let default_origin =
         constraints.is_some() && args.delivery_points.is_none() && args.region.is_none();
     let search = FindOffersArguments {
+        summarize_supply: None,
+        compare_ci_with: None,
         market_product: args.market_product.clone(),
         availability_window: args.availability_window.clone(),
         delivery_points: if default_origin {

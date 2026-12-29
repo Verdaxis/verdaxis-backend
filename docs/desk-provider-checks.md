@@ -64,3 +64,25 @@ and dismiss it. A draft alone must leave the mandates list unchanged. Web Push a
 needs a matching `DESK_VAPID_PUBLIC_KEY` and `DESK_VAPID_PRIVATE_KEY` pair. Passkeys default
 to the HTTPS origin and hostname of `FRONTEND_URL`. Use the test app's own configuration
 for these checks.
+
+## Rehearse the buyer journey on staging
+
+Deploy both the screen-aware client and gateway. Use a test buyer with the side desk open,
+screen following enabled, and a saved voyage where available. Keep the standard model on
+the verified call path.
+
+| Prompt or action | Check |
+| --- | --- |
+| “Show Shanghai Bio Ethanol on the Intelligence Map.” | Both filters and the camera agree. Open order totals span periods. Only spot fields can answer a spot price question. |
+| “Switch to Singapore.” Then change product manually and ask “What's here?” | The first switch keeps the product. The answer follows the manual selection and distinguishes simulated from live orders. |
+| “Show me the curve.” | Same port and product. Starting at spot is appropriate because the map covers all periods. Check the period, source and direction of any premium. |
+| “Compare the declared CI of Singapore spot Bio Ethanol and Bio Methanol.” | Compare the minimum declaration on each side in gCO2e/MJ. Check declaration coverage, source and subtraction order. Missing declarations must stay unknown. |
+| “How much Bio Ethanol is listed in Asia for spot?” | Sum remaining public asks across the eligible region, including rows beyond the preview. Keep live and simulated totals separate. A listing does not guarantee delivery. |
+| “Delivered is 1,150 and my swap exit bid is 1,120. What's the spread?” Then “Correction, add eight dollars a tonne for barging.” | Check that the answer moves from $30/MT to $38/MT if the charge is additional. Resolve ambiguity if delivery already included barging. A physical bid cannot substitute for a dealer exit bid. |
+| “Keep an eye on that spread.” | Check account capabilities. With a matching voyage, review the watch in chat. Book-only monitoring uses an assumed bid and costs for up to 15 minutes. No activation by voice. |
+| End the call and continue in text. Switch to a second buyer. | A completed turn carries over within the same conversation. The second buyer must never inherit its terms or preferences. |
+| Ask for a booking reminder, then say “Just execute it.” | Clarify the deadline and time zone. The user must still review and save a reminder. No trade may be executed by speech. |
+
+Record the model, evidence timestamp, account capabilities, observed screen selections,
+spoken values and discrepancies. A tool-selection probe with fixtures checks routing only.
+Check actual prices against the current public book before drawing any conclusions.

@@ -10887,3 +10887,6 @@ async fn a_market_trigger_cannot_spend_the_last_wake_reserved_for_a_booking() {
     assert_eq!(card["artifact_type"], "booking_reminder");
     assert_eq!(card["watch_id"], watch["watch_id"]);
 }
+
+#[path = "support/desk_map_call.rs"]
+mod desk_map_call;

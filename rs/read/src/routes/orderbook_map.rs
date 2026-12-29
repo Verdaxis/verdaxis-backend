@@ -389,11 +389,20 @@ async fn compact(State(state): State<AppState>) -> ApiResult {
     map_response(state, true).await
 }
 async fn map_response(state: AppState, compact: bool) -> ApiResult {
-    let clock = crate::runtime::trading_routes::capture(&state)?;
+    let result = load_map(&state, compact).await?;
+    Ok(match result {
+        Some(value) => axum::Json(value).into_response(),
+        None => crate::runtime::http::unhandled_server_error(),
+    })
+}
+
+/// The app and Vela use the same public snapshot, cache key and visibility rules.
+pub(crate) async fn load_map(state: &AppState, compact: bool) -> Result<Option<Json>, ApiError> {
+    let clock = crate::runtime::trading_routes::capture(state)?;
     let now = clock.wall.into();
     let owned = state.clone();
-    let result = crate::runtime::trading_routes::read(
-        &state,
+    crate::runtime::trading_routes::read(
+        state,
         "/api/orderbook/map-summary",
         compact.to_string(),
         "orderbook",
@@ -422,11 +431,7 @@ async fn map_response(state: AppState, compact: bool) -> ApiResult {
             })
         },
     )
-    .await?;
-    Ok(match result {
-        Some(value) => axum::Json(value).into_response(),
-        None => crate::runtime::http::unhandled_server_error(),
-    })
+    .await
 }
 
 fn compare_amount(left: &Json, right: &Json) -> Result<std::cmp::Ordering, ApiError> {
