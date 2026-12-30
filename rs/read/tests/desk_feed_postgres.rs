@@ -636,6 +636,9 @@ async fn the_stream_sends_each_message_as_its_named_event_by_token_and_by_bearer
             .starts_with("text/event-stream")
     );
     let mut stream = response.into_body().into_data_stream();
+    // A quiet stream still answers at once, so a proxy lets the app open it.
+    let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await;
+    assert_eq!(first.unwrap().unwrap().unwrap(), ": open\n\n");
     let event = store_cards(&f, f.buyer, 1).await;
     let card = json!({"id": event[0], "kind": "proactive_card"});
     f.state.desk_feed.publish(
