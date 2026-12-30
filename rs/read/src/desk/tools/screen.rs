@@ -3,6 +3,8 @@
 //! A view is only a place in the app: one page, or one market. The server
 //! checks every name against the catalog, and the app decides whether to move
 //! the screen. A view never fills in, submits or confirms anything.
+mod intelligence_map;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -10,14 +12,15 @@ use super::{ToolContext, ToolError, ToolOutput, market::canonical_window};
 use crate::MarketPolicy;
 
 pub const OPEN_VIEW: (&str, &str) = (
-    "Use page current to read the selected market or curve without moving the screen. Other pages \
-     return their name only. To open or change the curve, use forward_curve and pass only the \
+    "Use page current to read the selected market, Intelligence Map or curve without moving the screen. Other pages \
+     return their name only. Use map for Intelligence Map, forward_curve for the curve. Pass only the \
      product, delivery point or period the caller changes. Omitted fields follow the current selection. \
-     Page market needs market_product and delivery_point. Other destinations take only page.",
+     Map supports optional product and port, no period filter. Page market needs market_product and delivery_point. Other destinations take only page.",
     r#"{"type":"object","properties":{
         "page":{"type":"string","enum":["current","market","home","map","marketplace","forward_curve","watchlist","analytics","trades"]},
         "market_product":{"type":"string","description":"Product code from list_markets."},
         "delivery_point":{"type":"string","description":"Delivery point name from list_markets."},
+        "reset_map":{"type":"boolean","description":"Map only. Clear inherited filters before applying any requested port or product."},
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL. Defaults to SPOT."}
     },"required":["page"],"additionalProperties":false}"#,
 );
@@ -48,6 +51,14 @@ pub enum ScreenView {
         market_product: String,
         delivery_point: String,
         availability_window: String,
+    },
+    #[serde(rename = "page")]
+    Map {
+        page: ScreenPage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        market_product: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delivery_point: Option<String>,
     },
     Market {
         market_product: String,
@@ -103,6 +114,8 @@ enum PageArgument {
 #[serde(deny_unknown_fields)]
 pub struct OpenViewArguments {
     page: PageArgument,
+    #[serde(default)]
+    reset_map: bool,
     market_product: Option<String>,
     delivery_point: Option<String>,
     availability_window: Option<String>,
@@ -127,7 +140,9 @@ struct SelectedMarket {
 impl Selection {
     fn market(&self) -> Option<&SelectedMarket> {
         match self.page {
-            ScreenPage::Marketplace | ScreenPage::ForwardCurve => self.market.as_ref(),
+            ScreenPage::Marketplace | ScreenPage::ForwardCurve | ScreenPage::Map => {
+                self.market.as_ref()
+            }
             _ => None,
         }
     }
@@ -153,6 +168,9 @@ pub(super) async fn open_view(
     mut args: OpenViewArguments,
     selection: Option<&Selection>,
 ) -> Result<ToolOutput, ToolError> {
+    if args.reset_map && args.page != PageArgument::Map {
+        return Err(ToolError::invalid("Only map can reset map filters."));
+    }
     let reading = args.page == PageArgument::Current;
     let selected = selection.and_then(Selection::market);
     if reading {
@@ -166,7 +184,7 @@ pub(super) async fn open_view(
                 "No page selection is available. Ask which market to check.",
             ));
         };
-        if selected.is_none() {
+        if selected.is_none() && screen.page != ScreenPage::Map {
             return Ok(ToolOutput::content(
                 json!({"page":screen.page,"note":"Only the page name is known. Use a dedicated tool for data."}),
             ));
@@ -181,15 +199,16 @@ pub(super) async fn open_view(
                 "delivery_point":market.port,"note":"All periods are shown. Ask which period to price."}),
             ));
         }
-        args.page = if screen.page == ScreenPage::ForwardCurve {
-            PageArgument::ForwardCurve
-        } else {
-            PageArgument::Market
+        args.page = match screen.page {
+            ScreenPage::ForwardCurve => PageArgument::ForwardCurve,
+            ScreenPage::Map => PageArgument::Map,
+            _ => PageArgument::Market,
         };
     }
-    if reading || args.page == PageArgument::ForwardCurve {
+    if reading || matches!(args.page, PageArgument::ForwardCurve | PageArgument::Map) {
         args.inherit(selected);
     }
+    let on_map = args.page == PageArgument::Map;
     let requested = args.availability_window.clone();
     let view = args.view(&context.app.policy, context.now)?;
     if reading
@@ -210,6 +229,11 @@ pub(super) async fn open_view(
             .showing(None));
     }
     let mut content = json!({"view":view});
+    if on_map {
+        content["intelligence_map"] = intelligence_map::evidence(context, &view)
+            .await
+            .unwrap_or_else(|_| json!({"unavailable":true}));
+    }
     if let ScreenView::Curve {
         market_product,
         delivery_point,
@@ -265,12 +289,16 @@ impl OpenViewArguments {
     }
 
     fn inherit(&mut self, selected: Option<&SelectedMarket>) {
-        if let Some(market) = selected {
-            self.market_product
-                .get_or_insert_with(|| market.product.clone());
-            self.delivery_point
-                .get_or_insert_with(|| market.port.clone());
-            if !market.window.is_empty() {
+        if let Some(market) = selected.filter(|_| !self.reset_map) {
+            if !market.product.is_empty() {
+                self.market_product
+                    .get_or_insert_with(|| market.product.clone());
+            }
+            if !market.port.is_empty() {
+                self.delivery_point
+                    .get_or_insert_with(|| market.port.clone());
+            }
+            if self.page != PageArgument::Map && !market.window.is_empty() {
                 self.availability_window
                     .get_or_insert_with(|| market.window.clone());
             }
@@ -307,6 +335,42 @@ impl OpenViewArguments {
                 });
             }
             PageArgument::Home => ScreenPage::Home,
+            PageArgument::Map if self.has_terms() => {
+                if self.availability_window.is_some() {
+                    return Err(ToolError::invalid(
+                        "Map covers all periods. Omit availability_window or use a curve for a specific period.",
+                    ));
+                }
+                if let Some(product) = &self.market_product
+                    && !policy
+                        .products
+                        .iter()
+                        .any(|p| &p.code == product && p.execution_mode == "ORDERBOOK")
+                {
+                    return Err(ToolError::invalid(
+                        "Use an order book product from list_markets.",
+                    ));
+                }
+                if let Some(point) = &self.delivery_point
+                    && !policy.points.iter().any(|p| &p.name == point)
+                {
+                    return Err(ToolError::invalid(
+                        "Use a delivery point from list_markets.",
+                    ));
+                }
+                if let (Some(product), Some(point)) = (&self.market_product, &self.delivery_point)
+                    && !has_market(policy, product, point)
+                {
+                    return Err(ToolError::invalid(
+                        "This product has no market at that delivery point.",
+                    ));
+                }
+                return Ok(ScreenView::Map {
+                    page: ScreenPage::Map,
+                    market_product: self.market_product,
+                    delivery_point: self.delivery_point,
+                });
+            }
             PageArgument::Map => ScreenPage::Map,
             PageArgument::Marketplace => ScreenPage::Marketplace,
             PageArgument::ForwardCurve => ScreenPage::ForwardCurve,
@@ -319,7 +383,7 @@ impl OpenViewArguments {
             || self.availability_window.is_some()
         {
             return Err(ToolError::invalid(
-                "Only market and forward_curve take a product, delivery point or window.",
+                "This destination takes only the page name.",
             ));
         }
         Ok(ScreenView::Page { page })
@@ -419,6 +483,52 @@ mod tests {
     }
 
     #[test]
+    fn map_preserves_market_but_has_no_period_and_can_reset_to_partial_filters() {
+        let selected = serde_json::from_value(json!({"page":"forward_curve","market":{"product":"E_METHANOL","port":"Singapore","window":"2027-Q1"}})).unwrap();
+        for (args, expected) in [
+            (
+                json!({"page":"map"}),
+                json!({"kind":"page","page":"map","market_product":"E_METHANOL","delivery_point":"Singapore"}),
+            ),
+            (
+                json!({"page":"map","delivery_point":"Shanghai"}),
+                json!({"kind":"page","page":"map","market_product":"E_METHANOL","delivery_point":"Shanghai"}),
+            ),
+            (
+                json!({"page":"map","reset_map":true,"delivery_point":"Shanghai"}),
+                json!({"kind":"page","page":"map","delivery_point":"Shanghai"}),
+            ),
+            (
+                json!({"page":"map","reset_map":true,"market_product":"BIO_ETHANOL"}),
+                json!({"kind":"page","page":"map","market_product":"BIO_ETHANOL"}),
+            ),
+            (
+                json!({"page":"map","reset_map":true}),
+                json!({"kind":"page","page":"map"}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(with_selection(args, Some(&selected)).unwrap()).unwrap(),
+                expected
+            );
+        }
+        let from_map = serde_json::from_value(
+            json!({"page":"map","market":{"product":"","port":"Shanghai","window":"SPOT"}}),
+        )
+        .unwrap();
+        assert!(with_selection(json!({"page":"forward_curve"}), Some(&from_map)).is_err());
+        let curve = with_selection(
+            json!({"page":"forward_curve","market_product":"BIO_ETHANOL"}),
+            Some(&from_map),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(curve).unwrap(),
+            json!({"kind":"page","page":"forward_curve","market_product":"BIO_ETHANOL","delivery_point":"Shanghai","availability_window":"SPOT"})
+        );
+    }
+
+    #[test]
     fn a_curve_opens_only_on_a_period_it_shows() {
         let open = |period: &str| {
             view(json!({"page":"forward_curve","market_product":"E_METHANOL",
@@ -488,6 +598,10 @@ mod tests {
             json!({"page": "market", "market_product": "B100", "delivery_point": "Singapore",
                 "availability_window": "someday"}),
             json!({"page": "market", "market_product": closed, "delivery_point": closed_at}),
+            json!({"page": "map", "delivery_point": "Atlantis"}),
+            json!({"page": "map", "market_product": "BAD"}),
+            json!({"page": "map", "availability_window": "2027-Q1"}),
+            json!({"page": "map", "market_product": closed, "delivery_point": closed_at}),
             json!({"page": "trades", "market_product": "B100"}),
             json!({"page": "trades", "url": "https://example.com"}),
         ] {

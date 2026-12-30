@@ -770,8 +770,14 @@ async fn store_brief(
     schedule: Value,
     policy: &MarketPolicy,
 ) -> Result<(), ApiError> {
+    // A brief draft changes the clock only. It cannot grant or revoke
+    // permission for discretionary outreach, even when replayed later.
+    let mut current = profile::read_profile(tx.connection(), actor).await?["brief_schedule"].take();
+    for key in ["enabled", "hour_utc", "minute_utc"] {
+        current[key] = schedule[key].clone();
+    }
     let update = profile::ProfileUpdate {
-        brief_schedule: Some(schedule),
+        brief_schedule: Some(current),
         ..profile::ProfileUpdate::default()
     };
     update.validate(policy)?;

@@ -3,7 +3,8 @@
 //! A mandate lets the mandate engine (`desk::policy`) place orders for the
 //! user inside fixed bounds: one market (`rules.market_product` and
 //! `rules.delivery_point`), a largest order, a daily total, a price bound and
-//! an expiry. A buyer has buyer mandates only and a supplier has supplier
+//! an expiry. Buyers may also cap lifetime quantity and pace participation.
+//! A buyer has buyer mandates only and a supplier has supplier
 //! quote rules only.
 //! Creating or resuming a mandate requires a proactive desk. When it is off,
 //! owners can still view, pause and revoke existing mandates.
@@ -53,6 +54,7 @@ use super::{
 use crate::{ApiError, MarketPolicy, auth::AuthenticatedTransaction};
 
 mod pause;
+mod simulation;
 pub(in crate::desk) use pause::project;
 pub use pause::resume_due;
 
@@ -253,6 +255,14 @@ impl MandateInput {
                 "max_order_qty_mt must allow at least 0.01 MT.",
             ));
         }
+        if let Some(plan) = accumulation(&self.rules)? {
+            if role != DeskRole::Buyer {
+                return Err(invalid_request("Only buyer mandates support accumulation."));
+            }
+            if plan.target_mt < max_order_qty {
+                return Err(invalid_request("target_mt must cover max_order_qty_mt."));
+            }
+        }
         let max_daily_qty =
             amounts::parse_bounded(&self.max_daily_qty_mt, Decimal::ZERO, MAX_DAILY_QTY_MT)
                 .ok_or_else(|| {
@@ -346,17 +356,69 @@ fn optional_decimal(text: Option<&str>, field: &str) -> Result<Option<Decimal>, 
     }
 }
 
-/// `rules` is `{ "market_product": <catalog code>, "delivery_point": <catalog
-/// point> }`: both are required and no other key is allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Accumulation {
+    pub target_mt: Decimal,
+    pub participation_pct: Decimal,
+    pub accelerating: bool,
+}
+
+/// A missing plan keeps legacy terms. Never silently drop a malformed plan:
+/// that would widen what the engine can submit under the signed rules.
+pub(super) fn accumulation(rules: &Value) -> Result<Option<Accumulation>, ApiError> {
+    let Some(plan) = rules.get("accumulation") else {
+        return Ok(None);
+    };
+    if plan.as_object().is_none_or(|obj| obj.len() != 3) {
+        return Err(invalid_request(
+            "Accumulation needs only target_mt, participation_pct and pacing.",
+        ));
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let target_mt = plan["target_mt"]
+        .as_str()
+        .filter(|s| {
+            let (whole, fraction) = s.split_once('.').map_or((*s, None), |(n, f)| (n, Some(f)));
+            whole.len() <= 6
+                && digits(whole)
+                && (whole == "0" || !whole.starts_with('0'))
+                && fraction.is_none_or(|f| f.len() <= 2 && digits(f))
+        })
+        .and_then(|s| amounts::parse_bounded(s, Decimal::ZERO, MAX_DAILY_QTY_MT))
+        .ok_or_else(|| {
+            invalid_request("target_mt must be 0.01 to 500000 MT with at most two decimal places.")
+        })?;
+    let participation_pct = plan["participation_pct"]
+        .as_str()
+        .filter(|s| s.len() <= 3 && digits(s) && !s.starts_with('0'))
+        .and_then(|s| amounts::parse_bounded(s, Decimal::ZERO, Decimal::from(100)))
+        .ok_or_else(|| {
+            invalid_request("participation_pct must be a whole percentage from 1 to 100.")
+        })?;
+    let accelerating = match plan["pacing"].as_str() {
+        Some("even") => false,
+        Some("accelerating") => true,
+        _ => return Err(invalid_request("Choose even or accelerating pacing.")),
+    };
+    Ok(Some(Accumulation {
+        target_mt,
+        participation_pct,
+        accelerating,
+    }))
+}
+
+/// Required catalog market and optional buyer accumulation bounds.
 fn checked_rules(rules: &Value, policy: &MarketPolicy) -> Result<(String, String), ApiError> {
     let invalid = || {
-        invalid_request("rules has a catalog market_product and delivery_point and no other key.")
+        invalid_request("Use market_product, delivery_point and optional accumulation in rules.")
     };
     let map = rules.as_object().ok_or_else(invalid)?;
-    if map
-        .keys()
-        .any(|key| key != "market_product" && key != "delivery_point")
-    {
+    if map.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "market_product" | "delivery_point" | "accumulation"
+        )
+    }) {
         return Err(invalid());
     }
     let text = |key: &str| {
@@ -703,6 +765,7 @@ fn challenge_hash(step_up: &StepUp, assertion: Option<&WebAuthnAssertion>) -> Op
 pub fn user_routes() -> Router<DeskRuntime> {
     Router::new()
         .route(MANDATES, get(list).post(create))
+        .route(simulation::PATH, post(simulation::preview))
         .route(pause::PATH, post(pause::confirm))
         .route(MANDATE, patch(set_status))
         .route(MANDATE_REVOKE, post(revoke))
@@ -766,7 +829,16 @@ async fn list_in(
 
 async fn create(State(runtime): State<DeskRuntime>, request: Request) -> Response {
     let headers = request.headers().clone();
-    let parsed = super::routes::body::<MandateInput>(request).await;
+    let parsed = super::routes::body::<MandateInput>(request)
+        .await
+        .and_then(|input| {
+            if input.rules.get("accumulation").is_some()
+                && !runtime.app.config.phase2.desk.accumulation_enabled
+            {
+                return Err(invalid_request("Paced buying is not enabled."));
+            }
+            Ok(input)
+        });
     let policy = runtime.app.policy.clone();
     let proactive = runtime.app.config.phase2.desk.proactive_enabled;
     let settings = WebAuthnSettings::from_app(&runtime.app);
@@ -842,10 +914,7 @@ async fn create_in(
             "Revoke a mandate before you create another.",
         ));
     }
-    let rules = json!({
-        "market_product": terms.market_product,
-        "delivery_point": terms.delivery_point,
-    });
+    // Persist all validated rules verbatim, including the signed accumulation limits.
     // The client compares revisions across responses and history. Date each
     // write at the statement after admission, not the start of a transaction
     // that may have waited for another change to commit.
@@ -864,7 +933,7 @@ async fn create_in(
         .bind(actor.organization_id)
         .bind(kind_text(terms.kind))
         .bind(&terms.label)
-        .bind(&rules)
+        .bind(&input.rules)
         .bind(terms.max_order_qty)
         .bind(terms.max_daily_qty)
         .bind(terms.max_price)
@@ -1124,6 +1193,63 @@ mod tests {
             client_request_id: Uuid::from_u128(7),
             webauthn_assertion: None,
         }
+    }
+
+    #[test]
+    fn accumulation_bounds_are_optional_exact_and_buyer_only() {
+        let policy = policy();
+        let mut input = buyer_input();
+        assert_eq!(accumulation(&input.rules).unwrap(), None);
+        let plan = json!({"target_mt":"500.00","participation_pct":"1","pacing":"even"});
+        input.rules["accumulation"] = plan.clone();
+        input.validate(DeskRole::Buyer, &policy, now()).unwrap();
+        assert_eq!(
+            accumulation(&input.rules).unwrap(),
+            Some(Accumulation {
+                target_mt: Decimal::from(500),
+                participation_pct: Decimal::ONE,
+                accelerating: false,
+            })
+        );
+        input.rules["accumulation"] =
+            json!({"target_mt":"500000","participation_pct":"100","pacing":"accelerating"});
+        input.validate(DeskRole::Buyer, &policy, now()).unwrap();
+        assert!(accumulation(&input.rules).unwrap().unwrap().accelerating);
+        for (field, value) in [
+            ("target_mt", json!("499.99")),
+            ("target_mt", json!("500000.01")),
+            ("target_mt", json!("500.000")),
+            ("target_mt", json!("5e2")),
+            ("target_mt", json!("0500")),
+            ("target_mt", json!(500)),
+            ("participation_pct", json!("0")),
+            ("participation_pct", json!("101")),
+            ("participation_pct", json!("15.5")),
+            ("participation_pct", json!("03")),
+            ("pacing", json!("instant")),
+            ("pacing", Value::Null),
+            ("extra", json!(true)),
+        ] {
+            let mut invalid = plan.clone();
+            invalid[field] = value;
+            input.rules["accumulation"] = invalid;
+            assert!(
+                input.validate(DeskRole::Buyer, &policy, now()).is_err(),
+                "{field}"
+            );
+        }
+        let supplier = MandateInput {
+            kind: MandateKind::SupplierQuoteRule,
+            max_price_usd: None,
+            spread_over_index_usd: Some("1".into()),
+            rules: json!({"market_product":input.rules["market_product"],"delivery_point":"Singapore","accumulation":plan}),
+            ..input
+        };
+        assert!(
+            supplier
+                .validate(DeskRole::Supplier, &policy, now())
+                .is_err()
+        );
     }
 
     #[test]

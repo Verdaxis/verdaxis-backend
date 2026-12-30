@@ -364,6 +364,7 @@ pub(super) fn user_event(actor: &DeskActor, kind: AuditKind, payload: Value) -> 
 /// `proactive_enabled` is true only while the proactive switch is on and no
 /// pause applies; `vapid_public_key` is present while Web Push is configured.
 async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) -> Response {
+    let intelligence = super::proactive::intelligence::configured(&runtime.app);
     let switches = CapabilitySwitches {
         enabled: runtime.app.config.phase2.desk.enabled,
         // True only while the voice socket is mounted.
@@ -395,6 +396,17 @@ async fn capabilities(State(runtime): State<DeskRuntime>, headers: HeaderMap) ->
                     && super::triggers::physical_offer::eligible(&config.phase2.desk, actor)
                 {
                     value["physical_offer_alerts"] = json!(true);
+                }
+                if value["paused"] == false
+                    && actor.role == super::DeskRole::Buyer
+                    && config.phase2.desk.proactive_enabled
+                    && config.phase2.desk.accumulation_enabled
+                {
+                    value["accumulation_strategies"] = json!(true);
+                }
+                if intelligence && actor.role == super::DeskRole::Buyer && value["paused"] == false
+                {
+                    value["intelligence_enabled"] = json!(true);
                 }
                 if value["watch_mode"] == "manual" {
                     if value["paused"] == false {

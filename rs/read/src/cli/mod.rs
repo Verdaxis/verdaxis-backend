@@ -817,6 +817,7 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
     state.start_trading_cache();
     // The proactive reactor runs only while the desk and its proactive
     // switch are on; it watches the stream hub that `start_streams` made.
+    let intelligence = crate::desk::proactive::intelligence::start(&state);
     let reactor = crate::desk::proactive::reactor::start(&state);
     let booking = crate::desk::proactive::booking::start(&state);
     let book_watch = crate::desk::proactive::booking::start_book(&state);
@@ -857,6 +858,9 @@ async fn serve(args: &ServeArgs) -> Result<(), Exit> {
         }
         if let Some(booking) = booking {
             booking.shutdown().await;
+        }
+        if let Some(worker) = intelligence {
+            worker.shutdown().await;
         }
         if let Some(reactor) = reactor {
             reactor.shutdown().await;

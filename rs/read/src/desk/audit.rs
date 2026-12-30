@@ -88,10 +88,12 @@ pub enum AuditKind {
     WatchChanged,
     /// The reactor stored a proactive card in the user's feed.
     ProactiveCardSent,
+    /// Background review admitted before calling the model, including silent outcomes.
+    IntelligenceReviewStarted,
 }
 
 impl AuditKind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::TurnCompleted,
         Self::TurnFailed,
         Self::ProposalCreated,
@@ -122,6 +124,7 @@ impl AuditKind {
         Self::TriggerDeleted,
         Self::WatchChanged,
         Self::ProactiveCardSent,
+        Self::IntelligenceReviewStarted,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -156,6 +159,7 @@ impl AuditKind {
             Self::TriggerDeleted => "trigger_deleted",
             Self::WatchChanged => "watch_changed",
             Self::ProactiveCardSent => "proactive_card_sent",
+            Self::IntelligenceReviewStarted => "intelligence_review_started",
         }
     }
 

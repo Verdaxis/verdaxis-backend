@@ -1,7 +1,7 @@
 //! Desk v2 settings. Missing settings leave every desk route unmounted.
 //!
 //! The deployed environment names are `DESK_V2_ENABLED`, `DESK_V2_VOICE_ENABLED`,
-//! `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
+//! `DESK_V2_PROACTIVE_ENABLED`, `DESK_V2_INTELLIGENCE_ENABLED`, `DESK_V2_ACCUMULATION_ENABLED`, `DESK_V2_PROCUREMENT_ENABLED`, `DESK_V2_WATCHES_ENABLED`,
 //! `DESK_V2_PHYSICAL_VOYAGES_ENABLED`,
 //! `DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED`,
 //! `DESK_V2_COVERAGE_HOLDS_ENABLED`,
@@ -25,6 +25,8 @@ pub const VOICE_SWITCH: &str = "DESK_V2_VOICE_ENABLED";
 pub const PROACTIVE_SWITCH: &str = "DESK_V2_PROACTIVE_ENABLED";
 pub const PROCUREMENT_SWITCH: &str = "DESK_V2_PROCUREMENT_ENABLED";
 pub const WATCHES_SWITCH: &str = "DESK_V2_WATCHES_ENABLED";
+pub const ACCUMULATION_SWITCH: &str = "DESK_V2_ACCUMULATION_ENABLED";
+pub const INTELLIGENCE_SWITCH: &str = "DESK_V2_INTELLIGENCE_ENABLED";
 pub const PHYSICAL_VOYAGES_SWITCH: &str = "DESK_V2_PHYSICAL_VOYAGES_ENABLED";
 pub const PHYSICAL_OFFER_ALERTS_SWITCH: &str = "DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED";
 pub const COVERAGE_HOLDS_SWITCH: &str = "DESK_V2_COVERAGE_HOLDS_ENABLED";
@@ -71,6 +73,8 @@ pub struct DeskOptions {
     pub enabled: bool,
     pub voice_enabled: bool,
     pub proactive_enabled: bool,
+    pub accumulation_enabled: bool,
+    pub intelligence_enabled: bool,
     /// Buy-side recommendations and preferences. This grants no trading authority.
     pub procurement_enabled: bool,
     pub watches_enabled: bool,
@@ -102,6 +106,8 @@ impl Default for DeskOptions {
             enabled: false,
             voice_enabled: false,
             proactive_enabled: false,
+            accumulation_enabled: false,
+            intelligence_enabled: false,
             procurement_enabled: false,
             watches_enabled: false,
             physical_voyages_enabled: false,
@@ -230,6 +236,8 @@ impl DeskOptions {
             enabled: switch(environment, SWITCH)?,
             voice_enabled: switch(environment, VOICE_SWITCH)?,
             proactive_enabled: switch(environment, PROACTIVE_SWITCH)?,
+            accumulation_enabled: switch(environment, ACCUMULATION_SWITCH)?,
+            intelligence_enabled: switch(environment, INTELLIGENCE_SWITCH)?,
             procurement_enabled: switch(environment, PROCUREMENT_SWITCH)?,
             watches_enabled: switch(environment, WATCHES_SWITCH)?,
             physical_voyages_enabled: switch(environment, PHYSICAL_VOYAGES_SWITCH)?,
@@ -379,11 +387,15 @@ mod tests {
             (SWITCH, "yes"),
             (VOICE_SWITCH, "off"),
             (PROACTIVE_SWITCH, " 1 "),
+            (ACCUMULATION_SWITCH, "yes"),
+            (INTELLIGENCE_SWITCH, "yes"),
         ]))
         .unwrap();
         assert!(options.enabled);
         assert!(!options.voice_enabled);
         assert!(options.proactive_enabled);
+        assert!(options.accumulation_enabled);
+        assert!(options.intelligence_enabled);
         let named =
             DeskOptions::from_environment(&environment(&[(VOICE_NAME, " Aoede ")])).unwrap();
         assert_eq!(named.voice_name, "Aoede");

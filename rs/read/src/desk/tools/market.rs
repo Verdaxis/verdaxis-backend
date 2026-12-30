@@ -4,6 +4,7 @@
 //! public order book shows. Orders and trades carry no organization, owner or
 //! order identifier in any result.
 pub(super) mod liquidity;
+mod supply;
 
 use std::cmp::Ordering;
 
@@ -66,6 +67,7 @@ pub const GET_MARKET_SLICE: (&str, &str) = (
 pub const FIND_OFFERS: (&str, &str) = (
     "Find open offers (asks) for one product and window, cheapest first. Give delivery_points or \
      region (a catalog region or the alias ARA), not both; give neither to search every point. \
+     For total listed supply use summarize_supply. For a declared carbon intensity (CI) spread at one port use compare_ci_with. Both return aggregates instead of rows, omit limit. \
      For annual supply use YYYY-CAL. With annual_screen, report matching fresh asks as of the \
      check, each separately. offer_count counts returned rows only. An empty page means no \
      qualifying offers for that search. Neither continued availability nor lifting dates are assured.",
@@ -74,6 +76,8 @@ pub const FIND_OFFERS: (&str, &str) = (
         "availability_window":{"type":"string","description":"SPOT, YYYY-MM, YYYY-Qn or YYYY-CAL."},
         "delivery_points":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},
         "region":{"type":"string","description":"Asia, Europe, Americas or ARA."},
+        "summarize_supply":{"type":"boolean"},
+        "compare_ci_with":{"type":"string","description":"Second market product code. Give one delivery point."},
         "certified_only":{"type":"boolean"},
         "limit":{"type":"integer","minimum":1,"maximum":20}
     },"required":["market_product","availability_window"],"additionalProperties":false}"#,
@@ -506,6 +510,8 @@ const OFFERS_TAIL: &str = ", offers AS NOT MATERIALIZED ( \
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FindOffersArguments {
+    pub summarize_supply: Option<bool>,
+    pub compare_ci_with: Option<String>,
     pub market_product: String,
     pub availability_window: String,
     pub delivery_points: Option<Vec<String>>,
@@ -624,6 +630,9 @@ pub async fn find_offers(
     context: &ToolContext,
     args: FindOffersArguments,
 ) -> Result<ToolOutput, ToolError> {
+    if args.summarize_supply == Some(true) || args.compare_ci_with.is_some() {
+        return supply::read(context, args).await;
+    }
     offer_page(context, args, None).await
 }
 
@@ -635,6 +644,8 @@ pub(in crate::desk) async fn annual_volume_offers(
     need: Decimal,
 ) -> Result<ToolOutput, ToolError> {
     let args = FindOffersArguments {
+        summarize_supply: None,
+        compare_ci_with: None,
         market_product: scope.market_product.clone(),
         availability_window: scope.availability_window.clone(),
         delivery_points: Some(vec![scope.delivery_point.clone()]),
@@ -826,6 +837,8 @@ impl FindBidsArguments {
         now: DateTime<Utc>,
     ) -> Result<OfferSearch, ToolError> {
         FindOffersArguments {
+            summarize_supply: None,
+            compare_ci_with: None,
             market_product: self.market_product.clone(),
             availability_window: self.availability_window.clone(),
             delivery_points: self.delivery_points.clone(),
@@ -1365,6 +1378,8 @@ mod tests {
 
     fn offer_args() -> FindOffersArguments {
         FindOffersArguments {
+            summarize_supply: None,
+            compare_ci_with: None,
             market_product: "B100".to_owned(),
             availability_window: "SPOT".to_owned(),
             delivery_points: None,

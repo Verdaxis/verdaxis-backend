@@ -3,7 +3,7 @@
 //! the user activates the card.
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{ToolError, ToolOutput};
@@ -25,6 +25,11 @@ pub(super) const DRAFT_MANDATE: (&str, &str) = (
         "delivery_point":{"type":"string","description":"Catalog delivery point."},
         "max_order_qty_mt":{"type":"string","description":"Exact MT per order, 0.01 to 100000."},
         "max_daily_qty_mt":{"type":"string","description":"Exact MT per UTC day, at least the order limit and at most 500000."},
+        "accumulation":{"type":"object","description":"Buyer only, when asked to build a position over time. All three inputs require the buyer's terms.","properties":{
+            "target_mt":{"type":"string","description":"Total submission cap in MT, at least max_order_qty_mt and at most 500000, up to two decimals."},
+            "participation_pct":{"type":"string","description":"Whole percentage from 1 to 100 of the best eligible ask size per decision."},
+            "pacing":{"type":"string","enum":["even","accelerating"],"description":"Cumulative allowance to each UTC day end, linear or quadratic through expiry."}
+        },"required":["target_mt","participation_pct","pacing"],"additionalProperties":false},
         "max_price_usd":{"type":"string","description":"Buyer only, required. Exact cap in USD/mt, 0.01 to 100000."},
         "spread_over_index_usd":{"type":"string","description":"Signed USD/mt over index. Supplier minimum (required), buyer additional maximum (optional)."},
         "last_look_threshold_mt":{"type":"string","description":"Ask before each order at or above this MT quantity. Omit for no last look."},
@@ -41,10 +46,17 @@ pub(super) struct DraftArguments {
     delivery_point: String,
     max_order_qty_mt: String,
     max_daily_qty_mt: String,
+    #[serde(default, deserialize_with = "present_plan")]
+    accumulation: Option<Value>,
     max_price_usd: Option<String>,
     spread_over_index_usd: Option<String>,
     last_look_threshold_mt: Option<String>,
     expires_at: String,
+}
+
+// A supplied null must fail the same validation as it does on direct activation.
+fn present_plan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 pub(super) fn draft_mandate(
@@ -53,10 +65,15 @@ pub(super) fn draft_mandate(
     now: DateTime<Utc>,
     args: DraftArguments,
 ) -> Result<ToolOutput, ToolError> {
+    let mut rules =
+        json!({"market_product": args.market_product, "delivery_point": args.delivery_point});
+    if let Some(plan) = args.accumulation {
+        rules["accumulation"] = plan;
+    }
     let input = MandateInput {
         kind: kind_for_role(role),
         label: args.label,
-        rules: json!({"market_product": args.market_product, "delivery_point": args.delivery_point}),
+        rules,
         max_order_qty_mt: args.max_order_qty_mt,
         max_daily_qty_mt: args.max_daily_qty_mt,
         max_price_usd: args.max_price_usd,
@@ -97,7 +114,6 @@ mod tests {
     use super::*;
     use crate::desk::{mandates::draft_input, test_support::product_code, tools::ToolName};
     use chrono::TimeZone;
-    use serde_json::Value;
 
     fn arguments() -> Value {
         json!({
@@ -155,6 +171,37 @@ mod tests {
             let mut legacy = card;
             legacy.as_object_mut().unwrap().remove("rules");
             assert!(draft_input(&legacy).is_none());
+        }
+    }
+
+    #[test]
+    fn accumulation_survives_draft_and_activation_without_widening_signed_terms() {
+        let mut args = arguments();
+        let plan = json!({"target_mt":"2500.50","participation_pct":"20","pacing":"accelerating"});
+        args["accumulation"] = plan.clone();
+        let output = draft(DeskRole::Buyer, args.clone()).unwrap();
+        let card = &output.content["draft"];
+        assert_eq!(card["rules"]["accumulation"], plan);
+        assert_eq!(card["status"], "proposed");
+        let activation = draft_input(card).unwrap();
+        assert_eq!(activation.canonical_terms()["rules"], card["rules"]);
+        let signed = activation.terms_digest().unwrap();
+        for (key, value) in [
+            ("target_mt", "3000"),
+            ("participation_pct", "50"),
+            ("pacing", "even"),
+        ] {
+            let mut changed = draft_input(card).unwrap();
+            changed.rules["accumulation"][key] = json!(value);
+            assert_ne!(changed.terms_digest().unwrap(), signed);
+        }
+        for invalid in [
+            Value::Null,
+            json!({}),
+            json!({"target_mt":"2500.50","pacing":"even"}),
+        ] {
+            args["accumulation"] = invalid;
+            assert!(draft(DeskRole::Buyer, args.clone()).is_err());
         }
     }
 

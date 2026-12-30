@@ -156,6 +156,8 @@ impl EnvFile {
             "DESK_V2_PROACTIVE_ENABLED=0",
             "DESK_V2_PROCUREMENT_ENABLED=0",
             "DESK_V2_WATCHES_ENABLED=0",
+            "DESK_V2_ACCUMULATION_ENABLED=0",
+            "DESK_V2_INTELLIGENCE_ENABLED=0",
             "DESK_V2_PHYSICAL_VOYAGES_ENABLED=0",
             "DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED=0",
             "DESK_V2_COVERAGE_HOLDS_ENABLED=0",
@@ -628,6 +630,8 @@ fn serve_env_carries_the_gemini_key_only_while_voice_is_on() {
     assert_eq!(projected["DESK_V2_VOICE_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_PROCUREMENT_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_WATCHES_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_ACCUMULATION_ENABLED"], "false");
+    assert_eq!(projected["DESK_V2_INTELLIGENCE_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_PHYSICAL_VOYAGES_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED"], "false");
     assert_eq!(projected["DESK_V2_COVERAGE_HOLDS_ENABLED"], "false");
@@ -794,6 +798,8 @@ fn serve_env_refuses_invalid_desk_settings_without_logging_values() {
         ("DESK_V2_PROACTIVE_ENABLED", "enabled"),
         ("DESK_V2_PROCUREMENT_ENABLED", "enabled"),
         ("DESK_V2_WATCHES_ENABLED", "enabled"),
+        ("DESK_V2_ACCUMULATION_ENABLED", "enabled"),
+        ("DESK_V2_INTELLIGENCE_ENABLED", "enabled"),
         ("DESK_V2_PHYSICAL_VOYAGES_ENABLED", "enabled"),
         ("DESK_V2_PHYSICAL_OFFER_ALERTS_ENABLED", "enabled"),
         ("DESK_V2_COVERAGE_HOLDS_ENABLED", "enabled"),

@@ -146,6 +146,7 @@ pub(in crate::desk) async fn project(
     rows: &[StoredMandate],
 ) -> Result<Vec<Value>, ApiError> {
     let mut values: Vec<_> = rows.iter().map(StoredMandate::to_json).collect();
+    simulation::attach_progress(conn, actor, rows, &mut values).await?;
     let ids: Vec<_> = rows
         .iter()
         .filter(|r| r.status() == MandateStatus::Paused)

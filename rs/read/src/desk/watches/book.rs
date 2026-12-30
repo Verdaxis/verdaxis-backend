@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 /// Drafts from chat and voice use the same catalog names as the book.
 /// A free-form reminder for another product keeps the buyer's label.
-pub(super) fn catalog_grade<'a>(
+pub(in crate::desk) fn catalog_grade<'a>(
     policy: &'a crate::MarketPolicy,
     label: &str,
 ) -> Option<&'a crate::ProductPolicy> {
