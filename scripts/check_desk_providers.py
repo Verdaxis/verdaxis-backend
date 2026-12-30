@@ -23,6 +23,8 @@ VOICE_URL = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 CHAT_MODEL = "deepseek-v4-1-flash-1017"
+MISTRAL_5_FLASH = "mistral-5-flash"
+CHAT_MODELS = (CHAT_MODEL, MISTRAL_5_FLASH)
 VOICE_MODEL = "gemini-3.8-live"
 VOICE_NAME = "Kore"
 DICTATION_MODEL = "gemini-3.5-transcribe-live"
@@ -38,18 +40,21 @@ TOOL = {
 }
 
 
-def text_probe(key: str) -> str:
+def text_probe(key: str, model: str) -> str:
     request = {
-        "model": CHAT_MODEL,
+        "model": model,
         "messages": [
             {"role": "user", "content": "Call read_sample once with no arguments."}
         ],
-        "temperature": 0,
         "max_tokens": 512,
         "stream": False,
         "tools": [{"type": "function", "function": TOOL}],
         "tool_choice": "auto",
     }
+    if model == MISTRAL_5_FLASH:
+        request["reasoning_effort"] = "low"
+    else:
+        request["temperature"] = 0
     with httpx.stream(
         "POST",
         CHAT_URL,
@@ -132,6 +137,12 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--live", action="store_true", help="send billable provider requests"
     )
+    parser.add_argument(
+        "--chat-model",
+        choices=CHAT_MODELS,
+        default=CHAT_MODEL,
+        help="the model that the text probe calls",
+    )
     args = parser.parse_args(argv)
     targets = ["text", "voice"] if args.target == "both" else [args.target]
     ready = True
@@ -159,11 +170,14 @@ def main(argv=None) -> int:
 
     failed = False
     for target in targets:
-        probe = {"text": text_probe, "voice": voice_probe, "dictate": dictate_probe}[
-            target
-        ]
+        key = os.environ[KEYS[target]]
         try:
-            result = probe(os.environ[KEYS[target]])
+            if target == "text":
+                result = text_probe(key, args.chat_model)
+            elif target == "voice":
+                result = voice_probe(key)
+            else:
+                result = dictate_probe(key)
         except (ValueError, KeyError, TypeError):
             result = "unexpected provider response"
         except (TimeoutError, httpx.TimeoutException):

@@ -37,6 +37,7 @@ matches the keys available. Keep provider keys server-side and out of `VITE_*` s
 ```sh
 python3 scripts/check_desk_providers.py both
 python3 scripts/check_desk_providers.py both --live
+python3 scripts/check_desk_providers.py text --live --chat-model mistral-5-flash
 python3 scripts/check_desk_providers.py dictate --live
 ```
 
