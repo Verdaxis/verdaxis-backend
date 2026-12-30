@@ -224,6 +224,7 @@ async fn store(
         observation,
         question,
         offer,
+        booking,
         memory,
     } = insight;
     let Reservation {
@@ -271,6 +272,7 @@ async fn store(
         observation,
         question,
         offer,
+        booking,
     };
     let event = feed::append_feed_event(
         &mut tx,
