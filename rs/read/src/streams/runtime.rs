@@ -40,7 +40,10 @@ pub fn schema_has_streams(revision: &str) -> bool {
             | "sqlx_10"
     )
 }
-const RESTART_COOLDOWN: Duration = Duration::from_secs(30);
+/// Wait between attempts to bring the streams back. Attempts never run out: a
+/// slow host start must not leave the streams off until someone restarts the
+/// process.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub struct CapacityConfig {
@@ -75,21 +78,6 @@ impl CapacityConfig {
         }
         StreamPolicy::new(self.per_channel, self.process, self.queue)
             .map_err(|_| "stream subscriber limits are outside the compiled policy")
-    }
-}
-
-#[derive(Default)]
-pub struct RestartBudget {
-    restarts: u8,
-}
-
-impl RestartBudget {
-    pub fn next_delay(&mut self) -> Option<Duration> {
-        if self.restarts >= 3 {
-            return None;
-        }
-        self.restarts += 1;
-        Some(RESTART_COOLDOWN)
     }
 }
 
@@ -145,8 +133,8 @@ impl Drop for StreamRuntime {
     }
 }
 
-/// Publish a stable, unavailable holder before any database I/O. Initial and
-/// later initialization share the same cancellable lifetime restart budget.
+/// Publish a stable, unavailable holder before any database I/O. A failed
+/// start and a later loss both retry until they succeed or the process stops.
 pub async fn start_streams(
     state: &mut AppState,
     capacity: CapacityConfig,
@@ -276,23 +264,19 @@ async fn supervise(
 ) {
     let mut initial = Some(initial);
     let _availability = AvailabilityGuard(hub.clone());
-    let mut budget = RestartBudget::default();
-    let mut delay = None;
     loop {
-        if let Some(wait) = delay {
-            tokio::select! {
-                biased;
-                () = stopping(&mut shutdown) => return,
-                () = tokio::time::sleep(wait) => {},
-            }
-        }
+        // Only the first pass has a result already; every later pass is a retry.
         let initialized = if let Some(initial) = initial.take() {
             initial
         } else {
+            let retry = async {
+                tokio::time::sleep(RETRY_DELAY).await;
+                initialize(&config, &read, &hub, &alert_feed).await
+            };
             tokio::select! {
                 biased;
                 () = stopping(&mut shutdown) => return,
-                result = initialize(&config, &read, &hub, &alert_feed) => result,
+                result = retry => result,
             }
         };
         let (settings, mut dispatch, session) = match initialized {
@@ -303,14 +287,11 @@ async fn supervise(
                     reason = "stream_unavailable",
                     "stream initialization unavailable"
                 );
-                let Some(next) = budget.next_delay() else {
-                    return;
-                };
-                delay = Some(next);
                 continue;
             }
         };
         hub.set_available(true, Terminal::Unavailable);
+        tracing::info!("streams available");
         let (cycle_stop, cycle_shutdown) = watch::channel(false);
         let wake = Arc::new(Notify::new());
         let (sender, mut receiver) = mpsc::channel(1);
@@ -343,18 +324,18 @@ async fn supervise(
                 }
             }
         });
-        let stopped = tokio::select! {
+        let failed_part = tokio::select! {
             biased;
-            () = stopping(&mut shutdown) => true,
-            _ = &mut election => false,
-            _ = &mut drain => false,
+            () = stopping(&mut shutdown) => None,
+            _ = &mut election => Some("election"),
+            _ = &mut drain => Some("dispatch"),
         };
         hub.set_available(
             false,
-            if stopped {
-                Terminal::Shutdown
-            } else {
+            if failed_part.is_some() {
                 Terminal::Unavailable
+            } else {
+                Terminal::Shutdown
             },
         );
         cycle_stop.send_replace(true);
@@ -366,12 +347,9 @@ async fn supervise(
             let _ = drain.await;
         }
         let _ = bridge.await;
-        if stopped {
-            return;
-        }
-        let Some(next) = budget.next_delay() else {
+        let Some(part) = failed_part else {
             return;
         };
-        delay = Some(next);
+        tracing::warn!(part, "streams stopped; retrying");
     }
 }

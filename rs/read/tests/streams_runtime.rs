@@ -6,7 +6,7 @@ use verdaxis_read::runtime::{config::validate_config, db::Pools};
 use verdaxis_read::streams::{
     bus::{PublicChannel, Terminal},
     policy::{MAX_CHANNEL_SUBSCRIBERS, MAX_PROCESS_SUBSCRIBERS, MAX_QUEUED_EVENTS},
-    runtime::{CapacityConfig, RestartBudget, start_streams},
+    runtime::{CapacityConfig, start_streams},
 };
 use verdaxis_read::{AppState, Config, compiled_sha};
 
@@ -34,19 +34,22 @@ fn budget(config: &Config, cache: u32, streams: u32) -> String {
     }).to_string()
 }
 
+/// Offline tests never open a socket, even when the runtime tries admission.
+const NO_DATABASE: &str =
+    "postgresql://unused:unused@localhost/unused?host=/nonexistent-stream-runtime";
+
 fn state(config: Config) -> AppState {
-    // Offline tests never open a socket, even when the runtime tries admission.
+    state_reading_from(config, NO_DATABASE)
+}
+
+fn state_reading_from(config: Config, read_url: &str) -> AppState {
     let read = PgPoolOptions::new()
         .max_connections(2)
-        .connect_lazy(
-            "postgresql://unused:unused@localhost/unused?host=/nonexistent-stream-runtime",
-        )
+        .connect_lazy(read_url)
         .unwrap();
     let health = PgPoolOptions::new()
         .max_connections(1)
-        .connect_lazy(
-            "postgresql://unused:unused@localhost/unused?host=/nonexistent-stream-runtime",
-        )
+        .connect_lazy(NO_DATABASE)
         .unwrap();
     let policy =
         serde_json::from_str(include_str!("../../../deploy/rust/market-policy.json")).unwrap();
@@ -204,14 +207,41 @@ async fn stream_failure_readiness_is_not_ok() {
     );
 }
 
-#[test]
-fn subsystem_restart_budget_is_finite() {
-    let mut budget = RestartBudget::default();
-    for _ in 0..3 {
-        assert_eq!(budget.next_delay(), Some(Duration::from_secs(30)));
-    }
-    assert_eq!(budget.next_delay(), None);
-    assert_eq!(budget.next_delay(), None);
+/// A host restart can leave the database slow for many minutes. The streams
+/// must still be trying when it is ready again.
+#[tokio::test(start_paused = true)]
+async fn stream_startup_keeps_retrying_through_a_long_outage() {
+    const LONG_OUTAGE: Duration = Duration::from_secs(60 * 60);
+    // This stands in for the database: it accepts each attempt, then hangs up.
+    let database = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = database.local_addr().unwrap().port();
+    let mut config = config();
+    config.prepared_budget = Some(budget(&config, 0, 1));
+    let mut state = state_reading_from(
+        config,
+        &format!("postgresql://unused:unused@127.0.0.1:{port}/unused"),
+    );
+    let started = tokio::time::Instant::now();
+    let attempt_after_outage = tokio::spawn(async move {
+        loop {
+            drop(database.accept().await.unwrap());
+            if started.elapsed() > LONG_OUTAGE {
+                return;
+            }
+        }
+    });
+    let runtime = start_streams(&mut state, CapacityConfig::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(LONG_OUTAGE * 2, attempt_after_outage)
+        .await
+        .expect("the streams stopped retrying")
+        .unwrap();
+    assert!(!verdaxis_read::streams::runtime::ready(&state));
+    // Shutdown does not wait for the next retry.
+    tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -291,7 +321,7 @@ async fn stream_runtime_database_lifecycle() {
     .await
     .unwrap();
     assert_eq!(count, 1);
-    // Losing the physical listener is recoverable within the actor's budget.
+    // Losing the physical listener is recoverable without a stream restart.
     let pid: i32 = sqlx::query_scalar(
         "SELECT pid FROM pg_stat_activity WHERE application_name='verdaxis-stream-election'",
     )
