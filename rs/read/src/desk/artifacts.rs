@@ -85,6 +85,21 @@ pub struct OfferRow {
     pub is_cheapest: bool,
 }
 
+/// The checked quote behind an insight. `offered_mt` is everything listed at
+/// this price, which can be more than one order. The time of the message is
+/// the time of the check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsightOffer {
+    pub market_product: String,
+    pub delivery_point: String,
+    pub availability_window: String,
+    pub price_usd_per_mt: String,
+    pub offered_mt: String,
+    /// The voyage's requirement. A buying plan has no single needed quantity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needed_mt: Option<String>,
+}
+
 /// A snapshot of annual asks that met the same criteria as a morning brief.
 /// The first quote to age out ends the validity of the comparison as a whole.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,6 +532,8 @@ pub enum DeskArtifact {
         topic: String,
         observation: String,
         question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<InsightOffer>,
     },
     ProactiveOpportunity {
         artifact_id: Uuid,

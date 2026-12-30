@@ -1961,8 +1961,19 @@ async fn intelligence_can_pair_a_voyage_with_a_real_partial_offer_without_tradin
     assert_eq!(cases[0]["case_id"], "A");
     assert_eq!(cases[0]["matching_ask"]["best_real_ask_usd_per_mt"], PRICE);
     assert!(cases[0].get("last_outreach").is_none());
-    let observation:String=sqlx::query_scalar("SELECT artifacts->0->>'observation' FROM public.desk_events WHERE kind='proactive_card' AND user_id=$1")
-        .bind(f.buyer).fetch_one(&f.admin).await.unwrap();
+    let card: Value = sqlx::query_scalar(
+        "SELECT artifacts->0 FROM public.desk_events WHERE kind='proactive_card' AND user_id=$1",
+    )
+    .bind(f.buyer)
+    .fetch_one(&f.admin)
+    .await
+    .unwrap();
+    let offer = &card["offer"];
+    assert_eq!(offer["delivery_point"], "Singapore");
+    assert_eq!(offer["price_usd_per_mt"], PRICE);
+    assert_eq!(offer["offered_mt"], QUANTITY);
+    assert_eq!(offer["needed_mt"], "500");
+    let observation = card["observation"].as_str().unwrap();
     for expected in ["500 MT", "SPOT", PRICE, QUANTITY, "249.5 MT"] {
         assert!(observation.contains(expected), "{observation}");
     }

@@ -9,6 +9,7 @@ use crate::{
     ApiError, AppState,
     desk::{
         DeskActor, DeskRole,
+        artifacts::InsightOffer,
         llm::{ChatMessage, ChatRequest, DeskModel},
     },
 };
@@ -217,7 +218,22 @@ struct Insight {
     topic: String,
     observation: String,
     question: String,
+    offer: Option<InsightOffer>,
     memory: Value,
+}
+
+/// The figures that the observation states, for the buyer to open.
+fn offer(case: &Case<'_>) -> Option<InsightOffer> {
+    let quote = &case.quote?.facts;
+    let text = |facts: &Value, key: &str| facts[key].as_str().map(str::to_owned);
+    Some(InsightOffer {
+        market_product: text(quote, "product")?,
+        delivery_point: text(quote, "port")?,
+        availability_window: text(quote, "window")?,
+        price_usd_per_mt: text(quote, "best_real_ask_usd_per_mt")?,
+        offered_mt: text(quote, "mt_at_price")?,
+        needed_mt: text(&case.facts, "requirement_mt"),
+    })
 }
 
 fn render(choice: Choice, cases: &[Case<'_>], zh: bool) -> Option<Insight> {
@@ -313,6 +329,7 @@ fn render(choice: Choice, cases: &[Case<'_>], zh: bool) -> Option<Insight> {
         topic: if strategy { "strategy" } else { "voyage" }.into(),
         observation,
         question,
+        offer: offer(case),
         memory,
     })
 }
@@ -507,6 +524,11 @@ mod tests {
         let groups = cases(&items, &[], Utc::now());
         let msg = render(pick(), &groups, false).unwrap();
         assert!(msg.observation.contains("249.5 MT"));
+        assert_eq!(
+            serde_json::to_value(&msg.offer).unwrap(),
+            json!({"market_product":"X","delivery_point":"Singapore","availability_window":"SPOT",
+                "price_usd_per_mt":"950","offered_mt":"250.5","needed_mt":"500"})
+        );
         assert!(
             render(pick(), &groups, true)
                 .unwrap()
@@ -543,6 +565,9 @@ mod tests {
         };
         let msg = render(decision, &groups, false).unwrap();
         assert!(!msg.observation.contains("Shanghai"));
+        let offer = msg.offer.unwrap();
+        assert_eq!(offer.delivery_point, "Singapore");
+        assert_eq!(offer.price_usd_per_mt, "880");
         assert!(msg.question.contains("$950/MT"));
         assert_eq!(msg.memory["ask_usd_per_mt"], "880");
         let data = serde_json::to_string(&groups).unwrap();
@@ -582,12 +607,29 @@ mod tests {
         )
         .unwrap();
         assert!(msg.observation.contains("650 MT"));
+        // The plan's allocation is not one needed quantity.
+        assert!(msg.offer.unwrap().needed_mt.is_none());
         assert!(msg.observation.contains("above your $920/MT limit"));
         items[0].facts["submitted_or_reserved_including_cancelled_mt"] = json!("750");
         assert_eq!(
             cases(&items, &[], Utc::now())[0].facts["allocation_status"],
             "fully_allocated"
         );
+    }
+    #[test]
+    fn insight_without_a_quote_has_no_offer_and_older_cards_still_load() {
+        use crate::desk::artifacts::DeskArtifact;
+        let voyage = &pair()[..1];
+        let choice = Choice::ReachOut {
+            case_id: "A".into(),
+            reason: Reason::Timing,
+        };
+        let msg = render(choice, &cases(voyage, &[], Utc::now()), false).unwrap();
+        assert!(msg.offer.is_none());
+        let stored = json!({"artifact_type":"procurement_insight","artifact_id":Uuid::nil(),
+            "topic":"voyage","observation":"Booking closes soon.","question":"Shall we look?"});
+        let card: DeskArtifact = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(card).unwrap(), stored);
     }
     #[test]
     fn prior_ask_is_dated_and_scoped_to_the_exact_slice() {

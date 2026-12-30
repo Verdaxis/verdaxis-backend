@@ -736,10 +736,27 @@ pub(in crate::desk) fn call_tool_specs(
 /// The tools of one turn: also without `save_memory` when the turn carries
 /// forwarded text.
 pub fn tool_specs_for(context: &ToolContext) -> Vec<ToolSpec> {
-    with_physical_bookings(
+    let desk = &context.app.config.phase2.desk;
+    let mut specs = with_physical_bookings(
         tools_for(|tool| tool.available_for(context)),
-        context.app.config.phase2.desk.physical_voyages_enabled,
-    )
+        desk.physical_voyages_enabled,
+    );
+    if !desk.accumulation_enabled {
+        remove_paced_buying(&mut specs);
+    }
+    specs
+}
+
+/// The reviewed schema includes a paced plan. Do not offer it on a server
+/// that would refuse the draft.
+fn remove_paced_buying(specs: &mut [ToolSpec]) {
+    if let Some(draft) = specs
+        .iter_mut()
+        .find(|s| s.name == ToolName::DraftMandate.as_str())
+        && let Some(properties) = draft.parameters["properties"].as_object_mut()
+    {
+        properties.remove("accumulation");
+    }
 }
 
 /// The legacy tool requires all four hedge fields. Do not relax its
@@ -1171,6 +1188,19 @@ mod tests {
             assert!(!tool.verifies_prices(false) && !tool.verifies_prices(true));
             assert!(!tool.writes());
         }
+    }
+
+    #[test]
+    fn paced_buying_leaves_only_its_own_field_out_of_the_draft_tool() {
+        let full = ToolName::DraftMandate.spec();
+        let mut specs = vec![ToolName::FindOffers.spec(), full.clone()];
+        remove_paced_buying(&mut specs);
+        assert_eq!(specs[0].parameters, ToolName::FindOffers.spec().parameters);
+        let mut expected = full.parameters["properties"].clone();
+        let removed = expected.as_object_mut().unwrap().remove("accumulation");
+        assert!(removed.is_some());
+        assert_eq!(specs[1].parameters["properties"], expected);
+        assert_eq!(specs[1].parameters["required"], full.parameters["required"]);
     }
 
     #[test]

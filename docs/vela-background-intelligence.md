@@ -10,6 +10,8 @@ Each case bundles one requirement or strategy with the exact matching ask, when 
 
 The previous review and the previous conversation are distinct. The worker checks the most recent delivered insight for this exact requirement or strategy and market within seven days. It can refer to the price it actually showed the buyer. A silent review or failed delivery never becomes a conversation. The worker uses the scheduled review time to calculate whole hours left for context. A clock tick alone does not change the strategy digest.
 
+The message carries the same figures as data (`offer`): market, port, window, price, the quantity listed at that price and, for a voyage, the quantity needed. The quantity can come from more than one order. An insight without a matching ask has no `offer`.
+
 There is no price or percentage threshold. The service supplies the numbers and localized wording and rereads the evidence before delivery. Identities, vessel names and raw chat text stay out of the review request. No tools are available to the reviewer.
 
 ## Operating limits

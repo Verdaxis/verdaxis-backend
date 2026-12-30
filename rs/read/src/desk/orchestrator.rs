@@ -1395,6 +1395,9 @@ async fn answer_turn(
     if role == DeskRole::Buyer && runtime.app.config.phase2.desk.procurement_configured() {
         desk_context["procurement_enabled"] = json!(true);
     }
+    if role == DeskRole::Buyer && runtime.app.config.phase2.desk.accumulation_enabled {
+        desk_context["paced_buying_enabled"] = json!(true);
+    }
     if ToolName::ComparePortOffers.available_for(&tool_context) {
         desk_context["port_offers_tool_enabled"] = json!(true);
     }
@@ -2959,13 +2962,17 @@ fn initial_messages(
         prompt.push_str(DRAFT_REPLY);
     }
     if can_draft_mandate {
-        if role == DeskRole::Buyer {
+        if desk_context["paced_buying_enabled"] == true {
             prompt.push_str(
                 " For a buyer accumulating a total over time, include accumulation in draft_mandate. \
                  Ask for the total MT, maximum share of the best eligible ask per decision, and even or accelerating pacing. \
                  Keep the total separate from per-order and daily caps. Never omit missing strategy terms to draft a wider mandate. \
                  The cumulative allowance grows linearly or quadratically through expiry, measured at each UTC day end. \
                  Held and submitted orders count toward the cap, even if later cancelled. Fills are not guaranteed.",
+            );
+        } else if role == DeskRole::Buyer {
+            prompt.push_str(
+                " Buying a total amount over time is unavailable. A recurring rule has no total cap, so say this before offering one instead.",
             );
         }
         prompt.push_str(
@@ -5084,6 +5091,37 @@ mod tests {
             messages.last(),
             Some(&ChatMessage::User(typed.text.clone()))
         );
+    }
+
+    #[test]
+    fn paced_buying_is_offered_only_when_the_server_supports_it() {
+        let input = TurnInput {
+            event_id: Uuid::nil(),
+            seq: 1,
+            text: "Buy 5000 MT over ten days".to_owned(),
+            mode: TurnMode::Type,
+            review_plan_id: None,
+            port_comparison_id: None,
+            annual_brief_id: None,
+            annual_brief_language: None,
+            spread_alert_id: None,
+            clarification: None,
+            attached_untrusted_text: None,
+        };
+        for (role, enabled, offered, declined) in [
+            (DeskRole::Buyer, true, true, false),
+            (DeskRole::Buyer, false, false, true),
+            (DeskRole::Supplier, false, false, false),
+        ] {
+            let context = json!({"paced_buying_enabled": enabled});
+            let messages =
+                initial_messages(role, &empty_context(), &input, &context, true, false, false);
+            let Some(ChatMessage::System(prompt)) = messages.first() else {
+                panic!("the first message is the prompt: {messages:?}");
+            };
+            assert_eq!(prompt.contains("include accumulation"), offered);
+            assert_eq!(prompt.contains("over time is unavailable"), declined);
+        }
     }
 
     #[test]
