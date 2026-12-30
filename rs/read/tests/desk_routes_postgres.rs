@@ -939,6 +939,7 @@ async fn authentication_and_the_trader_role_are_required() {
             "idempotent_thread_creation": true,
             "first_thread_guard": true,
             "clarification_guard": true,
+            "typed_navigation": true,
             "paused": false, "pause_reason": null, "role": "BUYER",
             "organization_id": f.buyer_organization,
             "has_passkey": false, "has_push": false, "vapid_public_key": null,
@@ -11164,3 +11165,5 @@ async fn a_market_trigger_cannot_spend_the_last_wake_reserved_for_a_booking() {
 
 #[path = "support/desk_map_call.rs"]
 mod desk_map_call;
+#[path = "support/desk_typed_navigation.rs"]
+mod desk_typed_navigation;

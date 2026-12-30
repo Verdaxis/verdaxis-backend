@@ -1,4 +1,4 @@
-//! The app view that a voice call shows beside it.
+//! The app view that a call or a typed chat shows beside it.
 //!
 //! A view is only a place in the app: one page, or one market. The server
 //! checks every name against the catalog, and the app decides whether to move

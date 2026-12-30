@@ -261,8 +261,8 @@ pub struct ToolOutput {
     pub artifacts: Vec<DeskArtifact>,
     /// The proposals that the call stored.
     pub proposal_ids: Vec<Uuid>,
-    /// The app view that belongs to the result. Only a voice call beside the
-    /// app shows it; the model and the stored thread never see it.
+    /// The app view that belongs to the result. Only a call or a typed chat
+    /// beside the app shows it; the stored thread never holds it.
     pub screen: Option<screen::ScreenView>,
 }
 
@@ -560,8 +560,8 @@ impl ToolName {
         VOICE_SAFE_TOOLS.contains(&self)
     }
 
-    /// True for a tool that only a voice call has: a typed turn has no way to
-    /// tell the app what to show.
+    /// True for a tool that a typed turn does not have by itself: it needs an
+    /// app beside the chat, which the turn's request must report.
     pub fn is_voice_only(self) -> bool {
         self == Self::OpenView
     }
@@ -1078,7 +1078,7 @@ mod tests {
             .collect();
         assert!(!buyer.contains(&"list_supply_profiles"));
         assert!(buyer.contains(&"create_ladder_proposal"));
-        // Only a call can tell the app what to show.
+        // A typed turn gets it only with an app beside the chat.
         assert!(!buyer.contains(&"open_view"));
         let supplier_voice: Vec<&str> = tool_specs(DeskRole::Supplier, true)
             .iter()

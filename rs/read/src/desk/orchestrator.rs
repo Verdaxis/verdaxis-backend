@@ -44,6 +44,7 @@ use super::amounts;
 use super::artifacts::DeskArtifact;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::llm::{ChatMessage, ChatRequest, DeskModel, ModelError, ToolCall, Usage};
+use super::tools::screen::{self, ScreenView, Selection};
 use super::tools::{self, ToolContext, ToolName, proposals};
 use super::watches::spread::chat as spread_chat;
 use super::{
@@ -256,6 +257,16 @@ pub struct TurnBody {
     pub expect_empty: bool,
     #[serde(default, deserialize_with = "clarification_guard")]
     clarification: Option<ClarificationGuard>,
+    /// Present only when the app beside the chat can open a page for the user.
+    screen: Option<TurnScreen>,
+}
+
+/// The app beside a typed chat. It belongs to one request and is never stored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnScreen {
+    /// The page the user is on, or `None` for one that Vela does not know.
+    selection: Option<Selection>,
 }
 
 // An explicit null or malformed reference must never become an
@@ -736,9 +747,11 @@ pub async fn run_turn(
                 attempt,
             } => (user_event, input, attempt),
         };
+    // Pasted or forwarded text must not move the user's screen.
+    let screen = body.screen.as_ref().filter(|_| !input.is_untrusted());
     // From here every failure releases the attempt, so the same client turn
     // can retry. A failure that cannot be recorded ends with the lease.
-    match answer_turn(runtime, attempt, &input, user_event).await {
+    match answer_turn(runtime, attempt, &input, user_event, screen).await {
         Ok(result) => Ok(result),
         Err(failure) => Err(record_failure(&runtime.app, attempt, &input, failure).await),
     }
@@ -1186,6 +1199,7 @@ async fn answer_turn(
     attempt: Attempt,
     input: &TurnInput,
     user_event: Value,
+    screen: Option<&TurnScreen>,
 ) -> Result<Value, TurnFailure> {
     // Only a buyer's own quotes can take this path. The inputs and the
     // arithmetic come entirely from the buyer and the decimal calculator.
@@ -1401,6 +1415,9 @@ async fn answer_turn(
     if ToolName::ComparePortOffers.available_for(&tool_context) {
         desk_context["port_offers_tool_enabled"] = json!(true);
     }
+    if screen.is_some() {
+        desk_context["screen_tool_enabled"] = json!(true);
+    }
     if ToolName::DraftOfferAlert.available_for(&tool_context) {
         desk_context["offer_alert_tool_enabled"] = json!(true);
     }
@@ -1473,6 +1490,7 @@ async fn answer_turn(
                                 && card["recommendation"].is_object())
                     }),
                 earlier_texts: &context.earlier_user_texts,
+                screen,
             },
         ),
     )
@@ -2779,6 +2797,14 @@ fn trusted_history_texts(events: &[HistoryEvent]) -> Vec<String> {
         .collect()
 }
 
+/// The extra instruction of a typed chat beside the app.
+const SCREEN: &str = " The app is beside this chat. When the user asks to open, show, pull up or go to a page or \
+one market, call open_view and then say in one short sentence that you are opening it. Do not list market data \
+instead of opening the page. Use page current when the user asks about the page they are on. You get fresh data, \
+not pixels. Never open a page that the user did not ask for. Only a result of open_view in this turn opens a \
+page. You cannot fill in, submit or confirm anything on screen. If an earlier reply said that you cannot open \
+pages, that no longer applies.";
+
 /// Shared by chat and live calls. Attribution matters when a standing rule
 /// or a separate confirmation, rather than an answer, controls an order.
 pub(super) const CONVERSATION_STYLE: &str = "Follow the trader's lead on language, format and depth. \
@@ -2958,6 +2984,9 @@ fn initial_messages(
     if desk_context["offer_alert_tool_enabled"] == true {
         prompt.push_str(OFFER_ALERT);
     }
+    if desk_context["screen_tool_enabled"] == true {
+        prompt.push_str(SCREEN);
+    }
     if can_draft_alert || can_draft_mandate || manual_voyages {
         prompt.push_str(DRAFT_REPLY);
     }
@@ -3042,6 +3071,8 @@ struct LoopOutcome {
     settings: serde_json::Map<String, Value>,
     usage: Usage,
     stopped: Option<&'static str>,
+    /// The page that the user asked for. The newest request wins.
+    screen: Option<ScreenView>,
 }
 
 impl LoopOutcome {
@@ -3200,6 +3231,7 @@ struct LoopInputs<'a> {
     prior_plan: bool,
     /// The buyer's own earlier messages, oldest first.
     earlier_texts: &'a [String],
+    screen: Option<&'a TurnScreen>,
 }
 
 async fn tool_loop(
@@ -3210,7 +3242,10 @@ async fn tool_loop(
     inputs: &LoopInputs<'_>,
 ) -> Result<(LoopReply, LoopOutcome), ModelError> {
     let started = tokio::time::Instant::now();
-    let tools = tools::tool_specs_for(context);
+    let mut tools = tools::tool_specs_for(context);
+    if inputs.screen.is_some() {
+        tools.push(ToolName::OpenView.spec());
+    }
     let mut outcome = LoopOutcome::default();
     if let Some(prompt) = inputs.spread_prompt
         && let Some(card) = prompt.answer(context).await
@@ -3393,9 +3428,19 @@ async fn run_call(
     if call.name == ToolName::ComparePortOffers.as_str() {
         return compare_ports(context, call, outcome, inputs).await;
     }
-    let mut output =
-        tools::dispatch_with_comparison(context, &call.name, &call.arguments, Some(follow_up))
-            .await;
+    let mut output = if let Some(app) = inputs.screen
+        && call.name == ToolName::OpenView.as_str()
+    {
+        // Arguments that are not JSON fail the tool's own schema check.
+        let arguments = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let output = screen::dispatch(context, arguments, app.selection.as_ref()).await;
+        if output.screen.is_some() {
+            outcome.screen.clone_from(&output.screen);
+        }
+        output
+    } else {
+        tools::dispatch_with_comparison(context, &call.name, &call.arguments, Some(follow_up)).await
+    };
     if matches!(
         call.name.as_str(),
         "check_voyage" | "check_delivered_spread"
@@ -3676,6 +3721,9 @@ async fn finish_turn(
                 "artifacts": assistant_event["artifacts"],
                 "proposals": proposals,
                 "replayed": false,
+                // Only this response carries the page. A stored or repeated
+                // turn must not move the screen again.
+                "screen_view": outcome.screen,
             }))
         })
     })
@@ -5226,6 +5274,7 @@ mod tests {
             annual_brief_language: None,
             spread_alert_id: None,
             clarification: None,
+            screen: None,
         };
         assert_eq!(body(None).attachment(), None);
         assert_eq!(body(Some("")).attachment(), None);
@@ -5431,6 +5480,7 @@ mod tests {
             annual_brief_language: None,
             spread_alert_id: None,
             clarification: None,
+            screen: None,
         };
         assert!(body.validate().is_ok());
         assert_eq!(body.mode.event_kind(), "user_forwarded");
