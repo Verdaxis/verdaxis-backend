@@ -2798,7 +2798,8 @@ fn trusted_history_texts(events: &[HistoryEvent]) -> Vec<String> {
 }
 
 /// The extra instruction of a typed chat beside the app.
-const SCREEN: &str = " The app is beside this chat. When the user asks to open, show, pull up or go to a page or \
+const SCREEN: &str = " The app is beside this chat. You can open the Command Center (page home), Intelligence Map, \
+Marketplace, Forward Curve, Watchlist, Analytics, Trade History and the order book of one market. Say so if asked what you can open. When the user asks to open, show, pull up or go to a page or \
 one market, call open_view and then say in one short sentence that you are opening it. Do not list market data \
 instead of opening the page. Use page current when the user asks about the page they are on. You get fresh data, \
 not pixels. Never open a page that the user did not ask for. Only a result of open_view in this turn opens a \
