@@ -9,7 +9,7 @@ use crate::{
     ApiError, AppState,
     desk::{
         DeskActor, DeskRole,
-        artifacts::InsightOffer,
+        artifacts::{InsightBooking, InsightOffer},
         llm::{ChatMessage, ChatRequest, DeskModel},
     },
 };
@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Finding {
+    booking: Option<InsightBooking>,
     key: String,
     facts: Value,
     en: String,
@@ -215,6 +216,7 @@ fn cases<'a>(
 }
 
 struct Insight {
+    booking: Option<InsightBooking>,
     topic: String,
     observation: String,
     question: String,
@@ -326,6 +328,7 @@ fn render(choice: Choice, cases: &[Case<'_>], zh: bool) -> Option<Insight> {
         }
     }
     Some(Insight {
+        booking: case.anchor.booking.clone(),
         topic: if strategy { "strategy" } else { "voyage" }.into(),
         observation,
         question,
@@ -468,6 +471,7 @@ mod tests {
     use serde_json::json;
     fn pair() -> Vec<Finding> {
         ["voyage","real_ask"].into_iter().map(|kind|Finding{
+            booking: None,
             key:kind.to_owned(),
             facts:json!({"kind":kind,"port":"Singapore","product":"X","window":"SPOT","best_real_ask_usd_per_mt":"950","mt_at_price":"250.5","requirement_mt":"500"}),
             en:kind.into(),zh:"报价".into()
@@ -631,6 +635,26 @@ mod tests {
         let card: DeskArtifact = serde_json::from_value(stored.clone()).unwrap();
         assert_eq!(serde_json::to_value(card).unwrap(), stored);
     }
+    #[test]
+    fn booking_belongs_to_selected_case_and_stays_out_of_review() {
+        let mut observations = pair();
+        let booking = InsightBooking {
+            watch_id: Uuid::new_v4(),
+            revision: 7,
+            vessel: "Private name".into(),
+            cutoff_at: Utc::now(),
+        };
+        observations[0].booking = Some(booking.clone());
+        let grouped = cases(&observations, &[], Utc::now());
+        let input = serde_json::to_string(&grouped).unwrap();
+        assert!(!input.contains(&booking.vessel));
+        assert!(!input.contains(&booking.watch_id.to_string()));
+        assert_eq!(
+            render(pick(), &grouped, false).unwrap().booking,
+            Some(booking)
+        );
+    }
+
     #[test]
     fn prior_ask_is_dated_and_scoped_to_the_exact_slice() {
         let at = chrono::DateTime::parse_from_rfc3339("2026-12-31T12:05:00Z")

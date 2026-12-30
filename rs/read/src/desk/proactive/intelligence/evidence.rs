@@ -22,6 +22,8 @@ use crate::{
 
 #[derive(sqlx::FromRow)]
 struct Voyage {
+    revision: i32,
+    vessel: String,
     id: Uuid,
     port: String,
     product: String,
@@ -72,6 +74,7 @@ impl Market {
         let size = plain_text(positive(&level.best_real_ask_quantity_mt)?);
         let port = &self.port;
         Some(Finding {
+            booking: None,
             key: format!("ask:{}:{port}:{window}", self.code),
             facts: json!({"kind":"real_ask","port":port,"product":self.code,"window":window,
                 "best_real_ask_usd_per_mt":price,"mt_at_price":size}),
@@ -99,6 +102,12 @@ impl Market {
         let days = (row.cutoff_at.date_naive() - now.date_naive()).num_days();
         let port = &self.port;
         Some(Finding {
+            booking: Some(super::InsightBooking {
+                watch_id: row.id,
+                revision: row.revision,
+                vessel: row.vessel.clone(),
+                cutoff_at: row.cutoff_at,
+            }),
             key: format!("voyage:{}", row.id),
             facts: json!({"kind":"voyage","port":port,"product":self.code,"window":self.window,
                 "requirement_mt":qty,"booking_cutoff":cutoff,"utc_calendar_days_to_cutoff":days}),
@@ -124,6 +133,7 @@ impl Market {
         );
         let port = &self.port;
         Finding {
+            booking: None,
             key: format!("strategy:{id}"),
             facts: json!({"kind":"accumulation","port":port,"product":self.code,"window":self.window,
                 "target_mt":target,"released_to_date_mt":released,"submitted_or_reserved_including_cancelled_mt":committed}),
@@ -157,7 +167,7 @@ pub(super) async fn collect(
             let mut markets = BTreeSet::new();
             if watches {
                 let rows = sqlx::query_as::<_,Voyage>(
-                "SELECT w.id, w.cutoff_at, r.terms->>'port' AS port, r.terms->>'product' AS product,
+                "SELECT w.id, w.revision, r.terms->>'vessel' AS vessel, w.cutoff_at, r.terms->>'port' AS port, r.terms->>'product' AS product,
                         r.terms->>'delivery_window' AS delivery_window,
                         COALESCE(w.fuel_needed_mt::text, r.terms->>'quantity_mt') AS quantity
                    FROM public.desk_spread_watches w
@@ -260,6 +270,8 @@ mod tests {
         let m = market("SPOT");
         let cutoff_at = "2027-01-01T12:00:00Z".parse().unwrap();
         let row = Voyage {
+            revision: 1,
+            vessel: "Aurora".into(),
             id: Uuid::nil(),
             port: m.port.clone(),
             product: m.name.clone(),

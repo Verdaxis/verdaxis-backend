@@ -100,6 +100,15 @@ pub struct InsightOffer {
     pub needed_mt: Option<String>,
 }
 
+/// Booking snapshot for the buyer. Never included in the model's review.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsightBooking {
+    pub watch_id: Uuid,
+    pub revision: i32,
+    pub vessel: String,
+    pub cutoff_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// A snapshot of annual asks that met the same criteria as a morning brief.
 /// The first quote to age out ends the validity of the comparison as a whole.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +543,8 @@ pub enum DeskArtifact {
         question: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer: Option<InsightOffer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        booking: Option<InsightBooking>,
     },
     ProactiveOpportunity {
         artifact_id: Uuid,
