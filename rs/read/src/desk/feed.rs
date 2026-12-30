@@ -47,7 +47,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use futures_util::stream::unfold;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -778,11 +778,13 @@ async fn feed_stream(
         next_check: Instant::now() + CHECK_INTERVAL,
         finished: false,
     };
-    let events = unfold(body, |mut body| async move {
-        body.next()
-            .await
-            .map(|event| (Ok::<_, Infallible>(event), body))
-    });
+    // A proxy can hold the response head until the first byte of the body. The
+    // app stops waiting before the first keepalive, so a quiet stream would
+    // never open there. This comment opens it at once.
+    let opening = stream::once(async { Ok::<_, Infallible>(Event::default().comment("open")) });
+    let events = opening.chain(stream::unfold(body, |mut body| async move {
+        body.next().await.map(|event| (Ok(event), body))
+    }));
     let keep_alive = KeepAlive::new()
         .interval(KEEPALIVE_INTERVAL)
         .text("keepalive");
