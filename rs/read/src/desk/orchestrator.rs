@@ -46,6 +46,7 @@ use super::amounts;
 use super::artifacts::DeskArtifact;
 use super::audit::{self, ActorMode, AuditEvent, AuditKind};
 use super::llm::{ChatMessage, ChatRequest, DeskModel, ModelError, ToolCall, Usage};
+use super::tools::advisor::review;
 use super::tools::screen::{AppScreen, ScreenView};
 use super::tools::{self, ToolAccess, ToolContext, ToolName, proposals};
 use super::watches::spread::chat as spread_chat;
@@ -1348,9 +1349,9 @@ async fn answer_turn(
         .await?);
     }
     if let Some(plan_id) = input.review_plan_id {
-        let output = tools::advisor::review::prepare(&tool_context, plan_id).await?;
+        let output = review::prepare(&tool_context, plan_id).await?;
         if output.proposal_ids.len() != 1 {
-            return Err(tools::advisor::review::unavailable().into());
+            return Err(review::unavailable().into());
         }
         let outcome = LoopOutcome {
             artifacts: output.artifacts,
@@ -3205,12 +3206,9 @@ async fn tool_loop(
         // A model must not compare purchases and draft a bid in one step.
         let comparison = context.actor.role == DeskRole::Buyer
             && context.app.config.phase2.desk.procurement_configured()
-            && calls.iter().any(|call| {
-                matches!(
-                    ToolName::parse(&call.name),
-                    Some(ToolName::EvaluateCompliantOptions | ToolName::ComparePortOffers)
-                )
-            });
+            && calls
+                .iter()
+                .any(|call| ToolName::parse(&call.name).is_some_and(ToolName::compares_purchases));
         for call in calls {
             let content = run_call(context, &call, &mut outcome, inputs, comparison).await;
             messages.push(ChatMessage::Tool {
@@ -3250,27 +3248,17 @@ async fn run_call(
         return json!({"error": {"code": "tool_limit", "message": "No more tool calls in this turn."}}).to_string();
     }
     outcome.tool_names.push(call.name.clone());
-    if matches!(
-        call.name.as_str(),
-        "create_proposal" | "create_ladder_proposal"
-    ) && (comparison
-        || outcome.artifacts.iter().any(|card| {
-            matches!(
-                card,
-                DeskArtifact::CompliantCostRanking {
-                    recommendation: Some(_),
-                    ..
-                } | DeskArtifact::PortComparison { .. }
-            )
-        })
-        || (inputs.prior_plan
-            && !tools::advisor::review::independent_bid(
-                &context.source_text,
-                inputs.earlier_texts,
-                &call.arguments,
-            )))
+    if ToolName::parse(&call.name).is_some_and(ToolName::prepares_order)
+        && (comparison
+            || outcome.artifacts.iter().any(review::compares_purchases)
+            || (inputs.prior_plan
+                && !review::independent_bid(
+                    &context.source_text,
+                    inputs.earlier_texts,
+                    &call.arguments,
+                )))
     {
-        return json!({"error":{"code":"review_required","message":"Use the current comparison to prepare a suggested bid, or ask the buyer for their own quantity and limit. No bid has been drafted."}}).to_string();
+        return review::review_required().to_string();
     }
     // Keep one decision per turn. A model retry must not offer two activation
     // cards with independent idempotency keys for the same recurring rule.

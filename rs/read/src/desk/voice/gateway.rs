@@ -116,6 +116,7 @@ use crate::{
         routes::{self, Gate},
         tools::{
             self, ToolAccess, ToolContext, ToolName, ToolOutput,
+            advisor::review,
             screen::{AppScreen, ScreenView, Selection, followed_market},
         },
     },
@@ -1052,6 +1053,9 @@ pub(crate) struct CallHistory {
     /// While a deadline check remains in the recent turn window, the
     /// verifier can refresh the receipt without giving it to the live model.
     deadline_turns_left: usize,
+    /// An earlier reply compared purchases. A new bid then needs terms that
+    /// the buyer gave, as in typed chat.
+    compared_purchases: bool,
 }
 
 // Only carry identifiers from one completed market lookup into the next call.
@@ -1082,9 +1086,31 @@ impl CallHistory {
         watches: bool,
         untrusted: bool,
     ) -> Result<Self, ApiError> {
-        if actor.role != DeskRole::Buyer || untrusted {
+        if actor.role != DeskRole::Buyer {
             return Ok(Self {
                 truncated: untrusted,
+                ..Self::default()
+            });
+        }
+        let compared_purchases: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM public.desk_events e
+                 CROSS JOIN LATERAL jsonb_array_elements(e.artifacts) card
+                WHERE e.thread_id = $1 AND e.user_id = $2 AND e.organization_id = $3
+                  AND e.kind = 'assistant_turn'
+                  AND (card->>'artifact_type' = 'port_comparison'
+                       OR (card->>'artifact_type' = 'compliant_cost_ranking'
+                           AND jsonb_typeof(card->'recommendation') = 'object')))"#,
+        )
+        .bind(thread_id)
+        .bind(actor.user_id)
+        .bind(actor.organization_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| ApiError::database())?;
+        if untrusted {
+            return Ok(Self {
+                truncated: true,
+                compared_purchases,
                 ..Self::default()
             });
         }
@@ -1120,6 +1146,7 @@ impl CallHistory {
         .map_err(|_| ApiError::database())?;
         let mut history = Self {
             truncated: !rows.is_empty(),
+            compared_purchases,
             ..Self::default()
         };
         for (deadline, checked_voyage, voice, text, evidence) in rows {
@@ -2501,17 +2528,23 @@ impl<'a, C: ClientChannel> Session<'a, C> {
         let comparing = calls
             .iter()
             .any(|c| c.name == ToolName::ComparePortOffers.as_str());
+        // A model must not compare purchases and draft a bid in one step.
+        let comparing_purchases = calls
+            .iter()
+            .any(|c| ToolName::parse(&c.name).is_some_and(ToolName::compares_purchases));
         for call in calls {
             // An ended session starts no more tool work.
             if let Some(ending) = self.due_ending() {
                 return Err(ending);
             }
-            let response =
-                if comparing && ToolName::parse(&call.name).is_some_and(ports::changes_state) {
-                    ports::separate_request()
-                } else {
-                    self.answer_tool(&call).await?
-                };
+            let tool = ToolName::parse(&call.name);
+            let response = if comparing && tool.is_some_and(ports::changes_state) {
+                ports::separate_request()
+            } else if comparing_purchases && tool.is_some_and(ToolName::prepares_order) {
+                review::review_required()
+            } else {
+                self.answer_tool(&call).await?
+            };
             results.push(ToolResult {
                 id: call.id,
                 name: call.name,
@@ -2614,11 +2647,18 @@ impl<'a, C: ClientChannel> Session<'a, C> {
             };
             return Ok((tool_error("clarify_price_scale", ask), None));
         }
-        let proposes = matches!(
-            tool,
-            ToolName::CreateProposal | ToolName::CreateLadderProposal
-        );
-        if (proposes || tool.drafts_review())
+        if tool.prepares_order()
+            && (self.turn.artifacts.iter().any(review::compares_purchases)
+                || (self.history.compared_purchases
+                    && !review::independent_bid(
+                        &self.turn.heard,
+                        &self.history.recent,
+                        &call.arguments.to_string(),
+                    )))
+        {
+            return Ok((review::review_required(), None));
+        }
+        if (tool.prepares_order() || tool.drafts_review())
             && self.turn.artifacts.iter().any(|card| {
                 tools::is_review_card(card)
                     || matches!(
@@ -2899,7 +2939,11 @@ impl<'a, C: ClientChannel> Session<'a, C> {
     }
 
     /// The words beside a card that the user must review, as in typed chat.
+    /// A request to repeat unclear speech is never replaced.
     fn review_reply(&self, checked: GuardedReply) -> GuardedReply {
+        if self.turn.heard_cut || self.turn.interrupted || self.needs_prices() {
+            return checked;
+        }
         let line = self
             .turn
             .artifacts
@@ -2971,6 +3015,8 @@ impl<'a, C: ClientChannel> Session<'a, C> {
                 None => (self.verify_turn().await?, None),
             };
             let answer = self.review_reply(answer);
+            self.history.compared_purchases |=
+                port_card.is_some() || self.turn.artifacts.iter().any(review::compares_purchases);
             let speech = if answer.replaced || answer.reply != self.turn.said.trim() {
                 Vec::new()
             } else {
@@ -3875,6 +3921,8 @@ mod tests {
         verify_override: Option<GuardedReply>,
         verifier_delay: Duration,
         verifier_calls: Mutex<usize>,
+        /// The conversation compared purchases before this call.
+        compared_purchases: bool,
     }
 
     impl FakeDesk {
@@ -3897,6 +3945,7 @@ mod tests {
                 verify_override: None,
                 verifier_delay: Duration::ZERO,
                 verifier_calls: Mutex::new(0),
+                compared_purchases: false,
             }
         }
 
@@ -3956,7 +4005,7 @@ mod tests {
 
     impl VoiceDesk for FakeDesk {
         fn call_setup(&self) -> BoxFuture<'_, Result<(VoiceSetup, CallHistory), ApiError>> {
-            Box::pin(async {
+            Box::pin(async move {
                 Ok((
                     VoiceSetup {
                         mode: VoiceMode::Call,
@@ -3966,7 +4015,10 @@ mod tests {
                             DeskRole::Buyer,
                         )),
                     },
-                    CallHistory::default(),
+                    CallHistory {
+                        compared_purchases: self.compared_purchases,
+                        ..CallHistory::default()
+                    },
                 ))
             })
         }
@@ -4012,6 +4064,14 @@ mod tests {
             } else if tool == ToolName::VoyageAttention {
                 let run = self.tools_run();
                 attention_read(run as u128, if run == 1 { "pending" } else { "sent" })
+            } else if tool == ToolName::DraftAlert {
+                let alert = DeskArtifact::AlertDraft {
+                    artifact_id: Uuid::from_u128(11),
+                    kind: crate::desk::triggers::TriggerKind::PriceBelow,
+                    config: json!({"threshold_usd_per_mt": "640"}),
+                    brief_schedule: None,
+                };
+                ToolOutput::with_artifact(content, alert)
             } else {
                 ToolOutput::with_artifact(content, card(9))
             };
@@ -5269,6 +5329,87 @@ mod tests {
             desk.finished()[0].tool_names,
             ["place_order", "confirm_proposal", "list_markets"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_bid_after_a_comparison_needs_the_callers_own_terms() {
+        let bid = || {
+            event(UpstreamEvent::ToolCalls(vec![ToolInvocation {
+                id: "bid".to_owned(),
+                name: "create_proposal".to_owned(),
+                arguments: json!({"quantity_mt": "500", "limit_price_usd": "640"}),
+            }]))
+        };
+        let turn = |heard: &str, call: Step| {
+            ScriptedTurn::new(
+                Trigger::AudioEnd,
+                vec![
+                    input(heard),
+                    call,
+                    Step::AwaitToolResults,
+                    event(UpstreamEvent::TurnComplete),
+                ],
+            )
+        };
+        let turns = vec![
+            turn(
+                "Find the cheapest and bid",
+                calls(&["evaluate_compliant_options", "create_proposal"]),
+            ),
+            turn("Yes, draft that", bid()),
+            turn("Bid 500 MT at $640", bid()),
+        ];
+        let desk = FakeDesk {
+            compared_purchases: true,
+            ..FakeDesk::new()
+        };
+        let mut harness = start(VoiceMode::Call, turns, desk);
+        harness.until(&state(VoiceState::Listening)).await;
+        for _ in 0..3 {
+            harness.send(audio());
+            harness.send_text(END_TURN);
+            harness.until(&state(VoiceState::Listening)).await;
+        }
+        harness.send_text(HANGUP);
+        let (_, _, voice, desk) = harness.finish().await;
+        let codes: Vec<Value> = voice
+            .tool_results()
+            .iter()
+            .map(|result| result.response["error"]["code"].clone())
+            .collect();
+        let refused = json!("review_required");
+        assert_eq!(codes, [Value::Null, refused.clone(), refused, Value::Null]);
+        assert_eq!(
+            *desk.tools_run.lock().unwrap(),
+            [ToolName::EvaluateCompliantOptions, ToolName::CreateProposal]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_card_does_not_replace_the_request_to_repeat_cut_speech() {
+        let request = format!("{:MAX_TURN_TEXT_CHARS$}", "Alert me at $640 per tonne");
+        let turn = ScriptedTurn::new(
+            Trigger::AudioEnd,
+            vec![
+                input(&request),
+                calls(&["draft_alert"]),
+                Step::AwaitToolResults,
+                input(" no, at $460"),
+                speech(SPEECH),
+                output_end("Please check the alert."),
+                event(UpstreamEvent::TurnComplete),
+            ],
+        );
+        let mut harness = start(VoiceMode::Call, vec![turn], FakeDesk::new());
+        harness.until(&state(VoiceState::Listening)).await;
+        harness.send(audio());
+        harness.send_text(END_TURN);
+        let sent = harness.until(&state(VoiceState::Listening)).await;
+        assert!(sent.contains(&said(CallTurn::default().repeat_input())));
+        harness.send_text(HANGUP);
+        let (_, _, _, desk) = harness.finish().await;
+        assert_eq!(*desk.tools_run.lock().unwrap(), [ToolName::DraftAlert]);
+        assert!(desk.finished()[0].answer.replaced);
     }
 
     #[tokio::test]

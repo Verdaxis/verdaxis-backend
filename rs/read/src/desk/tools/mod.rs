@@ -544,6 +544,19 @@ impl ToolName {
         }
     }
 
+    /// True for a tool that prepares orders for the user to confirm.
+    pub(super) fn prepares_order(self) -> bool {
+        matches!(self, Self::CreateProposal | Self::CreateLadderProposal)
+    }
+
+    /// True for a tool that compares purchases before the buyer decides.
+    pub(super) fn compares_purchases(self) -> bool {
+        matches!(
+            self,
+            Self::EvaluateCompliantOptions | Self::ComparePortOffers
+        )
+    }
+
     /// True for a tool that shows terms for the user to review and save on
     /// screen. The tool itself saves nothing.
     pub(super) fn drafts_review(self) -> bool {

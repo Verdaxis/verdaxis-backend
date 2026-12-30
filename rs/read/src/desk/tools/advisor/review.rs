@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use chrono::Utc;
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgConnection;
 use std::sync::LazyLock;
 use uuid::Uuid;
@@ -25,6 +25,22 @@ use crate::{
         tools::proposals::{self, CreateProposalArguments},
     },
 };
+
+/// True for a card that recommends or compares purchases.
+pub(in crate::desk) fn compares_purchases(card: &DeskArtifact) -> bool {
+    matches!(
+        card,
+        DeskArtifact::CompliantCostRanking {
+            recommendation: Some(_),
+            ..
+        } | DeskArtifact::PortComparison { .. }
+    )
+}
+
+/// The refusal of a bid that only repeats a comparison.
+pub(in crate::desk) fn review_required() -> Value {
+    json!({"error":{"code":"review_required","message":"Use the current comparison to prepare a suggested bid, or ask the buyer for their own quantity and limit. No bid has been drafted."}})
+}
 
 /// A model cannot turn "yes" or "draft it" into an ordinary bid copied
 /// from a ranking. A separate order with a fresh size and limit is still
