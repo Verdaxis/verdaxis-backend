@@ -464,3 +464,30 @@ async fn pausing_the_saved_requirement_retires_its_price_watch_and_all_old_revie
     assert!(feed(&f, f.buyer).await.is_empty());
     no_order(&f).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
+async fn an_offer_alert_from_a_call_is_approved_like_a_typed_one() {
+    use super::desk_delivered::{begin_call, hang_up, script_call};
+    let (f, watch, _) = fixture().await;
+    let thread = f.thread(f.buyer).await;
+    script_call(
+        &f,
+        STRICT,
+        "draft_offer_alert",
+        json!({"watch_id":watch["watch_id"],"comparator":"lt","target_usd_per_mt":"950"}),
+        WORDS,
+    );
+    let mut socket = begin_call(&f, f.buyer, thread).await;
+    let (frames, _) = voice_turn(&mut socket).await;
+    hang_up(socket).await;
+    assert_eq!(spoken_reply(&frames), [WORDS], "{frames:?}");
+    let events = f.events(f.buyer, thread).await;
+    let card = review(&events[1], &watch);
+    assert_eq!(
+        events[1]["content"]["turn_evidence"],
+        json!([{"physical_offer":card["terms"]}])
+    );
+    confirm(&f, &card).await;
+    decision(&f, &card, "active").await;
+}

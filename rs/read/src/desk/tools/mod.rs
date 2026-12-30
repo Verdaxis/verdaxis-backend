@@ -37,7 +37,8 @@ use super::{
     DeskActor, DeskRole, artifacts::DeskArtifact, audit::ActorMode, llm::ToolSpec,
     triggers::physical_offer,
 };
-use crate::{ApiError, ApiErrorKind, AppState};
+use crate::{ApiError, ApiErrorKind, AppState, runtime::desk_config::DeskOptions};
+use screen::AppScreen;
 
 /// The largest tool result that the model receives, in characters.
 pub const MAX_CONTENT_CHARS: usize = 16_000;
@@ -60,8 +61,8 @@ pub struct ToolContext {
     /// This turn or the preceding reply checked a saved position. A
     /// standalone comparison needs terms independent of that saved check.
     pub checked_voyage: bool,
-    /// True for a voice session, which cannot use text-only tools.
-    pub voice: bool,
+    /// The app beside the conversation, when it can open a page.
+    pub screen: Option<AppScreen>,
     /// How the user gave this turn; the audit chain records it.
     pub mode: ActorMode,
     /// True when the turn, or an earlier event of its thread, is forwarded or
@@ -76,6 +77,23 @@ pub struct ToolContext {
     /// for example a voice call whose access was revoked. `None` for a write
     /// that only its deadline ends.
     pub write_cancel: Option<watch::Receiver<bool>>,
+}
+
+impl ToolContext {
+    pub(super) fn access(&self) -> ToolAccess<'_> {
+        ToolAccess {
+            desk: &self.app.config.phase2.desk,
+            actor: self.actor,
+            untrusted_input: self.untrusted_input,
+            app_screen: self.screen.is_some(),
+        }
+    }
+
+    /// True in a voice call. It may change how a result is worded, never
+    /// which tools the user has.
+    pub(super) fn in_call(&self) -> bool {
+        self.mode == ActorMode::Call
+    }
 }
 
 /// The longest run of one tool write transaction.
@@ -362,35 +380,6 @@ impl From<sqlx::Error> for ToolError {
     }
 }
 
-/// The tools that a voice call may run. A voice call cannot create a ladder:
-/// one misheard number would change every row, and a ladder needs the user to
-/// read its rows. No desk tool creates a mandate or places, amends or cancels
-/// an order, so none of those can run in a call either.
-pub const VOICE_SAFE_TOOLS: [ToolName; 22] = [
-    ToolName::ListMarkets,
-    ToolName::GetMarketSlice,
-    ToolName::FindOffers,
-    ToolName::FindBids,
-    ToolName::CompareSlices,
-    ToolName::GetMarketTrades,
-    ToolName::GetMyOrders,
-    ToolName::GetMyTrades,
-    ToolName::EvaluateCompliantOptions,
-    ToolName::CheckDeliveredSpread,
-    ToolName::CheckHedge,
-    ToolName::DraftVoyage,
-    ToolName::FindVoyages,
-    ToolName::CheckVoyage,
-    ToolName::VoyageAttention,
-    ToolName::ComparePortCosts,
-    ToolName::ComparePortOffers,
-    ToolName::CheckAnnualVolume,
-    ToolName::CreateProposal,
-    ToolName::SaveMemory,
-    ToolName::ListSupplyProfiles,
-    ToolName::OpenView,
-];
-
 /// Every desk tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolName {
@@ -555,15 +544,19 @@ impl ToolName {
         }
     }
 
-    /// True for a tool in [`VOICE_SAFE_TOOLS`].
-    pub fn is_voice_safe(self) -> bool {
-        VOICE_SAFE_TOOLS.contains(&self)
-    }
-
-    /// True for a tool that a typed turn does not have by itself: it needs an
-    /// app beside the chat, which the turn's request must report.
-    pub fn is_voice_only(self) -> bool {
-        self == Self::OpenView
+    /// True for a tool that shows terms for the user to review and save on
+    /// screen. The tool itself saves nothing.
+    pub(super) fn drafts_review(self) -> bool {
+        matches!(
+            self,
+            Self::DraftAlert
+                | Self::DraftOfferAlert
+                | Self::DraftVoyage
+                | Self::SpreadMonitor
+                | Self::DraftMandate
+                | Self::DraftAlertChange
+                | Self::DraftMandatePause
+        )
     }
 
     fn alert_tool(self) -> bool {
@@ -655,96 +648,115 @@ impl ToolName {
         }
     }
 
-    fn available(self, role: DeskRole, voice: bool, untrusted_input: bool) -> bool {
-        let blocked = untrusted_input
-            && (matches!(
+    /// The one rule for which tools a conversation has. It takes no typed or
+    /// spoken flag, so a new tool works in both without a second list.
+    pub(super) fn available(self, access: &ToolAccess<'_>) -> bool {
+        let desk = access.desk;
+        let needs_trusted_text = self.alert_tool()
+            || self.mandate_tool()
+            || matches!(
                 self,
                 Self::SaveMemory | Self::SpreadMonitor | Self::ComparePortOffers
-            ) || self.mandate_tool()
-                || self.alert_tool());
-        let in_mode = if voice {
-            self.is_voice_safe()
-        } else {
-            !self.is_voice_only()
-        };
-        self.allowed_for(role) && in_mode && !blocked
-    }
-
-    /// Use the same gate when offering and running a tool. A dictated
-    /// message is a text request with voice=false, but its mode is Dictate.
-    pub(crate) fn available_for(self, context: &ToolContext) -> bool {
-        let desk = &context.app.config.phase2.desk;
-        self.available(context.actor.role, context.voice, context.untrusted_input)
-            && (self != Self::ComparePortOffers
-                || (matches!(
-                    context.mode,
-                    ActorMode::Type | ActorMode::Dictate | ActorMode::Call
-                ) && port_comparison::eligible(desk, context.actor)))
+            );
+        self.allowed_for(access.actor.role)
+            && !(needs_trusted_text && access.untrusted_input)
             && (!self.is_manual_voyage() || (desk.enabled && desk.watches_enabled))
-            && (self != Self::SpreadMonitor
-                || (matches!(context.mode, ActorMode::Type | ActorMode::Dictate)
-                    && spread::can_monitor(desk, context.actor)))
-            && (!self.alert_tool()
-                || (matches!(context.mode, ActorMode::Type | ActorMode::Dictate)
-                    && desk.enabled
-                    && desk.proactive_enabled))
-            && (self != Self::DraftOfferAlert || physical_offer::eligible(desk, context.actor))
-            && (!self.mandate_tool()
-                || (context.mode == ActorMode::Type && desk.enabled && desk.proactive_enabled))
+            && (!(self.alert_tool() || self.mandate_tool())
+                || (desk.enabled && desk.proactive_enabled))
+            && match self {
+                Self::OpenView => access.app_screen,
+                Self::ComparePortOffers => port_comparison::eligible(desk, access.actor),
+                Self::SpreadMonitor => spread::can_monitor(desk, access.actor),
+                Self::DraftOfferAlert => physical_offer::eligible(desk, access.actor),
+                _ => true,
+            }
+    }
+
+    /// Use the same gate when offering and running a tool. Only a
+    /// conversation with the user has tools, never a background job.
+    pub(crate) fn available_for(self, context: &ToolContext) -> bool {
+        matches!(
+            context.mode,
+            ActorMode::Type | ActorMode::Dictate | ActorMode::Call
+        ) && self.available(&context.access())
     }
 }
 
-/// The tools of one role. A voice session gets only the voice-safe tools.
-pub fn tool_specs(role: DeskRole, voice: bool) -> Vec<ToolSpec> {
-    // A role alone cannot authorize a mandate draft.
-    tools_for(|tool| {
-        !tool.is_manual_voyage()
-            && *tool != ToolName::ComparePortOffers
-            && !tool.alert_tool()
-            && !tool.mandate_tool()
-            && tool.available(role, voice, false)
-    })
+/// True for a card that waits for the user's review on screen.
+pub(super) fn is_review_card(card: &DeskArtifact) -> bool {
+    matches!(
+        card,
+        DeskArtifact::AlertDraft { .. }
+            | DeskArtifact::PhysicalOfferDraft { .. }
+            | DeskArtifact::VoyageDraft { .. }
+            | DeskArtifact::SpreadMonitor { .. }
+            | DeskArtifact::MandateProposal { .. }
+            | DeskArtifact::AlertChange { .. }
+            | DeskArtifact::MandatePause { .. }
+    )
 }
 
-/// Only an enabled buyer call can read voyages or prepare a reminder
-/// for review. No screen action or spoken instruction can save one.
-pub(in crate::desk) fn call_tool_specs(
-    role: DeskRole,
-    watches: bool,
-    untrusted: bool,
-    screen: bool,
-    port_comparisons: bool,
-) -> Vec<ToolSpec> {
-    let mut specs = tools_for(|tool| {
-        tool.available(role, true, untrusted)
-            && (!tool.is_manual_voyage() || watches)
-            && (*tool != ToolName::ComparePortOffers || port_comparisons)
-            && (*tool != ToolName::OpenView || screen)
-    });
+/// What decides which tools a conversation has.
+pub(super) struct ToolAccess<'a> {
+    pub desk: &'a DeskOptions,
+    pub actor: DeskActor,
+    /// See [`ToolContext::untrusted_input`].
+    pub untrusted_input: bool,
+    /// True when the app beside the conversation can open a page.
+    pub app_screen: bool,
+}
+
+#[cfg(test)]
+impl<'a> ToolAccess<'a> {
+    pub(super) fn sample(desk: &'a DeskOptions, role: DeskRole) -> Self {
+        Self {
+            desk,
+            actor: DeskActor {
+                user_id: Uuid::from_u128(1),
+                organization_id: Uuid::from_u128(2),
+                role,
+            },
+            untrusted_input: false,
+            app_screen: false,
+        }
+    }
+}
+
+/// The tools of a conversation, typed or spoken.
+pub(super) fn tool_specs(access: &ToolAccess<'_>) -> Vec<ToolSpec> {
+    let mut specs = with_physical_bookings(
+        ToolName::ALL
+            .into_iter()
+            .filter(|tool| tool.available(access))
+            .map(ToolName::spec)
+            .collect(),
+        access.desk.physical_voyages_enabled,
+    );
+    if !access.desk.accumulation_enabled {
+        remove_paced_buying(&mut specs);
+    }
+    specs
+}
+
+/// The tools of one turn.
+pub fn tool_specs_for(context: &ToolContext) -> Vec<ToolSpec> {
+    tool_specs(&context.access())
+        .into_iter()
+        .filter(|spec| ToolName::parse(spec.name).is_some_and(|tool| tool.available_for(context)))
+        .collect()
+}
+
+/// In a call the server reads the figures of a port comparison from the final
+/// transcript. Requiring model-written prices there encourages the model to
+/// invent a zero.
+pub(super) fn take_port_figures_from_speech(specs: &mut [ToolSpec]) {
     if let Some(tool) = specs
         .iter_mut()
         .find(|s| s.name == ToolName::ComparePortOffers.as_str())
     {
-        // In a call the server resolves the final transcript. Requiring
-        // model-written prices here encourages the model to invent a zero.
         tool.description = "Use for any question comparing a detour with the planned port, each cost follow-up, correction, savings goal or recheck. Pass no arguments. The server reads the buyer’s words. Speak only read_verbatim, exactly as returned, even if a cost is missing.";
         tool.parameters = json!({"type":"object","properties":{},"additionalProperties":false});
     }
-    specs
-}
-
-/// The tools of one turn: also without `save_memory` when the turn carries
-/// forwarded text.
-pub fn tool_specs_for(context: &ToolContext) -> Vec<ToolSpec> {
-    let desk = &context.app.config.phase2.desk;
-    let mut specs = with_physical_bookings(
-        tools_for(|tool| tool.available_for(context)),
-        desk.physical_voyages_enabled,
-    );
-    if !desk.accumulation_enabled {
-        remove_paced_buying(&mut specs);
-    }
-    specs
 }
 
 /// The reviewed schema includes a paced plan. Do not offer it on a server
@@ -760,11 +772,8 @@ fn remove_paced_buying(specs: &mut [ToolSpec]) {
 }
 
 /// The legacy tool requires all four hedge fields. Do not relax its
-/// schema on calls, turns or servers that cannot draft a physical reminder.
-pub(in crate::desk) fn with_physical_bookings(
-    mut specs: Vec<ToolSpec>,
-    enabled: bool,
-) -> Vec<ToolSpec> {
+/// schema on servers that cannot draft a physical reminder.
+fn with_physical_bookings(mut specs: Vec<ToolSpec>, enabled: bool) -> Vec<ToolSpec> {
     if enabled
         && let Some(draft) = specs
             .iter_mut()
@@ -776,23 +785,6 @@ pub(in crate::desk) fn with_physical_bookings(
             serde_json::from_str(parameters).expect("reviewed physical booking schema");
     }
     specs
-}
-
-fn tools_for(available: impl Fn(&ToolName) -> bool) -> Vec<ToolSpec> {
-    ToolName::ALL
-        .into_iter()
-        .filter(available)
-        .map(ToolName::spec)
-        .collect()
-}
-
-/// The names of the tools that a voice session may call.
-pub fn voice_safe_tools() -> Vec<&'static str> {
-    ToolName::ALL
-        .into_iter()
-        .filter(|tool| tool.is_voice_safe())
-        .map(ToolName::as_str)
-        .collect()
 }
 
 /// Parse one call's JSON arguments into the tool's argument type.
@@ -944,7 +936,7 @@ async fn run(
             proposals::list_supply_profiles(context, parse_arguments(arguments)?).await
         }
         ToolName::SaveMemory => proposals::save_memory(context, parse_arguments(arguments)?).await,
-        ToolName::OpenView => screen::open_view(context, parse_arguments(arguments)?, None).await,
+        ToolName::OpenView => screen::open_view(context, parse_arguments(arguments)?).await,
     }
 }
 
@@ -1067,127 +1059,109 @@ mod tests {
         assert_eq!(names.len(), ToolName::ALL.len());
     }
 
+    fn offered(desk: &DeskOptions, role: DeskRole, untrusted_input: bool) -> Vec<&'static str> {
+        let access = ToolAccess {
+            untrusted_input,
+            app_screen: true,
+            ..ToolAccess::sample(desk, role)
+        };
+        tool_specs(&access).iter().map(|spec| spec.name).collect()
+    }
+
+    fn every_switch() -> DeskOptions {
+        DeskOptions {
+            enabled: true,
+            proactive_enabled: true,
+            watches_enabled: true,
+            book_watches_enabled: true,
+            procurement_enabled: true,
+            physical_offer_alerts_enabled: true,
+            physical_voyages_enabled: true,
+            ..DeskOptions::default()
+        }
+    }
+
     #[test]
-    fn voice_and_role_scoping_remove_text_only_and_supplier_tools() {
-        let voice = voice_safe_tools();
-        assert!(!voice.contains(&"create_ladder_proposal"));
-        assert!(voice.contains(&"create_proposal"));
-        let buyer: Vec<&str> = tool_specs(DeskRole::Buyer, false)
-            .iter()
-            .map(|spec| spec.name)
-            .collect();
+    fn the_role_the_switches_and_untrusted_text_decide_the_tools() {
+        let all = every_switch();
+        let buyer = offered(&all, DeskRole::Buyer, false);
+        // A buyer has every tool except the supplier's profile list.
+        assert_eq!(buyer.len(), ToolName::ALL.len() - 1);
         assert!(!buyer.contains(&"list_supply_profiles"));
-        assert!(buyer.contains(&"create_ladder_proposal"));
-        // A typed turn gets it only with an app beside the chat.
-        assert!(!buyer.contains(&"open_view"));
-        let supplier_voice: Vec<&str> = tool_specs(DeskRole::Supplier, true)
-            .iter()
-            .map(|spec| spec.name)
-            .collect();
-        assert!(supplier_voice.contains(&"list_supply_profiles"));
-        assert!(supplier_voice.contains(&"open_view"));
-        assert!(!supplier_voice.contains(&"create_ladder_proposal"));
-        assert!(!voice.contains(&"draft_mandate"));
-        for tool in [
-            ToolName::DraftVoyage,
-            ToolName::FindVoyages,
-            ToolName::CheckVoyage,
-            ToolName::SpreadMonitor,
-            ToolName::VoyageAttention,
+
+        let supplier = offered(&all, DeskRole::Supplier, false);
+        for name in [
+            "list_supply_profiles",
+            "create_ladder_proposal",
+            "draft_mandate",
+            "draft_alert",
         ] {
-            assert!(!buyer.contains(&tool.as_str()));
-            assert_eq!(
-                voice.contains(&tool.as_str()),
-                tool != ToolName::SpreadMonitor
-            );
-            for (role, enabled, offered) in [
-                (DeskRole::Buyer, true, tool != ToolName::SpreadMonitor),
-                (DeskRole::Buyer, false, false),
-                (DeskRole::Supplier, true, false),
-            ] {
-                assert_eq!(
-                    call_tool_specs(role, enabled, false, false, false)
-                        .iter()
-                        .any(|spec| spec.name == tool.as_str()),
-                    offered
-                );
-            }
-            assert!(!tool.allowed_for(DeskRole::Supplier));
-            assert!(!tool.verifies_prices(false) && !tool.verifies_prices(true));
-            assert!(!tool.writes());
+            assert!(supplier.contains(&name), "{name}");
         }
-        assert!(!voice.contains(&"draft_alert") && !supplier_voice.contains(&"draft_alert"));
-        assert!(!voice.contains(&"draft_offer_alert") && !buyer.contains(&"draft_offer_alert"));
-        assert!(!ToolName::DraftOfferAlert.allowed_for(DeskRole::Supplier));
-        assert_eq!(voice.len(), ToolName::ALL.len() - 9);
-        let forwarded: Vec<&str> = tools_for(|tool| tool.available(DeskRole::Buyer, false, true))
-            .iter()
-            .map(|spec| spec.name)
-            .collect();
-        assert!(!forwarded.contains(&"save_memory"));
-        assert!(!forwarded.contains(&"draft_mandate"));
-        assert!(!forwarded.contains(&"draft_alert"));
-        assert!(!forwarded.contains(&"draft_offer_alert"));
-        assert!(!forwarded.contains(&"spread_monitor"));
-        let ports = ToolName::ComparePortOffers;
-        assert!(!buyer.contains(&ports.as_str()) && !forwarded.contains(&ports.as_str()));
-        assert!(voice.contains(&ports.as_str()) && !ports.writes());
-        assert!(ports.verifies_prices(false) && !ports.verifies_prices(true));
-        let spoken = call_tool_specs(DeskRole::Buyer, false, false, false, true)
-            .into_iter()
-            .find(|s| s.name == ports.as_str())
-            .unwrap();
-        assert_eq!(spoken.parameters["properties"], json!({}));
-        assert!(
-            !ports.spec().parameters["required"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        for enabled in [false, true] {
-            let specs = with_physical_bookings(
-                call_tool_specs(DeskRole::Buyer, true, false, false, false),
-                enabled,
-            );
-            let voyage = specs.iter().find(|s| s.name == "draft_voyage").unwrap();
-            assert_eq!(
-                voyage.parameters["properties"]["objective"].is_object(),
-                enabled
-            );
-            assert_eq!(
-                voyage.parameters["required"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("entry_usd_per_mt")),
-                !enabled
-            );
+        for tool in ToolName::ALL.into_iter().filter(|tool| tool.is_scenario()) {
+            assert!(!supplier.contains(&tool.as_str()), "{}", tool.as_str());
+            assert!(!tool.verifies_prices(false) && !tool.writes());
         }
-        for (role, enabled, untrusted, offered) in [
-            (DeskRole::Buyer, true, false, true),
-            (DeskRole::Buyer, false, false, false),
-            (DeskRole::Buyer, true, true, false),
-            (DeskRole::Supplier, true, false, false),
-        ] {
-            assert_eq!(
-                call_tool_specs(role, false, untrusted, false, enabled)
-                    .iter()
-                    .any(|spec| spec.name == ports.as_str()),
-                offered
-            );
-        }
+        assert!(!supplier.contains(&"compare_port_offers"));
+        assert!(!supplier.contains(&"draft_offer_alert"));
+
+        let forwarded = offered(&all, DeskRole::Buyer, true);
         assert!(forwarded.contains(&"find_offers"));
-        for tool in [
-            ToolName::CheckDeliveredSpread,
-            ToolName::CheckHedge,
-            ToolName::ComparePortCosts,
-            ToolName::CheckAnnualVolume,
+        for name in [
+            "save_memory",
+            "spread_monitor",
+            "compare_port_offers",
+            "list_alerts",
+            "draft_alert",
+            "draft_alert_change",
+            "draft_offer_alert",
+            "list_mandates",
+            "draft_mandate",
+            "draft_mandate_pause",
         ] {
-            assert!(buyer.contains(&tool.as_str()));
-            assert!(voice.contains(&tool.as_str()));
-            assert!(!supplier_voice.contains(&tool.as_str()));
-            assert!(!tool.verifies_prices(false) && !tool.verifies_prices(true));
-            assert!(!tool.writes());
+            assert!(!forwarded.contains(&name), "{name}");
         }
+
+        let plain = DeskOptions {
+            enabled: true,
+            ..DeskOptions::default()
+        };
+        let basic = offered(&plain, DeskRole::Buyer, false);
+        for name in [
+            "find_voyages",
+            "draft_voyage",
+            "check_voyage",
+            "voyage_attention",
+            "spread_monitor",
+            "compare_port_offers",
+            "draft_alert",
+            "draft_mandate",
+        ] {
+            assert!(!basic.contains(&name), "{name}");
+        }
+        assert!(basic.contains(&"check_hedge") && basic.contains(&"create_ladder_proposal"));
+    }
+
+    #[test]
+    fn a_call_takes_port_figures_from_speech_and_keeps_the_other_tools() {
+        let desk = every_switch();
+        let access = ToolAccess::sample(&desk, DeskRole::Buyer);
+        let typed = tool_specs(&access);
+        assert!(typed.iter().all(|spec| spec.name != "open_view"));
+        let mut spoken = typed.clone();
+        take_port_figures_from_speech(&mut spoken);
+        for (typed, spoken) in typed.iter().zip(&spoken) {
+            assert_eq!(typed.name, spoken.name);
+            let ports = typed.name == ToolName::ComparePortOffers.as_str();
+            assert_eq!(typed.parameters != spoken.parameters, ports);
+            if ports {
+                assert_eq!(spoken.parameters["properties"], json!({}));
+            }
+        }
+        let voyage = typed.iter().find(|s| s.name == "draft_voyage").unwrap();
+        assert!(voyage.parameters["properties"]["objective"].is_object());
+        let legacy = with_physical_bookings(vec![ToolName::DraftVoyage.spec()], false);
+        assert!(legacy[0].parameters["properties"]["objective"].is_null());
     }
 
     #[test]

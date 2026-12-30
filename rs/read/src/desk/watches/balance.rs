@@ -171,7 +171,6 @@ pub(in crate::desk) async fn answer(
     if !options.watches_enabled
         || actor.role != DeskRole::Buyer
         || context.mode != ActorMode::Type
-        || context.voice
         || context.untrusted_input
         || !pair::partial(text)
         || !pair::understood(text)

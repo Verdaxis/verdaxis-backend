@@ -228,7 +228,7 @@ pub(super) async fn saved_card(
     };
     let records: Vec<(Value, Option<Value>, bool)> = sqlx::query_as(
         "SELECT e.artifacts->0, e.content->'turn_evidence'->0->'voyage_source',
-         coalesce(d.status='open' AND e.mode IN ('type','dictate')
+         coalesce(d.status='open' AND e.mode IN ('type','dictate','call')
            AND e.content->>'stopped' IS NULL AND e.content->'guard'->'replaced'='false'::jsonb
            AND jsonb_array_length(e.artifacts)=1
            AND jsonb_typeof(e.content->'turn_evidence')='array'

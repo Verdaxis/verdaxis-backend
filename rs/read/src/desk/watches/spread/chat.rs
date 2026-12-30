@@ -419,7 +419,7 @@ async fn prepare(
 ) -> Result<ToolOutput, ToolError> {
     let actor = context.actor;
     let options = &context.app.config.phase2.desk;
-    if !can_monitor(options, actor) || context.untrusted_input || context.voice {
+    if !can_monitor(options, actor) || context.untrusted_input {
         return Err(ToolError::forbidden("Spread monitoring is unavailable."));
     }
     let mode = if eligible(options, actor) {

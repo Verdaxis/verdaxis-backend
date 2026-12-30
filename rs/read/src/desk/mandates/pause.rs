@@ -55,7 +55,7 @@ async fn approve(
 ) -> Result<Value, ApiError> {
     let card:Value=sqlx::query_scalar(
         "SELECT card FROM public.desk_events e CROSS JOIN LATERAL jsonb_array_elements(e.artifacts) card
-         WHERE e.user_id=$1 AND e.organization_id=$2 AND e.kind='assistant_turn' AND e.mode='type'
+         WHERE e.user_id=$1 AND e.organization_id=$2 AND e.kind='assistant_turn'
            AND card->>'artifact_type'='mandate_pause' AND card->>'artifact_id'=$3 LIMIT 1"
     ).bind(actor.user_id).bind(actor.organization_id).bind(id.to_string())
     .fetch_optional(&mut *conn).await.map_err(|_|ApiError::database())?.ok_or_else(mandate_not_found)?;

@@ -223,7 +223,6 @@ pub(in crate::desk) async fn prepare(
 ) -> Result<ToolOutput, ApiError> {
     if context.actor.role != DeskRole::Buyer
         || !context.app.config.phase2.desk.procurement_configured()
-        || context.voice
         || context.untrusted_input
     {
         return Err(unavailable());

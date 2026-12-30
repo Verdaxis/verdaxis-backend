@@ -39,12 +39,12 @@ use verdaxis_read::{
         proactive::{push, reactor},
         profile::EffectiveLimits,
         tools::{
-            ToolContext, ToolName, VOICE_SAFE_TOOLS,
+            ToolContext, ToolName,
             advisor::{
                 Assumptions, Candidate, FuelProperties, compliant_saving, eu_share,
                 fuel_properties, price_candidate, rank, voyage_assumptions,
             },
-            dispatch, tool_specs_for, voice_safe_tools,
+            dispatch, tool_specs_for,
         },
         triggers::{self, TriggerKind},
         webauthn::{
@@ -1379,12 +1379,10 @@ fn offline_state() -> (AppState, sqlx::PgPool) {
 }
 
 #[tokio::test]
-async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
-    assert!(!VOICE_SAFE_TOOLS.contains(&ToolName::CreateLadderProposal));
-    assert!(ToolName::CreateLadderProposal.writes());
-    for name in voice_safe_tools() {
-        for action in ["ladder", "mandate", "place", "confirm", "amend", "cancel"] {
-            assert!(!name.contains(action), "{name}");
+async fn s50_typed_dictated_and_spoken_turns_have_the_same_tools_and_none_places_an_order() {
+    for tool in ToolName::ALL {
+        for action in ["place", "confirm", "amend", "cancel"] {
+            assert!(!tool.as_str().contains(action), "{}", tool.as_str());
         }
     }
     // The production dispatcher of a voice call refuses each forbidden tool
@@ -1399,19 +1397,14 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
         source_text: "Ladder it, confirm it and set up a mandate.".to_owned(),
         checked_voyage: false,
         recent_buyer_texts: Vec::new(),
-        voice: true,
+        screen: None,
         mode: ActorMode::Call,
         untrusted_input: false,
         now: now(),
         write_deadline: None,
         write_cancel: None,
     };
-    let ladder = json!({
-        "market_product": PRODUCT, "delivery_point": POINT, "availability_window": "SPOT",
-        "rows": [{"quantity_mt": "250", "limit_price_usd": "905.25"}],
-    });
     let calls = [
-        ("create_ladder_proposal", ladder),
         (
             "confirm_proposal",
             json!({"proposal_id": Uuid::from_u128(7)}),
@@ -1426,8 +1419,8 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
         assert!(output.artifacts.is_empty(), "{name}");
         assert!(output.proposal_ids.is_empty(), "{name}");
     }
-    // Offering and execution use the same gate, including dictation sent
-    // through the text endpoint. Even an allowed draft performs no I/O.
+    // Offering and execution use the same gate, however the user speaks or
+    // types. Even an allowed draft performs no I/O.
     let draft = json!({
         "label": "Methanol", "market_product": PRODUCT, "delivery_point": POINT,
         "max_order_qty_mt": "500", "max_daily_qty_mt": "1000", "max_price_usd": "900.005",
@@ -1435,15 +1428,17 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
     })
     .to_string();
     let mut context = context;
-    for (voice, mode, untrusted, proactive, allowed) in [
-        (true, ActorMode::Call, false, true, false),
-        (true, ActorMode::Type, false, true, false),
-        (false, ActorMode::Dictate, false, true, false),
-        (false, ActorMode::Type, true, true, false),
-        (false, ActorMode::Type, false, false, false),
-        (false, ActorMode::Type, false, true, true),
+    let mut offers = Vec::new();
+    for (mode, untrusted, proactive, allowed) in [
+        (ActorMode::Type, true, true, false),
+        (ActorMode::Call, true, true, false),
+        (ActorMode::Type, false, false, false),
+        (ActorMode::Call, false, false, false),
+        (ActorMode::Mandate, false, true, false),
+        (ActorMode::Type, false, true, true),
+        (ActorMode::Dictate, false, true, true),
+        (ActorMode::Call, false, true, true),
     ] {
-        context.voice = voice;
         context.mode = mode;
         context.untrusted_input = untrusted;
         let desk = &mut std::sync::Arc::make_mut(&mut context.app.config)
@@ -1451,10 +1446,14 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
             .desk;
         desk.enabled = true;
         desk.proactive_enabled = proactive;
-        let offered = tool_specs_for(&context)
+        let names: Vec<&str> = tool_specs_for(&context)
             .iter()
-            .any(|tool| tool.name == "draft_mandate");
-        assert_eq!(offered, allowed);
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(names.contains(&"draft_mandate"), allowed);
+        if allowed {
+            offers.push(names);
+        }
         let output = dispatch(&context, "draft_mandate", &draft).await;
         assert!(output.proposal_ids.is_empty());
         if allowed {
@@ -1465,5 +1464,6 @@ async fn s50_a_voice_call_cannot_ladder_place_confirm_or_create_mandates() {
             assert!(output.artifacts.is_empty());
         }
     }
+    assert!(offers.iter().all(|names| *names == offers[0]));
     assert_eq!(pool.size(), 0, "no database connection was opened");
 }

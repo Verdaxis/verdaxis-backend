@@ -4,7 +4,7 @@
 //! opens `GET /api/desk/voice/ws` with it and sends microphone audio. The
 //! server holds the model connection and the model key; the browser never sees
 //! either. The model's tool calls run in this process through the desk tools,
-//! limited to [`VOICE_SAFE_TOOLS`], and every card that a tool makes goes to the
+//! with the same rules as a typed chat, and every card that a tool makes goes to the
 //! browser at once. A call stores each turn in the thread; a dictation only
 //! returns the transcript for the user's composer.
 //!
@@ -51,7 +51,6 @@ use self::ticket::{ConsumedTickets, TicketRefusal, VoiceTicket};
 use super::artifacts::DeskArtifact;
 use super::llm::ToolSpec;
 
-pub use super::tools::VOICE_SAFE_TOOLS;
 use super::tools::screen::{ScreenView, Selection};
 
 /// The most voice sessions that one process holds open. Each holds one live
@@ -546,34 +545,6 @@ mod tests {
                 "view": {"kind": "market", "market_product": "B100",
                     "delivery_point": "Singapore", "availability_window": "SPOT"}})
         );
-    }
-
-    #[test]
-    fn voice_safe_tools_exclude_ladders_and_every_order_action() {
-        let names: Vec<&str> = VOICE_SAFE_TOOLS.iter().map(|tool| tool.as_str()).collect();
-        assert!(!names.contains(&"create_ladder_proposal"));
-        for name in [
-            "list_markets",
-            "get_market_slice",
-            "find_offers",
-            "compare_slices",
-            "get_market_trades",
-            "get_my_orders",
-            "get_my_trades",
-            "evaluate_compliant_options",
-            "create_proposal",
-            "save_memory",
-            "list_supply_profiles",
-            "open_view",
-        ] {
-            assert!(names.contains(&name), "{name}");
-        }
-        assert!(!ToolName::CreateLadderProposal.is_voice_safe());
-        for name in names {
-            for action in ["mandate", "place", "confirm", "amend", "cancel", "ladder"] {
-                assert!(!name.contains(action), "{name}");
-            }
-        }
     }
 
     #[test]

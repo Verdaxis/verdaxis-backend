@@ -741,7 +741,14 @@ impl LiveVoiceSession for GeminiLiveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desk::{DeskRole, tools, voice::ToolResult};
+    use crate::{
+        desk::{
+            DeskRole,
+            tools::{self, ToolAccess},
+            voice::ToolResult,
+        },
+        runtime::desk_config::DeskOptions,
+    };
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
@@ -751,12 +758,15 @@ mod tests {
         VoiceSetup {
             mode: VoiceMode::Call,
             instruction: Some("Speak briefly.".to_owned()),
-            tools: tools::tool_specs(DeskRole::Buyer, true),
+            tools: tools::tool_specs(&ToolAccess::sample(
+                &DeskOptions::default(),
+                DeskRole::Buyer,
+            )),
         }
     }
 
     #[test]
-    fn a_call_setup_declares_only_voice_tools_and_a_dictation_only_transcribes() {
+    fn a_call_setup_declares_its_tools_and_a_dictation_only_transcribes() {
         let call = setup_message("gemini-4-live", "Kore", &call_setup());
         let body = &call["setup"];
         assert_eq!(body["model"], "models/gemini-4-live");

@@ -546,7 +546,7 @@ pub async fn evaluate_compliant_options(
             Box::pin(async move { check.read(conn, &app, actor, now).await })
         })
         .await?;
-        if context.untrusted_input || context.voice || plan.review_by <= Utc::now() {
+        if context.untrusted_input || context.in_call() || plan.review_by <= Utc::now() {
             plan.can_prepare_bid = false;
             plan.limit_usd_per_mt = None;
         }

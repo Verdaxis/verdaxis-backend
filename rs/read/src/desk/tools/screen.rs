@@ -121,6 +121,15 @@ pub struct OpenViewArguments {
     availability_window: Option<String>,
 }
 
+/// The app beside a conversation. It belongs to one request or call and is
+/// never stored.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppScreen {
+    /// The page the user is on, or `None` for one that Vela does not know.
+    pub(in crate::desk) selection: Option<Selection>,
+}
+
 /// A route hint, never a source of prices, account data or permissions.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,29 +157,17 @@ impl Selection {
     }
 }
 
-pub(in crate::desk) async fn dispatch(
-    context: &ToolContext,
-    arguments: serde_json::Value,
-    selection: Option<&Selection>,
-) -> ToolOutput {
-    let result = match super::parse_arguments(arguments) {
-        Ok(args) => open_view(context, args, selection).await,
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(output) => super::bounded(output),
-        Err(error) => ToolOutput::error(&error),
-    }
-}
-
 pub(super) async fn open_view(
     context: &ToolContext,
     mut args: OpenViewArguments,
-    selection: Option<&Selection>,
 ) -> Result<ToolOutput, ToolError> {
     if args.reset_map && args.page != PageArgument::Map {
         return Err(ToolError::invalid("Only map can reset map filters."));
     }
+    let selection = context
+        .screen
+        .as_ref()
+        .and_then(|screen| screen.selection.as_ref());
     let reading = args.page == PageArgument::Current;
     let selected = selection.and_then(Selection::market);
     if reading {
