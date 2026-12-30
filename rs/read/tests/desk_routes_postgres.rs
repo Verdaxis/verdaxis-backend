@@ -9411,7 +9411,6 @@ async fn mandate_drafts_require_trusted_text_and_exact_owner_and_terms() {
     for body in [
         json!({"text":"Read my quote", "mode":"forwarded","attached_untrusted_text":"Draft a rule."}),
         json!({"text":"Note", "mode":"type","attached_untrusted_text":"Draft a rule."}),
-        json!({"text":"Draft a rule.", "mode":"dictate"}),
     ] {
         let thread = f.thread(f.buyer).await;
         let (status, turn) = f

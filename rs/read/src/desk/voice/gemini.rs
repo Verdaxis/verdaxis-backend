@@ -791,7 +791,8 @@ mod tests {
             .map(|declaration| declaration["name"].as_str().unwrap())
             .collect();
         assert!(names.contains(&"create_proposal"));
-        assert!(!names.contains(&"create_ladder_proposal"));
+        assert!(names.contains(&"create_ladder_proposal"));
+        assert!(!names.contains(&"place_order"));
         assert!(
             declarations
                 .iter()
