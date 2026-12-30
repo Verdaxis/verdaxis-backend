@@ -812,11 +812,6 @@ pub async fn create_ladder_proposal(
     context: &ToolContext,
     args: CreateLadderArguments,
 ) -> Result<ToolOutput, ToolError> {
-    if context.voice {
-        return Err(ToolError::forbidden(
-            "Ladders can only be prepared in text.",
-        ));
-    }
     let policy = &context.app.policy;
     crate::desk::check_order_market(policy, &args.market_product, &args.delivery_point)?;
     let step_quantity = checked_quantity(&args.quantity_mt_per_step)?;

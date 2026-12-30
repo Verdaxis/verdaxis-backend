@@ -603,8 +603,13 @@ sends 16 kHz PCM (at most one second per frame and twice real time) and
 in a call (other model audio formats are refused), `state`, `transcript_in`,
 `transcript_out`, `artifact`, `barge_in` and `error` frames
 (`voiceProtocol.ts`). A call runs the model's tool calls in process through
-`tools::dispatch`, limited to `VOICE_SAFE_TOOLS` (no ladder, mandate or order
-action), and sends each card at once, after the turn records it. Repeating the same function call ID and arguments during
+`tools::dispatch`. Typed chat, dictation and calls have one tool set:
+`ToolName::available` decides from the role, the switches, untrusted text and
+the app beside the conversation, and `orchestrator/tool_guidance.rs` holds the
+shared instructions. A new tool therefore works in each. A call adds only its
+spoken style, time limits and guards against misheard words, such as reading
+terms back. No tool places an order or activates a rule; the user approves
+each card on screen. A call sends each card at once, after the turn records it. Repeating the same function call ID and arguments during
 that turn returns its earlier response without repeating the action. Different
 parameters under the same ID are refused. All requests count against the
 twelve-call limit. A call holds
@@ -721,7 +726,7 @@ market of the catalog (`market_product`, `delivery_point`,
 `availability_window`). A market lookup shows its market with `requested:
 false` just before the answer, but only when the answer is released unchanged
 and every lookup of the turn read the same market, so a comparison does not
-move the screen. The voice-only `open_view` tool shows
+move the screen. The `open_view` tool shows
 what the user asked to see at once, with `requested: true`, and no lookup of that turn
 replaces it. The tool and its prompt exist only for a `screen=1` call, and a
 page or market outside the lists is refused. A view is only a name: it changes

@@ -502,6 +502,7 @@ async fn capabilities_in(
         "idempotent_thread_creation": true,
         "first_thread_guard": true,
         "clarification_guard": true,
+        "typed_navigation": true,
         "voice_enabled": switches.voice_enabled,
         "proactive_enabled": proactive_enabled,
         "watch_mode": if switches.watches && actor.role == super::DeskRole::Buyer { "manual" } else { "off" },

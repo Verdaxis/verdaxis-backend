@@ -92,7 +92,6 @@ pub(in crate::desk) async fn prepare(
         || !options.coverage_holds_enabled
         || context.actor.role != DeskRole::Buyer
         || context.mode != ActorMode::Type
-        || context.voice
         || context.untrusted_input
         || !direct::possible(&context.source_text)
     {

@@ -21,7 +21,7 @@ pub(super) fn physical(f: &mut Fixture, enabled: bool) {
     let runtime = DeskRuntime {
         app: f.state.clone(),
         model: f.model.clone(),
-        voice: None,
+        voice: Some(VoiceRuntime::new(Arc::new(f.voice.clone()))),
     };
     f.router = user_routes(runtime.clone()).merge(admin_routes(runtime));
 }

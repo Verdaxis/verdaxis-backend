@@ -4,7 +4,7 @@ use super::*;
 use crate::desk::tools::port_comparison::Terms;
 
 pub(super) fn changes_state(tool: ToolName) -> bool {
-    tool.writes() || tool == ToolName::DraftVoyage
+    tool.writes() || tool.drafts_review()
 }
 
 pub(super) fn separate_request() -> Value {

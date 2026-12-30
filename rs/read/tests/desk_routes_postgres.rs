@@ -939,6 +939,7 @@ async fn authentication_and_the_trader_role_are_required() {
             "idempotent_thread_creation": true,
             "first_thread_guard": true,
             "clarification_guard": true,
+            "typed_navigation": true,
             "paused": false, "pause_reason": null, "role": "BUYER",
             "organization_id": f.buyer_organization,
             "has_passkey": false, "has_push": false, "vapid_public_key": null,
@@ -5290,7 +5291,7 @@ async fn one_user_holds_one_voice_session_until_it_ends() {
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL; run_desk_postgres.sh"]
-async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
+async fn a_voice_call_runs_its_tools_streams_cards_and_stores_the_turn() {
     let f = Fixture::new().await;
     let address = f.serve().await;
     let thread = f.thread(f.buyer).await;
@@ -5300,14 +5301,14 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
     });
     let calls = vec![
         ToolInvocation {
-            id: "ladder".to_owned(),
-            name: "create_ladder_proposal".to_owned(),
-            arguments: ladder,
-        },
-        ToolInvocation {
             id: "bid".to_owned(),
             name: "create_proposal".to_owned(),
             arguments: proposal_arguments(),
+        },
+        ToolInvocation {
+            id: "ladder".to_owned(),
+            name: "create_ladder_proposal".to_owned(),
+            arguments: ladder,
         },
     ];
     f.script_turn(vec![
@@ -5359,23 +5360,23 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
     assert_eq!(audio, 1);
     send_json(&mut socket, json!({"type": "hangup"})).await;
     assert_eq!(close_code(&mut socket).await, Some(1000));
-    // The model got a refusal for the ladder and the proposal for the bid.
+    // The bid was prepared. One turn shows one draft, so the ladder waits.
     let results = f.voice.tool_results();
     assert_eq!(results.len(), 2);
-    assert_eq!(results[0].response["error"]["code"], "not_allowed");
-    assert_eq!(results[1].id, "bid");
+    assert_eq!(results[0].id, "bid");
     assert!(
-        results[1].response.get("error").is_none(),
+        results[0].response.get("error").is_none(),
         "{:?}",
-        results[1]
+        results[0]
     );
-    // The call offered no text-only tool.
+    assert_eq!(results[1].response["error"]["code"], "draft_already_shown");
+    // The call offered the tools of a typed chat.
     let setups = f.voice.setups();
     let setup: &VoiceSetup = &setups[0];
     assert_eq!(setup.mode, VoiceMode::Call);
     let offered: Vec<&str> = setup.tools.iter().map(|tool| tool.name).collect();
     assert!(offered.contains(&"create_proposal"));
-    assert!(!offered.contains(&"create_ladder_proposal"));
+    assert!(offered.contains(&"create_ladder_proposal"));
     // Both events of the turn, with the card, in the thread.
     let (status, stored) = f
         .send(
@@ -5406,7 +5407,7 @@ async fn a_voice_call_runs_voice_tools_streams_cards_and_stores_the_turn() {
     assert_eq!(assistant["content"]["reply_to"], events[0]["id"]);
     assert_eq!(
         assistant["content"]["tool_calls"],
-        json!(["create_ladder_proposal", "create_proposal"])
+        json!(["create_proposal", "create_ladder_proposal"])
     );
     assert_eq!(assistant["content"]["proposal_ids"], json!([proposal]));
     assert_eq!(assistant["artifacts"][0]["proposal_id"], json!(proposal));
@@ -9410,7 +9411,6 @@ async fn mandate_drafts_require_trusted_text_and_exact_owner_and_terms() {
     for body in [
         json!({"text":"Read my quote", "mode":"forwarded","attached_untrusted_text":"Draft a rule."}),
         json!({"text":"Note", "mode":"type","attached_untrusted_text":"Draft a rule."}),
-        json!({"text":"Draft a rule.", "mode":"dictate"}),
     ] {
         let thread = f.thread(f.buyer).await;
         let (status, turn) = f
@@ -9433,6 +9433,18 @@ async fn mandate_drafts_require_trusted_text_and_exact_owner_and_terms() {
         );
         assert_eq!(turn["artifacts"], json!([]));
     }
+    // The user's own dictated words can draft a rule, as typed words can.
+    let dictated = f.thread(f.buyer).await;
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            dictated,
+            json!({"text":"Draft a rule.", "mode":"dictate"}),
+            vec![tool_reply("draft_mandate", args.clone())],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["artifacts"][0]["artifact_type"], "mandate_proposal");
     // Never echo dictated or forwarded content into the conversation picker.
     let (_, list) = f
         .send(Method::GET, &format!("{DESK}/threads"), Some(f.buyer), None)
@@ -11076,6 +11088,8 @@ mod desk_market_source;
 #[path = "support/desk_annual_brief.rs"]
 mod desk_annual_brief;
 
+#[path = "support/desk_call_drafts.rs"]
+mod desk_call_drafts;
 #[path = "support/desk_offer_alert.rs"]
 mod desk_offer_alert;
 #[path = "support/desk_physical_booking.rs"]
@@ -11164,3 +11178,5 @@ async fn a_market_trigger_cannot_spend_the_last_wake_reserved_for_a_booking() {
 
 #[path = "support/desk_map_call.rs"]
 mod desk_map_call;
+#[path = "support/desk_typed_navigation.rs"]
+mod desk_typed_navigation;

@@ -77,7 +77,7 @@ pub(super) fn context(f: &Fixture, mode: ActorMode) -> ToolContext {
         source_text: question(),
         checked_voyage: false,
         recent_buyer_texts: vec![],
-        voice: mode == ActorMode::Call,
+        screen: None,
         mode,
         untrusted_input: false,
         now: Utc::now(),

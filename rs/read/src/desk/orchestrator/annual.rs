@@ -171,8 +171,7 @@ pub(super) async fn answer(
     language: Option<&str>,
 ) -> Result<(String, Vec<Value>, Vec<DeskArtifact>), ApiError> {
     let actor = context.actor;
-    if context.voice
-        || !matches!(context.mode, ActorMode::Type)
+    if !matches!(context.mode, ActorMode::Type)
         || !context.app.config.phase2.desk.procurement_configured()
     {
         return Err(changed());
