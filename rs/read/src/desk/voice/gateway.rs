@@ -2821,6 +2821,9 @@ impl<'a, C: ClientChannel> Session<'a, C> {
     ) -> Result<TurnFinishOutcome, Ending> {
         let opened = self.open_turn().await?;
         self.review = None;
+        // An interrupted turn keeps its cards, so its comparison counts too.
+        self.history.compared_purchases |=
+            self.turn.artifacts.iter().any(review::compares_purchases);
         let turn = std::mem::take(&mut self.turn).finished(opened, answer, stopped, market);
         self.turns = self.turns.saturating_add(1);
         self.desk
@@ -3015,8 +3018,7 @@ impl<'a, C: ClientChannel> Session<'a, C> {
                 None => (self.verify_turn().await?, None),
             };
             let answer = self.review_reply(answer);
-            self.history.compared_purchases |=
-                port_card.is_some() || self.turn.artifacts.iter().any(review::compares_purchases);
+            self.history.compared_purchases |= port_card.is_some();
             let speech = if answer.replaced || answer.reply != self.turn.said.trim() {
                 Vec::new()
             } else {
@@ -3921,8 +3923,6 @@ mod tests {
         verify_override: Option<GuardedReply>,
         verifier_delay: Duration,
         verifier_calls: Mutex<usize>,
-        /// The conversation compared purchases before this call.
-        compared_purchases: bool,
     }
 
     impl FakeDesk {
@@ -3945,7 +3945,6 @@ mod tests {
                 verify_override: None,
                 verifier_delay: Duration::ZERO,
                 verifier_calls: Mutex::new(0),
-                compared_purchases: false,
             }
         }
 
@@ -3977,6 +3976,33 @@ mod tests {
         }
     }
 
+    fn recommendation_card() -> DeskArtifact {
+        serde_json::from_value(json!({
+            "artifact_type": "compliant_cost_ranking",
+            "artifact_id": Uuid::from_u128(12),
+            "market_product": "TEST_PRODUCT",
+            "availability_window": "SPOT",
+            "quantity_mt": "500",
+            "assumptions": {
+                "vessel_name": null, "from_port": "A", "to_port": "B", "reporting_year": 2027,
+                "ets_price_eur_per_tonne": "70", "eur_to_usd": "1.1", "fueleu_target_gco2_mj": "89",
+            },
+            "options": [],
+            "recommendation": {
+                "action": "wait", "reason": "no_eligible_volume",
+                "observed_at": "2026-12-30T00:00:00Z", "review_by": "2026-12-30T00:10:00Z",
+                "delivery_on": null, "specification": null, "max_quote_age_minutes": null,
+                "allow_split": false, "split_delivery_usd": null, "min_net_savings_usd": "0",
+                "max_split_delivery_for_savings_usd": null,
+                "considered_split_net_savings_usd": null, "can_prepare_bid": false,
+                "searched_points": [], "max_covered_mt": "0",
+                "estimated_total_compliant_usd": null, "estimated_total_fuel_usd": null,
+                "limit_usd_per_mt": null, "legs": [],
+            },
+        }))
+        .unwrap()
+    }
+
     const PROPOSAL: Uuid = Uuid::from_u128(77);
     /// The price that every fake tool returns.
     const TOOL_PRICE: &str = "748.00";
@@ -4005,7 +4031,7 @@ mod tests {
 
     impl VoiceDesk for FakeDesk {
         fn call_setup(&self) -> BoxFuture<'_, Result<(VoiceSetup, CallHistory), ApiError>> {
-            Box::pin(async move {
+            Box::pin(async {
                 Ok((
                     VoiceSetup {
                         mode: VoiceMode::Call,
@@ -4015,10 +4041,7 @@ mod tests {
                             DeskRole::Buyer,
                         )),
                     },
-                    CallHistory {
-                        compared_purchases: self.compared_purchases,
-                        ..CallHistory::default()
-                    },
+                    CallHistory::default(),
                 ))
             })
         }
@@ -4064,6 +4087,8 @@ mod tests {
             } else if tool == ToolName::VoyageAttention {
                 let run = self.tools_run();
                 attention_read(run as u128, if run == 1 { "pending" } else { "sent" })
+            } else if tool == ToolName::EvaluateCompliantOptions {
+                ToolOutput::with_artifact(content, recommendation_card())
             } else if tool == ToolName::DraftAlert {
                 let alert = DeskArtifact::AlertDraft {
                     artifact_id: Uuid::from_u128(11),
@@ -5352,18 +5377,21 @@ mod tests {
             )
         };
         let turns = vec![
-            turn(
-                "Find the cheapest and bid",
-                calls(&["evaluate_compliant_options", "create_proposal"]),
+            // The caller interrupts, but has the comparison on screen.
+            ScriptedTurn::new(
+                Trigger::AudioEnd,
+                vec![
+                    input("Find the cheapest and bid"),
+                    calls(&["evaluate_compliant_options", "create_proposal"]),
+                    Step::AwaitToolResults,
+                    output("The cheapest is"),
+                    event(UpstreamEvent::Interrupted),
+                ],
             ),
             turn("Yes, draft that", bid()),
             turn("Bid 500 MT at $640", bid()),
         ];
-        let desk = FakeDesk {
-            compared_purchases: true,
-            ..FakeDesk::new()
-        };
-        let mut harness = start(VoiceMode::Call, turns, desk);
+        let mut harness = start(VoiceMode::Call, turns, FakeDesk::new());
         harness.until(&state(VoiceState::Listening)).await;
         for _ in 0..3 {
             harness.send(audio());
@@ -5383,6 +5411,7 @@ mod tests {
             *desk.tools_run.lock().unwrap(),
             [ToolName::EvaluateCompliantOptions, ToolName::CreateProposal]
         );
+        assert!(desk.finished()[0].interrupted);
     }
 
     #[tokio::test]
