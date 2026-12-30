@@ -9433,6 +9433,18 @@ async fn mandate_drafts_require_trusted_text_and_exact_owner_and_terms() {
         );
         assert_eq!(turn["artifacts"], json!([]));
     }
+    // The user's own dictated words can draft a rule, as typed words can.
+    let dictated = f.thread(f.buyer).await;
+    let (status, turn) = f
+        .turn(
+            f.buyer,
+            dictated,
+            json!({"text":"Draft a rule.", "mode":"dictate"}),
+            vec![tool_reply("draft_mandate", args.clone())],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{turn}");
+    assert_eq!(turn["artifacts"][0]["artifact_type"], "mandate_proposal");
     // Never echo dictated or forwarded content into the conversation picker.
     let (_, list) = f
         .send(Method::GET, &format!("{DESK}/threads"), Some(f.buyer), None)
