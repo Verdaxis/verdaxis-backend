@@ -3977,6 +3977,17 @@ mod tests {
     }
 
     fn recommendation_card() -> DeskArtifact {
+        let plan = json!({
+                "action": "wait", "reason": "no_eligible_volume",
+                "observed_at": "2026-12-30T00:00:00Z", "review_by": "2026-12-30T00:10:00Z",
+                "delivery_on": null, "specification": null, "max_quote_age_minutes": null,
+                "allow_split": false, "split_delivery_usd": null, "min_net_savings_usd": "0",
+                "max_split_delivery_for_savings_usd": null,
+                "considered_split_net_savings_usd": null, "can_prepare_bid": false,
+                "searched_points": [], "max_covered_mt": "0",
+                "estimated_total_compliant_usd": null, "estimated_total_fuel_usd": null,
+                "limit_usd_per_mt": null, "legs": [],
+        });
         serde_json::from_value(json!({
             "artifact_type": "compliant_cost_ranking",
             "artifact_id": Uuid::from_u128(12),
@@ -3988,17 +3999,7 @@ mod tests {
                 "ets_price_eur_per_tonne": "70", "eur_to_usd": "1.1", "fueleu_target_gco2_mj": "89",
             },
             "options": [],
-            "recommendation": {
-                "action": "wait", "reason": "no_eligible_volume",
-                "observed_at": "2026-12-30T00:00:00Z", "review_by": "2026-12-30T00:10:00Z",
-                "delivery_on": null, "specification": null, "max_quote_age_minutes": null,
-                "allow_split": false, "split_delivery_usd": null, "min_net_savings_usd": "0",
-                "max_split_delivery_for_savings_usd": null,
-                "considered_split_net_savings_usd": null, "can_prepare_bid": false,
-                "searched_points": [], "max_covered_mt": "0",
-                "estimated_total_compliant_usd": null, "estimated_total_fuel_usd": null,
-                "limit_usd_per_mt": null, "legs": [],
-            },
+            "recommendation": plan,
         }))
         .unwrap()
     }
