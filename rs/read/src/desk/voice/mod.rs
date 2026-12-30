@@ -433,7 +433,7 @@ impl Drop for SessionSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desk::tools::{ToolName, screen::ScreenPage};
+    use crate::desk::tools::screen::ScreenPage;
     use serde_json::json;
 
     #[test]

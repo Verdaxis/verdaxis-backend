@@ -1449,7 +1449,6 @@ async fn answer_turn(
                                 && card["recommendation"].is_object())
                     }),
                 earlier_texts: &context.earlier_user_texts,
-                screen,
             },
         ),
     )
@@ -2812,7 +2811,7 @@ hypothetical offer. Never infer future demand from history. Check lifting dates 
 
 /// These tools can prepare terms and check a buyer's quotes. Only the
 /// reviewed action in the client can create a booking reminder.
-pub(super) fn voyage_guidance(role: DeskRole, enabled: bool) -> &'static str {
+fn voyage_guidance(role: DeskRole, enabled: bool) -> &'static str {
     if !enabled || role != DeskRole::Buyer {
         return "";
     }
